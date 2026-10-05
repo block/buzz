@@ -87,6 +87,8 @@ pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
 pub mod media_backfill;
+/// Batched authoritative access-state reads for live connections.
+pub mod live_authorization;
 /// Compact viewer membership projections.
 pub mod membership_snapshot;
 /// Community moderation: reports, bans/timeouts, audit actions.
