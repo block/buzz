@@ -234,6 +234,7 @@ test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
     ./scripts/test-ensure-local-relay-key.sh
+    python3 scripts/check-community-ban-route-inventory.py
     if command -v cargo-nextest &>/dev/null; then
         # Run every non-ignored test across the root workspace under the
         # declarative `unit-ci` profile (.config/nextest.toml). Any new

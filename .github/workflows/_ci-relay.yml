@@ -530,11 +530,15 @@ jobs:
         run: |
           cargo nextest run \
             --archive-file target/ci/test-archive.tar.zst \
-            -E 'binary(e2e_persona) | binary(e2e_team_catalog) | binary(e2e_nostr_interop) | binary(e2e_thread_roots) | binary(e2e_project) | binary(e2e_acceptance) | (binary(e2e_relay) & (test(invite) | test(nip43_membership_snapshots_are_rejected) | test(nip_ia_archive_snapshots_are_rejected) | test(nip29_departure_wire) | test(nip29_batch_put_user_wire) | test(nip29_announce_channel_wire) | test(nip29_unlisted_channel_wire) | test(nip29_solo_share_and_convert_wire) | test(nip29_member_raises_guest_agent) | test(nip29_guest_is_read_only_in_normal_channel) | test(nip29_relay_rejects_role_change_by_unprivileged_actor) | test(nip29_writer_role_wire)))' \
+            -E 'binary(community_ban_routes) | binary(regression_relay_admin_ban_gate) | binary(e2e_persona) | binary(e2e_team_catalog) | binary(e2e_nostr_interop) | binary(e2e_thread_roots) | binary(e2e_project) | binary(e2e_acceptance) | (binary(e2e_relay) & (test(invite) | test(nip43_membership_snapshots_are_rejected) | test(nip_ia_archive_snapshots_are_rejected) | test(nip29_departure_wire) | test(nip29_batch_put_user_wire) | test(nip29_announce_channel_wire) | test(nip29_unlisted_channel_wire) | test(nip29_solo_share_and_convert_wire) | test(nip29_member_raises_guest_agent) | test(nip29_guest_is_read_only_in_normal_channel) | test(nip29_relay_rejects_role_change_by_unprivileged_actor) | test(nip29_writer_role_wire)))' \
             --run-ignored ignored-only \
             --no-fail-fast
         env:
           RELAY_URL: ws://localhost:3000
+          RELAY_HTTP_URL: http://localhost:3000
+          REPRO_RELAY_HTTP: http://localhost:3000
+          REPRO_HOST: localhost:3000
+          DATABASE_URL: postgres://buzz:${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}@localhost:5432/buzz
           GIT_CREDENTIAL_NOSTR_BIN: ${{ github.workspace }}/target/ci/git-credential-nostr
       - name: Media read-auth e2e
         # Reads require kind:24242 `t=get` auth, so these binaries are the only
