@@ -523,6 +523,7 @@ jobs:
       - name: Start relay
         env:
           BUZZ_MEDIA_READ_MODE: enforce
+          BUZZ_V1_ENABLED: "true"
         run: |
           chmod +x ./target/ci/buzz-relay ./target/ci/git-credential-nostr
           ./scripts/start-relay-for-tests.sh --no-build
