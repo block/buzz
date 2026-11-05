@@ -457,10 +457,1529 @@ mod postgres_tests {
             .join("\n")
     }
 
-    use buzz_migration_lint::sql::{
-        column_definition_name, create_table_body, create_tables, find_matching_paren,
-        identifier_after_keyword, normalize_sql, split_sql_statements, split_top_level_csv,
-    };
+    fn strip_sql_comments(sql: &str) -> String {
+        sql.lines()
+            .map(|line| line.split_once("--").map_or(line, |(before, _)| before))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn normalize_sql(sql: &str) -> String {
+        strip_sql_comments(sql)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    }
+
+    fn split_sql_statements(sql: &str) -> Vec<String> {
+        let sql = strip_sql_comments(sql);
+        let bytes = sql.as_bytes();
+        let mut statements = Vec::new();
+        let mut start = 0usize;
+        let mut idx = 0usize;
+        let mut in_single_quote = false;
+        let mut in_dollar_quote = false;
+
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'\'' if !in_dollar_quote => {
+                    in_single_quote = !in_single_quote;
+                    idx += 1;
+                }
+                b'$' if !in_single_quote && idx + 1 < bytes.len() && bytes[idx + 1] == b'$' => {
+                    in_dollar_quote = !in_dollar_quote;
+                    idx += 2;
+                }
+                b';' if !in_single_quote && !in_dollar_quote => {
+                    let statement = sql[start..idx].trim();
+                    if !statement.is_empty() {
+                        statements.push(statement.to_owned());
+                    }
+                    start = idx + 1;
+                    idx += 1;
+                }
+                _ => idx += 1,
+            }
+        }
+
+        let tail = sql[start..].trim();
+        if !tail.is_empty() {
+            statements.push(tail.to_owned());
+        }
+
+        statements
+    }
+
+    fn find_matching_paren(sql: &str, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (offset, byte) in sql.as_bytes()[open..].iter().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(open + offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn split_top_level_csv(input: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        for (idx, byte) in input.bytes().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(input[start..idx].trim().to_owned());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = input[start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail.to_owned());
+        }
+        parts
+    }
+
+    fn identifier_after_keyword(statement: &str, keyword: &str) -> Option<String> {
+        let lower = statement.to_ascii_lowercase();
+        let keyword_pos = lower.find(keyword)?;
+        let mut remainder = statement[keyword_pos + keyword.len()..].trim_start();
+        for prefix in ["if not exists", "if exists", "only"] {
+            if remainder.to_ascii_lowercase().starts_with(prefix) {
+                remainder = remainder[prefix.len()..].trim_start();
+            }
+        }
+
+        let identifier = remainder
+            .split(|ch: char| ch.is_whitespace() || ch == '(')
+            .next()?
+            .trim_matches('"')
+            .rsplit('.')
+            .next()?
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        (!identifier.is_empty()).then_some(identifier)
+    }
+
+    fn first_parenthesized_columns(input: &str) -> Vec<String> {
+        let Some(open) = input.find('(') else {
+            return Vec::new();
+        };
+        let Some(close) = find_matching_paren(input, open) else {
+            return Vec::new();
+        };
+
+        split_top_level_csv(&input[open + 1..close])
+            .into_iter()
+            .filter_map(|column| {
+                let name = column
+                    .trim()
+                    .trim_matches('"')
+                    .split_whitespace()
+                    .next()?
+                    .trim_matches('"')
+                    .to_ascii_lowercase();
+                (!name.is_empty()).then_some(name)
+            })
+            .collect()
+    }
+
+    fn column_definition_name(definition: &str) -> Option<String> {
+        let trimmed = definition.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("constraint ")
+            || lower.starts_with("primary key")
+            || lower.starts_with("foreign key")
+            || lower.starts_with("unique")
+            || lower.starts_with("check ")
+            || lower.starts_with("exclude ")
+        {
+            return None;
+        }
+
+        let name = trimmed
+            .split_whitespace()
+            .next()?
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn create_table_body(statement: &str) -> Option<(String, Vec<String>)> {
+        let table = identifier_after_keyword(statement, "create table")?;
+        let open = statement.find('(')?;
+        let close = find_matching_paren(statement, open)?;
+        Some((table, split_top_level_csv(&statement[open + 1..close])))
+    }
+
+    fn create_table_definitions(sql: &str) -> Vec<(String, Vec<String>)> {
+        split_sql_statements(sql)
+            .into_iter()
+            .filter_map(|statement| {
+                let normalized = statement.trim_start().to_ascii_lowercase();
+                if !normalized.starts_with("create table") || normalized.contains(" partition of ")
+                {
+                    return None;
+                }
+                create_table_body(&statement)
+            })
+            .collect()
+    }
+
+    fn create_tables(sql: &str) -> BTreeSet<String> {
+        create_table_definitions(sql)
+            .into_iter()
+            .map(|(table, _)| table)
+            .collect()
+    }
+
+    fn table_has_not_null_community_id(definitions: &[String]) -> bool {
+        definitions.iter().any(|definition| {
+            column_definition_name(definition).as_deref() == Some("community_id")
+                && normalize_sql(definition).contains("not null")
+        })
+    }
+
+    fn operator_global_tables(sql: &str) -> BTreeSet<String> {
+        let mut globals = BTreeSet::new();
+        let normalized = normalize_sql(sql);
+        let Some(insert_pos) = normalized.find("insert into _operator_global_tables") else {
+            return globals;
+        };
+
+        for value in [
+            "communities",
+            "rate_limit_violations",
+            "_operator_global_tables",
+            "push_gateway_challenges",
+            "push_gateway_installations",
+            "push_gateway_delegations",
+            "push_gateway_endpoint_quotas",
+            "push_gateway_delivery_auth_replays",
+            "push_gateway_delivery_request_replays",
+            "product_feedback",
+            "replica_heartbeat",
+            "community_deletion_requests",
+            "entity_deletion_approvals",
+            "entity_deletion_requests",
+            "entity_deletion_stage_history",
+            "user_deletion_fences",
+            "community_deletion_approvals",
+            "community_deletion_checkpoints",
+            "community_deletion_manifest_keys",
+            "storage_taxonomy_sweeps",
+            "community_serving_write_leases",
+            "community_deletion_executor_heartbeats",
+            "relay_operators",
+            "relay_admin_actions",
+            "relay_admin_outbox",
+            "relay_operator_audit",
+            "storage_accounting_snapshots",
+            "operator_listener_pubkeys",
+            "operator_listener_outbox",
+            "community_auth_upgrades",
+        ] {
+            if normalized[insert_pos..].contains(&format!("'{value}'")) {
+                globals.insert(value.to_owned());
+            }
+        }
+
+        globals
+    }
+
+    fn scoped_tables(sql: &str) -> BTreeSet<String> {
+        let globals = operator_global_tables(sql);
+        create_tables(sql)
+            .into_iter()
+            .filter(|table| !globals.contains(table))
+            .collect()
+    }
+
+    fn constraint_lint_for_definition(table: &str, definition: &str) -> Option<ConstraintLint> {
+        let normalized = normalize_sql(definition);
+        let definition_without_name = if normalized.starts_with("constraint ") {
+            let after_constraint = definition
+                .trim_start()
+                .splitn(3, char::is_whitespace)
+                .nth(2)
+                .unwrap_or("");
+            normalize_sql(after_constraint)
+        } else {
+            normalized.clone()
+        };
+
+        if definition_without_name.starts_with("primary key") {
+            Some(ConstraintLint {
+                table: table.to_owned(),
+                kind: ConstraintKind::PrimaryKey,
+                description: definition.to_owned(),
+                columns: first_parenthesized_columns(&definition_without_name),
+            })
+        } else if definition_without_name.starts_with("unique") {
+            Some(ConstraintLint {
+                table: table.to_owned(),
+                kind: ConstraintKind::Unique,
+                description: definition.to_owned(),
+                columns: first_parenthesized_columns(&definition_without_name),
+            })
+        } else if normalized.contains(" primary key") {
+            column_definition_name(definition).map(|column| ConstraintLint {
+                table: table.to_owned(),
+                kind: ConstraintKind::PrimaryKey,
+                description: definition.to_owned(),
+                columns: vec![column],
+            })
+        } else if normalized.contains(" unique") {
+            column_definition_name(definition).map(|column| ConstraintLint {
+                table: table.to_owned(),
+                kind: ConstraintKind::Unique,
+                description: definition.to_owned(),
+                columns: vec![column],
+            })
+        } else {
+            None
+        }
+    }
+
+    fn table_constraints(sql: &str, scoped_tables: &BTreeSet<String>) -> Vec<ConstraintLint> {
+        create_table_definitions(sql)
+            .into_iter()
+            .filter(|(table, _)| scoped_tables.contains(table))
+            .flat_map(|(table, definitions)| {
+                definitions.into_iter().filter_map(move |definition| {
+                    constraint_lint_for_definition(&table, &definition)
+                })
+            })
+            .collect()
+    }
+
+    fn alter_table_constraints(sql: &str, scoped_tables: &BTreeSet<String>) -> Vec<ConstraintLint> {
+        split_sql_statements(sql)
+            .into_iter()
+            .filter_map(|statement| {
+                let normalized = normalize_sql(&statement);
+                if !normalized.starts_with("alter table") {
+                    return None;
+                }
+
+                let table = identifier_after_keyword(&statement, "alter table")?;
+                if !scoped_tables.contains(&table) {
+                    return None;
+                }
+
+                let add_pos = normalized.find(" add ")?;
+                let definition = normalized[add_pos + " add ".len()..].trim();
+                constraint_lint_for_definition(&table, definition)
+            })
+            .collect()
+    }
+
+    fn unique_indexes(sql: &str, scoped_tables: &BTreeSet<String>) -> Vec<ConstraintLint> {
+        split_sql_statements(sql)
+            .into_iter()
+            .filter_map(|statement| {
+                let normalized = normalize_sql(&statement);
+                if !normalized.starts_with("create unique index") {
+                    return None;
+                }
+
+                let lower_statement = statement.to_ascii_lowercase();
+                let on_pos = lower_statement.find(" on ")?;
+                let table = statement[on_pos + " on ".len()..]
+                    .trim_start()
+                    .split(|ch: char| ch.is_whitespace() || ch == '(')
+                    .next()?
+                    .trim_matches('"')
+                    .rsplit('.')
+                    .next()?
+                    .trim_matches('"')
+                    .to_ascii_lowercase();
+
+                scoped_tables.contains(&table).then(|| ConstraintLint {
+                    table,
+                    kind: ConstraintKind::Unique,
+                    description: statement.clone(),
+                    columns: first_parenthesized_columns(&statement[on_pos + " on ".len()..]),
+                })
+            })
+            .collect()
+    }
+
+    fn scoped_constraint_lints(sql: &str, scoped_tables: &BTreeSet<String>) -> Vec<ConstraintLint> {
+        let mut constraints = table_constraints(sql, scoped_tables);
+        constraints.extend(alter_table_constraints(sql, scoped_tables));
+        constraints.extend(unique_indexes(sql, scoped_tables));
+        constraints
+    }
+
+    fn is_allowed_partition_primary_key_exception(constraint: &ConstraintLint) -> bool {
+        constraint.table == "delivery_log"
+            && constraint.kind == ConstraintKind::PrimaryKey
+            && constraint.columns == ["delivered_at", "id"]
+    }
+
+    fn scoped_constraint_violations(sql: &str) -> Vec<ConstraintLint> {
+        let scoped_tables = scoped_tables(sql);
+        scoped_constraint_lints(sql, &scoped_tables)
+            .into_iter()
+            .filter(|constraint| {
+                if is_allowed_partition_primary_key_exception(constraint) {
+                    return false;
+                }
+                constraint.columns.first().map(String::as_str) != Some("community_id")
+            })
+            .collect()
+    }
+
+    fn forbidden_channels_community_id_mutations(sql: &str) -> Vec<String> {
+        split_sql_statements(sql)
+            .into_iter()
+            .filter(|statement| {
+                let normalized = normalize_sql(statement);
+                let updates_channels =
+                    identifier_after_keyword(statement, "update").as_deref() == Some("channels");
+                let update_assignments = normalized
+                    .split_once(" set ")
+                    .map(|(_, tail)| tail.split_once(" where ").map_or(tail, |(set, _)| set));
+                let mutates_with_update = updates_channels
+                    && update_assignments
+                        .is_some_and(|assignments| assignments.contains("community_id"));
+                let alters_channels = identifier_after_keyword(statement, "alter table").as_deref()
+                    == Some("channels");
+                let drops_channels = identifier_after_keyword(statement, "drop table").as_deref()
+                    == Some("channels");
+                let drops_or_rewrites_column = alters_channels
+                    && (normalized.contains("drop column community_id")
+                        || normalized.contains("alter column community_id")
+                        || normalized.contains("rename column community_id")
+                        || normalized.contains("rename community_id")
+                        || normalized.contains("drop trigger")
+                        || normalized.contains("disable trigger"));
+
+                mutates_with_update || drops_or_rewrites_column || drops_channels
+            })
+            .collect()
+    }
+
+    /// Migrations up to this one created, then dropped, every trigger,
+    /// function and foreign key. docs/database.md Rules 1 and 2 forbid later
+    /// migrations from adding any.
+    const LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 104;
+
+    /// The words of `sql` as `(line, WORD)`, read the way PostgreSQL reads
+    /// them. `--` and nested `/* */` comments are whitespace. Quoted
+    /// identifiers and string literals are data, except a literal passed to
+    /// `EXECUTE` or `format(`, which is SQL. Dollar-quoted bodies, such as a
+    /// `DO` block, are SQL.
+    fn sql_words(sql: &str, first_line: usize) -> Vec<(usize, String)> {
+        let chars: Vec<char> = sql.chars().collect();
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut words: Vec<(usize, String)> = Vec::new();
+        let mut line = first_line;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if c == '\n' {
+                line += 1;
+                i += 1;
+            } else if c == '-' && next == Some('-') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 0;
+                while i < chars.len() {
+                    match (chars[i], chars.get(i + 1)) {
+                        ('/', Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        ('*', Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        (ch, _) => {
+                            line += usize::from(ch == '\n');
+                            i += 1;
+                        }
+                    }
+                }
+            } else if c == '\'' || c == '"' {
+                // `E'...'` strings take backslash escapes.
+                let escapes = c == '\''
+                    && i > 0
+                    && chars[i - 1].eq_ignore_ascii_case(&'e')
+                    && words.last().is_some_and(|(_, word)| word == "E");
+                if escapes {
+                    words.pop();
+                }
+                let start_line = line;
+                let mut body = String::new();
+                i += 1;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    line += usize::from(ch == '\n');
+                    if escapes && ch == '\\' {
+                        body.extend(chars.get(i + 1));
+                        i += 2;
+                    } else if ch == c && chars.get(i + 1) == Some(&c) {
+                        body.push(c);
+                        i += 2;
+                    } else if ch == c {
+                        i += 1;
+                        break;
+                    } else {
+                        body.push(ch);
+                        i += 1;
+                    }
+                }
+                let runs_as_sql = c == '\''
+                    && words
+                        .last()
+                        .is_some_and(|(_, word)| word == "EXECUTE" || word == "FORMAT");
+                if runs_as_sql {
+                    words.extend(sql_words(&body, start_line));
+                }
+            } else if c == '$' {
+                // A `$tag$ ... $tag$` body is read as SQL on its own, so a
+                // stray quote inside it cannot hide the rest of the file.
+                let end = chars[i + 1..]
+                    .iter()
+                    .position(|&ch| !is_word(ch))
+                    .map_or(chars.len(), |offset| i + 1 + offset);
+                if chars.get(end) == Some(&'$') {
+                    let delimiter = &chars[i..=end];
+                    let body_start = end + 1;
+                    let body_end = (body_start..chars.len())
+                        .find(|&j| chars[j..].starts_with(delimiter))
+                        .unwrap_or(chars.len());
+                    let body: String = chars[body_start..body_end].iter().collect();
+                    words.extend(sql_words(&body, line));
+                    line += body.matches('\n').count();
+                    i = (body_end + delimiter.len()).min(chars.len());
+                } else {
+                    i += 1;
+                }
+            } else if is_word(c) {
+                let start = i;
+                while i < chars.len() && is_word(chars[i]) {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                words.push((line, word.to_ascii_uppercase()));
+            } else {
+                i += 1;
+            }
+        }
+        words
+    }
+
+    /// Each `(line, construct)` in `sql` that creates a trigger, function,
+    /// procedure, rule or foreign key.
+    fn forbidden_schema_objects(sql: &str) -> Vec<(usize, String)> {
+        let tokens = sql_words(sql, 1);
+        let mut found = Vec::new();
+        for (i, (line, token)) in tokens.iter().enumerate() {
+            let rest = tokens[i + 1..].iter().map(|(_, t)| t.as_str());
+            let construct = match token.as_str() {
+                "REFERENCES" => Some("REFERENCES".to_owned()),
+                "FOREIGN" if rest.clone().next() == Some("KEY") => Some("FOREIGN KEY".to_owned()),
+                "CREATE" => {
+                    let mut words = vec!["CREATE"];
+                    words.extend(
+                        rest.take_while(|t| {
+                            matches!(*t, "OR" | "REPLACE" | "CONSTRAINT" | "EVENT")
+                        }),
+                    );
+                    let object = tokens.get(i + words.len()).map(|(_, t)| t.as_str());
+                    object
+                        .filter(|t| matches!(*t, "FUNCTION" | "PROCEDURE" | "TRIGGER" | "RULE"))
+                        .map(|object| {
+                            words.push(object);
+                            words.join(" ")
+                        })
+                }
+                _ => None,
+            };
+            found.extend(construct.map(|construct| (*line, construct)));
+        }
+        found
+    }
+
+    /// Where `file`, a path under `schema/`, breaks docs/database.md Rules 1,
+    /// 2 and 4: only `tables/public/`, `types/`, `partitions/` and `seeds/`
+    /// hold schema files, and no file declares a trigger, function,
+    /// procedure, rule or foreign key.
+    fn desired_state_file_violations(file: &str, text: &str) -> Vec<String> {
+        let allowed = ["tables/public/", "types/", "partitions/", "seeds/"];
+        let misplaced = (file != "schema.sql" && !allowed.iter().any(|dir| file.starts_with(dir)))
+            .then(|| {
+                format!(
+                    "schema/{file}: only {} may hold schema files",
+                    allowed.join(", ")
+                )
+            });
+        misplaced
+            .into_iter()
+            .chain(
+                forbidden_schema_objects(text)
+                    .into_iter()
+                    .map(|(line, construct)| format!("schema/{file}:{line}: {construct}")),
+            )
+            .collect()
+    }
+
+    #[test]
+    fn embedded_migrator_contains_consolidated_initial_schema() {
+        let mut migrations: Vec<_> = MIGRATOR.iter().collect();
+        migrations.sort_by_key(|migration| migration.version);
+
+        assert_eq!(migrations.len(), 106);
+        assert_eq!(migrations[104].version, 105);
+        assert!(strip_sql_comments(migrations[104].sql.as_str())
+            .contains("ADD COLUMN finished BOOLEAN NOT NULL DEFAULT true;"));
+        assert_eq!(migrations[103].version, 104);
+        let event_table_drops = strip_sql_comments(migrations[103].sql.as_str());
+        assert!(event_table_drops
+            .contains("LOCK TABLE events, delivery_log, communities IN ACCESS EXCLUSIVE MODE;"));
+        assert!(event_table_drops.contains("DROP CONSTRAINT events_community_id_fkey;"));
+        assert_eq!(migrations[102].version, 103);
+        assert!(strip_sql_comments(migrations[102].sql.as_str())
+            .contains("ALTER TABLE users DROP CONSTRAINT users_community_id_fkey;"));
+        assert_eq!(migrations[101].version, 102);
+        assert!(strip_sql_comments(migrations[101].sql.as_str()).contains(
+            "ALTER TABLE join_policy_acceptances DROP CONSTRAINT join_policy_acceptances_community_id_pubkey_fkey;"
+        ));
+        assert_eq!(migrations[100].version, 101);
+        assert!(strip_sql_comments(migrations[100].sql.as_str())
+            .contains("DROP CONSTRAINT IF EXISTS push_gateway_delegations_installation_id_fkey"));
+        assert_eq!(migrations[89].version, 90);
+        assert!(migrations[89]
+            .sql
+            .as_str()
+            .contains("DROP FUNCTION enforce_community_write_fence();"));
+        assert!(migrations[83]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN auto_join_pending UUID"));
+        assert!(migrations[84]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN requested_requires_nip_fi BOOLEAN NOT NULL DEFAULT true"));
+        assert!(migrations[85]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE media_uploaders"));
+        assert!(migrations[86]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN cause_source TEXT"));
+        assert!(migrations[87]
+            .sql
+            .as_str()
+            .contains("VALIDATE CONSTRAINT workflow_runs_cause_pubkey_check"));
+        // 0089 retires the deferred created_at floor trigger and its function.
+        assert_eq!(migrations[88].version, 89);
+        let retire_floor = strip_sql_comments(migrations[88].sql.as_str());
+        assert!(retire_floor.contains("DROP TRIGGER IF EXISTS events_created_at_floor ON events;"));
+        assert!(retire_floor.contains("DROP FUNCTION IF EXISTS events_created_at_floor_guard();"));
+        assert_eq!(migrations[92].version, 93);
+        assert!(migrations[92]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN platform TEXT NOT NULL DEFAULT 'ios'"));
+        for (index, migration) in migrations.iter().enumerate() {
+            assert_eq!(migration.version, (index + 1) as i64);
+        }
+        // 0096 retires the five single-table guard triggers and functions.
+        assert_eq!(migrations[95].version, 96);
+        assert!(migrations[95]
+            .sql
+            .as_str()
+            .contains("SET LOCAL lock_timeout = '5s'"));
+        // 0098-0100 undo 0097's community artifact expand without a table
+        // scan under ACCESS EXCLUSIVE.
+        assert_eq!(migrations[97].version, 98);
+        assert!(strip_sql_comments(migrations[97].sql.as_str())
+            .contains("CHECK (channel_id IS NOT NULL) NOT VALID;"));
+        assert_eq!(migrations[98].version, 99);
+        assert!(strip_sql_comments(migrations[98].sql.as_str())
+            .contains("VALIDATE CONSTRAINT artifact_heads_channel_id_not_null;"));
+        assert_eq!(migrations[99].version, 100);
+        let unexpand = strip_sql_comments(migrations[99].sql.as_str());
+        assert!(
+            unexpand.contains("ALTER TABLE artifact_heads ALTER COLUMN channel_id SET NOT NULL;")
+        );
+        assert!(unexpand.contains("ALTER TABLE communities DROP COLUMN artifact_type_policies;"));
+        assert!(migrations[79]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN auto_join BOOLEAN NOT NULL DEFAULT false"));
+        // Listed channel names (0083): a bounded contract index that refuses
+        // to build over unrepaired duplicates. The desired schema carries the
+        // same plain index.
+        assert_eq!(migrations[82].version, 83);
+        let listed_names = strip_sql_comments(migrations[82].sql.as_str());
+        assert!(listed_names.contains("SET LOCAL lock_timeout = '1s';"));
+        assert!(listed_names.contains("SET LOCAL statement_timeout = '5s';"));
+        assert!(listed_names.contains("CREATE UNIQUE INDEX idx_channels_listed_name"));
+        assert!(!listed_names.contains("CONCURRENTLY"));
+        assert!(crate::test_support::desired_state_schema_sql().contains(
+            "CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(name))"
+        ));
+        assert_eq!(migrations[94].version, 95);
+        let retire_roster_fence = strip_sql_comments(migrations[94].sql.as_str());
+        for statement in [
+            "SET LOCAL lock_timeout = '1s';",
+            "SET LOCAL statement_timeout = '5s';",
+            "DROP TRIGGER trg_events_guard_channel_roster_snapshot ON events;",
+            "DROP FUNCTION guard_channel_roster_snapshot();",
+        ] {
+            assert!(
+                retire_roster_fence.contains(statement),
+                "0095 must run {statement}"
+            );
+        }
+        // Landing channel (0106): two nullable community columns, no default,
+        // so neither the deployed relay nor existing rows notice them.
+        assert_eq!(migrations[105].version, 106);
+        let landing = strip_sql_comments(migrations[105].sql.as_str());
+        assert!(landing.contains("SET LOCAL lock_timeout = '5s';"));
+        assert!(landing.contains("ADD COLUMN landing_channel_id UUID"));
+        assert!(landing.contains("ADD COLUMN welcome_message TEXT"));
+        assert!(!landing.contains("UPDATE"));
+        let desired = crate::test_support::desired_state_schema_sql();
+        assert!(desired.contains("landing_channel_id UUID,"));
+        assert!(desired.contains("welcome_message TEXT,"));
+        assert!(migrations[70]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN unlisted BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert_eq!(migrations[67].version, 68);
+        assert!(migrations[67]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE entity_deletion_requests"));
+        assert_eq!(migrations[64].version, 65);
+        let retire_ttl = strip_sql_comments(migrations[64].sql.as_str());
+        for statement in [
+            "SET LOCAL lock_timeout = '5s';",
+            "DROP TRIGGER events_refresh_channel_ttl ON events;",
+            "DROP FUNCTION refresh_channel_ttl_after_event_insert();",
+        ] {
+            assert!(retire_ttl.contains(statement), "0065 must run {statement}");
+        }
+        let desired_schema = crate::test_support::desired_state_schema_sql();
+        assert!(!desired_schema.contains("events_refresh_channel_ttl"));
+        assert!(!desired_schema.contains("refresh_channel_ttl_after_event_insert"));
+        assert!(desired_schema.contains("legacy_admission BOOLEAN NOT NULL DEFAULT true"));
+        assert_eq!(migrations[65].version, 66);
+        assert!(migrations[65]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE community_nip_fi_issuers"));
+        assert_eq!(migrations[74].version, 75);
+        let invite_migration = strip_sql_comments(migrations[74].sql.as_str());
+        assert!(invite_migration.contains("SET LOCAL lock_timeout = '5s'"));
+        assert!(invite_migration.contains("SET LOCAL statement_timeout = '30s'"));
+        assert!(
+            invite_migration.contains("ADD COLUMN legacy_admission BOOLEAN NOT NULL DEFAULT true")
+        );
+        assert!(invite_migration.contains("ADD COLUMN revoked_at TIMESTAMPTZ"));
+        assert!(!invite_migration.to_ascii_uppercase().contains("UPDATE "));
+        assert!(!invite_migration
+            .to_ascii_uppercase()
+            .contains("CREATE FUNCTION"));
+        assert!(!desired_schema.contains("invite_admission_lock"));
+
+        assert_eq!(migrations[58].version, 59);
+        assert!(migrations[58].sql.as_str().contains("buzz.push_enabled"));
+        assert_eq!(migrations[59].version, 60);
+        assert!(migrations[59]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE push_leases DROP COLUMN app_profile"));
+        assert_eq!(migrations[60].version, 61);
+        assert!(migrations[60].sql.as_str().contains("ADD COLUMN labels"));
+        assert_eq!(migrations[61].version, 62);
+        assert!(migrations[61]
+            .sql
+            .as_str()
+            .contains("ALTER TYPE channel_type ADD VALUE IF NOT EXISTS 'system'"));
+        assert_eq!(migrations[63].version, 64);
+        assert!(migrations[63]
+            .sql
+            .as_str()
+            .contains("CREATE FUNCTION profile_name_fields"));
+        // The app owns the NIP-RS watermark, retention-free purge and
+        // mention liveness, so 0091 drops the migration-only triggers that
+        // 0009, 0010, 0011 and 0019 installed. Those files stay frozen.
+        assert_eq!(migrations[90].version, 91);
+        let retire_nip_rs = strip_sql_comments(migrations[90].sql.as_str());
+        for statement in [
+            "SET LOCAL lock_timeout = '5s';",
+            "DROP TRIGGER trg_events_nip_rs_watermark ON events;",
+            "DROP TRIGGER trg_events_guard_nip_rs_hard_delete ON events;",
+            "DROP TRIGGER trg_events_purge_soft_deleted_nip_rs ON events;",
+            "DROP TRIGGER trg_events_purge_soft_deleted_buzz_mesh_status ON events;",
+            "DROP TRIGGER trg_event_mentions_require_live_event ON event_mentions;",
+            "DROP FUNCTION guard_nip_rs_watermark();",
+            "DROP FUNCTION guard_nip_rs_hard_delete();",
+            "DROP FUNCTION purge_soft_deleted_nip_rs();",
+            "DROP FUNCTION purge_soft_deleted_buzz_mesh_status();",
+            "DROP FUNCTION guard_event_mention_live();",
+        ] {
+            assert!(
+                retire_nip_rs.contains(statement),
+                "0091 must run {statement}"
+            );
+        }
+        assert!(
+            retire_nip_rs.find("SET LOCAL lock_timeout").unwrap()
+                < retire_nip_rs.find("DROP TRIGGER").unwrap(),
+            "0091 must bound its ACCESS EXCLUSIVE lock on events before the first DROP"
+        );
+        // The relay builds the deletion lock key in Rust and reads profile
+        // names inline, so 0094 drops both plain SQL functions. 0029 and 0064
+        // stay frozen.
+        assert_eq!(migrations[93].version, 94);
+        let retire_functions = strip_sql_comments(migrations[93].sql.as_str());
+        for statement in [
+            "SET LOCAL lock_timeout = '5s';",
+            "DROP FUNCTION community_deletion_lock_key(UUID);",
+            "DROP FUNCTION profile_name_fields(TEXT);",
+        ] {
+            assert!(
+                retire_functions.contains(statement),
+                "0094 must run {statement}"
+            );
+        }
+        assert!(!retire_functions.contains("CASCADE"));
+        assert_eq!(migrations[55].version, 56);
+        assert!(migrations[55]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE personal_read_accounts"));
+        assert_eq!(migrations[56].version, 57);
+        assert!(migrations[56]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE personal_read_accounts ADD COLUMN started_at"));
+        assert_eq!(migrations[57].version, 58);
+        assert!(migrations[57]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN through_message_id"));
+        assert_eq!(migrations[66].version, 67);
+        assert!(migrations[66]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN join_role TEXT NOT NULL DEFAULT 'member'"));
+        assert_eq!(migrations[48].version, 49);
+        assert_eq!(migrations[49].version, 50);
+        assert_eq!(migrations[50].version, 51);
+        assert_eq!(migrations[51].version, 52);
+        assert_eq!(migrations[52].version, 53);
+        assert_eq!(migrations[53].version, 54);
+        assert_eq!(migrations[54].version, 55);
+        assert!(migrations[48]
+            .sql
+            .as_str()
+            .contains("idx_thread_metadata_window"));
+        assert!(migrations[50]
+            .sql
+            .as_str()
+            .contains("community_deletion_owner_provenance"));
+        assert!(migrations[52].sql.as_str().contains("approval_origin"));
+        assert!(migrations[52]
+            .sql
+            .as_str()
+            .contains("community_deletion_requests_owner_preparable"));
+        assert!(migrations[53]
+            .sql
+            .as_str()
+            .contains("community_deletion_requests_owner_quota_reservations"));
+        assert!(migrations[54]
+            .sql
+            .as_str()
+            .contains("idx_relay_admin_actions_direct_request"));
+        assert_eq!(migrations[0].version, 1);
+        assert_eq!(&*migrations[0].description, "initial schema");
+        assert!(migrations[0]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE communities"));
+        assert!(migrations[0].sql.as_str().contains("CREATE TABLE channels"));
+        assert!(migrations[0]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE scheduled_workflow_fires"));
+        assert!(migrations[0]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE audit_log"));
+        assert!(migrations[0]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE _operator_global_tables"));
+        assert!(migrations[0]
+            .sql
+            .as_str()
+            .contains("search_tsv  TSVECTOR GENERATED ALWAYS"));
+
+        // The git repo-name registry is an additive migration, never folded into
+        // 0001 — folding it would change 0001's checksum and break brownfield
+        // startup (sqlx VersionMismatch). It must live in its own version, and
+        // 0001 must not carry it.
+        assert_eq!(migrations[1].version, 2);
+        assert!(migrations[1]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE git_repo_names"));
+        assert!(!migrations[0].sql.as_str().contains("git_repo_names"));
+
+        // Same additive-migration rule for the per-community workspace icon
+        // (NIP-11 `icon`): its own version, never folded into 0001.
+        assert_eq!(migrations[2].version, 3);
+        assert!(migrations[2]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE communities ADD COLUMN icon"));
+        assert!(!migrations[0].sql.as_str().contains("icon"));
+        // Same additive-migration rule for the e-tag containment GIN index
+        // (channel-window aux closure): its own version, never folded into 0001.
+        assert_eq!(migrations[3].version, 4);
+        assert!(migrations[3]
+            .sql
+            .as_str()
+            .contains("CREATE INDEX idx_events_tags_gin"));
+        assert!(!migrations[0].sql.as_str().contains("idx_events_tags_gin"));
+        // schema.sql (CI / isolated relay bootstrap) must carry the same index,
+        // or e-tag reads there run on plans prod never sees.
+        assert!(crate::test_support::desired_state_schema_sql().contains(
+            "CREATE INDEX idx_events_tags_gin ON events USING GIN (tags jsonb_path_ops)"
+        ));
+
+        // NIP-AM (kind 44200) FTS exclusion: additive migration, never folded
+        // into 0001 — folding would change 0001's checksum and break brownfield
+        // startup. Migration 5 drops and re-adds the generated `search_tsv`
+        // column with the extended kind-44200 exclusion. 0001 must NOT carry 44200.
+        assert_eq!(migrations[4].version, 5);
+        assert!(migrations[4].sql.as_str().contains("search_tsv"));
+        assert!(migrations[4].sql.as_str().contains("44200"));
+        assert!(!migrations[0].sql.as_str().contains("44200"));
+
+        // Community moderation (reports/bans/audit): additive migration, never
+        // folded into 0001 — same brownfield checksum rule as above.
+        assert_eq!(migrations[5].version, 6);
+        assert!(migrations[5]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE moderation_reports"));
+        assert!(migrations[5]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE community_bans"));
+        assert!(migrations[5]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE moderation_actions"));
+        for action in crate::moderation::MODERATION_ACTION_CHECK_VOCAB {
+            assert!(
+                migrations[5].sql.as_str().contains(&format!("'{action}'")),
+                "migration 0006 moderation_actions.action CHECK must allow {action}"
+            );
+        }
+        assert!(!migrations[0].sql.as_str().contains("moderation_reports"));
+        // NIP-RS retention is additive and boot-safe: seed replay watermarks
+        // before deleting payload history, without rewriting search storage.
+        assert_eq!(migrations[6].version, 7);
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE"));
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE parameterized_event_watermarks"));
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("INSERT INTO parameterized_event_watermarks"));
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("CREATE INDEX idx_event_mentions_community_event"));
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("NIP-RS retention blocked: deleted event outranks live head"));
+        assert!(migrations[6]
+            .sql
+            .as_str()
+            .contains("DELETE FROM events old"));
+        assert!(!migrations[6]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE events DROP COLUMN search_tsv"));
+
+        // Fresh installs opt into the positive search allowlist without making
+        // populated databases rewrite their events heap during relay startup.
+        assert_eq!(migrations[7].version, 8);
+        assert!(migrations[7]
+            .sql
+            .as_str()
+            .contains("IF NOT EXISTS (SELECT 1 FROM events LIMIT 1)"));
+        assert!(migrations[7]
+            .sql
+            .as_str()
+            .contains("CASE WHEN kind IN (0, 9, 40002, 45001, 45003)"));
+        assert!(migrations[7].sql.as_str().contains("ELSE NULL::tsvector"));
+
+        // Mixed-version guards are additive because 0007/0008 may already be
+        // recorded by a running relay and their sqlx checksums are immutable.
+        assert_eq!(migrations[8].version, 9);
+        assert!(migrations[8]
+            .sql
+            .as_str()
+            .contains("CREATE TRIGGER trg_events_nip_rs_watermark"));
+        assert!(migrations[8]
+            .sql
+            .as_str()
+            .contains("stale NIP-RS event rejected by durable watermark"));
+        assert!(migrations[8]
+            .sql
+            .as_str()
+            .contains("CREATE TRIGGER trg_events_purge_soft_deleted_nip_rs"));
+        assert!(migrations[8]
+            .sql
+            .as_str()
+            .contains("CREATE TRIGGER trg_event_mentions_require_live_event"));
+
+        assert_eq!(migrations[9].version, 10);
+        assert!(migrations[9]
+            .sql
+            .as_str()
+            .contains("CREATE OR REPLACE FUNCTION guard_nip_rs_watermark"));
+        assert!(migrations[9].sql.as_str().contains("RETURN NULL"));
+
+        assert_eq!(migrations[10].version, 11);
+        assert!(migrations[10]
+            .sql
+            .as_str()
+            .contains("CREATE OR REPLACE FUNCTION guard_nip_rs_watermark"));
+        assert!(migrations[10]
+            .sql
+            .as_str()
+            .contains("CREATE OR REPLACE FUNCTION purge_soft_deleted_nip_rs"));
+        assert!(migrations[10].sql.as_str().contains("tag->>0 = 'd'"));
+        assert!(migrations[10].sql.as_str().contains(") = 1"));
+
+        // Push leases and their durable outbox are relay-owned and structurally
+        // community-scoped; the public gateway remains stateless.
+        assert_eq!(migrations[11].version, 12);
+        assert!(migrations[11]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE push_leases"));
+        assert!(migrations[11]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE push_wake_outbox"));
+        assert!(migrations[11]
+            .sql
+            .as_str()
+            .contains("PRIMARY KEY (community_id, author, installation_id)"));
+        assert!(!migrations[0].sql.as_str().contains("push_leases"));
+
+        assert_eq!(migrations[12].version, 13);
+        assert!(migrations[12]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN endpoint_enabled"));
+
+        // Kind 30350 is author-only encrypted data, so its ciphertext is never
+        // indexed for NIP-50 search. Preserve the 0001 checksum and extend the
+        // generated expression additively.
+        assert_eq!(migrations[13].version, 14);
+        assert!(migrations[13].sql.as_str().contains("30350"));
+        assert!(migrations[13].sql.as_str().contains("search_tsv"));
+        assert!(!migrations[0].sql.as_str().contains("30350"));
+
+        // NIP-PMA kind:30179 FTS exclusion (0033): same wrap-the-existing-
+        // expression shape as 0014 so brownfield databases stop tokenizing
+        // private managed-agent ciphertext without a policy rewrite. (The
+        // migration itself still rewrites the events heap and rebuilds the
+        // GIN index — see the 0033 header for the operational cost.)
+        assert_eq!(migrations[32].version, 33);
+        assert!(migrations[32].sql.as_str().contains("kind = 30179"));
+        assert!(migrations[32].sql.as_str().contains("search_tsv"));
+        assert!(!migrations[0].sql.as_str().contains("30179"));
+        assert!(crate::test_support::desired_state_schema_sql()
+            .contains("kind IN (1059, 30179, 30300, 30350, 30622, 44100, 44101, 44200)"));
+
+        // Public push-gateway authority is intentionally deployment-global and
+        // durable: immediate revocation and hostile-relay admission cannot be
+        // honestly provided by a stateless gateway.
+        assert_eq!(migrations[14].version, 15);
+        assert!(migrations[14]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE push_gateway_installations"));
+        assert!(migrations[14]
+            .sql
+            .as_str()
+            .contains("push_gateway_delegations"));
+        assert!(migrations[14]
+            .sql
+            .as_str()
+            .contains("_operator_global_tables"));
+
+        // Community archival and product feedback landed concurrently. Keep
+        // both additive migrations in a single, unambiguous sequence.
+        assert_eq!(migrations[15].version, 16);
+        assert!(migrations[15]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN archived_at"));
+
+        // Product feedback is a deployment-private sidecar; community_id is
+        // provenance, not an operator-review authorization boundary.
+        assert_eq!(migrations[16].version, 17);
+        assert!(migrations[16]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE product_feedback"));
+        assert!(migrations[16]
+            .sql
+            .as_str()
+            .contains("community_id UUID NOT NULL"));
+        assert!(migrations[16]
+            .sql
+            .as_str()
+            .contains("('product_feedback', 'deployment product inbox"));
+        assert!(!migrations[0].sql.as_str().contains("product_feedback"));
+
+        // Matching is driven from a parent-table trigger so all partition and
+        // internal insertion paths share the same crash-safe allowlist seam.
+        assert_eq!(migrations[17].version, 18);
+        let matcher = migrations[17].sql.as_str();
+        assert!(matcher.contains("CREATE TABLE push_match_queue"));
+        assert!(matcher.contains("AFTER INSERT ON events"));
+        assert!(matcher.contains("NEW.kind IN (7, 9, 1059, 40007, 46010)"));
+        assert!(!migrations[0].sql.as_str().contains("push_match_queue"));
+
+        // Mesh status is a heartbeat, not an audit stream. The additive
+        // migration removes accumulated soft-deleted payloads and covers old
+        // writers during rolling deploys without changing kind:30003 broadly.
+        assert_eq!(migrations[18].version, 19);
+        let mesh_retention = migrations[18].sql.as_str();
+        assert!(mesh_retention.contains("buzz-mesh-member-status:%"));
+        assert!(mesh_retention.contains("buzz-mesh-status"));
+        assert!(mesh_retention
+            .contains("CREATE TRIGGER trg_events_purge_soft_deleted_buzz_mesh_status"));
+        assert!(!migrations[0]
+            .sql
+            .as_str()
+            .contains("purge_soft_deleted_buzz_mesh_status"));
+
+        // Join policy acceptances landed concurrently with mesh status retention;
+        // keep both additive migrations in a single, unambiguous sequence.
+        assert_eq!(migrations[19].version, 20);
+        assert!(migrations[19]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE join_policy_acceptances"));
+
+        assert!(!migrations[0]
+            .sql
+            .as_str()
+            .contains("join_policy_acceptances"));
+
+        // Channel TTL refresh belongs to the event insertion transaction so a
+        // concurrent permanent -> ephemeral transition cannot be missed.
+        assert_eq!(migrations[21].version, 22);
+        let ttl_refresh = migrations[21].sql.as_str();
+        assert!(ttl_refresh.contains("CREATE CONSTRAINT TRIGGER events_refresh_channel_ttl"));
+        assert!(ttl_refresh.contains("AFTER INSERT ON events"));
+        assert!(ttl_refresh.contains("DEFERRABLE INITIALLY DEFERRED"));
+        assert!(ttl_refresh.contains("clock_timestamp()"));
+        assert!(ttl_refresh.contains("NEW.kind <> 9007"));
+
+        // T1b push gate: the match-queue trigger only enqueues when the
+        // community has an eligible lease, ordered against lease activations
+        // through the shared/exclusive per-community advisory lock.
+        assert_eq!(migrations[22].version, 23);
+        let push_gate = migrations[22].sql.as_str();
+        assert!(push_gate.contains("CREATE OR REPLACE FUNCTION enqueue_push_match_job"));
+        assert!(push_gate.contains("pg_advisory_xact_lock_shared"));
+        assert!(push_gate.contains("'buzz_push_gate:' || NEW.community_id::text"));
+        assert!(push_gate.contains("endpoint_enabled"));
+
+        // T1a repair: the TTL refresh trigger synchronizes on a shared
+        // per-channel advisory lock instead of FOR UPDATE on the channel row,
+        // so permanent-channel commits no longer serialize.
+        assert_eq!(migrations[23].version, 24);
+        let ttl_shared = migrations[23].sql.as_str();
+        assert!(ttl_shared
+            .contains("CREATE OR REPLACE FUNCTION refresh_channel_ttl_after_event_insert"));
+        assert!(ttl_shared.contains("pg_advisory_xact_lock_shared"));
+        assert!(ttl_shared.contains("'buzz_channel_ttl:' || NEW.community_id::text"));
+        // The row read must be a bare SELECT (comments describe the removed
+        // FOR UPDATE; the executable body must not reintroduce it).
+        assert!(ttl_shared.contains("SELECT ttl_seconds INTO channel_ttl"));
+        assert!(!strip_sql_comments(ttl_shared)
+            .to_lowercase()
+            .contains("for update"));
+        assert!(ttl_shared.contains("NEW.kind <> 9007"));
+
+        // Use-limited invite links: durable relay_invites table stores only
+        // the SHA-256 of an opaque v2 code, scoped by community_id. Never
+        // listed in _operator_global_tables — it is community-scoped.
+        assert_eq!(migrations[24].version, 25);
+        let relay_invites = migrations[24].sql.as_str();
+        assert!(relay_invites.contains("CREATE TABLE relay_invites"));
+        assert!(relay_invites
+            .contains("token_hash   BYTEA       NOT NULL CHECK (length(token_hash) = 32)"));
+        assert!(relay_invites.contains("PRIMARY KEY (community_id, id)"));
+        assert!(relay_invites.contains("UNIQUE (community_id, token_hash)"));
+        assert!(
+            relay_invites.contains("max_uses     INTEGER     CHECK (max_uses BETWEEN 1 AND 10000)")
+        );
+        assert!(relay_invites.contains("CHECK (max_uses IS NULL OR use_count <= max_uses)"));
+        assert!(relay_invites.contains("role = 'member'"));
+        assert!(relay_invites
+            .contains("CREATE INDEX relay_invites_expires_at_idx ON relay_invites (expires_at)"));
+        assert!(!relay_invites.contains("_operator_global_tables"));
+
+        let desired_schema = crate::test_support::desired_state_schema_sql();
+        assert!(
+            desired_schema.contains("CREATE TABLE join_policy_acceptances"),
+            "desired-state schema must include join-policy evidence used by invite claims",
+        );
+
+        // Replica heartbeat (this branch, renumbered to 0026 after
+        // 0025_relay_invites landed on main): the fence's portable read-side
+        // observation. A single CHECK'd row makes the token update the
+        // serialization point (multi-pod commit ordering), and the epoch
+        // column is what detects token resets — both are load-bearing for
+        // the routing proof.
+        assert_eq!(migrations[25].version, 26);
+        let heartbeat = migrations[25].sql.as_str();
+        assert!(heartbeat.contains("CREATE TABLE replica_heartbeat"));
+        assert!(heartbeat.contains("CHECK (id = 1)"));
+        assert!(heartbeat.contains("epoch"));
+        assert!(heartbeat.contains("INSERT INTO replica_heartbeat (id) VALUES (1)"));
+        assert!(heartbeat.contains("_operator_global_tables"));
+
+        // Channel-id lookup index (0027): serves tenant-independent channel lookups.
+        assert_eq!(migrations[26].version, 27);
+        let channel_id_index = migrations[26].sql.as_str();
+        assert!(channel_id_index.contains("idx_channels_id_live"));
+        assert!(channel_id_index.contains("INCLUDE (community_id)"));
+        assert!(channel_id_index.contains("WHERE deleted_at IS NULL"));
+        assert!(!channel_id_index.contains("CREATE UNIQUE INDEX"));
+        assert!(desired_schema.contains("idx_channels_id_live"));
+
+        // Main owns 0028 for long reaction payloads.
+        assert_eq!(migrations[27].version, 28);
+        let long_reactions = migrations[27].sql.as_str();
+        assert!(
+            long_reactions.contains("ALTER TABLE reactions ALTER COLUMN emoji TYPE VARCHAR(66)")
+        );
+        assert!(desired_schema.contains("emoji               VARCHAR(66) NOT NULL"));
+
+        // Durable whole-community deletion control plane and universal DB fence.
+        assert_eq!(migrations[28].version, 29);
+        let deletion = migrations[28].sql.as_str();
+        assert!(deletion.contains("CREATE TABLE community_deletion_requests"));
+        assert!(deletion.contains("CREATE TABLE community_deletion_approvals"));
+        assert!(deletion.contains("CREATE TABLE community_deletion_checkpoints"));
+        assert!(deletion.contains("CREATE TABLE community_serving_write_leases"));
+        assert!(deletion.contains("CREATE TABLE community_deletion_executor_heartbeats"));
+        assert!(deletion.contains("CREATE FUNCTION community_write_allowed"));
+        assert!(deletion.contains("LANGUAGE plpgsql VOLATILE"));
+        assert!(deletion.contains("CREATE FUNCTION assert_community_write_allowed"));
+        assert!(deletion.contains("current_setting('transaction_isolation') <> 'read committed'"));
+        assert!(deletion.contains("ERRCODE = 'invalid_transaction_state'"));
+        assert!(deletion.contains("CREATE FUNCTION enforce_community_write_fence"));
+        assert!(deletion.contains("CREATE FUNCTION attach_community_write_fence"));
+        assert!(deletion.contains("community_write_fence_excluded_table"));
+        assert!(deletion.contains("CREATE FUNCTION enforce_community_tombstone"));
+        let retirement = migrations
+            .iter()
+            .find(|migration| migration.version == 90)
+            .expect("retirement migration 0090")
+            .sql
+            .as_str();
+        assert!(retirement.starts_with("SET LOCAL lock_timeout = '5s';"));
+        // Tables added after docs/database.md Rule 1 never had a fence.
+        let never_fenced = [
+            "nip_fi_profile_heads",
+            "media_uploaders",
+            "media_publications",
+        ];
+        for table in crate::deletion::EXPECTED_SCOPED_TABLES
+            .iter()
+            .chain(crate::deletion::RETIRING_SCOPED_TABLES)
+            .filter(|table| !never_fenced.contains(table))
+        {
+            assert!(
+                retirement.contains(&format!(
+                    "DROP TRIGGER IF EXISTS community_write_fence_{table} ON {table};"
+                )),
+                "0090 must retire the universal fence on {table}"
+            );
+        }
+        for signature in [
+            "attach_community_write_fence(REGCLASS)",
+            "enforce_community_write_fence()",
+            "assert_community_write_allowed(UUID)",
+            "community_write_allowed(UUID)",
+            "community_write_fence_excluded_table(NAME)",
+        ] {
+            assert!(retirement.contains(&format!("DROP FUNCTION {signature};")));
+        }
+        assert!(!retirement.contains("DROP FUNCTION enforce_community_tombstone"));
+        assert!(deletion.contains("community tombstones are permanent"));
+        assert!(deletion.contains("SET LOCAL lock_timeout = '5s'"));
+        assert!(deletion.contains("'active', 'quiescing', 'fenced', 'tombstone'"));
+        assert!(deletion.contains("_operator_global_tables"));
+        assert!(deletion.contains("'submitted', 'inventoried', 'approved', 'fenced', 'drained'"));
+        assert!(deletion.contains("UNIQUE (id, community_id, inventory_digest)"));
+        assert!(deletion.contains("FOREIGN KEY (request_id, community_id, inventory_digest)"));
+        assert!(deletion.contains("prevent_community_deletion_request_retargeting"));
+        assert!(deletion.contains("prevent_community_deletion_approval_removal"));
+
+        assert!(deletion.contains("retry_stage TEXT CHECK"));
+        assert!(desired_schema.contains("retry_stage TEXT CHECK"));
+
+        // Recovery migration 0030 alters populated tables and must preserve
+        // the same fail-fast lock behavior as the deletion migration.
+        assert_eq!(migrations[29].version, 30);
+        let deletion_recovery = migrations[29].sql.as_str();
+        assert!(deletion_recovery.contains("SET LOCAL lock_timeout = '5s'"));
+
+        // Mixed-version channel-roster fence: old canonical replacement writers
+        // acquire their replacement key before INSERT; this trigger then takes
+        // the membership key and validates the exact active pubkey/role p-tag set.
+        assert_eq!(migrations[31].version, 32);
+        let roster_fence = migrations[31].sql.as_str();
+        assert!(roster_fence.contains("CREATE TRIGGER trg_events_guard_channel_roster_snapshot"));
+        assert!(roster_fence.contains("NEW.kind <> 39002"));
+        assert!(roster_fence.contains("'buzz_channel_membership:'"));
+        assert!(roster_fence.contains("cm.removed_at IS NULL"));
+        assert!(roster_fence.contains("cm.role::text"));
+        assert!(roster_fence.contains("jsonb_array_length(roster_tag.tag_json) <> 4"));
+        assert!(roster_fence.contains("roster_tag.tag_json->>3"));
+        assert!(roster_fence.contains("snapshot_members IS DISTINCT FROM canonical_members"));
+        assert!(roster_fence.contains("ERRCODE = '23514'"));
+
+        // Migration 0095 retires this fence; the desired state never installs it.
+        assert!(!desired_schema.contains("guard_channel_roster_snapshot"));
+
+        // The single-row heartbeat table is updated continuously. Prevent
+        // autovacuum from truncating its heap so standby queries are not
+        // cancelled by the ACCESS EXCLUSIVE truncation lock replay.
+        assert_eq!(migrations[33].version, 34);
+        let heartbeat_vacuum = migrations[33].sql.as_str();
+        assert!(heartbeat_vacuum.contains("ALTER TABLE replica_heartbeat"));
+        assert!(heartbeat_vacuum.contains("vacuum_truncate = false"));
+        assert!(desired_schema.contains("vacuum_truncate = false"));
+
+        // pgschema intentionally reconciles DDL, not seed DML or table storage
+        // parameters. Its post-apply reconciliation must restore and verify
+        // both parts of the live heartbeat contract for fresh bootstraps.
+        let pgschema_reconciliation =
+            include_str!("../../../../scripts/reconcile-schema-after-pgschema.sql");
+        assert!(pgschema_reconciliation
+            .contains("ALTER TABLE replica_heartbeat SET (vacuum_truncate = false)"));
+        assert!(pgschema_reconciliation.contains("INSERT INTO replica_heartbeat (id) VALUES (1)"));
+        assert!(pgschema_reconciliation.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(pgschema_reconciliation.contains("pg_class"));
+        assert!(pgschema_reconciliation.contains("reloptions"));
+
+        assert_eq!(migrations[34].version, 35);
+        let relay_operators = migrations[34].sql.as_str();
+        assert!(
+            relay_operators.contains("CREATE TABLE relay_operators"),
+            "migration 35 must create relay_operators"
+        );
+        assert!(
+            relay_operators.contains("_operator_global_tables"),
+            "migration 35 must register relay_operators in _operator_global_tables"
+        );
+        assert!(
+            relay_operators.contains("actor_authority"),
+            "migration 35 must add actor_authority to moderation_actions"
+        );
+        assert!(
+            relay_operators.contains("processing"),
+            "migration 35 must add processing status to moderation_reports"
+        );
+
+        assert_eq!(migrations[35].version, 36);
+        let relay_admin_actions = migrations[35].sql.as_str();
+        assert!(
+            relay_admin_actions.contains("CREATE TABLE relay_admin_actions"),
+            "migration 36 must create relay_admin_actions"
+        );
+        assert!(
+            relay_admin_actions.contains("CREATE TABLE relay_admin_outbox"),
+            "migration 36 must create relay_admin_outbox"
+        );
+        assert!(
+            relay_admin_actions.contains("request_id"),
+            "migration 36 relay_admin_actions must include request_id for idempotency"
+        );
+        assert!(
+            relay_admin_actions.contains("step_marker"),
+            "migration 36 relay_admin_actions must include step_marker for crash recovery"
+        );
+
+        assert_eq!(migrations[36].version, 37);
+        let action_lease = migrations[36].sql.as_str();
+        assert!(
+            action_lease.contains("action_lease_token"),
+            "migration 37 must add action_lease_token to relay_admin_actions"
+        );
+        assert!(
+            action_lease.contains("action_lease_expires_at"),
+            "migration 37 must add action_lease_expires_at to relay_admin_actions"
+        );
+        assert!(
+            action_lease.contains("attempt_count"),
+            "migration 37 must add attempt_count to relay_admin_outbox"
+        );
+        assert!(
+            action_lease.contains("retry_after"),
+            "migration 37 must add retry_after to relay_admin_outbox"
+        );
+
+        assert_eq!(migrations[38].version, 39);
+        let operator_audit = migrations[38].sql.as_str();
+        assert!(
+            operator_audit.contains("CREATE TABLE relay_operator_audit"),
+            "migration 39 must create relay_operator_audit"
+        );
+        assert!(
+            operator_audit.contains("_operator_global_tables"),
+            "migration 39 must register relay_operator_audit in _operator_global_tables"
+        );
+
+        assert_eq!(migrations[40].version, 41);
+        let identity_foundation = migrations[40].sql.as_str();
+        assert!(identity_foundation.contains("CREATE TABLE identity_bindings"));
+        assert!(identity_foundation.contains("CREATE TABLE identity_lifecycle_history"));
+
+        assert_eq!(migrations[41].version, 42);
+        let authorization_foundation = migrations[41].sql.as_str();
+        assert!(authorization_foundation.contains("CREATE TABLE authorization_events"));
+        assert!(authorization_foundation.contains("CREATE TABLE protected_object_authority"));
+
+        // Brownfield relay databases created through SQLx still carry the
+        // production/sandbox constraint from 0015. Converge them to the same
+        // dogfood-only authority declared by the desired-state schema.
+        assert_eq!(migrations[42].version, 43);
+        let dogfood_profile = migrations[42].sql.as_str();
+        assert!(dogfood_profile.contains("DELETE FROM push_gateway_delegations"));
+        assert!(dogfood_profile.contains("DELETE FROM push_gateway_installations"));
+        assert!(dogfood_profile
+            .contains("DROP CONSTRAINT push_gateway_installations_app_profile_check"));
+        assert!(dogfood_profile.contains("CHECK (app_profile = 'buzz-ios-dogfood')"));
+        assert!(!desired_schema.contains("app_profile"));
+
+        // Drop the Phase-A NIP-FI relay-side authority ledger (0041 + 0042).
+        // OSS Buzz is stateless for identity (spec v2, PR #7214); the durable
+        // ledger tables are dead code. Restores community_write_fence_excluded_table
+        // to its pre-0041 body so the deletion catalog no longer includes the
+        // removed relations.
+        assert_eq!(migrations[43].version, 44);
+        let ledger_removal = migrations[43].sql.as_str();
+        assert!(ledger_removal.contains("DROP TABLE authorization_operation_receipts"));
+        assert!(ledger_removal.contains("DROP TABLE identity_bindings"));
+        assert!(ledger_removal.contains("DROP TABLE authorization_events"));
+        assert!(ledger_removal
+            .contains("CREATE OR REPLACE FUNCTION community_write_fence_excluded_table"));
+        // The restored exclusion function must NOT list any NIP-FI relation.
+        assert!(!ledger_removal.contains("'authorization_operation_receipts'"));
+        assert!(!ledger_removal.contains("'identity_bindings'"));
+        assert_eq!(migrations[45].version, 46);
+        assert!(migrations[45]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE storage_accounting_snapshots"));
+        assert_eq!(migrations[47].version, 48);
+        assert!(migrations[47]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN hash_version SMALLINT"));
+        assert_eq!(migrations[49].version, 50);
+        assert!(migrations[49]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE operator_listener_pubkeys"));
+        assert!(migrations[49]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE operator_listener_outbox"));
+        assert!(migrations[49]
+            .sql
+            .as_str()
+            .contains("CREATE OR REPLACE FUNCTION community_write_fence_excluded_table"));
+        assert!(migrations[49]
+            .sql
+            .as_str()
+            .contains("'rate_limit_violations', 'operator_listener_outbox'"));
+        for index in [
+            "operator_listener_pubkeys_target",
+            "operator_listener_pubkeys_created_at",
+            "operator_listener_outbox_due",
+            "operator_listener_outbox_recovery",
+            "operator_listener_outbox_created_at",
+        ] {
+            assert!(
+                migrations[49].sql.as_str().contains(index),
+                "migration 0050 must declare {index}"
+            );
+            assert!(
+                desired_schema.contains(index),
+                "schema.sql must declare {index}"
+            );
+        }
+        for index_shape in [
+            "ON operator_listener_outbox (next_attempt_at, created_at, id)",
+            "ON operator_listener_outbox (lease_until, created_at, id)",
+        ] {
+            assert!(
+                migrations[49].sql.as_str().contains(index_shape),
+                "migration 0050 must declare {index_shape}"
+            );
+            assert!(
+                desired_schema.contains(index_shape),
+                "schema.sql must declare {index_shape}"
+            );
+        }
+        assert_eq!(migrations[51].version, 52);
+        assert!(migrations[51]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE artifact_heads"));
+    }
 
     #[test]
     fn every_pgschema_apply_runs_post_apply_reconciliation() {
