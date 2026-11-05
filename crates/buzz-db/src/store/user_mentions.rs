@@ -387,7 +387,18 @@ pub(crate) async fn stage_add(
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
-    let recipients = distinct(mentioned_pubkeys(event));
+    stage_add_recipients(tx, event, channel_id, mentioned_pubkeys(event)).await
+}
+
+/// Queue the indexing of `event` for `recipients` in the transaction that
+/// stores its `event_mentions` rows.
+pub(crate) async fn stage_add_recipients(
+    tx: &mut CommunityTx,
+    event: &nostr::Event,
+    channel_id: Option<Uuid>,
+    recipients: impl IntoIterator<Item = String>,
+) -> Result<()> {
+    let recipients = distinct(recipients);
     if recipients.is_empty() {
         return Ok(());
     }
