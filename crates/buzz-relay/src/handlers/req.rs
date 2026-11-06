@@ -2182,97 +2182,26 @@ fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
     found_id
 }
 
-/// Most `#p` values one kind-24200 filter may name when it names agents the
-/// reader owns. It bounds the ownership read a REQ can cause.
-pub(crate) const MAX_OBSERVER_CONTROL_AGENTS: usize = 64;
-
-/// Whether `filter` names kinds explicitly and its only P-gated kind is
-/// `KIND_AGENT_OBSERVER_FRAME`. Only such a filter may name agents the reader
-/// owns in `#p` (NIP-AO control frames); a kindless filter or one that also
-/// names another P-gated kind keeps the reader-only rule.
-fn is_observer_control_filter(filter: &Filter) -> bool {
-    filter.kinds.as_ref().is_some_and(|kinds| {
-        let kinds = || kinds.iter().map(|kind| kind.as_u16() as u32);
-        kinds().any(|kind| kind == KIND_AGENT_OBSERVER_FRAME)
-            && kinds()
-                .all(|kind| kind == KIND_AGENT_OBSERVER_FRAME || !P_GATED_KINDS.contains(&kind))
-    })
-}
-
-/// The `#p` pubkeys, other than the reader, that kind-24200 filters name and
-/// that ownership could admit. Every other REQ yields none and so pays no
-/// ownership read. Filters over [`MAX_OBSERVER_CONTROL_AGENTS`] are skipped:
-/// the gate rejects them anyway.
-pub(crate) fn observer_control_candidates(
-    filters: &[Filter],
-    authed_pubkey_hex: &str,
-) -> Vec<nostr::PublicKey> {
-    let p_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
-    let mut candidates = Vec::new();
-    for filter in filters {
-        if !is_observer_control_filter(filter)
-            || filter.ids.as_ref().is_some_and(|ids| !ids.is_empty())
-        {
-            continue;
-        }
-        let Some(values) = filter.generic_tags.get(&p_tag) else {
-            continue;
-        };
-        if values.len() > MAX_OBSERVER_CONTROL_AGENTS {
-            continue;
-        }
-        for value in values {
-            if value == authed_pubkey_hex {
-                continue;
-            }
-            if let Ok(pubkey) = nostr::PublicKey::from_hex(value) {
-                if !candidates.contains(&pubkey) {
-                    candidates.push(pubkey);
-                }
-            }
-        }
-    }
-    candidates
-}
-
-/// Of `candidates`, the agents `owner` owns in `community`, as lowercase hex.
+/// Authorize read access for filters that can match a [`P_GATED_KINDS`] kind:
+/// gift wraps, membership notices, DM visibility snapshots, agent observer
+/// frames and agent turn metrics. A filter with no `kinds` can match all of
+/// them.
 ///
-/// An owner link never changes once made, so a cached `true` in
-/// `observer_owner_cache` is final. The rest are asked in one
-/// `owned_agents_among` read, bounded by the caller's candidates; only `true`
-/// is cached, since a missing link may just not be made yet. No candidates
-/// means no read, which keeps a mass reconnect to at most one read per REQ
-/// that names agents.
-pub(crate) async fn owned_agents_cached(
-    state: &AppState,
-    community: buzz_core::CommunityId,
-    owner: &[u8],
-    candidates: Vec<nostr::PublicKey>,
-) -> Result<HashSet<String>, buzz_db::DbError> {
-    let key = |agent: &nostr::PublicKey| (community, agent.to_bytes().to_vec(), owner.to_vec());
-    let (owned, unknown): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|agent| state.observer_owner_cache.get(&key(agent)) == Some(true));
-    let mut owned: HashSet<String> = owned.iter().map(nostr::PublicKey::to_hex).collect();
-    if !unknown.is_empty() {
-        let bytes: Vec<Vec<u8>> = unknown.iter().map(|a| a.to_bytes().to_vec()).collect();
-        let linked = state
-            .db
-            .owned_agents_among(buzz_db::Scope::Home(community), owner, &bytes)
-            .await?;
-        for agent in unknown {
-            if linked.iter().any(|pubkey| pubkey[..] == agent.to_bytes()) {
-                state.observer_owner_cache.insert(key(&agent), true);
-                owned.insert(agent.to_hex());
-            }
-        }
-    }
-    Ok(owned)
-}
-
-/// The P-gate with the reader-only rule: every `#p` value must be the reader.
-/// COUNT and the HTTP bridge use it; a live REQ uses
-/// [`p_gated_filters_authorized_for_owner`].
+/// Such a filter is authorized when at least one of these holds:
+///   - `authors` is non-empty and every entry equals the authed pubkey. An
+///     event the reader signed is always theirs to read. Gift wraps are
+///     signed by throwaway keys, and membership notices and DM visibility
+///     snapshots by the relay, so `authors=[self]` can never fish those out
+///     of another reader's inbox. Clients rely on this to ask whether the
+///     reader has signed anything at all (`{authors:[self], until, limit:1}`
+///     with no `kinds`; NOSTR.md "Landing channel").
+///   - `ids` is non-empty and the filter names no [`RESULT_GATED_KINDS`]
+///     kind (see below).
+///   - `#p` is non-empty and every entry equals the authed pubkey.
+///
+/// The per-result gate (`reader_authorized_for_event`) still applies to
+/// whatever a passing filter returns, so result-gated kinds are delivered
+/// only to the pubkey in their `#p`, whichever rule admitted the filter.
 pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: &str) -> bool {
     p_gated_filters_authorized_for_owner(filters, authed_pubkey_hex, &HashSet::new())
 }
@@ -2295,6 +2224,16 @@ pub(crate) fn p_gated_filters_authorized_for_owner(
                 .any(|kind| P_GATED_KINDS.contains(&(kind.as_u16() as u32)))
         });
         if !can_match_p_gated {
+            return true;
+        }
+
+        let authors_are_self = filter.authors.as_ref().is_some_and(|authors| {
+            !authors.is_empty()
+                && authors
+                    .iter()
+                    .all(|a| a.to_hex().eq_ignore_ascii_case(authed_pubkey_hex))
+        });
+        if authors_are_self {
             return true;
         }
 
@@ -4510,6 +4449,105 @@ mod tests {
             p_gated_filters_authorized(&[owner_p_and_ids], authed),
             "kind:44200 with matching #p and ids must be allowed"
         );
+    }
+
+    /// `authors=[self]` admits a filter that can match p-gated kinds: an event
+    /// the reader signed is theirs, and gift wraps (throwaway keys) and
+    /// membership notices (relay key) are never signed by another reader. The
+    /// kindless form is the client's "has this viewer written anything" read
+    /// (NOSTR.md "Landing channel").
+    #[test]
+    fn p_gate_admits_authors_self() {
+        let p_tag = SingleLetterTag::lowercase(Alphabet::P);
+        let me = nostr::Keys::generate().public_key();
+        let other = nostr::Keys::generate().public_key();
+        let authed = me.to_hex();
+        let until = nostr::Timestamp::from(1_700_000_000);
+        let gift_wrap = nostr::Kind::Custom(buzz_core::kind::KIND_GIFT_WRAP as u16);
+
+        let cases = [
+            (
+                "kindless authors=[self] with until and limit",
+                Filter::new().author(me).until(until).limit(1),
+                true,
+            ),
+            (
+                "kindless authors=[other]",
+                Filter::new().author(other).until(until).limit(1),
+                false,
+            ),
+            (
+                "kindless authors=[self, other]",
+                Filter::new().authors([me, other]).until(until).limit(1),
+                false,
+            ),
+            (
+                "kindless with no authors and no #p",
+                Filter::new().until(until).limit(1),
+                false,
+            ),
+            (
+                "kindless #p=[self]",
+                Filter::new().custom_tags(p_tag, [authed.as_str()]),
+                true,
+            ),
+            (
+                "kindless #p=[other]",
+                Filter::new().custom_tags(p_tag, [other.to_hex()]),
+                false,
+            ),
+            (
+                "authors=[other] with #p=[self]",
+                Filter::new()
+                    .author(other)
+                    .custom_tags(p_tag, [authed.as_str()]),
+                true,
+            ),
+            (
+                "gift wrap authors=[self]",
+                Filter::new().kind(gift_wrap).author(me),
+                true,
+            ),
+            (
+                "gift wrap authors=[other]",
+                Filter::new().kind(gift_wrap).author(other),
+                false,
+            ),
+            (
+                "kinds without a p-gated kind, authors=[other]",
+                Filter::new()
+                    .kinds([nostr::Kind::Custom(9), nostr::Kind::Custom(39000)])
+                    .author(other),
+                true,
+            ),
+            (
+                "kinds without a p-gated kind, no authors",
+                Filter::new().kind(nostr::Kind::Custom(9)),
+                true,
+            ),
+        ];
+        for (name, filter, admitted) in cases {
+            assert_eq!(
+                p_gated_filters_authorized(&[filter], &authed),
+                admitted,
+                "{name}"
+            );
+        }
+
+        // Every filter in the REQ must pass: an authors=[self] filter does not
+        // carry an unscoped sibling through.
+        let mine = Filter::new().author(me).until(until).limit(1);
+        let unscoped = Filter::new().until(until);
+        assert!(!p_gated_filters_authorized(&[mine, unscoped], &authed));
+
+        // The sibling gates already admit the kindless authors=[self] read, so
+        // the gate chain on REQ, COUNT, /query and /count lets it through.
+        let mine = Filter::new().author(me).until(until).limit(1);
+        assert!(engram_filters_authorized(
+            std::slice::from_ref(&mine),
+            &authed
+        ));
+        assert!(author_only_filters_authorized(&[mine], &authed));
     }
 
     #[test]
