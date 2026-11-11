@@ -140,7 +140,10 @@ class BuilderlabAccountClient {
 
   /// Routes whose callers act on a conflict's error code. Every other 409
   /// fails on its headers, so a slow error body never holds the queue.
-  static const _conflictReasonPaths = {'/v1/buzz/nostr-identities/verify'};
+  static const _conflictReasonPaths = {
+    '/v1/buzz/nostr-identities/verify',
+    '/v1/buzz/communities',
+  };
 
   /// How long a conflict's body may take after its headers before the
   /// conflict is reported without its reason.
