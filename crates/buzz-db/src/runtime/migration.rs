@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0111).
-    for version in [106, 107, 111] {
+    // Tenant tables (0106, 0107, 0112) and upload lease attribution (0111).
+    for version in [106, 107, 111, 112] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1057,7 +1057,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, 112);
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
+            .contains("CREATE TABLE thread_agent_reply_counts"));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
@@ -1750,6 +1753,7 @@ mod postgres_tests {
             "media_publications",
             "search_outbox",
             "search_backfill",
+            "thread_agent_reply_counts",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -3568,6 +3572,7 @@ mod postgres_tests {
             "push_gateway_installations",
             "search_outbox",
             "search_backfill",
+            "thread_agent_reply_counts",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
