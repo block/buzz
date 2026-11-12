@@ -52,7 +52,7 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI
+    // Tenant tables (0106, 0107, 0112, 0117, 20261209170202), operator-global NIP-FI
     // disconnect tables indexed by 0117 (0114), upload lease attribution (0111),
     // the outbox (20261209165600), and the delivery table drop (20261209173346;
     // the tables' fence triggers go with them).
@@ -60,6 +60,7 @@ pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> 
         106,
         107,
         111,
+        112,
         114,
         117,
         20261209165600,
@@ -1596,6 +1597,7 @@ mod postgres_tests {
             "scheduled_sends",
             "backfills",
             "backfill_audit",
+            "thread_agent_reply_counts",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
