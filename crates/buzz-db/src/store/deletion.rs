@@ -111,6 +111,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "artifact_heads",
     "artifact_revisions",
     "audit_log",
+    "channel_heads",
     "channel_members",
     "channels",
     "community_bans",
@@ -137,6 +138,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "scheduled_workflow_fires",
     "search_backfill",
     "search_outbox",
+    "thread_heads",
     "thread_metadata",
     "users",
     "workflow_approvals",
@@ -229,6 +231,8 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "scheduled_sends",
     "media_uploaders",
     "media_publications",
+    "channel_heads",
+    "thread_heads",
     "moderation_reports",
     "api_tokens",
     "channel_members",
@@ -916,6 +920,11 @@ impl Db {
 }
 
 impl DeletionStore {
+    /// The pool this store's admissions run on.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Construct from the writer pool used by [`crate::Db`].
     pub(crate) fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -9672,6 +9681,20 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         db.record_media_publications(Scope::Home(request.community_id), vec![media_hash.clone()])
             .await
             .expect("publication boundary");
+        // A stored channel message leaves an activity row behind.
+        let head_channel = Uuid::new_v4();
+        let message = |text: &str| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign message")
+        };
+        db.insert_event(
+            crate::Scope::Channel(request.community_id, head_channel),
+            &message("before"),
+        )
+        .await
+        .expect("store channel message");
+        crate::store::activity::flush().await;
         store
             .approve(request.id, "approver", None)
             .await
@@ -9682,6 +9705,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        // Activity rows are written only by admitted writers, refused from
+        // here.
+        assert!(db
+            .insert_event(
+                crate::Scope::Channel(request.community_id, head_channel),
+                &message("after")
+            )
+            .await
+            .is_err());
         assert!(db
             .record_media_upload(Scope::Home(request.community_id), &media_hash, &[8; 32])
             .await
@@ -9725,6 +9757,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let first = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(first["media_uploaders"], 1);
         assert_eq!(first["media_publications"], 1);
+        assert_eq!(first["channel_heads"], 1);
         let optional = {
             let mut conn = db.pool.acquire().await.expect("acquire connection");
             live_optional_tables_on(&mut conn)
