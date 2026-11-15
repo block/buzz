@@ -455,6 +455,38 @@ async fn conversation_unread_follows_read_intents() {
     assert!(!row.unread);
     assert_eq!(preview_text(&row), Some("mine"));
 
+    // A manual unread lasts until the next mark_through.
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(None),
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    // My own later post moves my position but leaves the flag: its write runs
+    // after the post committed and cannot tell which came first.
+    let again = f.post(&f.me, "mine again", 35).await;
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.mark_through(None, &again).await, IntentOutcome::Applied);
+    assert!(!f.conversation().await.unread);
+
+    // Muted is never unread; back to default it is again.
+    let state = |state| ReadIntent::SetState {
+        target: f.target(None),
+        state,
+    };
+    assert_eq!(
+        f.intent(state(ReadState::Muted)).await,
+        IntentOutcome::Applied
+    );
+    f.post(&f.other, "while muted", 60).await;
+    let row = f.conversation().await;
+    assert_eq!((row.unread, row.state), (false, "muted"));
+    assert_eq!(f.list().await.totals.expect("totals").channel, 0);
+    assert_eq!(
+        f.intent(state(ReadState::Default)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.conversation().await.unread);
+
     // A conversation with no message is listed, with no preview.
     let quiet = f.channel().await;
     assert!(f
@@ -556,6 +588,52 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(false).await, [(ping.id.to_hex(), false)]);
     assert_eq!(f.mention_ids(true).await, []);
     assert_eq!(f.list().await.totals.expect("totals").mention, 0);
+
+    // Someone else's thread is not mine until I am tagged, or set its state.
+    let theirs = f.post(&f.other, "their topic", 40).await;
+    f.reply(&f.other, &theirs, "talking to myself", 50).await;
+    assert!(f
+        .list()
+        .await
+        .rows
+        .iter()
+        .all(|row| row.id != theirs.id.to_hex()));
+    let mute = ReadIntent::SetState {
+        target: f.target(Some(&theirs)),
+        state: ReadState::Muted,
+    };
+    assert_eq!(f.intent(mute).await, IntentOutcome::Applied);
+    let muted = f.row(&theirs.id.to_hex()).await;
+    assert_eq!((muted.unread, muted.state), (false, "muted"));
+
+    // Unmuting takes it off the list, and a `since` read says so.
+    let marker = f.list().await.marker.expect("marker");
+    let unmute = ReadIntent::SetState {
+        target: f.target(Some(&theirs)),
+        state: ReadState::Default,
+    };
+    assert_eq!(f.intent(unmute).await, IntentOutcome::Applied);
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Thread,
+            id: theirs.id.to_hex()
+        }]
+    );
+    assert!(page.rows.iter().all(|row| row.id != theirs.id.to_hex()));
+    // A flagged thread is listed, and rebuilt when its shared row is missing.
+    f.forget().await;
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(Some(&theirs)),
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.row(&theirs.id.to_hex()).await.unread);
 
     // A mention at the top level follows the channel's read position.
     let shout = f.event(&f.other, 9, "hey you", 60, vec![f.tag_me()]);
