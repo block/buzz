@@ -1,0 +1,179 @@
+# Private activity and read-state accessory API
+
+`BUZZ_V1_ENABLED=true` opts into `/buzz/v1`; it is disabled by default.
+Conversation history, live events, edits and deletion remain Nostr-authoritative.
+This API neither replaces Nostr reads nor writes artificial signed events.
+Legacy NIP-RS continues unchanged, but does not synchronize with these tables.
+
+## Stored state
+
+| Table | One row per | Holds |
+|---|---|---|
+| `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
+| `thread_heads` | thread with a reply | newest reply with its arrival and text |
+| `personal_read_frontiers` | person and scope | read position, state, manual unread, when the person was last part of the thread, their change counter at their last write |
+| `personal_read_accounts` | person | when unread tracking started, their change counter |
+| `event_mentions` | person tagged in an event | now also the event's arrival and thread root |
+
+The event log is the truth. The two shared tables are caches of it that prove
+their own freshness: each row records the newest stored event it accounts for
+(`seen_at`), and a read asks the log, with one index probe per row, whether
+anything newer exists. A row that is missing, behind, or names a deleted
+message is rebuilt from history before it is returned. So a lost write is
+found by the next read (the exceptions are under Limits), and history from
+before these tables is filled once by an operator (Rollout, below) so that
+first reads do not have to.
+
+- **On a message.** The storing transaction only records in memory what it
+  stored. After it commits, a background writer in the same process coalesces
+  per channel and writes the shared rows about 25 ms later, in its own
+  transaction. A busy channel costs one write per interval per relay process,
+  and no message transaction holds or waits for a shared row. The same write
+  moves the author's read position and marks the thread as one the parent's
+  author and the people tagged are part of.
+- **On shutdown.** Once a relay has stopped serving it waits up to three
+  seconds for the writes still in memory, so a deploy or a restart loses none.
+  Only a process that is killed, or crashes, loses them.
+- **On a read.** A first page and a `since` read check the person's joined
+  channels and live threads and rebuild what is behind. A read rebuilds for at
+  most 2.5 seconds, 64 rows per transaction, and four reads rebuild at once
+  per process. Rows it did not reach, and the rows of a read that could not
+  get a turn, are served as stored, and the next read continues. A
+  conversation not yet rebuilt is still listed, with no preview and placed by
+  its creation time; it is not shown as unread for messages older than the
+  account's start, which is all a rebuild could add.
+- **On an intent.** The person's account row is locked and its counter
+  incremented; the scope's row is stamped with it. Counter order is therefore
+  commit order, which is what makes the personal half of `since` exact.
+
+The marker is `{counter, database time}`. A `since` read returns the person's
+rows with a higher counter, plus shared rows and memberships changed
+after the marker's time less 30 seconds.
+
+Three counters say how often the accepted losses below happen. They should
+stay at zero in normal running:
+
+| Counter | Counts |
+|---|---|
+| `buzz_db_activity_write_failures_total` | shared-row writes given up on: a bound was hit or eight attempts failed. The next read rebuilds the row, except for an edit or a thread beyond the per-channel bound of one write interval (32 edits, 256 threads), which is rebuilt only when the row is next rebuilt for another reason. |
+| `buzz_db_activity_people_writes_dropped_total` | writes of people's own rows given up on. Nothing rebuilds these (first limit below). |
+| `buzz_db_activity_unwritten_at_shutdown_total` | channels still unwritten when the shutdown wait ran out. |
+
+`buzz_db_activity_repairs_skipped_total` and
+`buzz_db_activity_repairs_unfinished_total` count reads that could not get a
+turn to rebuild, or ran out of time; both are expected while a deployment's
+rows are first being built.
+
+### Limits
+
+These are accepted. Each is rare, and the counters above watch the first two.
+
+- **A lost write of a person's own row is not repaired.** People's own rows
+  are written separately from the shared rows and before them, and nothing
+  rebuilds them. If that write is lost (the process was killed before it ran,
+  or eight attempts failed), the author may see their own message as unread,
+  and a person replied to or tagged in it is not added to its thread: the
+  thread is missing from their list until its next reply. The mention row is
+  unaffected.
+- **A lost write of a shared row is repaired by the next read, with a
+  hole.** After eight failed attempts the rows are marked unverified and
+  changed, so the next read of any kind rebuilds them. After a killed process
+  the next read still finds the gap, unless another event in that channel was
+  written first (a reaction, a reply inside a thread, a message for agents
+  only) or the lost message carries an author time older than one already seen
+  (a slow sender clock, up to 15 minutes). Then the row is stale until the
+  channel's next top-level message, and right again from it on.
+- A message with an author time ahead of the relay's clock is checked for only
+  once that time has passed.
+- Threads you neither muted nor flagged leave the list 30 days after
+  you were last part of them.
+- Mention rows written before this migration have no arrival time and are not
+  listed or counted until the backfill below fills them, for the last 30 days.
+- The unread mention total, and each page of the mention feed, examines at
+  most 2,000 of the person's mentions.
+- The rebuild examines a conversation's newest 512 events and a thread's newest
+  512 replies. A conversation whose newest 512 events hold no top-level message
+  (a channel where everything since is reactions, edits or thread replies)
+  shows no preview until a new one arrives.
+- A `since` read walks all of the person's thread rows, live or not. They
+  grow with every thread a person has ever been part of.
+- At most 64 people tagged by one message, and 1,024 people per channel per
+  write interval, are marked part of a thread.
+- A thread stops being unread 30 days after you were last part of
+  it, without a `since` change.
+- 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
+  eight-second request deadline bound the work.
+
+Apply migrations 0089 and 0090 (or the equivalent desired schema). 0089 creates
+`channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
+the three existing tables and makes `personal_read_frontiers.through_timestamp`
+nullable. The two shared tables have no index beyond their primary key: every
+read reaches them by key from the person's own rows. 0090 builds the one new index, on
+`event_mentions` by person and arrival, inline and verifies it.
+`event_mentions` is large: a deployment that applies migrations out of band
+should apply 0089, build the index with `CREATE INDEX CONCURRENTLY` (the
+statement is in 0090's header), then apply 0090, which skips an index that
+already exists. The previous release never reads or writes the new columns, and its
+inserts keep working against the migrated schema.
+
+### Rollout
+
+History stored before the release that writes these rows is filled once, by an
+operator, after every relay runs that release. Best before clients read the
+list, though not required: a client that already holds a marker gets the
+threads the backfill adds from its next `since` read, and the mentions when it
+next reads the feed.
+
+1. `psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill-activity.sql`.
+   For messages of the last 30 days it fills the arrival time and thread root
+   of mention rows, and makes people part of the threads they replied in, were
+   replied to in or were tagged in. It works in windows of at most one hour
+   and 5,000 messages that each commit, respects community deletion, never
+   moves a read position or an engagement time backward, and ends with a
+   validation query that returns `0|0`. Stop and rerun it freely.
+2. `buzz-admin warm-activity`, once per community. It builds every
+   conversation's row and the row of every thread with a reply in the last 30
+   days, in the batches a read uses, and rebuilds only rows that are missing or
+   behind. It is safe while the relay serves and safe to run again. A batch
+   that keeps failing is skipped and reported, with a non-zero exit; run it
+   again, or leave those rows to the first read.
+
+Skipping either is safe: mentions and threads from before the release stay off
+the lists, and first reads rebuild the shared rows themselves, 2.5 seconds at a
+time.
+
+## Privacy and lifecycle
+
+These typed relational rows are signer-private application state, **not
+self-encrypted**. Database operators can see reading progress; ordinary Nostr
+queries, search and moderator interfaces do not expose it. No public receipts
+are emitted. Storage grows by touched contexts, not observed messages, and has
+no fixed context-count ceiling.
+
+Leaving/rejoining does not erase progress; revoked access hides it. Soft-deleted
+channels are inaccessible, while hard channel deletion cascades their frontiers.
+Deleting an account row cascades that actor's frontiers in the same community;
+community erasure inventories these tables, `channel_heads` and `thread_heads`
+included. The two shared tables are written only through the relay's
+community-admitted transactions and carry no write-fence trigger. The two shared tables have no foreign
+keys: a hard-deleted channel's rows stay until community erasure and are never
+read, because every read starts from current membership. There
+is no new public account export/reset endpoint. Operator-assisted erasure/export
+must use the established authenticated operational process and explicitly scope
+both community and actor; never equate the read-time horizon with data erasure.
+
+There is no down migration, and disabling the API is not a rollback. A relay
+built before 0089 that restarts with `BUZZ_AUTO_MIGRATE=true` (the Helm default)
+refuses to start on the migrated schema. Whole-community deletion run from a
+build before 0089 rejects the two new tables. A deletion approved on the
+earlier schema and not yet fenced fails structural revalidation after 0089:
+take pending approvals back through operator review before rollout, and do not
+rewrite them.
+
+Roll out disabled-by-default to controlled accounts after agent and human live
+acceptance. Disabling the API unmounts it and leaves the tables in place, and the shared
+rows are still kept up to date. v1 clients lose access to read state and keep their unsent intents until it
+returns. Neither setting changes NIP-RS state or how NIP-RS requests are
+processed. While enabled, v1 requests count against the signer's existing
+API-call quota and share the existing writer database pool with other relay
+work.
