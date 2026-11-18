@@ -32,7 +32,11 @@
 #
 # The relay pubkey is the public key of BUZZ_RELAY_PRIVATE_KEY. Without a
 # community host, it covers every active community. --dry-run prints the plan
-# summary and deletes nothing. --batch-size is 1 to 1000 (default 500).
+# summary and deletes nothing. --batch-size is 1 to 1000 (default 25). It
+# counts events, and each event takes its event_mentions rows with it: a
+# 39002 roster or a 13535 archived list mentions every member it lists, so
+# one row can carry hundreds of mention rows. Keep batches small on a large
+# community, and watch replica lag.
 # LOCK_TIMEOUT (default 5s) and STATEMENT_TIMEOUT (default 60s) apply to each
 # batch. The script needs psql.
 set -euo pipefail
@@ -43,7 +47,7 @@ usage() {
 }
 
 dry_run=false
-batch_size=500
+batch_size=25
 while [[ $# -gt 0 ]]; do
     case $1 in
     --dry-run) dry_run=true; shift ;;

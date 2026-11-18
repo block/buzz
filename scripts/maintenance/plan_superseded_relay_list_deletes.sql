@@ -27,8 +27,8 @@
 --   deleted_rows     soft-deleted rows
 --   candidate_rows   the rows to delete
 --   reported_rows    soft-deleted rows below the newest that a report keeps
---   candidate_bytes  pg_column_size of the candidate rows (heap only, no
---                    index entries)
+--   candidate_bytes  pg_column_size of the candidate rows, TOAST included,
+--                    index entries not
 --   mention_rows     event_mentions rows of the candidate rows
 -- After the delete script has run, candidate_rows is 0 on every line.
 --
@@ -36,8 +36,9 @@
 -- community id, created_at and event id (hex), ordered by community.
 --
 -- It reads every relay-signed row of these kinds in the scoped communities.
--- On a large deployment, run it on a replica, or scope it with
--- `community_host`.
+-- The summary also reads each candidate's TOAST to measure it, so on a large
+-- deployment run it on a replica, or scope it with `community_host`. The
+-- list reads no TOAST.
 --
 --   psql -X -v ON_ERROR_STOP=1 -v relay_pubkey=<relay pubkey, 64 hex> \
 --     [-v community_host=<community host>] [-v list=1] \
@@ -56,7 +57,12 @@ WITH scoped AS (
 ),
 ranked AS (
     SELECT s.host, e.community_id, e.kind, e.created_at, e.id, e.deleted_at,
+\if :{?list}
+           0 AS bytes,
+\else
+           -- A whole-row value de-TOASTs the row, so only the summary reads it.
            pg_column_size(e.*) AS bytes,
+\endif
            row_number() OVER (
                PARTITION BY e.community_id, e.kind, e.channel_id
                ORDER BY e.created_at DESC, e.id ASC
