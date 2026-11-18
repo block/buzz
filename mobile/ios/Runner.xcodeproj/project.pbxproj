@@ -9,6 +9,10 @@
 /* Begin PBXBuildFile section */
         A96450000000000000000001 /* DeviceTranscriptionStorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96450000000000000000002 /* DeviceTranscriptionStorageTests.swift */; };
 		A17100012F4100100A17E001 /* DeviceTranscriptionPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17100022F4100100A17E001 /* DeviceTranscriptionPlugin.swift */; };
+		BZZ00000000000000000050 /* BuzzControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = BZZ00000000000000000054 /* BuzzControls.swift */; };
+		BZZ00000000000000000051 /* BuzzControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = BZZ00000000000000000055 /* BuzzControlIntents.swift */; };
+		BZZ00000000000000000052 /* BuzzControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = BZZ00000000000000000055 /* BuzzControlIntents.swift */; };
+		BZZ00000000000000000053 /* BuzzControls.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = BZZ00000000000000000057 /* BuzzControls.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		ACAF00000000000000000001 /* ToastLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACAF00000000000000000002 /* ToastLayer.swift */; };
 		BC0010000000000000000003 /* BrowserAuthBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0010000000000000000004 /* BrowserAuthBridgeTests.swift */; };
 		BC0010000000000000000001 /* BuzzBrowserAuthBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0010000000000000000002 /* BuzzBrowserAuthBridge.swift */; };
@@ -104,6 +108,7 @@
 			files = (
 				BZZ00000000000000000002 /* NotificationService.appex in Embed App Extensions */,
 				BZZ00000000000000000032 /* ShareExtension.appex in Embed App Extensions */,
+				BZZ00000000000000000053 /* BuzzControls.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -123,6 +128,10 @@
 /* Begin PBXFileReference section */
         A96450000000000000000002 /* DeviceTranscriptionStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTranscriptionStorageTests.swift; sourceTree = "<group>"; };
 		A17100022F4100100A17E001 /* DeviceTranscriptionPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTranscriptionPlugin.swift; sourceTree = "<group>"; };
+		BZZ00000000000000000054 /* BuzzControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuzzControls.swift; sourceTree = "<group>"; };
+		BZZ00000000000000000055 /* BuzzControlIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuzzControlIntents.swift; sourceTree = "<group>"; };
+		BZZ00000000000000000056 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BZZ00000000000000000057 /* BuzzControls.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = BuzzControls.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		ACAF00000000000000000002 /* ToastLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastLayer.swift; sourceTree = "<group>"; };
 		BC0010000000000000000004 /* BrowserAuthBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserAuthBridgeTests.swift; sourceTree = "<group>"; };
 		BC0010000000000000000002 /* BuzzBrowserAuthBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuzzBrowserAuthBridge.swift; sourceTree = "<group>"; };
@@ -217,6 +226,13 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		BZZ0000000000000000005C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		BZZ0000000000000000000C /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -253,6 +269,16 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		BZZ00000000000000000058 /* BuzzControls */ = {
+			isa = PBXGroup;
+			children = (
+				BZZ00000000000000000054 /* BuzzControls.swift */,
+				BZZ00000000000000000055 /* BuzzControlIntents.swift */,
+				BZZ00000000000000000056 /* Info.plist */,
+			);
+			path = BuzzControls;
+			sourceTree = "<group>";
+		};
 		331C8082294A63A400263BE5 /* RunnerTests */ = {
 			isa = PBXGroup;
 			children = (
@@ -309,6 +335,7 @@
 			children = (
 				BZZ0000000000000000000B /* NotificationService */,
 				BZZ0000000000000000003B /* ShareExtension */,
+				BZZ00000000000000000058 /* BuzzControls */,
 				9740EEB11CF90186004384FC /* Flutter */,
 				97C146F01CF9000F007C117D /* Runner */,
 				97C146EF1CF9000F007C117D /* Products */,
@@ -325,6 +352,7 @@
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
 				BZZ00000000000000000009 /* NotificationService.appex */,
 				BZZ00000000000000000039 /* ShareExtension.appex */,
+				BZZ00000000000000000057 /* BuzzControls.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -428,6 +456,23 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		BZZ00000000000000000059 /* BuzzControls */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BZZ0000000000000000005A /* Build configuration list for PBXNativeTarget "BuzzControls" */;
+			buildPhases = (
+				BZZ0000000000000000005B /* Sources */,
+				BZZ0000000000000000005C /* Frameworks */,
+				BZZ0000000000000000005D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = BuzzControls;
+			productName = BuzzControls;
+			productReference = BZZ00000000000000000057 /* BuzzControls.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		331C8080294A63A400263BE5 /* RunnerTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 331C8087294A63A400263BE5 /* Build configuration list for PBXNativeTarget "RunnerTests" */;
@@ -524,6 +569,9 @@
 				LastUpgradeCheck = 1510;
 				ORGANIZATIONNAME = "";
 				TargetAttributes = {
+					BZZ00000000000000000059 = {
+						CreatedOnToolsVersion = 27.0;
+					};
 					BZZ0000000000000000000E = {
 						CreatedOnToolsVersion = 15.0;
 					};
@@ -561,11 +609,19 @@
 				331C8080294A63A400263BE5 /* RunnerTests */,
 				BZZ0000000000000000000E /* NotificationService */,
 				BZZ0000000000000000003E /* ShareExtension */,
+				BZZ00000000000000000059 /* BuzzControls */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		BZZ0000000000000000005D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		BZZ00000000000000000010 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -715,6 +771,15 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		BZZ0000000000000000005B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BZZ00000000000000000050 /* BuzzControls.swift in Sources */,
+				BZZ00000000000000000051 /* BuzzControlIntents.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		BZZ0000000000000000000D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -750,6 +815,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				BZZ00000000000000000052 /* BuzzControlIntents.swift in Sources */,
 				AB1200002F40400100A17E01 /* NativeMessagePresentationCoordinator.swift in Sources */,
 				AB1200022F40400100A17E01 /* NativeReactionDetails.swift in Sources */,
 				C0A010000000000000000001 /* ConversationMenuRow.swift in Sources */,
@@ -859,6 +925,81 @@
 /* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
+		BZZ0000000000000000005E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "$(BUZZ_DEVELOPMENT_TEAM)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BuzzControls/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				OTHER_LDFLAGS = "";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_IDENTIFIER).BuzzControls";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) BUZZ_CONTROLS_EXTENSION";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		BZZ0000000000000000005F /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "$(BUZZ_DEVELOPMENT_TEAM)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BuzzControls/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				OTHER_LDFLAGS = "";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_IDENTIFIER).BuzzControls";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) BUZZ_CONTROLS_EXTENSION";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		BZZ00000000000000000060 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				DEVELOPMENT_TEAM = "$(BUZZ_DEVELOPMENT_TEAM)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BuzzControls/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				OTHER_LDFLAGS = "";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_IDENTIFIER).BuzzControls";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) BUZZ_CONTROLS_EXTENSION";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Profile;
+		};
 		249021D3217E4FDB00AE95B9 /* Profile */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1309,6 +1450,16 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		BZZ0000000000000000005A /* Build configuration list for PBXNativeTarget "BuzzControls" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BZZ0000000000000000005E /* Debug */,
+				BZZ0000000000000000005F /* Release */,
+				BZZ00000000000000000060 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		BZZ0000000000000000000F /* Build configuration list for PBXNativeTarget "NotificationService" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
