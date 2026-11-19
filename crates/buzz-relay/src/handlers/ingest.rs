@@ -3032,6 +3032,8 @@ async fn ingest_event_in_mode(
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
 
+    let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
+        && crate::admission::migration::is_labeled(&event);
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
     // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2 to 10 and NIP-FI fencing
     // run in spec order. Both check-only acceptance and scheduled release
@@ -3044,7 +3046,7 @@ async fn ingest_event_in_mode(
         IngestMode::ScheduledCheck | IngestMode::ScheduledRelease(_)
     ) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
-    } else {
+    } else if !migration_write {
         super::media_access::validate_media_references(tenant, state, &event).await?;
     }
 
@@ -3668,6 +3670,11 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
 
         if let Some(client_uuid) = channel_id {
+            if migration_write && client_uuid.is_nil() {
+                return Err(IngestError::Rejected(
+                    "invalid: channel ID is reserved".into(),
+                ));
+            }
             let members = super::side_effects::initial_members(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
             channel_create = Some(ChannelCreateRequest {
@@ -3731,18 +3738,6 @@ async fn ingest_event_in_mode(
                 ));
             }
         }
-    }
-
-    // Labeled writes reach here only for channel creation and membership adds.
-    // Both have completed their write checks. Charge the shared budget before
-    // any persistence, roster rebuild, or fan-out.
-    if matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
-        && crate::admission::migration::is_labeled(&event)
-    {
-        let transport = if auth.is_http() { "http" } else { "websocket" };
-        crate::admission::migration::admit_authorized_write(&state.redis_pool, transport)
-            .await
-            .map_err(IngestError::Migration)?;
     }
 
     if kind_u32 == super::push_lease::KIND_PUSH_LEASE {
@@ -3825,6 +3820,17 @@ async fn ingest_event_in_mode(
     }
 
     validate_event_imeta(tenant, state, &event, &tenant_media_base).await?;
+
+    if migration_write {
+        // Authorization reads can precede admission. Publication markers
+        // consume previews, so they must wait for the shared permit.
+        let hashes = super::media_access::authorize_media_references(tenant, state, &event).await?;
+        let transport = if auth.is_http() { "http" } else { "websocket" };
+        crate::admission::migration::admit_authorized_write(&state.redis_pool, transport)
+            .await
+            .map_err(IngestError::Migration)?;
+        super::media_access::record_media_publications(tenant, state, hashes).await?;
+    }
 
     // A pin command's `e` tag names its target, not a thread parent.
     let thread_meta = if kind_u32 != KIND_SOLO_MEMBER_ROLE
