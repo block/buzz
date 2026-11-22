@@ -372,6 +372,24 @@ enum Cmd {
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
     Raw(RawCmd),
+    /// Stream channel events as newline-delimited JSON (external agents, #2663)
+    Listen {
+        /// Channel UUID. Repeatable.
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// Also subscribe to events that mention this CLI identity.
+        #[arg(long)]
+        mentions_of_me: bool,
+        /// Comma-separated kinds. Defaults to the channel message kinds.
+        #[arg(long)]
+        kinds: Option<String>,
+        /// POST each event body to this URL.
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Exit when the socket drops instead of reconnecting.
+        #[arg(long)]
+        no_reconnect: bool,
+    },
 }
 
 /// `buzz raw` subcommands: query or publish any Nostr event with the CLI's
@@ -653,6 +671,19 @@ buzz agents delete-record <AGENT_PUBKEY>"
     DeleteRecord {
         /// Agent identity pubkey (hex)
         agent_pubkey: String,
+    },
+    /// Publish a managed-agent directory record (kind 30177) for a headless agent.
+    ///
+    /// External agents cannot use the desktop create form. This signs the
+    /// validated body as the CLI identity. Refs #2663.
+    #[command(name = "publish")]
+    Publish {
+        /// Agent pubkey (64-char hex) stored as the addressable `d` tag.
+        #[arg(long)]
+        agent_pubkey: String,
+        /// Managed-agent JSON. Use `-` to read from stdin.
+        #[arg(long)]
+        content: String,
     },
 }
 
@@ -3032,6 +3063,23 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
+        Cmd::Listen {
+            channels,
+            mentions_of_me,
+            kinds,
+            webhook,
+            no_reconnect,
+        } => {
+            commands::listen::cmd_listen(
+                &client,
+                channels,
+                mentions_of_me,
+                kinds,
+                webhook,
+                !no_reconnect,
+            )
+            .await
+        }
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -3418,6 +3466,7 @@ mod tests {
                 "delete-record",
                 "draft-create",
                 "draft-update",
+                "publish",
                 "unarchive"
             ]
         );
@@ -3478,6 +3527,7 @@ mod tests {
             names(&cmd, "users"),
             vec![
                 "get",
+                "me",
                 "presence",
                 "set-presence",
                 "set-profile",
@@ -3583,7 +3633,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("agents", 6),
+            ("agents", 7),
             ("canvas", 4),
             ("channels", 17),
             ("dms", 4),
@@ -3603,7 +3653,7 @@ mod tests {
             ("gov", 2),
             ("social", 7),
             ("upload", 1),
-            ("users", 6),
+            ("users", 7),
             ("workflows", 8),
         ];
 
