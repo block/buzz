@@ -50,6 +50,7 @@ pub mod handlers;
 pub mod invite_token;
 /// Fixed-schema evidence for the relay's earliest startup steps.
 pub mod lifecycle;
+pub mod livekit;
 /// Fences cache refills against invalidation.
 mod load_fence;
 mod membership_cache;

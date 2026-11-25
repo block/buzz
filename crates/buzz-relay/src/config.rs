@@ -116,6 +116,8 @@ pub const MAX_DRAIN_JITTER_MS: u64 = 20_000;
 /// Relay runtime configuration, loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// LiveKit control plane; absent means LiveKit huddles are disabled.
+    pub livekit: Option<crate::livekit::LiveKitConfig>,
     /// Address the relay HTTP/WebSocket server binds to.
     pub bind_addr: SocketAddr,
     /// Postgres database connection URL.
@@ -1541,6 +1543,7 @@ impl Config {
             ));
         }
         Ok(Self {
+            livekit: crate::livekit::LiveKitConfig::from_env()?,
             bind_addr,
             database_url,
             read_database_url,
