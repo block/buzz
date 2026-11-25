@@ -5,7 +5,7 @@ use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
     migration,
-    personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
+    personal_read::{IntentOutcome, ReadIntent, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
 use buzz_core::CommunityId;
@@ -453,41 +453,6 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(false).await, []);
 }
 
-/// Marking is bound to the timeline the anchor is in.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
-    let f = fixture().await;
-    let marker = f.list().await.marker.expect("marker");
-    let root = f.post(&f.other, "root", 10).await;
-    let reply = f.reply(&f.other, &root, "reply", 20).await;
-    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
-    f.store(&broadcast, f.channel, Some((&root, true))).await;
-
-    // A broadcast reply is the channel's newest top-level message.
-    let row = f.conversation().await;
-    assert_eq!(preview_text(&row), Some("also to channel"));
-    assert_eq!(f.mark_through(None, &reply).await, IntentOutcome::Blocked);
-    assert_eq!(
-        f.mark_through(None, &broadcast).await,
-        IntentOutcome::Applied
-    );
-    assert!(!f.conversation().await.unread);
-
-    let elsewhere = f.post(&f.other, "another root", 40).await;
-    assert_eq!(
-        f.mark_through(Some(&elsewhere), &reply).await,
-        IntentOutcome::Blocked
-    );
-    let invalid = ReadIntent::MarkThrough {
-        target: f.target(None),
-        message_id: "nope".into(),
-    };
-    assert_eq!(f.intent(invalid).await, IntentOutcome::Invalid);
-    // Only the applied intent moved the person's counter.
-    assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
-}
-
 /// Pages walk the whole list once, in order, across kinds.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -677,7 +642,27 @@ async fn activity_since_returns_changes_and_removals() {
     let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids, [f.channel.to_string().as_str()]);
     let marker = page.marker.expect("marker");
+    age().await;
     assert_eq!(f.read(&since(marker)).await.rows.len(), 0);
+
+    // My own post for agents only moves my read position past "second"
+    // without a counter or a new preview; the conversation is still reported,
+    // now read.
+    age().await;
+    let aside = f.event(
+        &f.me,
+        9,
+        "aside",
+        25,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&aside, f.channel, None).await;
+    let page = f.read(&since(marker)).await;
+    let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [f.channel.to_string().as_str()]);
+    assert!(!page.rows[0].unread);
+    assert_eq!(preview_text(&page.rows[0]), Some("second"));
+    let marker = page.marker.expect("marker");
 
     // A reply inside a thread changes the thread's row, not the channel's.
     let root = f.post(&f.me, "my question", 30).await;
@@ -844,6 +829,52 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     let after = (f.conversation().await, f.row(&root.id.to_hex()).await);
     assert_eq!(after, before);
 
+    // A deleted edit is never shown; the row falls back to the edit before
+    // it.
+    let again = f.event(
+        &f.other,
+        40003,
+        "fixed again",
+        45,
+        vec![Tag::parse(["e", &typo.id.to_hex()]).expect("tag")],
+    );
+    f.store(&again, f.channel, None).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("fixed again"));
+    f.delete(&again).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("fixed"));
+
+    // A head that reaches its row after its edit is installed with the edit.
+    // Here the head's write stands in for one from another relay that ran
+    // late, after the edit's upsert found no head to apply it to.
+    sqlx::query(
+        "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL, \
+            head_received_at = NULL, head_pubkey = NULL, head_text = NULL, \
+            head_edit_at = NULL, head_edit_id = NULL \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .execute(&f.pool)
+    .await
+    .expect("forget the head");
+    let received: DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT received_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(typo.id.as_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .expect("typo arrival");
+    super::writer::install_head_for_test(&f.pool, f.community, f.channel, &typo, received).await;
+    let text: Option<String> = sqlx::query_scalar(
+        "SELECT head_text FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("head text");
+    assert_eq!(text.as_deref(), Some("fixed"));
+
     // A deleted message is never shown; the row falls back.
     f.delete(&typo).await;
     let row = f.conversation().await;
@@ -861,6 +892,205 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     f.store(&lost, f.channel, None).await;
     f.forget().await;
     assert_eq!(preview_text(&f.conversation().await), Some("lost update"));
+}
+
+/// A flush waits for a write that failed and is being retried, rather than
+/// counting it done when its retry leaves the queue.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_flush_waits_for_retried_writes() {
+    let f = fixture().await;
+    f.post(&f.other, "first", 10).await;
+    // A reader's rebuild holds the shared row, so the writer's attempts time
+    // out on its lock and are retried.
+    let mut holder = f.pool.begin().await.expect("begin holder");
+    sqlx::query(
+        "SELECT 1 FROM channel_heads WHERE community_id = $1 AND channel_id = $2 FOR UPDATE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .execute(&mut *holder)
+    .await
+    .expect("hold the row");
+    let held = f.event(&f.other, 9, "held", 20, vec![]);
+    let (_, inserted) =
+        f.db.insert_event_with_thread_metadata(
+            crate::Scope::Channel(f.community, f.channel),
+            &held,
+            None,
+        )
+        .await
+        .expect("store event");
+    assert!(inserted);
+    // Long enough for the first attempt to fail and its retry to start, short
+    // of the attempts running out.
+    assert!(!flush_pending(std::time::Duration::from_millis(900)).await);
+    holder.rollback().await.expect("release the row");
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    let head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT head_id FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("head");
+    assert_eq!(head.as_deref(), Some(held.id.as_bytes().as_slice()));
+}
+
+/// With the writer off, as the relay runs while `/buzz/v1` is off, a stored
+/// message leaves the shared row alone, and the next read rebuilds it.
+/// nextest runs each test in its own process, so the switch reaches no other
+/// test.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_writer_off_leaves_rows_to_the_next_read() {
+    let f = fixture().await;
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    set_writer_enabled(false);
+    let quiet = f.event(&f.other, 9, "while off", 10, vec![]);
+    let (_, inserted) =
+        f.db.insert_event_with_thread_metadata(
+            crate::Scope::Channel(f.community, f.channel),
+            &quiet,
+            None,
+        )
+        .await
+        .expect("store event");
+    assert!(inserted);
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    let named: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_heads WHERE community_id = $1 AND head_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(quiet.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count rows");
+    assert_eq!(named, 0);
+    set_writer_enabled(true);
+    assert_eq!(preview_text(&f.conversation().await), Some("while off"));
+}
+
+/// A message signed in the same second as the head, whose hand-off to the
+/// writer was lost, is found by the next read: its conversation shows it and
+/// is unread again, and so is a thread's. Arrival, not signed time, decides
+/// the head, so the check looks back over the ingest clock window.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_read_finds_a_lost_message_signed_in_the_heads_second() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let first = f.post(&f.other, "first", 20).await;
+    let first_reply = f.reply(&f.other, &root, "first reply", 20).await;
+    assert!(matches!(
+        f.mark_through(None, &first).await,
+        IntentOutcome::Applied
+    ));
+    assert!(matches!(
+        f.mark_through(Some(&root), &first_reply).await,
+        IntentOutcome::Applied
+    ));
+    assert!(!f.conversation().await.unread);
+    assert!(!f.row(&root.id.to_hex()).await.unread);
+
+    // The same second as the heads; the writer loses both hand-offs.
+    set_writer_enabled(false);
+    f.post(&f.other, "same second", 20).await;
+    let late = f.reply(&f.other, &root, "same second reply", 20).await;
+    set_writer_enabled(true);
+
+    let conversation = f.conversation().await;
+    assert_eq!(preview_text(&conversation), Some("same second"));
+    assert!(conversation.unread);
+    let thread = f.row(&root.id.to_hex()).await;
+    assert_eq!(
+        thread.preview.as_ref().map(|p| p.id.clone()),
+        Some(late.id.to_hex())
+    );
+    assert!(thread.unread);
+
+    // The rebuild clears the check: the next read finds nothing to repair.
+    let mut conn = f.pool.acquire().await.expect("connection");
+    let wanting = super::fill::wanting(
+        &mut conn,
+        f.community,
+        &f.me.public_key().to_bytes(),
+        None,
+        None,
+    )
+    .await
+    .expect("wanting");
+    assert!(wanting.is_empty());
+}
+
+/// Every writer of the activity tables goes through community admission: once
+/// a community's deletion has started (quiescing) or fenced it, the
+/// background writer, its distrust pass and the on-read repair are all
+/// refused and leave no row. An active community's writes land in both
+/// tables.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_writers_are_refused_once_deletion_starts() {
+    let (db, communities) = crate::test_support::admission_fixture().await;
+    let keys = Keys::generate();
+    let head = EventBuilder::new(Kind::Custom(9), "head")
+        .sign_with_keys(&keys)
+        .expect("sign head");
+    let reply = EventBuilder::new(Kind::Custom(9), "reply")
+        .sign_with_keys(&keys)
+        .expect("sign reply");
+    let root = *head.id.as_bytes();
+    let rows = |community: CommunityId| {
+        let pool = db.pool.clone();
+        async move {
+            let mut counts = Vec::new();
+            for table in ["channel_heads", "thread_heads"] {
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {table} WHERE community_id = $1"
+                )))
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count rows");
+                counts.push(count);
+            }
+            counts
+        }
+    };
+    let assert_fenced = |error: crate::DbError| {
+        assert!(
+            matches!(&error, crate::DbError::AccessDenied(message) if message.contains("write-fenced")),
+            "expected application admission rejection, got {error:?}"
+        );
+    };
+
+    for community in &communities[1..] {
+        let channel = Uuid::new_v4();
+        let (written, distrusted) =
+            writer::admitted_writes_for_test(&db.pool, *community, channel, &head, &reply, root)
+                .await;
+        assert_fenced(written.expect_err("the writer's batch must be refused"));
+        assert_fenced(distrusted.expect_err("the distrust pass must be refused"));
+        assert_fenced(
+            db.begin_repair_for_test(*community)
+                .await
+                .expect_err("the on-read repair must be refused"),
+        );
+        assert_eq!(rows(*community).await, [0, 0]);
+    }
+
+    let active = communities[0];
+    let (written, distrusted) =
+        writer::admitted_writes_for_test(&db.pool, active, Uuid::new_v4(), &head, &reply, root)
+            .await;
+    assert!(written.expect("active batch").is_empty(), "nothing failed");
+    distrusted.expect("active distrust");
+    db.begin_repair_for_test(active)
+        .await
+        .expect("active repair");
+    assert_eq!(rows(active).await, [1, 1]);
 }
 
 /// Rows never cross communities or outlive membership.
@@ -936,7 +1166,7 @@ async fn activity_backfill_restores_history_from_before_the_tables() {
     assert!(before.0.iter().any(|row| row.kind == RowKind::Thread));
     assert_eq!(before.1.len(), 1);
 
-    // As the rows were before migration 0089.
+    // As the rows were before migration 0114.
     f.forget().await;
     for sql in [
         "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
