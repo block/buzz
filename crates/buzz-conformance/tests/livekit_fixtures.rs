@@ -263,9 +263,10 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             }),
             Some(3),
         ),
-        // Fault `webhook-authority`: a mint with no request of its own.
+        // One request mints the same room twice: the owner's side mint reuses
+        // the agent's request for that room.
         (
-            "livekit_bad_webhook_mint",
+            "livekit_bad_request_reused",
             edit(|t| {
                 if let HuddleAction::Mint { request, .. } = action(t, 3) {
                     *request = format!("{:064x}", 3)
@@ -367,6 +368,37 @@ fn every_bad_fixture_differs_from_good_in_one_step() {
         }
         assert!(want.is_some(), "{name}");
     }
+}
+
+#[test]
+fn one_request_may_mint_several_rooms() {
+    // `side_rooms` answers one request with a grant per agent: the owner's
+    // seats in two agents' side rooms under step 3's request.
+    let mut t = good();
+    let other = Party {
+        admission: adm('e'),
+        ..agent()
+    };
+    let room = format!("{}:agent:{}", main_room(C), id(&other));
+    t.insert(
+        4,
+        mint(
+            3,
+            room.clone(),
+            other.clone(),
+            Some(other.clone()),
+            Sources::None,
+            true,
+        ),
+    );
+    t.insert(5, mint(4, room, owner(), Some(other), Sources::Mic, false));
+    assert_eq!(check_huddle(PREFIX, &t), Ok(()));
+    // The request id must still be a NIP-98 event id.
+    let mut t = good();
+    if let HuddleAction::Mint { request, .. } = &mut t[0].action {
+        request.clear();
+    }
+    assert_eq!(check_huddle(PREFIX, &t).unwrap_err().step, 0);
 }
 
 #[test]

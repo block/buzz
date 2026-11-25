@@ -15,7 +15,11 @@
 //! - a `mint` or `sweep` verdict differs from the grant table on the step's
 //!   own decision inputs (MintAuthorized, CommunitySeparation,
 //!   SidePublishOwnerOnly, AgentDeafInMain);
-//! - a `mint` has no request of its own, or reuses one (webhooks never mint);
+//! - a `mint` names no request, or one request mints the same room twice.
+//!   One request may mint several rooms (`side_rooms` returns one grant per
+//!   agent). This cannot show what caused a mint: that a webhook never mints
+//!   is the emitter's obligation (every mint carries the NIP-98 event id of
+//!   the request it answers) and the model's, not something a trace proves;
 //! - a `webhook` names an identity never minted for that room;
 //! - a `sweep` with `valid = false` has no later `remove` of that seat;
 //! - a `remove`'s `revoke_ts_s` is not Unix seconds within 60 s of the step.
@@ -233,7 +237,7 @@ pub fn check_huddle(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleErro
     })?;
     let (community, huddle) = (first.community, first.huddle);
     let mut minted: HashSet<(String, String)> = HashSet::new();
-    let mut requests: HashSet<String> = HashSet::new();
+    let mut requests: HashSet<(String, String)> = HashSet::new();
     let mut owed: HashMap<(String, String), usize> = HashMap::new();
 
     for (i, s) in trace.iter().enumerate() {
@@ -277,7 +281,7 @@ pub fn check_huddle(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleErro
                 grant,
                 decision,
             } => {
-                if !hex(request, 64) || !requests.insert(request.clone()) {
+                if !hex(request, 64) || !requests.insert((request.clone(), room.clone())) {
                     return Err(fail(format!(
                         "mint without a request of its own ({request:?})"
                     )));
