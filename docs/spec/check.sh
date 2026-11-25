@@ -253,6 +253,7 @@ livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked
 echo
 echo "LiveKit coverage (the join/remove race must be reachable)"
 livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
+livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
 if [ "$failures" -ne 0 ]; then

@@ -24,9 +24,10 @@
 (*                           eventually it holds no seat there, and no     *)
 (*                           side room of its admissions has anyone, for   *)
 (*                           good.                                         *)
-(*     Retirement            once an admission's deadline passes, it and   *)
-(*                           its side room eventually hold no seat, for    *)
-(*                           good.  An explicit leave removes at once, but *)
+(*     Retirement            once an admission's deadline has passed and   *)
+(*                           no renew of it is in flight, it and its side  *)
+(*                           room eventually hold no seat, for good.  An   *)
+(*                           explicit leave removes at once, but           *)
 (*                           a join already past LiveKit's check outlives  *)
 (*                           it, so the deadline is what retires an        *)
 (*                           admission (leave, lost join reply, crash).    *)
@@ -52,8 +53,7 @@
 (*     now.  It folds membership, role, ban, archive, NIP-FI assertion and *)
 (*     agent-owner link: each only ever removes authority here.  Regaining *)
 (*     authority is a fresh admission, so it is left out.  An admission's  *)
-(*     own deadline is separate (gone): only its client renews it, and     *)
-(*     renewing never revives a deadline that has passed.                  *)
+(*     own deadline is separate (gone): only its client renews it.         *)
 (*   - The sweep reads the community from the room name alone, never from  *)
 (*     the request or webhook that triggered it.                           *)
 (*   - Every token ever issued, by the relay or by LiveKit's refresh, may  *)
@@ -86,10 +86,15 @@
 (*   - Renewal.  The relay decides a renew while the participant is valid, *)
 (*     then sets its attributes, and LiveKit refreshes the token at once.  *)
 (*     That last step may land arbitrarily late: after a loss of authority,*)
-(*     a removal or a deadline, so it is unguarded.  Only renews decided   *)
-(*     while valid exist, and the relay refuses new ones once the seat is  *)
-(*     invalid, so after a loss only finitely many are still in flight.    *)
-(*     A late renew never revives a deadline that has passed.              *)
+(*     a removal or a deadline, so it is unguarded, and it may bring back  *)
+(*     a deadline that has passed: LiveKit has no compare-and-set, so      *)
+(*     nothing fences the write.  That is the client's own renewal, asked  *)
+(*     for in time.  The relay decides a renew only for a valid admission, *)
+(*     so after a loss of authority, or a deadline with nothing in flight, *)
+(*     no new one starts and only finitely many are still in flight.  The  *)
+(*     deadline written is absolute, decision time + lease, so a late      *)
+(*     write cannot extend an admission past its last renew decision plus  *)
+(*     one lease.                                                          *)
 (*   - RemoveParticipant removes, then writes the tombstone, and the write *)
 (*     can fail (roomservice.go:265-273).  The participant is gone either  *)
 (*     way, so presence is no retry ledger; the next use of a surviving    *)
@@ -135,7 +140,7 @@ VARIABLES
     tomb,      \* seats in LiveKit's revocation store
     restarts,  \* LiveKit restarts so far
     gone,      \* admissions whose deadline has passed
-    renewing,  \* seats with a renew decided but not yet applied
+    renewing,  \* admissions with a renew decided but not yet applied
     removed,   \* history: seats the relay has removed
     unauth     \* history: the relay minted without authority
 vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
@@ -294,19 +299,28 @@ Leave(i) ==
         /\ Remove(p, TRUE)
         /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, renewing, unauth>>
 
-\* The relay decides a renew for participant p (crates/buzz-huddle-gate),
-\* then sets its attributes; LiveKit refreshes p's token on the change.
-DecideRenew(p) ==
-    /\ Valid(p) \/ Fault("renew-unchecked")
-    /\ p \notin renewing
-    /\ renewing' = renewing \cup {p}
+\* Every seat whose deadline depends on admission i: its own, and every
+\* seat in its side room (the owner's, when i is an agent).
+Dependent(i) == {p \in present : p.adm = i \/ p.room.side = i}
+
+\* The client of admission i asks to renew, and the relay decides it
+\* (crates/buzz-huddle-gate) while the admission is valid.
+DecideRenew(i) ==
+    /\ (Com(i) \in auth[Key(i)] /\ i \notin gone) \/ Fault("renew-unchecked")
+    /\ i \notin renewing
+    /\ renewing' = renewing \cup {i}
     /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
 
-ApplyRenew(p) ==
-    /\ renewing' = renewing \ {p}
-    \* UpdateParticipant fails for an absent participant (roomservice.go:335-341).
-    /\ tok' = IF p \in present THEN [tok EXCEPT ![p] = "fresh"] ELSE tok
-    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+\* The relay sets buzz.deadline on every dependent seat, and LiveKit
+\* refreshes each one's token on the change.  This may land after the old
+\* deadline and bring it back (Meli's interleaving: deadline 120, renew
+\* decided at 119, applied at 121).  UpdateParticipant fails for an absent
+\* participant (roomservice.go:335-341), so only present seats refresh.
+ApplyRenew(i) ==
+    /\ renewing' = renewing \ {i}
+    /\ gone' = gone \ {i}
+    /\ tok' = [s \in Seats |-> IF s \in Dependent(i) THEN "fresh" ELSE tok[s]]
+    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, removed, unauth>>
 
 \* Admission i's deadline passes: its client left, lost the join reply,
 \* or stopped renewing.
@@ -342,8 +356,8 @@ Next ==
     \/ \E p \in present : Refresh(p)
     \/ \E p \in present, stored \in BOOLEAN : Sweep(p, stored)
     \/ \E i \in Live : Leaves /\ (Leave(i) \/ (i \notin gone /\ Expire(i)))
-    \/ \E p \in present : Leaves /\ DecideRenew(p)
-    \/ \E p \in renewing : ApplyRenew(p)
+    \/ \E i \in Live : Leaves /\ DecideRenew(i)
+    \/ \E i \in renewing : ApplyRenew(i)
     \/ \E k \in Keys, c \in Communities : LoseAuthority(k, c)
     \/ Restart
 
@@ -357,7 +371,7 @@ TypeOK ==
     /\ present \subseteq [adm : Live, room : Rooms]
     /\ tok \in [Seats -> {"fresh", "stale", "none"}]
     /\ gone \subseteq Live
-    /\ renewing \subseteq [adm : Live, room : Rooms]
+    /\ renewing \subseteq Live
 
 \* The relay never mints for a key without authority where the room is.
 MintAuthorized == ~unauth
@@ -385,11 +399,16 @@ Gone(k, c) ==
         /\ ~(p.room.side # Main /\ Key(p.room.side) = k /\ Com(p.room.side) = c)
 Eviction == \A k \in Keys, c \in Communities : (c \notin auth[k]) ~> []Gone(k, c)
 
-\* Once an admission's deadline passes, eventually neither it nor its side
-\* room holds a seat, for good.
+\* Once an admission's deadline has passed with no renew of it in flight,
+\* eventually neither it nor its side room holds a seat, for good.  The
+\* antecedent is stable: the relay decides no renew for a passed deadline.
 Retired(i) == \A p \in present : p.adm # i /\ p.room.side # i
-Retirement == \A i \in Adm : (i \in gone) ~> []Retired(i)
+Retirement == \A i \in Adm : (i \in gone /\ i \notin renewing) ~> []Retired(i)
 
 \* Coverage: must be violated.  A seat the relay removed is back.
 NeverRejoinAfterRemove == \A p \in present : p \notin removed
+
+\* Coverage: must be violated.  A renew decided in time is still in flight
+\* after the deadline it extends has passed.
+RenewBeforeDeadline == renewing \cap gone = {}
 =============================================================================
