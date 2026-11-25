@@ -176,12 +176,15 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
 - Removal and tombstone are not atomic: the participant is gone before the
   tombstone write that can fail. Presence is therefore not the retry ledger.
   A token that survives can only rejoin, which the sweep sees and removes
-  again, and every token dies at `min(deadline, 10 min)`. The model has a
-  removal whose tombstone fails, with strong fairness only for removals whose
-  tombstone is stored.
+  again. Token expiry is not the bound: LiveKit's refresh issues at least
+  10 min (`roommanager.go:1183-1199`), so a present participant's token
+  outlives our `exp`. The deadline is a sweep condition, never a token
+  property. The model has a removal whose tombstone fails, with strong
+  fairness only for removals whose tombstone is stored.
 
 LiveKit must run with `token_revocation.enabled: true` and a TTL above the
-longest token (default `11m10s` against our 10 min). This needs a
+longest token (default `11m10s`, against 10 min for ours and LiveKit's
+refreshed ones). This needs a
 livekit-server build that includes livekit/livekit#4344 (merged after
 v1.13.11); the deployment pins that commit.
 
