@@ -95,7 +95,7 @@ class ComposeBar extends HookConsumerWidget {
     final isSending = useState(false);
     final showFormatting = useState(false);
     final attachments = useState<List<_PendingAttachment>>([]);
-    _useOwnedAttachmentCleanup(attachments);
+    final sendOwned = _useOwnedAttachmentCleanup(attachments);
     final uploadError = useState<String?>(null);
     final uploadingCount = useState(0);
     final uploadProgress = useState(0.0);
@@ -595,6 +595,7 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
+      final uploadService = ref.read(mediaUploadServiceProvider);
       final _NonMemberMentionScan scan;
       try {
         scan = draftMembers != null
@@ -647,6 +648,7 @@ class ComposeBar extends HookConsumerWidget {
       // Another submission may have finished the same asynchronous checks.
       if (!context.mounted || isSending.value) return;
       isSending.value = true;
+      sendOwned.value = queuedAttachments;
       try {
         Future<void> add() =>
             outgoing.addNonMembers(channelActions, scan, messenger);
@@ -658,15 +660,14 @@ class ComposeBar extends HookConsumerWidget {
               submittedDraftRevision: submittedDraftRevision,
               add: add,
               outgoing: outgoing,
-              attachments: attachments,
+              owned: queuedAttachments,
               messenger: messenger,
             )) {
           return;
         }
         if (queuedAttachments.isEmpty) {
-          if (!context.mounted) return;
           await _sendTextOnlyDraft(
-            context: context,
+            isOpen: () => context.mounted,
             controller: controller,
             draftRevision: draftRevision,
             submittedDraftRevision: submittedDraftRevision,
@@ -688,15 +689,17 @@ class ComposeBar extends HookConsumerWidget {
         final draftText = controller.value;
         final draftMentions = controller.bindings;
         final draftMentionsInvalid = controller.mentionsInvalid;
-        clearComposer();
-        final clearedDraftRevision = draftRevision.value;
-        uploadingCount.value += 1;
-        uploadProgress.value = 0;
-        isSending.value = false;
-        final queueGeneration = uploadGeneration.value;
         final cancellation = UploadCancellationToken();
-        final uploadService = ref.read(mediaUploadServiceProvider);
-        activeUploadCancellation.value = cancellation;
+        if (!context.mounted) cleanupStoredDraft(); // Leaving still sends.
+        if (context.mounted) {
+          clearComposer();
+          uploadingCount.value += 1;
+          uploadProgress.value = 0;
+          isSending.value = false;
+          activeUploadCancellation.value = cancellation;
+        }
+        final clearedDraftRevision = draftRevision.value;
+        final queueGeneration = uploadGeneration.value;
         final delivery = sendWithOrigin;
         unawaited(() async {
           var retainedForRetry = false;
@@ -732,9 +735,8 @@ class ComposeBar extends HookConsumerWidget {
             await outgoing.send(delivery, payload);
           } catch (error) {
             if (cancellation.isCancelled) return;
-            if (context.mounted) {
-              uploadError.value = outgoing.afterJoin(_formatUploadError(error));
-            }
+            final failure = outgoing.afterJoin(_formatUploadError(error));
+            _showSendFailure(context.mounted, uploadError, messenger, failure);
             if (context.mounted &&
                 queueGeneration == uploadGeneration.value &&
                 draftRevision.value == clearedDraftRevision) {
@@ -760,6 +762,7 @@ class ComposeBar extends HookConsumerWidget {
           }
         }());
       } finally {
+        sendOwned.value = const [];
         if (context.mounted && isSending.value) isSending.value = false;
       }
     }

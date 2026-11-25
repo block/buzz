@@ -7474,7 +7474,7 @@ void main() {
         expect(reads, 1);
       });
 
-      testWidgets('leaving during Invite keeps a queued voice note', (
+      testWidgets('leaving during Invite still sends the voice note', (
         tester,
       ) async {
         final recording = File(
@@ -7493,10 +7493,10 @@ void main() {
         final relayAnswer = Completer<void>();
         final actions = _DmAgentAdds(gate: relayAnswer.future);
         final navigator = GlobalKey<NavigatorState>();
-        var sends = 0;
+        final delivered = Completer<List<List<String>>>();
         await tester.pumpWidget(
           _buildComposeBar(
-            uploadService: _testUploadService(signer.nsec),
+            uploadService: _FakeVoiceNoteUploadService(),
             voiceNoteRecorderFactory: () =>
                 _FakeVoiceNoteRecorder(path: recording.path),
             currentPubkey: signer.public,
@@ -7520,7 +7520,7 @@ void main() {
               ],
             ),
             onSend: (_, _, {mediaTags = const <List<String>>[]}) async =>
-                sends++,
+                delivered.complete(mediaTags),
           ),
         );
         await _expandComposer(tester);
@@ -7541,18 +7541,20 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(ComposeBar), findsNothing);
         relayAnswer.complete();
+        // The accepted send uploads the recording, goes out, then deletes
+        // its file.
+        await _pumpUntilUpload(tester, () => delivered.isCompleted);
         await tester.pumpAndSettle();
-        // Let any file deletion the composer started finish.
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
-        );
-
-        expect(recording.existsSync(), isTrue);
-        expect(sends, 0);
         expect(
-          find.text('Added to the DM. Not sent. You left the conversation.'),
-          findsOneWidget,
+          (await delivered.future).single,
+          contains('url https://relay.example/media/voice-note.mp4'),
         );
+        await tester.runAsync(() async {
+          while (recording.existsSync()) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+        });
+        expect(find.byType(SnackBar), findsNothing);
         expect(tester.takeException(), isNull);
       });
 

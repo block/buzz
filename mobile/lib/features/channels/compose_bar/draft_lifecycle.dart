@@ -1,7 +1,7 @@
 part of '../compose_bar.dart';
 
 Future<void> _sendTextOnlyDraft({
-  required BuildContext context,
+  required bool Function() isOpen,
   required _MarkdownEditingController controller,
   required ObjectRef<int> draftRevision,
   required int submittedDraftRevision,
@@ -21,7 +21,7 @@ Future<void> _sendTextOnlyDraft({
   void restoreClearedDraft() {
     final text = clearedDraftText;
     final mentions = clearedDraftMentions;
-    if (!context.mounted ||
+    if (!isOpen() ||
         text == null ||
         mentions == null ||
         clearedDraftRevision == null ||
@@ -38,7 +38,7 @@ Future<void> _sendTextOnlyDraft({
 
   try {
     void clearSubmittedDraft() {
-      if (!context.mounted || draftRevision.value != submittedDraftRevision) {
+      if (!isOpen() || draftRevision.value != submittedDraftRevision) {
         return;
       }
       clearedDraftText = controller.value;
@@ -73,23 +73,18 @@ Future<void> _sendTextOnlyDraft({
 
 /// Runs a send's mention adds ([add]) before its draft clears or anything
 /// uploads, and returns whether the send goes on. When an add fails, or the
-/// draft changed meanwhile, it says why and the draft stays as it is.
-///
-/// While the add runs the send holds the queued [attachments], so leaving the
-/// conversation cannot delete them. They go back to the composer if the send
-/// stops while it is still open; once it has closed, the composer is left
-/// alone and they are not sent.
+/// open draft changed meanwhile, it says why and the draft stays as it is.
+/// Leaving the conversation does not stop a send the user accepted; [owned]
+/// are the queued files the composer leaves to it.
 Future<bool> _addBeforeSend({
   required BuildContext context,
   required ObjectRef<int> draftRevision,
   required int submittedDraftRevision,
   required Future<void> Function() add,
   required _OutgoingMentions outgoing,
-  required ValueNotifier<List<_PendingAttachment>> attachments,
+  required List<_PendingAttachment> owned,
   required ScaffoldMessengerState? messenger,
 }) async {
-  final held = attachments.value;
-  if (held.isNotEmpty) attachments.value = const [];
   bool stop(String? message) {
     if (message != null) {
       messenger?.showFeedbackSnackBar(
@@ -97,9 +92,8 @@ Future<bool> _addBeforeSend({
         kind: ToastKind.error,
       );
     }
-    if (held.isNotEmpty && context.mounted) {
-      attachments.value = [...held, ...attachments.value];
-    }
+    // Files the closed composer left to this send go with it.
+    if (!context.mounted) unawaited(_deleteOwnedAttachments(owned));
     return false;
   }
 
@@ -111,15 +105,29 @@ Future<bool> _addBeforeSend({
   } catch (error) {
     return stop(_sendFailureMessage(error));
   }
-  if (!context.mounted) {
-    return held.isEmpty ||
-        stop(outgoing.afterJoin('Not sent. You left the conversation.'));
-  }
   // A draft that changed while adding ran is not the draft the user sent.
-  if (draftRevision.value != submittedDraftRevision) {
+  if (context.mounted && draftRevision.value != submittedDraftRevision) {
     return stop(outgoing.afterJoin('Not sent. Message changed.'));
   }
   return true;
+}
+
+/// Shows a send's [failure] in the composer while it [isOpen], or, once it
+/// has closed, through the [messenger] captured when the send began.
+void _showSendFailure(
+  bool isOpen,
+  ValueNotifier<String?> uploadError,
+  ScaffoldMessengerState? messenger,
+  String failure,
+) {
+  if (isOpen) {
+    uploadError.value = failure;
+  } else {
+    messenger?.showFeedbackSnackBar(
+      SnackBar(content: Text(failure)),
+      kind: ToastKind.error,
+    );
+  }
 }
 
 void _useComposeDraftLifecycle({

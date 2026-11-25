@@ -438,14 +438,22 @@ Future<void> _deleteOwnedAttachments(
   }
 }
 
-void _useOwnedAttachmentCleanup(
+/// Deletes the composer's owned attachment files when it closes, except those
+/// a send in flight holds in the returned ref: that send deletes them itself.
+ObjectRef<List<_PendingAttachment>> _useOwnedAttachmentCleanup(
   ValueNotifier<List<_PendingAttachment>> attachments,
 ) {
+  final sendOwned = useRef(const <_PendingAttachment>[]);
   useEffect(
     () =>
-        () => unawaited(_deleteOwnedAttachments(attachments.value)),
+        () => unawaited(
+          _deleteOwnedAttachments(
+            attachments.value.where((file) => !sendOwned.value.contains(file)),
+          ),
+        ),
     [attachments],
   );
+  return sendOwned;
 }
 
 void _removePendingAttachment(
