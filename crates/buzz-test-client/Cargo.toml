@@ -31,6 +31,7 @@ sha2 = { workspace = true }
 toml = "1.0"
 
 [dev-dependencies]
+jsonwebtoken = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 futures-util = { workspace = true }

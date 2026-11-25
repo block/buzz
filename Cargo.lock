@@ -1585,6 +1585,7 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "jsonwebtoken",
  "nostr 0.44.7",
  "rand 0.10.1",
  "reqwest 0.13.4",
