@@ -5,7 +5,7 @@ use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
     migration,
-    personal_read::{IntentOutcome, ReadIntent, ReadTarget, DEFAULT_RETENTION_SECONDS},
+    personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
 use buzz_core::CommunityId;
@@ -729,6 +729,41 @@ async fn activity_repair_reaches_every_thread_of_a_cold_cache() {
         }
     }
     assert_eq!(threads, THREADS);
+}
+
+/// Marking is bound to the timeline the anchor is in.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let root = f.post(&f.other, "root", 10).await;
+    let reply = f.reply(&f.other, &root, "reply", 20).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+
+    // A broadcast reply is the channel's newest top-level message.
+    let row = f.conversation().await;
+    assert_eq!(preview_text(&row), Some("also to channel"));
+    assert_eq!(f.mark_through(None, &reply).await, IntentOutcome::Blocked);
+    assert_eq!(
+        f.mark_through(None, &broadcast).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+
+    let elsewhere = f.post(&f.other, "another root", 40).await;
+    assert_eq!(
+        f.mark_through(Some(&elsewhere), &reply).await,
+        IntentOutcome::Blocked
+    );
+    let invalid = ReadIntent::MarkThrough {
+        target: f.target(None),
+        message_id: "nope".into(),
+    };
+    assert_eq!(f.intent(invalid).await, IntentOutcome::Invalid);
+    // Only the applied intent moved the person's counter.
+    assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
 }
 
 /// Pages walk the whole list once, in order, across kinds.
