@@ -22,8 +22,10 @@ const MAX_WANTING: i64 = 4096;
 /// finishes; rows not reached are served as stored (a conversation without
 /// its preview, placed by its creation time) and the next read continues.
 const REBUILD_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Most of a person's live threads one read checks, most recently engaged
-/// first.
+/// Most of a person's live threads one read checks for a stale row, most
+/// recently engaged first. A missing row is looked for in every listed
+/// thread: it is one key lookup, and without it the thread is not listed at
+/// all, so a cap there would hide the same threads on every read.
 const MAX_THREAD_PROBES: i64 = 512;
 /// Rebuilds running at once in one relay process, and how long a read waits
 /// for a turn. Rebuilding takes writer connections that message writes need
@@ -178,17 +180,20 @@ pub(super) async fn wanting(
     }
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
-                SELECT f.channel_id, f.root_id FROM personal_read_frontiers f
+                SELECT f.channel_id, f.root_id,
+                    row_number() OVER (ORDER BY f.engaged_at DESC NULLS LAST) AS probe_rank
+                FROM personal_read_frontiers f
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
                     AND (f.state <> 'default' OR f.marked_unread
                         OR f.engaged_at >= clock_timestamp() - make_interval(secs => $5))
                     AND ($3::bytea[] IS NULL OR f.root_id = ANY($3))
-                ORDER BY f.engaged_at DESC NULLS LAST LIMIT $6
             ) f
             JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
                 AND cm.pubkey = $2 AND cm.removed_at IS NULL
             LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
-            WHERE {wanting}
+            WHERE CASE WHEN h.root_id IS NULL THEN true
+                WHEN f.probe_rank <= $6 THEN {wanting}
+                ELSE false END
             ORDER BY f.channel_id, f.root_id LIMIT $4"#,
         wanting = thread_wanting("f.root_id", "f.channel_id"),
     )))

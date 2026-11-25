@@ -103,6 +103,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
   most 2,000 of the person's mentions.
+- A read looks for a missing thread row in every thread on the person's
+  list, but checks only the 512 most recently engaged threads for a stale
+  one. An older thread's stale row is put right by its next write, or by a
+  read that names it.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
