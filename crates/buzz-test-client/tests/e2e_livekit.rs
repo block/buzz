@@ -239,3 +239,19 @@ async fn foreign_signature_is_refused() {
         .expect("control");
     assert!(validate(&forged).await.is_err());
 }
+
+/// The relay's startup check (docs/livekit-huddles.md, Revocation): removing
+/// an absent probe identity with a cutoff is Ok only when revocation is on.
+/// Off, LiveKit reports `not_found` (roomservice.go:265-273). Run against
+/// stock `--dev` this gate fails with `not_found`, which is its control.
+#[tokio::test]
+#[ignore = "requires pinned livekit-server with token_revocation.enabled"]
+async fn startup_probe_reports_revocation_on() {
+    let r = format!("buzz-e2e:probe:{}", uuid::Uuid::new_v4());
+    let probe = remove(&r, "probe", now()).await;
+    assert!(probe.is_ok(), "revocation must be on: {probe:?}");
+    // The probe creates no room and admits nothing new.
+    validate(&join_token(&r, "pk:adm", now() + 2))
+        .await
+        .expect("other identity admits");
+}
