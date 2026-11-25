@@ -190,7 +190,9 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   says milliseconds. A unit test pins seconds.
 - Without `revoke_token_ts`, a tombstone write failure is swallowed
   (`roomservice.go:268-271`), and the cutoff is now with no leeway, so a
-  token issued in the last 60 s still joins (gate G2). Always pass it.
+  token issued in the last 60 s still joins (gate G2), and for an absent
+  participant LiveKit writes the tombstone yet returns `not_found`
+  (`roomservice.go:268-270`). Always pass it.
 - The cutoff also refuses the relay's own new mints for that identity for
   30 s (gate G8). Harmless: every join is a new admission, so a new identity.
 - Removal and tombstone are not atomic: the participant is gone before the
@@ -206,7 +208,14 @@ LiveKit must run with `token_revocation.enabled: true` and a TTL above the
 longest token (default `11m10s`, against 10 min for ours and LiveKit's
 refreshed ones). This needs a
 livekit-server build that includes livekit/livekit#4344 (merged after
-v1.13.11); the deployment pins that commit.
+v1.13.11); the deployment pins livekit/livekit
+`6fd3a33e0c4844f49e5c8ff748c0ac756e880799`, the commit the e2e gates run
+against. Revocation is load-bearing (with it off, a removed token rejoins,
+gate G1), so the relay refuses to enable huddles until a startup probe shows
+LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
+revoke_token_ts = now)` on an absent participant returns Ok only when
+revocation is on, and `not_found` when it is off (`roomservice.go:265-273`).
+It creates no room.
 
 **What this does not guarantee.** A join that passed LiveKit's revocation
 check before the tombstone was written can register afterwards, and LiveKit
