@@ -1,13 +1,10 @@
-# Activity storage for /buzz/v1
+# Private activity and read-state accessory API
 
 `BUZZ_V1_ENABLED=true` opts into `/buzz/v1`; it is disabled by default.
 Conversation history, live events, edits and deletion remain Nostr-authoritative.
-These tables hold the per-person activity list: conversations, threads and
-mentions with their unread state. This version stores and repairs them and
-reads them through `Db::activity`; no HTTP route serves them yet, and
-`GET /buzz/v1/me/sidebar` keeps working as documented in
-[buzz-v1-read-state.md](buzz-v1-read-state.md). Legacy NIP-RS continues
-unchanged and is never read by the relay.
+This API neither replaces Nostr reads nor writes artificial signed events.
+Legacy NIP-RS continues unchanged and is never read by the relay (see
+[Moving over from NIP-RS](#moving-over-from-nip-rs)).
 
 ## Discovery and identity
 
@@ -156,8 +153,8 @@ The feed is read when a person opens it, and paged as they scroll. It has no
 `marker`, no `totals` and no `since`. A mention is a message, and a
 connected client already receives it as an event; whether it is unread changes
 only when a read position moves, which the client that moved it knows and
-other devices learn from the row push below. To refresh the feed, read its
-first page again.
+other devices learn from their next `since` read. To refresh the feed, read
+its first page again.
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),
@@ -206,16 +203,11 @@ A `since` read costs what the person's own list costs, not what the community
 did meanwhile: it walks the person's memberships and thread rows, looks each
 shared row up by its key, and then reads only the rows that changed.
 
-A WebSocket connection admitted as you also receives your own changes as
-they commit, from any of your devices:
-
-```json
-["BUZZ","activity",{"rows":[ ... ]}]
-```
-
-The rows are the ones the `POST` below returned. The push is best effort and
-unordered relative to reads; treat it as a hint and let `since` correct it.
-New messages are not pushed this way: they already arrive as events.
+Read-state changes are not pushed: the device that makes one gets its rows in
+the `POST` response below, and your other devices see the change on their next
+`since` read, which a client makes on start, on reconnect, and on foreground
+or focus (below). A per-connection opt-in push may come later, with the first
+client that reads it.
 
 ### What a client does
 
@@ -223,13 +215,17 @@ New messages are not pushed this way: they already arrive as events.
   timer. On reconnect, first wait a random 0–10 seconds: when a relay restarts,
   every client reconnects in the same moment, and the delay spreads their
   reads. Live events still arrive during the wait.
+- **When the app comes to the foreground (mobile) or its window gains focus
+  (desktop), read `since`.** This is how a read on one device reaches a device
+  that stayed connected: read on your phone, come back to your desktop, and it
+  catches up in one small read. A window on screen that has not gained focus
+  catches up only at its next focus or reconnect.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience. The
-  relay pushes only the changes you made (below).
+  thread's row, whatever its audience.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -238,7 +234,7 @@ New messages are not pushed this way: they already arrive as events.
   from the event that carries it.
 - **When you mark a row read, mark its mention rows read locally**: those in
   the same channel timeline, or the same thread, that arrived at or before the
-  message you marked through. Do the same for the rows of a `BUZZ` push.
+  message you marked through.
 - **Mute through this API.** `state` is where a mute is read and `set_state`
   where it is written, on every device. A client that still keeps mutes in its
   own synced preferences moves them here once: one `set_state` per muted
@@ -291,6 +287,15 @@ user actually saw and let the relay take the greatest. Arrival is the accepting
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
 
+## Moving over from NIP-RS
+
+The relay cannot read NIP-RS: its blobs are encrypted to their owner, and this
+version carries nothing over. Every read position is floored at the moment the
+account starts, so the switch can make old messages read, never unread: a
+channel or mention still unread under NIP-RS when the person first uses a v1
+client is read on the relay. How a client carries its NIP-RS read state over
+is not part of this version.
+
 ## Stored state
 
 | Table | One row per | Holds |
@@ -336,6 +341,9 @@ rebuildable from the log in every case (Limits).
   conversation not yet rebuilt is still listed, with no preview and placed by
   its creation time; it is not shown as unread for messages older than the
   account's start, which is all a rebuild could add.
+- **On an intent.** The person's account row is locked and its counter
+  incremented; the scope's row is stamped with it. Counter order is therefore
+  commit order, which is what makes the personal half of `since` exact.
 
 The marker is `{counter, database time}`. A `since` read returns the person's
 rows with a higher counter, plus shared rows and memberships changed
@@ -406,6 +414,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write interval, are marked part of a thread.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
+- 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
+  eight-second request deadline bound the work.
 
 Apply migrations 0118 and 0119 (or the equivalent desired schema). 0118 creates
 `channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
@@ -455,11 +465,11 @@ time.
 
 Clients must ignore unknown response fields and unknown row kinds. Requests
 are strict: unknown parameters and intent types are rejected, so send a new one
-only after the relay advertises a version that has it. The WebSocket frame is
-additive: a client that does not know `BUZZ` frames ignores them.
+only after the relay advertises a version that has it. The relay sends no new
+WebSocket frames.
 
 Not in this version: a window of rows around a given message, search cursors,
-synchronisation with NIP-RS, per-row mention counts, reply counts, the message
+reading NIP-RS on the relay, per-row mention counts, reply counts, the message
 a scope was last read through, following a thread you are not part of, and
 a server-side unread filter for
 conversations and threads (the client holds that whole list and filters it).
