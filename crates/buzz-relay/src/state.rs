@@ -1474,6 +1474,8 @@ pub const THREAD_SUMMARY_REFRESH_TIMEOUT: std::time::Duration = std::time::Durat
 /// Shared application state, cloned cheaply via inner `Arc` fields.
 #[derive(Clone)]
 pub struct AppState {
+    /// LiveKit is installed only together with its eviction runtime.
+    pub livekit: Option<Arc<crate::livekit::Control>>,
     /// Relay configuration.
     pub config: Arc<Config>,
     /// Database connection pool.
@@ -1861,6 +1863,7 @@ impl AppState {
         let shared_read_wait =
             db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
+            livekit: None,
             config: Arc::new(config),
             db,
             redis_pool,

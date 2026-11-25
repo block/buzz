@@ -46,6 +46,10 @@ pub struct Control {
 }
 
 impl Control {
+    pub(crate) fn lease(&self) -> Duration {
+        self.config.lease
+    }
+
     /// Probe the server before returning a mint-capable client.
     pub async fn connect(config: LiveKitConfig) -> Result<Self, ControlError> {
         let rooms = RoomClient::with_api_key(&config.api_url, &config.api_key, &config.api_secret)

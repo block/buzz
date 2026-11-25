@@ -563,7 +563,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Mesh demo echo probe — testbed-only; 404 unless BUZZ_MESH=on and
         // BUZZ_MESH_DEMO_ECHO=on (see api::mesh_demo).
         .route("/_mesh/demo/echo", post(api::mesh_demo::demo_echo))
-        // Huddle audio WebSocket route
+        // Private LiveKit control, plus the legacy transport during migration.
+        .route("/huddle/{channel_id}", post(crate::livekit::http::handle))
         .route(
             "/huddle/{channel_id}/audio",
             get(audio::handler::ws_audio_handler),
