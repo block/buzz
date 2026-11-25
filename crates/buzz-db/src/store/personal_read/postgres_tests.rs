@@ -224,12 +224,16 @@ async fn personal_read_sidebar_is_read_only_and_does_not_wait_for_account() {
     let (db, pool, community, channel, actor, event) = fixture().await;
     unstart(&pool, community).await;
     sidebar(&db, community, &actor).await;
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM personal_read_accounts WHERE community_id=$1")
-            .bind(community.as_uuid())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    // The message's author gets a row of their own from the background
+    // writer; only the reader's matters here.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(actor.public_key().to_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count, 0, "GET must not create private state");
     db.apply_personal_read_intent(
         Scope::User(community, actor.public_key()),

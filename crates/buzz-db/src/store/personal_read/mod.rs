@@ -10,6 +10,7 @@ mod projection;
 mod writes;
 
 pub use model::*;
+pub(crate) use writes::deadlines;
 
 #[cfg(test)]
 mod postgres_tests;
