@@ -198,22 +198,26 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
     }
   }
 
+  private var effectiveEmoji: String {
+    let hasText = !(statusField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return emoji.isEmpty && hasText ? "💬" : emoji
+  }
+
   @objc private func changed() {
+    let displayEmoji = effectiveEmoji
     // The color emoji font draws below the center of UIKit’s title line.
     emojiButton.titleLabel?.transform = CGAffineTransform(
-      translationX: 0, y: emoji.count == 1 ? -3 : 0)
-    emojiButton.setTitle(emoji.isEmpty ? nil : emoji, for: .normal)
-    emojiButton.setImage(emoji.isEmpty ? UIImage(systemName: "face.smiling") : nil, for: .normal)
-    emojiButton.accessibilityValue = emoji.isEmpty ? nil : emoji
+      translationX: 0, y: displayEmoji.count == 1 ? -3 : 0)
+    emojiButton.setTitle(displayEmoji.isEmpty ? nil : displayEmoji, for: .normal)
+    emojiButton.setImage(displayEmoji.isEmpty ? UIImage(systemName: "face.smiling") : nil, for: .normal)
+    emojiButton.accessibilityValue = displayEmoji.isEmpty ? nil : displayEmoji
     emojiButton.menu = emoji.isEmpty ? nil : UIMenu(children: [
       UIAction(title: "Remove emoji") { [weak self] _ in
         self?.emoji = ""
         self?.changed()
       }
     ])
-    navigationItem.rightBarButtonItem?.isEnabled =
-      !(statusField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      || !emoji.isEmpty
+    navigationItem.rightBarButtonItem?.isEnabled = !displayEmoji.isEmpty
   }
 
   @objc private func cancel() { onCancel() }
@@ -224,7 +228,7 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
 
   private func submit(clear: Bool) {
     onSet([
-      "text": statusField.text ?? "", "emoji": emoji,
+      "text": statusField.text ?? "", "emoji": effectiveEmoji,
       "duration": duration, "clear": clear,
       "expiresAt": duration == 0 ? datePicker.date.timeIntervalSince1970
         : Date().addingTimeInterval(TimeInterval(duration)).timeIntervalSince1970,

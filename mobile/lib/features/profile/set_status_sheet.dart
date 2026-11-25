@@ -200,7 +200,10 @@ class _SetStatusSheet extends HookConsumerWidget {
       return () => textController.removeListener(listener);
     }, [textController]);
 
-    final hasContent = text.value.trim().isNotEmpty || emoji.value.isNotEmpty;
+    final effectiveEmoji = emoji.value.isEmpty && text.value.trim().isNotEmpty
+        ? '💬'
+        : emoji.value;
+    final hasContent = effectiveEmoji.isNotEmpty;
     final hasExistingStatus = currentStatus != null && !currentStatus!.isEmpty;
 
     DateTime expiresAt() => switch (duration.value) {
@@ -214,7 +217,7 @@ class _SetStatusSheet extends HookConsumerWidget {
       try {
         await ref
             .read(userStatusProvider.notifier)
-            .setStatus(text.value, emoji.value, expiresAt: expiresAt());
+            .setStatus(text.value, effectiveEmoji, expiresAt: expiresAt());
         if (context.mounted) Navigator.of(context).pop();
       } finally {
         isSaving.value = false;
@@ -302,13 +305,15 @@ class _SetStatusSheet extends HookConsumerWidget {
                 ),
                 child: _StatusInput(
                   controller: textController,
-                  emoji: emoji.value,
+                  emoji: effectiveEmoji,
                   enabled: !isSaving.value,
                   onChooseEmoji: () => showEmojiPicker(
                     context: context,
                     onSelect: (value) => emoji.value = value,
                   ),
-                  onRemoveEmoji: () => emoji.value = '',
+                  onRemoveEmoji: emoji.value.isEmpty
+                      ? null
+                      : () => emoji.value = '',
                   onSubmitted: handleSave,
                 ),
               ),
@@ -389,7 +394,7 @@ class _StatusInput extends ConsumerWidget {
   final String emoji;
   final bool enabled;
   final VoidCallback onChooseEmoji;
-  final VoidCallback onRemoveEmoji;
+  final VoidCallback? onRemoveEmoji;
   final VoidCallback onSubmitted;
 
   @override
@@ -418,7 +423,7 @@ class _StatusInput extends ConsumerWidget {
                     child: Center(child: _StatusEmojiPreview(emoji: emoji)),
                   ),
                 ),
-                if (emoji.isNotEmpty)
+                if (onRemoveEmoji != null)
                   Positioned(
                     top: -Grid.half,
                     right: -Grid.half,
