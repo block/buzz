@@ -111,6 +111,15 @@ impl Fixture {
     /// Store a message as the relay does: the event, then its mention rows
     /// in a later transaction.
     async fn store(&self, event: &Event, channel: Uuid, reply: Option<(&Event, bool)>) {
+        self.insert(event, channel, reply).await;
+        // Tests observe the background writer, not only a read's repair.
+        flush().await;
+        // Arrival times order the list; keep them distinct.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    /// [`Self::store`] without waiting for the background writer.
+    async fn insert(&self, event: &Event, channel: Uuid, reply: Option<(&Event, bool)>) {
         let at = |event: &Event| {
             DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
         };
@@ -142,10 +151,6 @@ impl Fixture {
         )
         .await
         .expect("store mentions");
-        // Tests observe the background writer, not only a read's repair.
-        flush().await;
-        // Arrival times order the list; keep them distinct.
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 
     async fn post(&self, author: &Keys, text: &str, offset: u64) -> Event {
@@ -451,6 +456,73 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(page.totals.expect("totals").mention, 0);
     assert!(page.rows.iter().all(|row| row.channel_id != f.channel));
     assert_eq!(f.mention_ids(false).await, []);
+}
+
+/// A cold cache with more live threads than one read checks for staleness
+/// still lists every thread: each read builds the missing rows, not the same
+/// most recently engaged ones again.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_repair_reaches_every_thread_of_a_cold_cache() {
+    const THREADS: usize = 600;
+    let f = fixture().await;
+    f.list().await;
+    for n in 0..THREADS {
+        let root = f.event(&f.other, 9, &format!("root {n}"), 10, vec![]);
+        f.insert(&root, f.channel, None).await;
+        let mine = f.event(&f.me, 9, &format!("mine {n}"), 20, vec![]);
+        f.insert(&mine, f.channel, Some((&root, false))).await;
+    }
+    flush().await;
+    // As for history older than the tables: no shared rows at all.
+    f.forget().await;
+    let built = || {
+        let (pool, community) = (f.pool.clone(), f.community);
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM thread_heads WHERE community_id = $1 AND seen_at IS NOT NULL",
+            )
+            .bind(community.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("count thread rows")
+        }
+    };
+    assert_eq!(built().await, 0);
+    // Each read rebuilds what its budget allows and the next continues. A
+    // read that finds nothing missing leaves the count where it was, so a
+    // read that picks the same threads again stops short of all of them.
+    for _ in 0..20 {
+        f.list().await;
+        if built().await == THREADS as i64 {
+            break;
+        }
+    }
+    assert_eq!(built().await, THREADS as i64);
+    // And the list shows them all.
+    let mut threads = 0;
+    let mut before = None;
+    loop {
+        let page = f
+            .read(&Query {
+                select: Select::Page {
+                    before,
+                    limit: MAX_LIMIT,
+                },
+                ..all()
+            })
+            .await;
+        threads += page
+            .rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Thread)
+            .count();
+        before = page.next;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(threads, THREADS);
 }
 
 /// Pages walk the whole list once, in order, across kinds.
