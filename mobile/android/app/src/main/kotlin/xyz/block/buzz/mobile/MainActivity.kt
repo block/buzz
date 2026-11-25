@@ -134,7 +134,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var pushRegistrationPlugin: PushRegistrationPlugin? = null
     private var pushKeystorePlugin: PushKeystorePlugin? = null
     private var deviceTranscriptionPlugin: DeviceTranscriptionPlugin? = null
-    private var huddleMediaPlugin: HuddleMediaPlugin? = null
+    private var huddleServiceChannel: MethodChannel? = null
     private var hapticsPlugin: HapticsPlugin? = null
     private var hostedHpkePlugin: HostedHpkePlugin? = null
     private var identityFilePlugin: IdentityFilePlugin? = null
@@ -158,10 +158,28 @@ class MainActivity : FlutterFragmentActivity() {
         pushNotificationOpenPlugin = PushNotificationOpenPlugin(this, flutterEngine.dartExecutor.binaryMessenger)
             .also { it.onLaunch(intent) }
 
-        huddleMediaPlugin = HuddleMediaPlugin(
-            this,
-            flutterEngine.dartExecutor.binaryMessenger,
-        )
+        huddleServiceChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger, "buzz/huddle_service",
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                val service = Intent(this, HuddleMicrophoneService::class.java)
+                when (call.method) {
+                    "start" -> {
+                        try {
+                            androidx.core.content.ContextCompat.startForegroundService(this, service)
+                            result.success(null)
+                        } catch (error: RuntimeException) {
+                            result.error("huddle_service", "Unable to start background call audio.", null)
+                        }
+                    }
+                    "stop" -> {
+                        stopService(service)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
 
         mediaUploadChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -238,15 +256,6 @@ class MainActivity : FlutterFragmentActivity() {
         identityFilePlugin?.onActivityResult(requestCode, resultCode, data)
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        huddleMediaPlugin?.onRequestPermissionsResult(requestCode, permissions, grantResults)
-    }
-
     override fun onDestroy() {
         conversationPopup?.dispose()
         deviceTranscriptionPlugin?.dispose()
@@ -266,8 +275,9 @@ class MainActivity : FlutterFragmentActivity() {
         pushKeystorePlugin?.dispose()
         pushKeystorePlugin = null
         ageSignalRequest.retire()
-        huddleMediaPlugin?.dispose()
-        huddleMediaPlugin = null
+        huddleServiceChannel?.setMethodCallHandler(null)
+        huddleServiceChannel = null
+        if (isFinishing) stopService(Intent(this, HuddleMicrophoneService::class.java))
         super.onDestroy()
     }
 

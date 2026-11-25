@@ -121,7 +121,7 @@ test("classification follows each runner's test file layout", () => {
     ["crates/buzz-core/src/filter.rs", "rust"],
     ["crates/buzz-test-client/tests/e2e_relay.rs", "rust"],
     ["desktop/src-tauri/src/lib.rs", "tauri"],
-    ["desktop/src-tauri/tests/rodio_mixer_diagnostic.rs", "tauri"],
+    ["desktop/src-tauri/crates/buzz-terminal/tests/resize.rs", "tauri"],
     ["desktop/src-tauri/crates/buzz-terminal/src/lib.rs", "tauri"],
     ["desktop/src-tauri/crates/buzz-terminal/tests/latency.rs", "tauri"],
     ["desktop/src/features/channels/lib/channelDescription.test.mjs", "node"],
@@ -320,7 +320,7 @@ test("same-named Rust tests in different modules are distinct, and a hunk select
     ["crates/x/tests/suite/main.rs", []],
     ["crates/x/tests/suite/helpers.rs", ["helpers"]],
     ["desktop/src-tauri/src/app_state.rs", ["app_state"]],
-    ["desktop/src-tauri/tests/rodio_mixer_diagnostic.rs", []],
+    ["desktop/src-tauri/crates/buzz-terminal/tests/resize.rs", []],
     [
       "desktop/src-tauri/crates/buzz-terminal/src/grid/cell.rs",
       ["grid", "cell"],
@@ -371,8 +371,8 @@ test("Rust files build only the targets they can be part of, merged per package 
     ["crates/buzz-agent/tests/common/mod.rs", []],
     ["desktop/src-tauri/src/lib.rs", [["--lib"], ["--bins"]]],
     [
-      "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs",
-      [["--test", "rodio_mixer_diagnostic"]],
+      "desktop/src-tauri/crates/buzz-terminal/tests/resize.rs",
+      [["--test", "resize"]],
     ],
     [
       "desktop/src-tauri/crates/buzz-terminal/tests/latency.rs",
@@ -380,24 +380,24 @@ test("Rust files build only the targets they can be part of, merged per package 
     ],
   ])
     assert.deepEqual(rustTarget(file), flags, file);
-  // Two integration tests keep two `--test` flags: `--test codec connection`
-  // would make nextest filter on a test named "connection" and repeat nothing.
+  // Two integration tests keep two `--test` flags: `--test e2e_git e2e_media`
+  // would make nextest filter on a test named "e2e_media" and repeat nothing.
   const args = (...entries) =>
     [...rustGroups(entries).groups.values()].map((group) => group.args);
   assert.deepEqual(
     args(
-      "crates/buzz-audio-client/tests/codec.rs::roundtrip",
-      "crates/buzz-audio-client/tests/connection.rs::connects",
+      "crates/buzz-test-client/tests/e2e_git.rs::roundtrip",
+      "crates/buzz-test-client/tests/e2e_media.rs::connects",
     ),
-    [["-p", "buzz-audio-client", "--test", "codec", "--test", "connection"]],
+    [["-p", "buzz-test-client", "--test", "e2e_git", "--test", "e2e_media"]],
   );
   assert.deepEqual(
     args(
-      "crates/buzz-audio-client/src/wire.rs::tests::frame",
-      "crates/buzz-audio-client/src/jitter.rs::tests::order",
-      "crates/buzz-audio-client/tests/codec.rs::roundtrip",
+      "crates/buzz-test-client/src/lib.rs::tests::frame",
+      "crates/buzz-test-client/src/acceptance/mod.rs::tests::order",
+      "crates/buzz-test-client/tests/e2e_git.rs::roundtrip",
     ),
-    [["-p", "buzz-audio-client", "--lib", "--bins", "--test", "codec"]],
+    [["-p", "buzz-test-client", "--lib", "--bins", "--test", "e2e_git"]],
   );
   // A custom-path file builds every target of its package; packages stay apart.
   assert.deepEqual(
@@ -414,7 +414,7 @@ test("Rust files build only the targets they can be part of, merged per package 
   // The Tauri workspace's packages are addressed by its manifest, and never
   // mixed into a root-workspace invocation.
   const tauri = rustGroups([
-    "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::single_queue_serializes_sources",
+    "desktop/src-tauri/src/lib.rs::tests::desktop",
     "desktop/src-tauri/crates/buzz-terminal/tests/latency.rs::g3_renderer_acquire_stays_within_frame_budget",
   ]);
   assert.equal(tauri.runner, "tauri");
@@ -422,7 +422,7 @@ test("Rust files build only the targets they can be part of, merged per package 
   assert.deepEqual(
     [...tauri.groups.values()].map((group) => group.args),
     [
-      ["-p", "buzz-desktop", "--test", "rodio_mixer_diagnostic"],
+      ["-p", "buzz-desktop", "--lib", "--bins"],
       ["-p", "buzz-terminal", "--test", "latency"],
     ],
   );
@@ -455,7 +455,7 @@ test("Rust files build only the targets they can be part of, merged per package 
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
       "desktop/src-tauri/src/lib.rs::tests::d",
-      "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::e",
+      "desktop/src-tauri/crates/buzz-terminal/tests/resize.rs::e",
     ].map((entry) => graphs([entry])),
     [
       ["-p buzz-feature-flags --lib --bins --features launchdarkly"],
@@ -468,7 +468,7 @@ test("Rust files build only the targets they can be part of, merged per package 
         "-p buzz-desktop --lib --bins",
         "-p buzz-desktop --lib --features mesh-llm",
       ],
-      ["-p buzz-desktop --test rodio_mixer_diagnostic"],
+      ["-p buzz-terminal --test resize"],
     ],
   );
   // Postgres-backed tests are excluded by name and binary, as the postgres-ci
@@ -592,32 +592,34 @@ test("select, through its entry point, repeats a changed Tauri test and the bina
   // Reviewer probes on #8613: before, both produced an empty selection and
   // every repeat lane skipped.
   const tauri = selectAppending([
-    "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs",
+    "desktop/src-tauri/crates/buzz-terminal/tests/resize.rs",
   ]);
   assert.match(
     tauri.summary,
-    /\| desktop\/src-tauri\/tests\/rodio_mixer_diagnostic\.rs \| tauri \| whole file \(shared code changed\): 3 test\(s\) \|/,
+    /\| desktop\/src-tauri\/crates\/buzz-terminal\/tests\/resize\.rs \| tauri \| whole file \(shared code changed\): 4 test\(s\) \|/,
   );
   assert.deepEqual(tauri.outputs.rust, []);
   assert.deepEqual(
     tauri.outputs.tauri,
-    rustTests(read("../desktop/src-tauri/tests/rodio_mixer_diagnostic.rs")).map(
+    rustTests(
+      read("../desktop/src-tauri/crates/buzz-terminal/tests/resize.rs"),
+    ).map(
       (test) =>
-        `desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::${test.name}`,
+        `desktop/src-tauri/crates/buzz-terminal/tests/resize.rs::${test.name}`,
     ),
   );
-  assert.equal(tauri.outputs.tauri.length, 3);
+  assert.equal(tauri.outputs.tauri.length, 4);
   // Under Actions, where the Desktop JS lane runs this suite, the selector
   // routes the summary and outputs to $GITHUB_STEP_SUMMARY and
   // $GITHUB_OUTPUT: the same selection arrives there, and nothing on stdout.
   const routed = selectAppending(
-    ["desktop/src-tauri/tests/rodio_mixer_diagnostic.rs"],
+    ["desktop/src-tauri/crates/buzz-terminal/tests/resize.rs"],
     { github: true },
   );
   assert.equal(routed.stdout, "");
   assert.match(
     routed.summary,
-    /\| desktop\/src-tauri\/tests\/rodio_mixer_diagnostic\.rs \| tauri \| whole file \(shared code changed\): 3 test\(s\) \|/,
+    /\| desktop\/src-tauri\/crates\/buzz-terminal\/tests\/resize\.rs \| tauri \| whole file \(shared code changed\): 4 test\(s\) \|/,
   );
   assert.deepEqual(routed.outputs, tauri.outputs);
 
@@ -1139,6 +1141,7 @@ function repeatWithFakeCargo(runner, entries, tests) {
       ["crates/buzz-feature-flags", "buzz-feature-flags"],
       ["crates/buzz-push-gateway", "buzz-push-gateway"],
       ["desktop/src-tauri", "buzz-desktop"],
+      ["desktop/src-tauri/crates/buzz-terminal", "buzz-terminal"],
     ]) {
       mkdirSync(join(dir, crateDir, "src"), { recursive: true });
       writeFileSync(
@@ -1346,10 +1349,10 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
       feature: "mesh-llm",
     },
     {
-      ...desktop,
-      binary: "buzz-desktop::rodio_mixer_diagnostic",
-      binaryName: "rodio_mixer_diagnostic",
-      name: "mixes",
+      pkg: "buzz-terminal",
+      binary: "buzz-terminal::resize",
+      binaryName: "resize",
+      name: "resize_forces_a_full_frame_at_the_new_width",
     },
   ];
   const tauri = repeatWithFakeCargo(
@@ -1397,7 +1400,9 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   // An integration test selection never reaches the lib-only mesh graph.
   const integration = repeatWithFakeCargo(
     "tauri",
-    ["desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::mixes"],
+    [
+      "desktop/src-tauri/crates/buzz-terminal/tests/resize.rs::resize_forces_a_full_frame_at_the_new_width",
+    ],
     tauriTests,
   );
   assert.equal(integration.status, 0, integration.summary);
@@ -1411,7 +1416,7 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   );
   assert.ok(
     integration.summary.includes(
-      "| buzz-desktop::rodio_mixer_diagnostic mixes | ✅ | ✅ | 0/2 |",
+      "| buzz-terminal::resize resize_forces_a_full_frame_at_the_new_width | ✅ | ✅ | 0/2 |",
     ),
   );
 

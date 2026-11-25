@@ -1,0 +1,4 @@
+<resources>
+    <string name="huddle_notification_channel">Huddles</string>
+    <string name="huddle_notification_title">Huddle in progress</string>
+</resources>

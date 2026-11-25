@@ -14,10 +14,122 @@ import 'package:buzz/features/channels/agent_activity/observer_models.dart';
 import 'package:buzz/shared/auth/auth_provider.dart';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
+import 'package:buzz/shared/huddle/huddle.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_query_response.dart';
 
 void main() {
+  test(
+    'Huddle grants are correlated on the active authenticated relay socket',
+    () async {
+      final keys = nostr.Keys.generate();
+      final config = _FakeRelayConfigNotifier(
+        baseUrl: 'https://relay.example',
+        nsec: keys.nsec,
+      );
+      final socketReady = Completer<_ControlledRelaySocket>();
+      final session = RelaySessionNotifier(
+        socketFactory:
+            ({
+              required wsUrl,
+              required nsec,
+              required onMessage,
+              required onConnected,
+              required onDisconnected,
+            }) {
+              final socket = _ControlledRelaySocket(
+                wsUrl: wsUrl,
+                nsec: nsec,
+                onMessage: onMessage,
+                onConnected: onConnected,
+                onDisconnected: onDisconnected,
+              );
+              socketReady.complete(socket);
+              return socket;
+            },
+      );
+      final container = ProviderContainer(
+        overrides: [
+          relayConfigProvider.overrideWith(() => config),
+          relaySessionProvider.overrideWith(() => session),
+          authProvider.overrideWith(() => _AuthenticatedAuthNotifier()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(authProvider.future);
+      container.read(relaySessionProvider);
+      final socket = await socketReady.future;
+      socket.connectSuccessfully();
+      final admission = container.read(huddleAdmissionProvider);
+      final parameters = HuddleConnectionParameters(
+        relayWebSocketUrl: 'wss://relay.example',
+        nsec: keys.nsec,
+        parentChannelId: 'parent',
+        ephemeralChannelId: _channelId,
+      );
+      var resolved = false;
+      final join = admission.join(parameters).then((grant) {
+        resolved = true;
+        return grant;
+      });
+      await Future<void>.delayed(Duration.zero);
+      final frame = socket.sent.singleWhere((frame) => frame.first == 'EVENT');
+      final signed = NostrEvent.fromJson(frame[1] as Map<String, dynamic>);
+      expect(signed.kind, 24811);
+      expect(signed.pubkey, keys.public);
+      expect(signed.tags.where((tag) => tag[0] == 'h'), [
+        ['h', _channelId],
+      ]);
+      expect(jsonDecode(signed.content), {
+        'op': 'join',
+        'parent_channel_id': 'parent',
+      });
+
+      final grant = {
+        'url': 'wss://media.example',
+        'token': 'test-token',
+        'room': 'scoped-room',
+        'admission': 'seat',
+        'identity': '${keys.public}:seat',
+        'deadline':
+            DateTime.now()
+                .add(const Duration(minutes: 1))
+                .millisecondsSinceEpoch ~/
+            1000,
+      };
+      session.debugHandleMessage([
+        'HUDDLE',
+        'wrong-request',
+        {'ok': true, 'grant': grant},
+      ]);
+      session.debugHandleMessage(['OK', signed.id, true, '']);
+      await Future<void>.delayed(Duration.zero);
+      expect(resolved, isFalse);
+      session.debugHandleMessage([
+        'HUDDLE',
+        signed.id,
+        {'ok': true, 'grant': grant},
+      ]);
+      expect((await join).room, 'scoped-room');
+
+      await expectLater(
+        admission.join(
+          HuddleConnectionParameters(
+            relayWebSocketUrl: 'wss://another.example',
+            nsec: keys.nsec,
+            parentChannelId: 'parent',
+            ephemeralChannelId: _channelId,
+          ),
+        ),
+        throwsStateError,
+      );
+      expect(
+        socket.sent.where((frame) => frame.first == 'EVENT'),
+        hasLength(1),
+      );
+    },
+  );
+
   test(
     'confirmed minor tears down retained relay and observer providers',
     () async {

@@ -77,12 +77,10 @@ export type ProfileSummaryViewProps = {
   handleEditAgent: () => void;
   handleToggleAgentAutoStart: () => void;
   handleEditPersona?: () => void;
-  handleHuddle?: () => void;
   handleInstantiateAgent: () => void;
   handleMessage?: () => void;
   handleWave?: () => void;
   isArchived: boolean;
-  isHuddlePending: boolean;
   isMessagePending: boolean;
   isWavePending: boolean;
   isBot: boolean;
@@ -153,12 +151,10 @@ export function ProfileSummaryView({
   handleEditAgent,
   handleToggleAgentAutoStart,
   handleEditPersona,
-  handleHuddle,
   handleInstantiateAgent,
   handleMessage,
   handleWave,
   isArchived,
-  isHuddlePending,
   isMessagePending,
   isWavePending,
   isBot,
@@ -456,9 +452,7 @@ export function ProfileSummaryView({
               : undefined
           }
           isFollowing={isFollowing}
-          huddlePending={isBot ? undefined : isHuddlePending}
           messagePending={isMessagePending}
-          onHuddle={isBot ? undefined : handleHuddle}
           onMessage={handleMessage}
           onWave={handleWave}
           pubkey={pubkey}

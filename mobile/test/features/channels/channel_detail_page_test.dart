@@ -355,8 +355,8 @@ Widget _buildTestable({
   Duration? Function(int retryCount, Object error)? providerRetry,
   RelaySessionNotifier? relaySessionNotifier,
   RelayConfigNotifier? relayConfigNotifier,
-  HuddleMediaFactory? huddleMediaFactory,
-  HuddleTransportFactory? huddleTransportFactory,
+  HuddlePlatformAudio Function()? huddlePlatformAudioFactory,
+  HuddleRoom Function(bool)? huddleRoomFactory,
   HuddleHumanCountLoader? huddleHumanCountLoader,
   List<NostrEvent> huddleLifecycle = const [],
   bool? huddleHistoryMembership,
@@ -573,12 +573,14 @@ Widget _buildTestable({
         ),
       if (relayConfigNotifier != null)
         relayConfigProvider.overrideWith(() => relayConfigNotifier),
-      if (huddleMediaFactory != null)
-        huddleMediaFactoryProvider.overrideWithValue(huddleMediaFactory),
-      if (huddleTransportFactory != null)
-        huddleTransportFactoryProvider.overrideWithValue(
-          huddleTransportFactory,
+      if (huddlePlatformAudioFactory != null)
+        huddlePlatformAudioProvider.overrideWithValue(
+          huddlePlatformAudioFactory,
         ),
+      if (huddleRoomFactory != null)
+        huddleAdmissionProvider.overrideWithValue(_FakeHuddleAdmission()),
+      if (huddleRoomFactory != null)
+        huddleRoomFactoryProvider.overrideWithValue(huddleRoomFactory),
       if (huddleHumanCountLoader != null)
         huddleHumanCountProvider.overrideWithValue(huddleHumanCountLoader),
       relayAuthorProvider.overrideWith(
@@ -2142,7 +2144,7 @@ void main() {
         isMember: true,
       );
       final relay = _VoiceDmRelaySession();
-      final transport = _HuddleTestTransport();
+      final transport = _HuddleTestRoom();
       List<String>? invited;
       await tester.pumpWidget(
         _buildTestable(
@@ -2160,8 +2162,8 @@ void main() {
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           relaySessionNotifier: relay,
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) {
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) {
             expect(invited, ['agent']);
             return transport;
           },
@@ -2197,9 +2199,7 @@ void main() {
         find.textContaining('Your agent has not connected.'),
         findsOneWidget,
       );
-      transport.emitPeerJoin(
-        const HuddlePeer(pubkey: 'agent', peerIndex: 3, epoch: 0),
-      );
+      transport.emitPeerJoin(3, 'agent');
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('huddle-participant-avatar-agent')),
@@ -2249,8 +2249,8 @@ void main() {
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           relaySessionNotifier: relay,
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) {
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) {
             fail('A removed agent must not open audio');
           },
           createChannelActions: (ref) => _FakeChannelActions(
@@ -2330,19 +2330,16 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relay,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) {
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) {
               connections++;
               if (connections == 1) {
-                return _HuddleTestTransport(
-                  connectError: const HuddleTransportError(
-                    code: HuddleTransportErrorCode.relayRejected,
-                    message: 'not a member',
-                  ),
+                return _HuddleTestRoom(
+                  connectError: const HuddleAdmissionException('not a member'),
                 );
               }
               expect(invitations, 1);
-              return _HuddleTestTransport();
+              return _HuddleTestRoom();
             },
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
@@ -2388,7 +2385,7 @@ void main() {
         isMember: true,
       );
       final roomMembers = <ChannelMember>[];
-      final transport = _HuddleTestTransport();
+      final transport = _HuddleTestRoom();
       var invitations = 0;
       var connections = 0;
       await tester.pumpWidget(
@@ -2415,8 +2412,8 @@ void main() {
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           relaySessionNotifier: _VoiceDmRelaySession(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) {
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) {
             connections++;
             expect(invitations, 1);
             return transport;
@@ -2457,9 +2454,7 @@ void main() {
         find.textContaining('Your agent has not connected.'),
         findsOneWidget,
       );
-      transport.emitPeerJoin(
-        const HuddlePeer(pubkey: 'agent', peerIndex: 3, epoch: 0),
-      );
+      transport.emitPeerJoin(3, 'agent');
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('huddle-participant-avatar-agent')),
@@ -9727,8 +9722,8 @@ void main() {
           },
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => _HuddleTestTransport(),
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => _HuddleTestRoom(),
         ),
       );
       await tester.pumpAndSettle();
@@ -9799,15 +9794,12 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) {
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) {
               transportCount++;
-              return _HuddleTestTransport(
+              return _HuddleTestRoom(
                 connectError: transportCount == 1
-                    ? const HuddleTransportError(
-                        code: HuddleTransportErrorCode.relayRejected,
-                        message: 'not a member',
-                      )
+                    ? const HuddleAdmissionException('not a member')
                     : null,
               );
             },
@@ -9851,9 +9843,7 @@ void main() {
       'microphone denial',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia(
-          permission: HuddleMicrophonePermission.denied,
-        );
+        final media = _HuddleTestAudio(permission: false);
         await tester.pumpWidget(
           _buildTestable(
             messages: [
@@ -9870,8 +9860,8 @@ void main() {
             },
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
           ),
         );
         await tester.pumpAndSettle();
@@ -9918,12 +9908,9 @@ void main() {
           },
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => _HuddleTestTransport(
-            connectError: const HuddleTransportError(
-              code: HuddleTransportErrorCode.relayRejected,
-              message: 'not a member',
-            ),
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => _HuddleTestRoom(
+            connectError: const HuddleAdmissionException('not a member'),
           ),
         ),
       );
@@ -9962,12 +9949,9 @@ void main() {
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           relaySessionNotifier: relaySession,
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => _HuddleTestTransport(
-            connectError: const HuddleTransportError(
-              code: HuddleTransportErrorCode.relayRejected,
-              message: 'not a member',
-            ),
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => _HuddleTestRoom(
+            connectError: const HuddleAdmissionException('not a member'),
           ),
         ),
       );
@@ -9987,7 +9971,7 @@ void main() {
     ) async {
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final connectGate = Completer<void>();
-      final transport = _HuddleTestTransport(connectGate: connectGate.future);
+      final transport = _HuddleTestRoom(connectGate: connectGate.future);
 
       await tester.pumpWidget(
         _buildTestable(
@@ -10005,8 +9989,8 @@ void main() {
           },
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => transport,
         ),
       );
       await tester.pumpAndSettle();
@@ -10051,12 +10035,7 @@ void main() {
           expiresAtMs: DateTime.now().millisecondsSinceEpoch + 8000,
         ),
       ], channelId: _huddleChannelId);
-      final transport = _HuddleTestTransport(
-        peers: const {
-          1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-          2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-        },
-      );
+      final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
       await tester.pumpWidget(
         _buildTestable(
@@ -10083,8 +10062,8 @@ void main() {
           huddleTypingNotifier: typing,
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => transport,
         ),
       );
       await tester.pumpAndSettle();
@@ -10129,7 +10108,7 @@ void main() {
         isNot(initialDotOffset),
       );
 
-      transport.emitRemoteAudio(peerIndex: 2);
+      transport.emitSpeaker(peerIndex: 2);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
@@ -10183,12 +10162,7 @@ void main() {
             expiresAtMs: DateTime.now().millisecondsSinceEpoch + 8000,
           ),
         ], channelId: _huddleChannelId);
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-          },
-        );
+        final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
         await tester.pumpWidget(
           _buildTestable(
@@ -10216,8 +10190,8 @@ void main() {
             huddleTypingNotifier: typing,
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -10249,9 +10223,7 @@ void main() {
         // `member`. After admission the roster shows audio peers plus agents,
         // so a record-only agent that is not on audio must still appear.
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final transport = _HuddleTestTransport(
-          peers: const {1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0)},
-        );
+        final transport = _HuddleTestRoom(peers: const {1: 'self'});
 
         await tester.pumpWidget(
           _buildTestable(
@@ -10283,8 +10255,8 @@ void main() {
             huddleRecordAgentPubkeys: const {'agent'},
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -10332,9 +10304,7 @@ void main() {
         // Minimizing pops the call page. The agents read before that must
         // still apply when the call returns while records cannot be read.
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final transport = _HuddleTestTransport(
-          peers: const {1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0)},
-        );
+        final transport = _HuddleTestRoom(peers: const {1: 'self'});
         var recordReadFails = false;
 
         await tester.pumpWidget(
@@ -10364,8 +10334,8 @@ void main() {
             },
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -10415,12 +10385,7 @@ void main() {
             expiresAtMs: DateTime.now().millisecondsSinceEpoch + 8000,
           ),
         ], channelId: _huddleChannelId);
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-          },
-        );
+        final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
         await tester.pumpWidget(
           _buildTestable(
@@ -10447,8 +10412,8 @@ void main() {
             huddleTypingNotifier: typing,
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -10474,12 +10439,7 @@ void main() {
     ) async {
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final typing = _FakeTypingNotifier(const [], channelId: _huddleChannelId);
-      final transport = _HuddleTestTransport(
-        peers: const {
-          1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-          2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-        },
-      );
+      final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
       await tester.pumpWidget(
         _buildTestable(
@@ -10498,15 +10458,15 @@ void main() {
           huddleTypingNotifier: typing,
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => transport,
         ),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, 'Join'));
       await tester.pumpAndSettle();
 
-      transport.emitRemoteAudio(peerIndex: 2);
+      transport.emitSpeaker(peerIndex: 2);
       await tester.pump();
       expect(find.bySemanticsLabel('Pollen, speaking'), findsOneWidget);
 
@@ -10540,12 +10500,7 @@ void main() {
       // conflates late same-turn typing (suppress) with a fresh turn (show).
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       final typing = _FakeTypingNotifier(const [], channelId: _huddleChannelId);
-      final transport = _HuddleTestTransport(
-        peers: const {
-          1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-          2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-        },
-      );
+      final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
       await tester.pumpWidget(
         _buildTestable(
@@ -10571,8 +10526,8 @@ void main() {
           huddleTypingNotifier: typing,
           relayConfigNotifier: _HuddleRelayConfigNotifier(),
           huddleCurrentPubkey: 'self',
-          huddleMediaFactory: _HuddleTestMedia.new,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (_) => transport,
         ),
       );
       await tester.pumpAndSettle();
@@ -10580,7 +10535,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Turn 1: audio speaks, then late same-turn typing must stay suppressed.
-      transport.emitRemoteAudio(peerIndex: 2);
+      transport.emitSpeaker(peerIndex: 2);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 650));
       typing.setEntries([
@@ -10645,12 +10600,7 @@ void main() {
         // speaking.
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final relaySession = _ProfileSubscriptionRelaySession();
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
-          },
-        );
+        final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'agent'});
 
         await tester.pumpWidget(
           _buildTestable(
@@ -10669,8 +10619,8 @@ void main() {
             relaySessionNotifier: relaySession,
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -10684,7 +10634,7 @@ void main() {
         // active window refreshes the level and schedules a 50 ms flush that
         // republishes the whole session state.
         for (var i = 0; i < 10; i++) {
-          transport.emitRemoteAudio(peerIndex: 2, sequence: i + 1);
+          transport.emitSpeaker(peerIndex: 2, sequence: i + 1);
           await tester.pump(const Duration(milliseconds: 50));
         }
         await tester.pumpAndSettle();
@@ -10704,12 +10654,9 @@ void main() {
           tester.view.devicePixelRatio = 1;
           tester.view.physicalSize = window;
           addTearDown(tester.view.reset);
-          final media = _HuddleTestMedia();
-          final transport = _HuddleTestTransport(
-            peers: const {
-              1: HuddlePeer(pubkey: 'desktop', peerIndex: 1, epoch: 0),
-              2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-            },
+          final media = _HuddleTestAudio();
+          final transport = _HuddleTestRoom(
+            peers: const {1: 'desktop', 2: 'self'},
           );
           await tester.pumpWidget(
             _buildTestable(
@@ -10726,8 +10673,8 @@ void main() {
               relayConfigNotifier: _HuddleRelayConfigNotifier(),
               huddleCurrentPubkey: 'self',
               huddleHumanCountLoader: (_) async => 2,
-              huddleMediaFactory: () => media,
-              huddleTransportFactory: (_) => transport,
+              huddlePlatformAudioFactory: () => media,
+              huddleRoomFactory: (_) => transport,
             ),
           );
           await tester.pumpAndSettle();
@@ -10775,7 +10722,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(glass('huddle-speaker-toggle').isSelected, isTrue);
           expect(glass('huddle-speaker-toggle').semanticLabel, 'Speaker on');
-          transport.emitRemoteAudio(levelDbov: -10);
+          transport.emitSpeaker(levelDbov: -10);
           await tester.pump(const Duration(milliseconds: 50));
           await tester.pump();
           expect(
@@ -10930,13 +10877,9 @@ void main() {
       'opens the sparse full-screen call with avatar and audio controls',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia();
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'desktop', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-            3: HuddlePeer(pubkey: 'agent', peerIndex: 3, epoch: 0),
-          },
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom(
+          peers: const {1: 'desktop', 2: 'self', 3: 'agent'},
         );
         final users = _FakeUserCacheNotifier(const {
           'desktop': UserProfile(pubkey: 'desktop', displayName: 'Miles'),
@@ -10984,8 +10927,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) async => 2,
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -11111,7 +11054,7 @@ void main() {
           ),
           findsNWidgets(2),
         );
-        transport.emitRemoteAudio();
+        transport.emitSpeaker();
         await tester.pump();
         expect(
           find.byWidgetPredicate(
@@ -11152,9 +11095,7 @@ void main() {
           find.byKey(const ValueKey('huddle-participant-spotlight')),
           findsNothing,
         );
-        transport.emitPeerJoin(
-          const HuddlePeer(pubkey: 'desktop', peerIndex: 1, epoch: 1),
-        );
+        transport.emitPeerJoin(1, 'desktop');
         await tester.pump();
 
         await tester.tap(
@@ -11197,7 +11138,7 @@ void main() {
         expect(find.byKey(const ValueKey('huddle-end')), findsNothing);
         expect(find.text('End for everyone'), findsNothing);
 
-        transport.emitRemoteAudio();
+        transport.emitSpeaker();
         await tester.pump();
         expect(
           find.bySemanticsLabel(RegExp(r'Miles, speaking')),
@@ -11246,7 +11187,7 @@ void main() {
             .first;
         expect(mediumSpeakingScale, closeTo(1.0273, 0.01));
 
-        transport.emitRemoteAudio(levelDbov: -10, sequence: 2);
+        transport.emitSpeaker(levelDbov: -10, sequence: 2);
         await tester.pump(const Duration(milliseconds: 50));
         await tester.pump(const Duration(milliseconds: 70));
         final loudScaleMidTransition = tester
@@ -11585,7 +11526,7 @@ void main() {
         ) {
           await tester.pump();
         }
-        expect(media.state.phase, HuddleMediaPhase.stopped);
+        expect(media.active, isFalse);
         expect(leftChannelId, _huddleChannelId);
       },
     );
@@ -11602,15 +11543,11 @@ void main() {
         // The relay caps a room at 25 peers, so 24 remotes plus the local
         // participant exercises the densest supported call.
         final remotePubkeys = List.generate(24, (index) => 'guest-$index');
-        final transport = _HuddleTestTransport(
+        final transport = _HuddleTestRoom(
           peers: {
-            0: const HuddlePeer(pubkey: 'self', peerIndex: 0, epoch: 0),
+            0: 'self',
             for (var index = 0; index < remotePubkeys.length; index++)
-              index + 1: HuddlePeer(
-                pubkey: remotePubkeys[index],
-                peerIndex: index + 1,
-                epoch: 0,
-              ),
+              index + 1: remotePubkeys[index],
           },
         );
 
@@ -11648,8 +11585,8 @@ void main() {
             ],
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -11791,8 +11728,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
           ),
         );
         await tester.pumpAndSettle();
@@ -11839,9 +11776,7 @@ void main() {
       (tester) async {
         const guestPubkey = 'guest';
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final transport = _HuddleTestTransport(
-          peers: const {2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0)},
-        );
+        final transport = _HuddleTestRoom(peers: const {2: 'self'});
 
         await tester.pumpWidget(
           _buildTestable(
@@ -11863,8 +11798,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: _ReconnectingRelaySession(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -11878,9 +11813,7 @@ void main() {
         final soloCenter = tester.getCenter(localAvatar).dy;
         expect(soloCenter, closeTo(tester.getCenter(stage).dy, 1));
 
-        transport.emitPeerJoin(
-          const HuddlePeer(pubkey: guestPubkey, peerIndex: 1, epoch: 0),
-        );
+        transport.emitPeerJoin(1, guestPubkey);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 130));
         final movingCenter = tester.getCenter(localAvatar).dy;
@@ -11907,7 +11840,7 @@ void main() {
             'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final membersNotifier = _MutableHuddleMembersNotifier(const []);
-        final transport = _HuddleTestTransport();
+        final transport = _HuddleTestRoom();
 
         await tester.pumpWidget(
           _buildTestable(
@@ -11931,8 +11864,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: _ReconnectingRelaySession(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -12019,9 +11952,7 @@ void main() {
 
         // The avatar reflects logical membership, so an audio connection ending
         // does not remove the agent. Removing its membership does.
-        transport.emitPeerJoin(
-          const HuddlePeer(pubkey: addedMemberPubkey, peerIndex: 3, epoch: 0),
-        );
+        transport.emitPeerJoin(3, addedMemberPubkey);
         await tester.pump();
         transport.emitPeerLeave(3);
         await tester.pump();
@@ -12079,8 +12010,8 @@ void main() {
             huddleMembersNotifier: membersNotifier,
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
           ),
         );
         await tester.pumpAndSettle();
@@ -12110,8 +12041,8 @@ void main() {
       tester,
     ) async {
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      final media = _HuddleTestMedia();
-      final transport = _HuddleTestTransport();
+      final media = _HuddleTestAudio();
+      final transport = _HuddleTestRoom();
       String? leftChannelId;
       final hapticCalls = <MethodCall>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -12148,8 +12079,8 @@ void main() {
           relaySessionNotifier: _ReconnectingRelaySession(),
           huddleCurrentPubkey: 'self',
           huddleHumanCountLoader: (_) async => 2,
-          huddleMediaFactory: () => media,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: () => media,
+          huddleRoomFactory: (_) => transport,
           createChannelActions: (ref) => _FakeChannelActions(
             ref,
             onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12189,13 +12120,8 @@ void main() {
       'leaving one owner device preserves the other owner admission',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia();
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-          },
-        );
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom(peers: const {1: 'self', 2: 'self'});
         final relaySession = _ReconnectingRelaySession();
         String? leftChannelId;
         String? archivedChannelId;
@@ -12230,8 +12156,8 @@ void main() {
                 joinedAt: DateTime(2025),
               ),
             ],
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12282,13 +12208,9 @@ void main() {
         'Codex DM hangup ends only after the last human device: $scenario',
         (tester) async {
           final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-          final media = _HuddleTestMedia();
-          final transport = _HuddleTestTransport(
-            peers: {
-              2: const HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-              if (anotherDevice)
-                3: const HuddlePeer(pubkey: 'self', peerIndex: 3, epoch: 0),
-            },
+          final media = _HuddleTestAudio();
+          final transport = _HuddleTestRoom(
+            peers: {2: 'self', if (anotherDevice) 3: 'self'},
           );
           final relaySession = _ReconnectingRelaySession();
           String? leftChannelId;
@@ -12339,8 +12261,8 @@ void main() {
                   joinedAt: DateTime(2025),
                 ),
               ],
-              huddleMediaFactory: () => media,
-              huddleTransportFactory: (_) => transport,
+              huddlePlatformAudioFactory: () => media,
+              huddleRoomFactory: (_) => transport,
               createChannelActions: (ref) => _FakeChannelActions(
                 ref,
                 onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12390,8 +12312,8 @@ void main() {
       tester,
     ) async {
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      final media = _HuddleTestMedia();
-      final transport = _HuddleTestTransport();
+      final media = _HuddleTestAudio();
+      final transport = _HuddleTestRoom();
       final relaySession = _ReconnectingRelaySession();
       String? leftChannelId;
       String? archivedChannelId;
@@ -12426,8 +12348,8 @@ void main() {
               joinedAt: DateTime(2025),
             ),
           ],
-          huddleMediaFactory: () => media,
-          huddleTransportFactory: (_) => transport,
+          huddlePlatformAudioFactory: () => media,
+          huddleRoomFactory: (_) => transport,
           createChannelActions: (ref) => _FakeChannelActions(
             ref,
             onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12467,8 +12389,8 @@ void main() {
       'duplicate hangup still completes the admitted lifecycle after local teardown',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia();
-        final transport = _HuddleTestTransport();
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom();
         final humanCount = Completer<int>();
         final relaySession = _ReconnectingRelaySession();
         String? archivedChannelId;
@@ -12488,8 +12410,8 @@ void main() {
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) => humanCount.future,
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -12514,7 +12436,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.byKey(const ValueKey('huddle-leave')), findsNothing);
-        expect(media.state.phase, HuddleMediaPhase.stopped);
+        expect(media.active, isFalse);
         expect(archivedChannelId, isNull);
 
         humanCount.complete(1);
@@ -12555,8 +12477,8 @@ void main() {
             relaySessionNotifier: _ReconnectingRelaySession(),
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) async => 2,
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12593,8 +12515,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -12650,8 +12572,8 @@ void main() {
     testWidgets(
       'keeps an admitted iOS Huddle active across pause and resume until detach',
       (tester) async {
-        final media = _HuddleTestMedia();
-        final transport = _HuddleTestTransport();
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom();
         final relay = _ReconnectingRelaySession();
 
         await tester.pumpWidget(
@@ -12660,8 +12582,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relay,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -12690,18 +12612,19 @@ void main() {
           SessionStatus.disconnected,
         );
         expect(container.read(huddleSessionProvider).isConnected, isTrue);
-        expect(media.state.phase, HuddleMediaPhase.active);
-        expect(transport.state.phase, HuddleTransportPhase.connected);
+        expect(media.active, isTrue);
+        expect(transport.connected, isTrue);
 
         lifecycle.setLifecycle(AppLifecycleState.resumed);
         await tester.pump();
         expect(container.read(huddleSessionProvider).isConnected, isTrue);
 
         lifecycle.setLifecycle(AppLifecycleState.detached);
+        await tester.pump();
         await media.stopStarted.future;
         await tester.pump();
         expect(container.read(huddleSessionProvider).isInSession, isFalse);
-        expect(media.state.phase, HuddleMediaPhase.stopped);
+        expect(media.active, isFalse);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
@@ -12709,8 +12632,8 @@ void main() {
     testWidgets(
       'leaving an iOS Huddle stops audio and removes membership after reconnect',
       (tester) async {
-        final media = _HuddleTestMedia();
-        final transport = _HuddleTestTransport();
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom();
         final relay = _ReconnectingRelaySession(
           initialStatus: SessionStatus.connected,
         );
@@ -12721,8 +12644,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relay,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -12741,7 +12664,7 @@ void main() {
         );
         relay.setReconnecting();
         await controller.leave();
-        expect(media.state.phase, HuddleMediaPhase.stopped);
+        expect(media.active, isFalse);
         expect(relay.publishedKinds, isNot(contains(9022)));
 
         relay.connect();
@@ -12758,18 +12681,18 @@ void main() {
       'community transition leaves a newer call without waiting for old cleanup',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final oldMedia = _HuddleTestMedia();
-        final currentMedia = _HuddleTestMedia();
-        final nextMedia = _HuddleTestMedia();
-        final media = Queue<_HuddleTestMedia>.of([
+        final oldMedia = _HuddleTestAudio();
+        final currentMedia = _HuddleTestAudio();
+        final nextMedia = _HuddleTestAudio();
+        final media = Queue<_HuddleTestAudio>.of([
           oldMedia,
           currentMedia,
           nextMedia,
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final oldHumanCount = Completer<int>();
         var humanCountCalls = 0;
@@ -12797,8 +12720,8 @@ void main() {
                   ? oldHumanCount.future
                   : Future.value(2);
             },
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
           ),
         );
         await tester.pumpAndSettle();
@@ -12834,7 +12757,7 @@ void main() {
 
         await transition;
 
-        expect(currentMedia.state.phase, HuddleMediaPhase.stopped);
+        expect(currentMedia.active, isFalse);
         expect(container.read(huddleSessionProvider).isInSession, isFalse);
         lifecycle.setLifecycle(AppLifecycleState.resumed);
         await container
@@ -12848,7 +12771,7 @@ void main() {
         lifecycle.setLifecycle(AppLifecycleState.paused);
         await nextMedia.stopStarted.future;
         await tester.pump();
-        expect(nextMedia.state.phase, HuddleMediaPhase.stopped);
+        expect(nextMedia.active, isFalse);
         oldHumanCount.complete(2);
         await tester.pump();
       },
@@ -12858,7 +12781,8 @@ void main() {
       'community transition cancels failed-session lifecycle cleanup',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia();
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom();
         final humanCount = Completer<int>();
         String? leftChannelId;
 
@@ -12880,8 +12804,8 @@ void main() {
             relaySessionNotifier: _ReconnectingRelaySession(),
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) => humanCount.future,
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12892,7 +12816,7 @@ void main() {
         await tester.tap(find.widgetWithText(FilledButton, 'Join'));
         await tester.pumpAndSettle();
 
-        media.emitFailure();
+        transport.emitFailure();
         await tester.pump();
         for (var attempt = 0; attempt < 20; attempt++) {
           await tester.pump();
@@ -12921,7 +12845,8 @@ void main() {
       'background relay pause awaits failed-session lifecycle cleanup',
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        final media = _HuddleTestMedia();
+        final media = _HuddleTestAudio();
+        final transport = _HuddleTestRoom();
         final humanCount = Completer<int>();
         final relaySession = _ReconnectingRelaySession();
         String? leftChannelId;
@@ -12944,8 +12869,8 @@ void main() {
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) => humanCount.future,
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => transport,
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leftChannelId = channelId,
@@ -12956,7 +12881,7 @@ void main() {
         await tester.tap(find.widgetWithText(FilledButton, 'Join'));
         await tester.pumpAndSettle();
 
-        media.emitFailure();
+        transport.emitFailure();
         await tester.pump();
         relaySession.onAppPaused();
         await tester.pump(const Duration(seconds: 5));
@@ -12984,13 +12909,13 @@ void main() {
       'iOS pause keeps an earlier Huddle leave publishing before the relay pauses',
       (tester) async {
         final humanCount = Completer<int>();
-        final media = Queue<_HuddleTestMedia>.of([
-          _HuddleTestMedia(),
-          _HuddleTestMedia(),
+        final media = Queue<_HuddleTestAudio>.of([
+          _HuddleTestAudio(),
+          _HuddleTestAudio(),
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final relay = _ReconnectingRelaySession(
           initialStatus: SessionStatus.connected,
@@ -13004,8 +12929,8 @@ void main() {
             relaySessionNotifier: relay,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) => humanCount.future,
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (channelId) async => leaves.add((
@@ -13064,7 +12989,7 @@ void main() {
           container.read(huddleSessionProvider).ephemeralChannelId,
           _otherHuddleChannelId,
         );
-        expect(secondMedia.state.phase, HuddleMediaPhase.active);
+        expect(secondMedia.active, isTrue);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 100));
       },
@@ -13076,13 +13001,13 @@ void main() {
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final humanCount = Completer<int>();
-        final media = Queue<_HuddleTestMedia>.of([
-          _HuddleTestMedia(),
-          _HuddleTestMedia(),
+        final media = Queue<_HuddleTestAudio>.of([
+          _HuddleTestAudio(),
+          _HuddleTestAudio(),
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final relaySession = _ReconnectingRelaySession();
         String? archivedChannelId;
@@ -13102,8 +13027,8 @@ void main() {
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) => humanCount.future,
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -13149,13 +13074,13 @@ void main() {
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final endPublishGate = Completer<void>();
-        final media = Queue<_HuddleTestMedia>.of([
-          _HuddleTestMedia(),
-          _HuddleTestMedia(),
+        final media = Queue<_HuddleTestAudio>.of([
+          _HuddleTestAudio(),
+          _HuddleTestAudio(),
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final relaySession = _ReconnectingRelaySession(
           huddleEndPublishGate: endPublishGate.future,
@@ -13177,8 +13102,8 @@ void main() {
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) async => 1,
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -13224,13 +13149,13 @@ void main() {
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final endPublishGate = Completer<void>();
-        final media = Queue<_HuddleTestMedia>.of([
-          _HuddleTestMedia(),
-          _HuddleTestMedia(),
+        final media = Queue<_HuddleTestAudio>.of([
+          _HuddleTestAudio(),
+          _HuddleTestAudio(),
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final relaySession = _ReconnectingRelaySession(
           huddleEndPublishGate: endPublishGate.future,
@@ -13261,8 +13186,8 @@ void main() {
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) async => 1,
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -13327,7 +13252,7 @@ void main() {
         final count = Completer<int>();
         final end = Completer<void>();
         final stop = Completer<void>();
-        final media = _HuddleTestMedia(stopGate: stop.future);
+        final media = _HuddleTestAudio(stopGate: stop.future);
         final relay = _ReconnectingRelaySession(
           huddleEndPublishGate: end.future,
         );
@@ -13347,8 +13272,8 @@ void main() {
             huddleCurrentPubkey: 'self',
             huddleHumanCountLoader: (_) =>
                 pending == 'count' ? count.future : Future.value(1),
-            huddleMediaFactory: () => media,
-            huddleTransportFactory: (_) => _HuddleTestTransport(),
+            huddlePlatformAudioFactory: () => media,
+            huddleRoomFactory: (_) => _HuddleTestRoom(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (id) async => archived = id,
@@ -13407,13 +13332,13 @@ void main() {
       (tester) async {
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         final endPublishGate = Completer<void>();
-        final media = Queue<_HuddleTestMedia>.of([
-          _HuddleTestMedia(),
-          _HuddleTestMedia(),
+        final media = Queue<_HuddleTestAudio>.of([
+          _HuddleTestAudio(),
+          _HuddleTestAudio(),
         ]);
-        final transports = Queue<_HuddleTestTransport>.of([
-          _HuddleTestTransport(),
-          _HuddleTestTransport(),
+        final transports = Queue<_HuddleTestRoom>.of([
+          _HuddleTestRoom(),
+          _HuddleTestRoom(),
         ]);
         final relaySession = _ReconnectingRelaySession(
           huddleEndPublishGate: endPublishGate.future,
@@ -13434,8 +13359,8 @@ void main() {
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             relaySessionNotifier: relaySession,
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: media.removeFirst,
-            huddleTransportFactory: (_) => transports.removeFirst(),
+            huddlePlatformAudioFactory: media.removeFirst,
+            huddleRoomFactory: (_) => transports.removeFirst(),
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onArchiveChannel: (channelId) async =>
@@ -14064,12 +13989,8 @@ void main() {
         tester.view.physicalSize = const Size(420 * dpr, 800 * dpr);
         addTearDown(tester.view.reset);
         final users = _FakeUserCacheNotifier(const {});
-        final transport = _HuddleTestTransport(
-          peers: const {
-            1: HuddlePeer(pubkey: 'desktop', peerIndex: 1, epoch: 0),
-            2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-            3: HuddlePeer(pubkey: 'guest', peerIndex: 3, epoch: 0),
-          },
+        final transport = _HuddleTestRoom(
+          peers: const {1: 'desktop', 2: 'self', 3: 'guest'},
         );
         final urls = <String>[];
         final client = http_testing.MockClient((request) async {
@@ -14092,8 +14013,8 @@ void main() {
             mediaClient: client,
             relayConfigNotifier: _HuddleRelayConfigNotifier(),
             huddleCurrentPubkey: 'self',
-            huddleMediaFactory: _HuddleTestMedia.new,
-            huddleTransportFactory: (_) => transport,
+            huddlePlatformAudioFactory: _HuddleTestAudio.new,
+            huddleRoomFactory: (_) => transport,
           ),
         );
         await tester.pumpAndSettle();
@@ -23728,259 +23649,126 @@ class _HuddleRelayConfigNotifier extends RelayConfigNotifier {
       RelayConfig(baseUrl: 'https://relay.example', nsec: _nsec);
 }
 
-final class _HuddleTestMedia implements HuddleMedia {
-  _HuddleTestMedia({
-    this.stopGate,
-    this.permission = HuddleMicrophonePermission.granted,
-  });
+final class _HuddleTestAudio implements HuddlePlatformAudio {
+  _HuddleTestAudio({this.stopGate, this.permission = true});
 
   final Future<void>? stopGate;
-  final HuddleMicrophonePermission permission;
+  final bool permission;
   final stopStarted = Completer<void>();
-  final _states = StreamController<HuddleMediaState>.broadcast(sync: true);
-  final _localFrames = StreamController<HuddleLocalAudioFrame>.broadcast(
-    sync: true,
-  );
-  HuddleMediaState _state = const HuddleMediaState(
-    phase: HuddleMediaPhase.idle,
-  );
-
-  @override
-  HuddleMediaState get state => _state;
-
-  @override
-  Stream<HuddleMediaState> get states => _states.stream;
-
-  @override
-  Stream<HuddleLocalAudioFrame> get localAudioFrames => _localFrames.stream;
-
-  @override
-  Future<HuddleMediaCapabilities> discoverCapabilities() async {
-    const capabilities = HuddleMediaCapabilities(
-      platform: 'test',
-      supportsAudioSession: true,
-      supportsMicrophonePermission: true,
-      supportsCapture: true,
-      supportsPlayback: true,
-      supportsOpusEncoding: true,
-      supportsOpusDecoding: true,
-    );
-    _state = const HuddleMediaState(
-      phase: HuddleMediaPhase.idle,
-      capabilities: capabilities,
-    );
-    return capabilities;
-  }
-
-  @override
-  Future<HuddleMicrophonePermission> requestMicrophonePermission() async =>
-      permission;
-
+  bool active = false;
   var openSettingsCalls = 0;
 
   @override
-  Future<bool> openSystemSettings() async {
-    openSettingsCalls += 1;
+  Future<bool> requestMicrophone() async => permission;
+
+  @override
+  Future<bool> openSettings() async {
+    openSettingsCalls++;
     return true;
   }
 
   @override
-  Future<void> prepare() async {
-    _emit(
-      HuddleMediaState(
-        phase: HuddleMediaPhase.prepared,
-        capabilities: _state.capabilities,
-      ),
-    );
-  }
+  Future<void> start() async => active = true;
 
   @override
-  Future<void> start() async {
-    _emit(
-      HuddleMediaState(
-        phase: HuddleMediaPhase.active,
-        capabilities: _state.capabilities,
-      ),
-    );
-  }
-
-  @override
-  Future<void> setMuted(bool muted) async {
-    _emit(
-      HuddleMediaState(
-        phase: HuddleMediaPhase.active,
-        capabilities: _state.capabilities,
-        isMuted: muted,
-        isSpeakerEnabled: _state.isSpeakerEnabled,
-      ),
-    );
-  }
-
-  @override
-  Future<void> setSpeakerEnabled(bool enabled) async {
-    _emit(
-      HuddleMediaState(
-        phase: HuddleMediaPhase.active,
-        capabilities: _state.capabilities,
-        isMuted: _state.isMuted,
-        isSpeakerEnabled: enabled,
-      ),
-    );
-  }
-
-  void emitFailure() {
-    scheduleMicrotask(() {
-      _emit(
-        HuddleMediaState(
-          phase: HuddleMediaPhase.failed,
-          capabilities: _state.capabilities,
-          error: const HuddleMediaError(
-            code: HuddleMediaErrorCode.platformFailure,
-            message: 'Native audio failed.',
-          ),
-        ),
-      );
-    });
-  }
-
-  @override
-  Future<void> playRemoteFrame(HuddleRemoteAudioFrame frame) async {}
-
-  @override
-  Future<void> removeRemotePeer(int peerIndex) async {}
+  Future<void> setSpeaker(bool enabled) async {}
 
   @override
   Future<void> stop() async {
     if (!stopStarted.isCompleted) stopStarted.complete();
     if (stopGate case final gate?) await gate;
-    scheduleMicrotask(() {
-      _emit(
-        HuddleMediaState(
-          phase: HuddleMediaPhase.stopped,
-          capabilities: _state.capabilities,
-        ),
-      );
-    });
-  }
-
-  @override
-  Future<void> dispose() => stop();
-
-  void _emit(HuddleMediaState state) {
-    _state = state;
-    _states.add(state);
+    active = false;
   }
 }
 
-final class _HuddleTestTransport implements HuddleTransportClient {
-  _HuddleTestTransport({
+final class _FakeHuddleAdmission implements HuddleAdmissionClient {
+  @override
+  Future<HuddleGrant> join(
+    HuddleConnectionParameters parameters, {
+    String? startedEventId,
+  }) async => HuddleGrant(
+    url: 'wss://livekit.example',
+    room: parameters.ephemeralChannelId,
+    token: 'test-grant',
+    identity: 'self:admission',
+    admission: 'admission',
+    deadline: DateTime.now().add(const Duration(hours: 1)),
+  );
+
+  @override
+  Future<List<HuddleGrant>> sideRooms(
+    HuddleConnectionParameters parameters,
+    HuddleGrant main,
+  ) async => [];
+
+  @override
+  Future<void> leave(
+    HuddleConnectionParameters parameters,
+    HuddleGrant grant,
+  ) async {}
+}
+
+final class _HuddleTestRoom implements HuddleRoom {
+  _HuddleTestRoom({
     this.connectError,
     this.connectGate,
-    Map<int, HuddlePeer> peers = const {
-      1: HuddlePeer(pubkey: 'desktop', peerIndex: 1, epoch: 0),
-      2: HuddlePeer(pubkey: 'self', peerIndex: 2, epoch: 0),
-    },
-  }) : _peers = Map<int, HuddlePeer>.from(peers);
+    Map<int, String> peers = const {1: 'desktop', 2: 'self'},
+  }) : _peers = Map.of(peers);
 
-  final HuddleTransportError? connectError;
+  final HuddleAdmissionException? connectError;
   final Future<void>? connectGate;
-  final Map<int, HuddlePeer> _peers;
-  final _states = StreamController<HuddleTransportState>.broadcast(sync: true);
-  final _remoteFrames = StreamController<HuddleRemoteAudioFrame>.broadcast(
-    sync: true,
-  );
-  final _peerEvents = StreamController<HuddlePeerEvent>.broadcast(sync: true);
-  final _issues = StreamController<HuddleTransportError>.broadcast(sync: true);
-  HuddleTransportState _state = HuddleTransportState.idle();
+  final Map<int, String> _peers;
+  final _changes = StreamController<HuddleRoomChange>.broadcast(sync: true);
+  final _speakers = <String, double>{};
+  bool connected = false;
 
-  void emitPeerJoin(HuddlePeer peer) {
-    _peers[peer.peerIndex] = peer;
-    _state = HuddleTransportState(
-      phase: HuddleTransportPhase.connected,
-      localPeerIndex: _state.localPeerIndex,
-      peers: _peers,
-    );
-    _states.add(_state);
-    _peerEvents.add(
-      HuddlePeerEvent(type: HuddlePeerEventType.joined, peer: peer),
-    );
+  void emitPeerJoin(int admission, String pubkey) {
+    _peers[admission] = pubkey;
+    _changes.add(HuddleRoomChange.roster);
   }
 
-  void emitPeerLeave(int peerIndex) {
-    final peer = _peers.remove(peerIndex);
-    if (peer == null) return;
-    _state = HuddleTransportState(
-      phase: HuddleTransportPhase.connected,
-      localPeerIndex: _state.localPeerIndex,
-      peers: _peers,
-    );
-    _states.add(_state);
-    _peerEvents.add(
-      HuddlePeerEvent(type: HuddlePeerEventType.left, peer: peer),
-    );
+  void emitPeerLeave(int admission) {
+    final pubkey = _peers.remove(admission);
+    _speakers.remove(pubkey);
+    _changes.add(HuddleRoomChange.roster);
+    _changes.add(HuddleRoomChange.speakers);
   }
 
-  void emitRemoteAudio({
-    int peerIndex = 1,
-    int levelDbov = -30,
-    int sequence = 1,
-  }) {
-    _remoteFrames.add(
-      HuddleRemoteAudioFrame(
-        peerIndex: peerIndex,
-        epoch: 0,
-        header: HuddleAudioHeader(
-          sequence: sequence,
-          timestamp48k: 960,
-          levelDbov: levelDbov,
-          flags: 0,
-        ),
-        opusPayload: Uint8List.fromList([1, 2, 3]),
-      ),
-    );
+  void emitSpeaker({int peerIndex = 1, int levelDbov = -30, int sequence = 1}) {
+    if (_peers[peerIndex] case final pubkey?) {
+      _speakers[pubkey] = (127 + levelDbov) / 127;
+      _changes.add(HuddleRoomChange.speakers);
+    }
+  }
+
+  void emitFailure() {
+    scheduleMicrotask(() => _changes.add(HuddleRoomChange.closed));
   }
 
   @override
-  HuddleTransportState get state => _state;
+  List<String> get pubkeys => _peers.values.toList();
 
   @override
-  Stream<HuddleTransportState> get states => _states.stream;
+  Map<String, double> get speakers => _speakers;
 
   @override
-  Stream<HuddleRemoteAudioFrame> get remoteAudioFrames => _remoteFrames.stream;
+  Stream<HuddleRoomChange> get changes => _changes.stream;
 
   @override
-  Stream<HuddlePeerEvent> get peerEvents => _peerEvents.stream;
-
-  @override
-  Stream<HuddleTransportError> get issues => _issues.stream;
-
-  @override
-  Future<void> connect() async {
+  Future<void> connect(HuddleGrant grant) async {
     if (connectGate case final gate?) await gate;
     if (connectError case final error?) throw error;
-    _state = HuddleTransportState(
-      phase: HuddleTransportPhase.connected,
-      localPeerIndex: 2,
-      peers: _peers,
-    );
-    _states.add(_state);
+    if (!_changes.isClosed) connected = true;
   }
 
   @override
-  void sendOpusFrame({
-    required HuddleAudioHeader header,
-    required Uint8List opusPayload,
-  }) {}
+  Future<void> setMuted(bool muted) async {}
 
   @override
-  Future<void> disconnect() async {
-    _state = HuddleTransportState(phase: HuddleTransportPhase.disconnected);
-    _states.add(_state);
+  Future<void> close() async {
+    connected = false;
+    unawaited(_changes.close());
   }
-
-  @override
-  Future<void> dispose() => disconnect();
 }
 
 class _RecordingRelaySocket extends RelaySocket {
