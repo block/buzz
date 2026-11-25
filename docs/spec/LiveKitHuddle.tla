@@ -68,7 +68,10 @@
 (*     away), so a removal makes the seat's tokens stale.  A token LiveKit *)
 (*     refreshes later is fresh, which is the worst case for the 30 s.     *)
 (*   - Timing.  LiveKit refreshes a participant's token on join and every *)
-(*     5 min (roommanager.go:63, 779-790).  A refreshed token beats a      *)
+(*     5 min (roommanager.go:63, 779-790), and whenever its attributes     *)
+(*     change (participant.go:859-890, roommanager.go:627-632), which is   *)
+(*     what renew does.  Renewal is modeled on its own below; this         *)
+(*     paragraph is about the other two.  A refreshed token beats a        *)
 (*     removal only if issued 30 s or more after it.  So a removed seat   *)
 (*     cannot come back if                                                 *)
 (*       T1  the relay removes an invalid participant within its sweep     *)
@@ -80,6 +83,13 @@
 (*   - Webhooks and the periodic tick both just run the sweep for one      *)
 (*     participant, so they are one action.  A forged or replayed webhook  *)
 (*     is harmless because it only triggers a check against Buzz state.    *)
+(*   - Renewal.  The relay decides a renew while the participant is valid, *)
+(*     then sets its attributes, and LiveKit refreshes the token at once.  *)
+(*     That last step may land arbitrarily late: after a loss of authority,*)
+(*     a removal or a deadline, so it is unguarded.  Only renews decided   *)
+(*     while valid exist, and the relay refuses new ones once the seat is  *)
+(*     invalid, so after a loss only finitely many are still in flight.    *)
+(*     A late renew never revives a deadline that has passed.              *)
 (*   - RemoveParticipant removes, then writes the tombstone, and the write *)
 (*     can fail (roomservice.go:265-273).  The participant is gone either  *)
 (*     way, so presence is no retry ledger; the next use of a surviving    *)
@@ -96,7 +106,7 @@ CONSTANTS
     Main, None, NoAdm,  \* model values: the main room, a room name without a
                         \* community, no admission
     MaxRestarts,        \* bound on LiveKit restarts
-    Leaves,             \* model explicit leaves and deadlines
+    Leaves,             \* model leaves, deadlines and renewals
     History,            \* record removals, for the coverage check
     Faults              \* seeded design errors; {} for the design as specified
 
@@ -105,7 +115,7 @@ FaultNames ==
     {"client-community", "room-no-community", "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
-     "side-agent-unbound"}
+     "side-agent-unbound", "renew-unchecked"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -125,9 +135,10 @@ VARIABLES
     tomb,      \* seats in LiveKit's revocation store
     restarts,  \* LiveKit restarts so far
     gone,      \* admissions whose deadline has passed
+    renewing,  \* seats with a renew decided but not yet applied
     removed,   \* history: seats the relay has removed
     unauth     \* history: the relay minted without authority
-vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 Adm == Keys \X Communities
 Live == {i \in Adm : adms[i] # NoAdm}
@@ -197,6 +208,7 @@ Init ==
     /\ tomb = {}
     /\ restarts = 0
     /\ gone = {}
+    /\ renewing = {}
     /\ removed = {}
     /\ unauth = FALSE
 
@@ -216,14 +228,14 @@ MintMain(k, hc, cc) ==
        /\ hc \in auth[k]
        /\ adms' = [adms EXCEPT ![i] = c]
        /\ Mint(i, RoomName(c, Main), c \in auth[k])
-       /\ UNCHANGED <<auth, pending, present, tomb, restarts, gone, removed>>
+       /\ UNCHANGED <<auth, pending, present, tomb, restarts, gone, renewing, removed>>
 
 \* The holder of main admission m asks for its seat in agent admission a's
 \* side room, which is named in a's community.  Asking again re-mints.
 MintSide(m, a) ==
     /\ SideOk(m, a)
     /\ Mint(m, RoomName(Com(a), a), Com(a) \in auth[Key(m)] /\ m \notin gone /\ a \notin gone)
-    /\ UNCHANGED <<auth, adms, pending, present, tomb, restarts, gone, removed>>
+    /\ UNCHANGED <<auth, adms, pending, present, tomb, restarts, gone, renewing, removed>>
 
 \* LiveKit step 1: a holder presents a token for seat s.  The seat may be
 \* present already: a second join of one identity replaces the first, as a
@@ -232,14 +244,14 @@ Pass(s) ==
     /\ s \notin pending
     /\ Holds(s)
     /\ pending' = pending \cup {s}
-    /\ UNCHANGED <<auth, adms, tok, roomless, present, tomb, restarts, gone, removed, unauth>>
+    /\ UNCHANGED <<auth, adms, tok, roomless, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 \* LiveKit step 2: the join registers (rtcservice.go:402-410).  Anything may
 \* happen between the two steps.
 Register(p) ==
     /\ pending' = pending \ {p}
     /\ present' = present \cup {p}
-    /\ UNCHANGED <<auth, adms, tok, roomless, tomb, restarts, gone, removed, unauth>>
+    /\ UNCHANGED <<auth, adms, tok, roomless, tomb, restarts, gone, renewing, removed, unauth>>
 
 \* LiveKit refreshes a participant's token, issued now (roommanager.go:779,
 \* 789, 1175; protocol auth/accesstoken.go:221-222 sets nbf to now).  Only
@@ -250,7 +262,7 @@ Refresh(p) ==
     /\ Valid(p)
     /\ tok[p] # "fresh"
     /\ tok' = [tok EXCEPT ![p] = "fresh"]
-    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 \* RemoveParticipant with revoke_token_ts (roomservice.go:238-277): the
 \* participant goes, and if the tombstone is stored every token the seat
@@ -269,7 +281,7 @@ Sweep(p, stored) ==
     /\ Fault("sweep-main-only") => p.room.side = Main
     /\ Fault("single-remove") => p \notin removed
     /\ Remove(p, stored)
-    /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, unauth>>
+    /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, renewing, unauth>>
 
 \* An explicit leave removes every seat of admission i and of its side
 \* room.  It changes no Buzz fact, so a join of i already past LiveKit's
@@ -278,13 +290,27 @@ Leave(i) ==
     \E p \in present :
         /\ p.adm = i \/ p.room.side = i
         /\ Remove(p, TRUE)
-        /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, unauth>>
+        /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, renewing, unauth>>
+
+\* The relay decides a renew for participant p (crates/buzz-huddle-gate),
+\* then sets its attributes; LiveKit refreshes p's token on the change.
+DecideRenew(p) ==
+    /\ Valid(p) \/ Fault("renew-unchecked")
+    /\ p \notin renewing
+    /\ renewing' = renewing \cup {p}
+    /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+
+ApplyRenew(p) ==
+    /\ renewing' = renewing \ {p}
+    \* UpdateParticipant fails for an absent participant (roomservice.go:335-341).
+    /\ tok' = IF p \in present THEN [tok EXCEPT ![p] = "fresh"] ELSE tok
+    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
 
 \* Admission i's deadline passes: its client left, lost the join reply,
 \* or stopped renewing.
 Expire(i) ==
     /\ gone' = gone \cup {i}
-    /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, removed, unauth>>
+    /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, renewing, removed, unauth>>
 
 \* Buzz state changes: a ban, a role or membership change, an archive, a
 \* NIP-FI deny, or an owner unlinking an agent.  Regaining
@@ -292,7 +318,7 @@ Expire(i) ==
 LoseAuthority(k, c) ==
     /\ c \in auth[k]
     /\ auth' = [auth EXCEPT ![k] = @ \ {c}]
-    /\ UNCHANGED <<adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+    /\ UNCHANGED <<adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 \* A single-node LiveKit restart drops every participant and, with the
 \* in-memory store, every revocation.
@@ -300,7 +326,7 @@ Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
     /\ present' = {} /\ pending' = {} /\ tomb' = {}
-    /\ UNCHANGED <<auth, adms, tok, roomless, gone, removed, unauth>>
+    /\ UNCHANGED <<auth, adms, tok, roomless, gone, renewing, removed, unauth>>
 
 SweepStep == \E p \in present : Sweep(p, TRUE)
 
@@ -314,6 +340,8 @@ Next ==
     \/ \E p \in present : Refresh(p)
     \/ \E p \in present, stored \in BOOLEAN : Sweep(p, stored)
     \/ \E i \in Live : Leaves /\ (Leave(i) \/ (i \notin gone /\ Expire(i)))
+    \/ \E p \in present : Leaves /\ DecideRenew(p)
+    \/ \E p \in renewing : ApplyRenew(p)
     \/ \E k \in Keys, c \in Communities : LoseAuthority(k, c)
     \/ Restart
 
@@ -327,6 +355,7 @@ TypeOK ==
     /\ present \subseteq [adm : Live, room : Rooms]
     /\ tok \in [Seats -> {"fresh", "stale", "none"}]
     /\ gone \subseteq Live
+    /\ renewing \subseteq [adm : Live, room : Rooms]
 
 \* The relay never mints for a key without authority where the room is.
 MintAuthorized == ~unauth

@@ -248,6 +248,7 @@ livekit livekit-sweep-main-only    Eviction             "$(fault sweep-main-only
 livekit livekit-webhook-authority  Eviction             "$(fault webhook-authority)" "$ONE_COMMUNITY"
 livekit livekit-no-deadline        Retirement           "$(fault no-deadline)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 livekit livekit-side-agent-unbound Retirement           "$(fault side-agent-unbound)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
 echo "LiveKit coverage (the join/remove race must be reachable)"

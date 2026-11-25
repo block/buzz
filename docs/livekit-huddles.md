@@ -103,11 +103,26 @@ linkage check, never authority.
 Every request carries a fresh NIP-98 proof bound to the body's hash; a retry
 is a new request with a new proof, never a replay of the old one.
 
-`renew` re-runs `decide` against the current request's proof and, on success,
-sets `buzz.deadline` (and `buzz.fi`) on every seat of the admission with
-`UpdateParticipant` (attributes only; no permission change, so no revocation
-side effect, `roomservice.go:345`). Clients renew at half the lease. A failed
-renew is not an eviction; the deadline is.
+`renew` re-runs `decide` against the current request's proof. On success it
+sets `buzz.deadline` (and `buzz.fi`) with `UpdateParticipant`, attributes
+only (no permission change, so no revocation side effect,
+`roomservice.go:345`), on every seat that depends on the admission: its own
+main and side seats, and, for an agent, every owner seat in its side room.
+Each seat's deadline is the minimum over its exact dependencies' current
+deadlines, capped by `VerifiedAssertion::authority_deadlines()`. An admission
+whose deadline has passed is not renewable; the client joins again. Each seat
+is a separate RPC, and a partial failure only leaves a seat at its older,
+shorter deadline, which is safe; the response reports the admission's own
+deadline, not an atomic renewal of every seat. Clients renew at half the
+lease. A failed renew is not an eviction; the deadline is.
+
+An attribute change makes LiveKit refresh the token at once
+(`participant.go:859-890`, `roommanager.go:627-632`), and that update can
+land arbitrarily late, after a loss of authority or a removal. The model has
+it as its own step, unguarded; it is harmless because the relay decides a
+renew only for a valid seat, the deadline it sets never revives one that has
+passed, and the sweep still removes the participant (`renew-unchecked`
+breaks `Eviction`).
 
 `leave` removes at once, but changes no Buzz fact, so a join of the same
 admission already past LiveKit's check can register afterwards and the sweep
@@ -291,6 +306,7 @@ Seeded design errors and the property each must break:
 | `webhook-authority`: a join webhook vouches for a seat | `Eviction` |
 | `no-deadline`: the sweep ignores `buzz.deadline` | `Retirement` |
 | `side-agent-unbound`: a side seat outlives the agent admission | `Retirement` |
+| `renew-unchecked`: renew without `decide` | `Eviction` |
 
 ## Implementation correspondence
 
@@ -301,6 +317,7 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
 | `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
+| `DecideRenew`, `ApplyRenew` | the `renew` op's `decide`; `UpdateParticipant` and LiveKit's refresh on claims change |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SweepStep` fairness | the webhook, hook and tick triggers above |
