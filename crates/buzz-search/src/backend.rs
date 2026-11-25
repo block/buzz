@@ -132,7 +132,8 @@ pub(crate) enum Engine {
 }
 
 impl Engine {
-    fn label(self) -> &'static str {
+    /// The engine's name in metrics and logs.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
             Self::OpenSearch => "opensearch",

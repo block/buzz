@@ -146,6 +146,16 @@ impl SearchService {
 
     /// Execute a community-scoped message search.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+        self.search_with_engine(query).await.1
+    }
+
+    /// [`SearchService::search`], also naming the engine that answered it,
+    /// `"postgres"` or `"opensearch"`, whether it succeeded or failed. A
+    /// search that OpenSearch only shadows is answered by Postgres.
+    pub async fn search_with_engine(
+        &self,
+        query: &SearchQuery,
+    ) -> (&'static str, Result<SearchResult, SearchError>) {
         use backend::{primary, Engine, Route};
         let route = match &self.opensearch {
             None => Route::Postgres,
@@ -157,16 +167,17 @@ impl SearchService {
             })
         };
         match route {
-            Route::Postgres => postgres().await,
+            Route::Postgres => (Engine::Postgres.label(), postgres().await),
             Route::OpenSearch(target) => {
-                primary(Engine::OpenSearch, query, async {
+                let result = primary(Engine::OpenSearch, query, async {
                     target
                         .resolve()
                         .await?
                         .search(query, opensearch::SEARCH_TIMEOUT)
                         .await
                 })
-                .await
+                .await;
+                (Engine::OpenSearch.label(), result)
             }
             Route::Shadow(compare) => {
                 let started = std::time::Instant::now();
@@ -177,7 +188,7 @@ impl SearchService {
                 };
                 // Fails only if the shadow task finished early or panicked; the result stands.
                 let _ = compare.send(observation);
-                result
+                (Engine::Postgres.label(), result)
             }
         }
     }
