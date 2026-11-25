@@ -118,6 +118,10 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Prove the huddle seat decision with Verus
+verify-huddle-gate:
+    ./scripts/verify-huddle-gate.sh
+
 # Run clippy with warnings as errors
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings

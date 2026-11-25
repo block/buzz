@@ -39,6 +39,7 @@
 #![warn(missing_docs)]
 
 pub mod checker;
+pub mod livekit;
 pub mod transitions;
 
 use serde::{Deserialize, Serialize};
