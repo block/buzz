@@ -98,7 +98,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   final Map<String, _LiveSubscription> _liveSubscriptions = {};
   final Map<String, _ClosedRetry> _pendingClosedRetries = {};
   final Map<String, _PendingEvent> _pendingEvents = {};
-  final _huddleRequests = _HuddleRequests();
   final List<_BufferedEvent> _eventBuffer = [];
   final Set<String> _recentDeliveryKeys = {};
   Timer? _reconnectTimer;
@@ -819,7 +818,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     if (data.isEmpty) return;
     final type = data[0] as String;
 
-    if (_huddleRequests.accept(data)) return;
     switch (type) {
       case 'EVENT':
         _handleEvent(data);
@@ -1155,7 +1153,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   }
 
   void _rejectAllPending(Object? error) {
-    _huddleRequests.reject(error);
     for (final entry in _pendingEvents.values) {
       entry.timeout.cancel();
       if (!entry.completer.isCompleted) {

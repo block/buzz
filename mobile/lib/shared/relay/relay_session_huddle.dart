@@ -1,76 +1,52 @@
 part of 'relay_session.dart';
 
 extension RelayHuddleRequests on RelaySessionNotifier {
-  /// Sends a signed huddle command on this exact community's authenticated
-  /// socket. Only a correlated, connection-local HUDDLE frame carries grants.
-  Future<Map<String, dynamic>> requestHuddle(
-    NostrEvent event,
+  /// Sends huddle commands even while the community's WebSocket is paused.
+  Future<(http.Response, String)> requestHuddle(
     RelayConfig scope,
+    String channelId,
+    Map<String, Object> content,
   ) async {
-    bool matchesScope() =>
-        !_disposed && !_ageRestricted && scope.isSameCommunity(_currentConfig);
-    if (!matchesScope()) throw RelayNotConnectedError();
+    final generation = _contextGeneration;
+    bool current() =>
+        !_disposed &&
+        !_ageRestricted &&
+        generation == _contextGeneration &&
+        scope.isSameCommunity(_currentConfig);
+    if (!current()) throw StateError('Relay session is unavailable');
+    final pubkey = ref.read(myPubkeyProvider);
+    if (pubkey == null) throw StateError('Relay session has no signing key');
 
-    final release = holdForBackgroundWork(const Duration(seconds: 18));
-    try {
-      if (!await connectForBackgroundWork(
-            timeout: const Duration(seconds: 6),
-          ) ||
-          !matchesScope()) {
-        throw RelayNotConnectedError();
-      }
-      final socket = _socket;
-      if (!_socketConnected ||
-          socket == null ||
-          _connectedRelay != scope.baseUrl) {
-        throw RelayNotConnectedError();
-      }
-      return await _huddleRequests.send(socket, event);
-    } finally {
-      release();
-    }
-  }
-}
-
-final class _HuddleRequests {
-  final _pending = <String, Completer<Map<String, dynamic>>>{};
-
-  Future<Map<String, dynamic>> send(
-    RelaySocket socket,
-    NostrEvent event,
-  ) async {
-    final completer = Completer<Map<String, dynamic>>();
-    if (_pending.containsKey(event.id)) {
-      throw StateError('Huddle request is pending.');
-    }
-    _pending[event.id] = completer;
-    try {
-      socket.send(['EVENT', event.toJson()]);
-      return await completer.future.timeout(const Duration(seconds: 8));
-    } finally {
-      if (identical(_pending[event.id], completer)) _pending.remove(event.id);
-    }
-  }
-
-  bool accept(List<dynamic> data) {
-    switch (data) {
-      case ['HUDDLE', final String requestId, final Map<String, dynamic> reply]:
-        _pending.remove(requestId)?.complete(reply);
-        return true;
-      case ['OK', final String requestId, false, ...]:
-        final pending = _pending.remove(requestId);
-        if (pending == null) return false;
-        pending.complete({'ok': false, 'code': 'denied'});
-        return true;
-      default:
-        return false;
-    }
-  }
-
-  void reject(Object? error) {
-    for (final pending in _pending.values) {
-      pending.completeError(RelayAckLostError(error));
-    }
-    _pending.clear();
+    final url = Uri.parse(
+      scope.baseUrl,
+    ).resolve('/').replace(pathSegments: ['huddle', channelId]);
+    final body = utf8.encode(jsonEncode(content));
+    final request = http.Request('POST', url)
+      ..bodyBytes = body
+      ..headers.addAll({
+        'Content-Type': 'application/json',
+        'Authorization': buildNip98AuthHeader(
+          method: 'POST',
+          url: url.toString(),
+          bodyBytes: body,
+          nsec: scope.nsec,
+          pubkey: pubkey,
+        ),
+      });
+    final response = await _httpQueryClient.sendBounded(
+      request,
+      maxBytes: 256 * 1024,
+      timeout: const Duration(seconds: 8),
+      call: null,
+      decorate: (client, active) => HostedRelayHttpClient(
+        ref.read(hostedRelayAuthProvider),
+        scope,
+        inner: client,
+        canSend: () => active() && current(),
+      ),
+    );
+    if (!current())
+      throw StateError('Huddle request belongs to a retired session');
+    return (response, pubkey);
   }
 }

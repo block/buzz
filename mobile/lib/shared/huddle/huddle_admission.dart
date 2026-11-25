@@ -1,12 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:nostr/nostr.dart' as nostr;
-import 'package:uuid/uuid.dart';
 
-import '../crypto/event_signing.dart';
-import '../relay/nostr_models.dart';
 import '../relay/relay_provider.dart';
 import '../relay/relay_session.dart';
 import 'huddle_room.dart';
@@ -44,7 +39,6 @@ final class HuddleAdmissionException implements Exception {
 }
 
 const huddleSideRoomHintTopic = 'buzz.huddle.side-room';
-const _huddleCommandKind = 24811;
 
 final huddleAdmissionProvider = Provider<HuddleAdmissionClient>(
   (ref) => _RelayHuddleAdmission(ref.read(relaySessionProvider.notifier)),
@@ -63,7 +57,7 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
       'op': 'join',
       'parent_channel_id': parameters.parentChannelId,
       'started_event_id': ?startedEventId,
-    }, retry: true);
+    });
     return _grant(reply['grant'], pubkey, parameters);
   }
 
@@ -102,50 +96,49 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
       'op': 'leave',
       'admission': grant.admission,
       'room': grant.room,
-    }, retry: true);
+    });
   }
 
   Future<(Map<String, dynamic>, String)> _request(
     HuddleConnectionParameters parameters,
-    Map<String, Object> content, {
-    bool retry = false,
-  }) async {
+    Map<String, Object> content,
+  ) async {
     final scope = RelayConfig(
       baseUrl: parameters.relayWebSocketUrl,
       nsec: parameters.nsec,
     );
-    final signed = signNostrEvent(
-      kind: _huddleCommandKind,
-      content: jsonEncode(content),
-      tags: [
-        ['h', parameters.ephemeralChannelId],
-        ['request', const Uuid().v4()],
-      ],
-      secretKey: nostr.Nip19.decode(payload: parameters.nsec).data,
+    final (response, pubkey) = await relay.requestHuddle(
+      scope,
+      parameters.ephemeralChannelId,
+      content,
     );
-    final event = NostrEvent.fromJson(signed.toMap());
-    var reply = const <String, dynamic>{};
+    final success = response.statusCode >= 200 && response.statusCode < 300;
+    final Object? decoded;
     try {
-      reply = await relay.requestHuddle(event, scope);
-    } on RelayAckLostError {
-      if (!retry) rethrow;
-      reply = await relay.requestHuddle(event, scope);
-    } on TimeoutException {
-      if (!retry) rethrow;
-      reply = await relay.requestHuddle(event, scope);
+      decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      if (success) throw _invalidReply;
+      throw _requestError(response.statusCode, null);
     }
-    if (reply['ok'] != true) {
-      throw HuddleAdmissionException(switch (reply['code']) {
-        'disabled' => 'Huddles are unavailable on this relay.',
-        'not_found' => 'This Huddle is no longer available.',
-        'not_member' => 'not a member',
-        'denied' => 'Huddle access denied.',
-        _ => 'Unable to get a Huddle admission.',
-      });
+    if (decoded is! Map<String, dynamic>) {
+      if (success) throw _invalidReply;
+      throw _requestError(response.statusCode, null);
     }
-    return (reply, signed.pubkey);
+    if (!success || decoded['ok'] != true) {
+      throw _requestError(response.statusCode, decoded['code']);
+    }
+    return (decoded, pubkey);
   }
 }
+
+HuddleAdmissionException _requestError(int status, Object? code) =>
+    HuddleAdmissionException(switch ((status, code)) {
+      (_, 'disabled') => 'Huddles are unavailable on this relay.',
+      (_, 'not_found') => 'This Huddle is no longer available.',
+      (_, 'not_member') => 'not a member',
+      (401 || 403, _) || (_, 'denied') => 'Huddle access denied.',
+      _ => 'Unable to get a Huddle admission.',
+    });
 
 const _invalidReply = HuddleAdmissionException(
   'The relay returned an invalid Huddle admission.',
