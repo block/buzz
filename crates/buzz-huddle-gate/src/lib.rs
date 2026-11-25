@@ -21,7 +21,7 @@
 use vstd::prelude::*;
 
 mod names;
-pub use names::{identity, parse_identity, parse_room, room_name, Name};
+pub use names::{identity, parse_identity, parse_room, room_name, Name, Parsed};
 
 verus! {
 

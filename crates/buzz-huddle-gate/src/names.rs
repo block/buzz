@@ -6,6 +6,39 @@
 //! room outside `prefix` is not ours.
 use crate::Key;
 
+impl Key {
+    /// The four big-endian words of a 32-byte x-only pubkey.
+    pub fn from_bytes(b: [u8; 32]) -> Self {
+        let w = |i: usize| {
+            let mut x = [0u8; 8];
+            x.copy_from_slice(&b[i * 8..i * 8 + 8]);
+            u64::from_be_bytes(x)
+        };
+        Key(w(0), w(1), w(2), w(3))
+    }
+
+    /// The inverse of [`Key::from_bytes`].
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        for (i, w) in [self.0, self.1, self.2, self.3].into_iter().enumerate() {
+            b[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        b
+    }
+}
+
+/// What the sweep makes of a room name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Parsed {
+    /// Under our prefix and canonical.
+    Ours(Name),
+    /// Not under `<prefix>:`: another relay's room. The sweep skips it.
+    Foreign,
+    /// Under our prefix but not a canonical room name. Every participant in
+    /// it is invalid.
+    Malformed,
+}
+
 /// A parsed room name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Name {
@@ -73,8 +106,7 @@ fn parse_uuid(s: &str) -> Option<u128> {
     if b.len() != 36 || [8, 13, 18, 23].iter().any(|&i| b[i] != b'-') {
         return None;
     }
-    let u = hex(&s.replace('-', ""), 32)?;
-    (uuid(u) == s).then_some(u)
+    hex(&s.replace('-', ""), 32)
 }
 
 /// The inverse of [`identity`].
@@ -85,13 +117,20 @@ pub fn parse_identity(s: &str) -> Option<(Key, u128)> {
     Some((Key(w(0)?, w(1)?, w(2)?, w(3)?), hex(a, 32)?))
 }
 
-/// The inverse of [`room_name`] for rooms under `prefix`; `None` for anything
-/// else, including another relay's prefix.
-pub fn parse_room(prefix: &str, s: &str) -> Option<Name> {
+/// The inverse of [`room_name`]. UUIDs are `Uuid::as_u128()` values,
+/// admissions 32 lowercase hex. `prefix` must be nonempty and contain no
+/// `:`, or every name is [`Parsed::Malformed`].
+pub fn parse_room(prefix: &str, s: &str) -> Parsed {
     if prefix.is_empty() || prefix.contains(':') {
-        return None;
+        return Parsed::Malformed;
     }
-    let rest = s.strip_prefix(prefix)?.strip_prefix(':')?;
+    let Some(rest) = s.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')) else {
+        return Parsed::Foreign;
+    };
+    parse_ours(rest).map_or(Parsed::Malformed, Parsed::Ours)
+}
+
+fn parse_ours(rest: &str) -> Option<Name> {
     let mut parts = rest.splitn(4, ':');
     let community = parse_uuid(parts.next()?)?;
     let huddle = parse_uuid(parts.next()?)?;

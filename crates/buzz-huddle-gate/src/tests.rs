@@ -132,6 +132,21 @@ fn a_side_room_needs_an_agent() {
 }
 
 #[test]
+fn key_is_four_big_endian_words() {
+    let mut b = [0u8; 32];
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = i as u8;
+    }
+    let k = Key::from_bytes(b);
+    assert_eq!(k.0, 0x0001_0203_0405_0607);
+    assert_eq!(k.3, 0x1819_1a1b_1c1d_1e1f);
+    assert_eq!(k.to_bytes(), b);
+    // The identity's key half is the pubkey's hex, byte for byte.
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(identity(k, 0xfa), format!("{hex}:{:032x}", 0xfa));
+}
+
+#[test]
 fn names_round_trip() {
     let key = Key(0xdead, 1, u64::MAX, 0);
     let names = [
@@ -149,8 +164,9 @@ fn names_round_trip() {
     for n in names {
         let s = room_name("buzz", n);
         assert!(s.len() <= 256, "LiveKit's default max_room_name_length");
-        assert_eq!(parse_room("buzz", &s), Some(n), "{s}");
-        assert_eq!(parse_room("other", &s), None);
+        assert_eq!(parse_room("buzz", &s), Parsed::Ours(n), "{s}");
+        assert_eq!(parse_room("other", &s), Parsed::Foreign);
+        assert_eq!(parse_room("buz", &s), Parsed::Foreign);
     }
     let id = identity(key, 7);
     assert_eq!(id.len(), 97);
@@ -175,24 +191,51 @@ fn names_are_canonical() {
             admission: 1,
         },
     );
-    let bad = [
+    // Another relay's rooms: skipped by the sweep.
+    let foreign = [
         String::new(),
         "buzz".into(),
-        "buzz:".into(),
         main.to_uppercase(),
+        side.replacen("buzz", "buzzx", 1),
+        format!("x{main}"),
+    ];
+    for s in &foreign {
+        assert_eq!(parse_room("buzz", s), Parsed::Foreign, "{s:?}");
+    }
+    // Ours but not canonical: every participant in it is invalid.
+    let malformed = [
+        "buzz:".into(),
+        format!("buzz:{}", main["buzz:".len()..].to_uppercase()),
         format!("{main}:"),
         format!("{main}:agent"),
         format!("{main}:agent:"),
         format!("{main}:other:{}", identity(OWNER, 1)),
         format!("{side}:x"),
-        side.replacen("buzz", "buzzx", 1),
+        format!(
+            "{main}:agent:{}",
+            identity(Key(0xabcd, 0, 0, 0xef), 0xfa).to_uppercase()
+        ),
         main.replacen('-', "", 1),
-        format!("x{main}"),
     ];
-    for s in &bad {
-        assert_eq!(parse_room("buzz", s), None, "{s:?}");
+    for s in &malformed {
+        assert_eq!(parse_room("buzz", s), Parsed::Malformed, "{s:?}");
     }
-    assert_eq!(parse_room("", &main.replacen("buzz", "", 1)), None);
+    // The two case variants differ from a canonical name only in case.
+    for s in &malformed[1..2] {
+        assert!(matches!(
+            parse_room("buzz", &s.to_lowercase()),
+            Parsed::Ours(_)
+        ));
+    }
+    assert!(matches!(
+        parse_room("buzz", &malformed[7].to_lowercase()),
+        Parsed::Ours(_)
+    ));
+    assert_eq!(
+        parse_room("", &main.replacen("buzz", "", 1)),
+        Parsed::Malformed
+    );
+    assert_eq!(parse_room("a:b", &main), Parsed::Malformed);
     let id = identity(Key(0xabcd, 0, 0, 0xef), 0xfa);
     assert_ne!(id.to_uppercase(), id);
     assert_ne!(main.to_uppercase(), main);
@@ -202,6 +245,7 @@ fn names_are_canonical() {
         id[1..].to_string(),
         id.replacen(':', "", 1),
         format!("+{}", &id[1..]),
+        format!("0{id}"),
     ] {
         assert_eq!(parse_identity(&s), None, "{s:?}");
     }
