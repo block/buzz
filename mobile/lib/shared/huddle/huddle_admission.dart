@@ -22,10 +22,11 @@ final class HuddleConnectionParameters {
 }
 
 abstract interface class HuddleAdmissionClient {
-  Future<HuddleGrant> join(
-    HuddleConnectionParameters parameters, {
-    String? startedEventId,
-  });
+  Future<HuddleGrant> join(HuddleConnectionParameters parameters);
+  Future<DateTime> renew(
+    HuddleConnectionParameters parameters,
+    HuddleGrant main,
+  );
   Future<List<HuddleGrant>> sideRooms(
     HuddleConnectionParameters parameters,
     HuddleGrant main,
@@ -34,8 +35,9 @@ abstract interface class HuddleAdmissionClient {
 }
 
 final class HuddleAdmissionException implements Exception {
-  const HuddleAdmissionException(this.message);
+  const HuddleAdmissionException(this.message, {this.retryAfter});
   final String message;
+  final Duration? retryAfter;
 }
 
 const huddleSideRoomHintTopic = 'buzz.huddle.side-room';
@@ -49,16 +51,27 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
   final RelaySessionNotifier relay;
 
   @override
-  Future<HuddleGrant> join(
-    HuddleConnectionParameters parameters, {
-    String? startedEventId,
-  }) async {
+  Future<HuddleGrant> join(HuddleConnectionParameters parameters) async {
     final (reply, pubkey) = await _request(parameters, {
       'op': 'join',
       'parent_channel_id': parameters.parentChannelId,
-      'started_event_id': ?startedEventId,
     });
     return _grant(reply['grant'], pubkey, parameters);
+  }
+
+  @override
+  Future<DateTime> renew(
+    HuddleConnectionParameters parameters,
+    HuddleGrant main,
+  ) async {
+    final (reply, _) = await _request(parameters, {
+      'op': 'renew',
+      'admission': main.admission,
+    });
+    final seconds = reply['deadline'];
+    final deadline = seconds is int ? huddleDeadline(seconds) : null;
+    if (deadline == null) throw _invalidReply;
+    return deadline;
   }
 
   @override
@@ -76,9 +89,8 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
     for (final value in values) {
       final grant = _grant(value, pubkey, parameters);
       if (grant.room == main.room ||
-          grant.admission == main.admission ||
+          grant.identity != main.identity ||
           grant.url != main.url ||
-          grant.deadline.isAfter(main.deadline) ||
           grants.containsKey(grant.room)) {
         throw _invalidReply;
       }
@@ -92,11 +104,7 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
     HuddleConnectionParameters parameters,
     HuddleGrant grant,
   ) async {
-    await _request(parameters, {
-      'op': 'leave',
-      'admission': grant.admission,
-      'room': grant.room,
-    });
+    await _request(parameters, {'op': 'leave', 'admission': grant.admission});
   }
 
   Future<(Map<String, dynamic>, String)> _request(
@@ -113,32 +121,40 @@ final class _RelayHuddleAdmission implements HuddleAdmissionClient {
       content,
     );
     final success = response.statusCode >= 200 && response.statusCode < 300;
-    final Object? decoded;
+    Object? decoded;
     try {
       decoded = jsonDecode(utf8.decode(response.bodyBytes));
     } on FormatException {
       if (success) throw _invalidReply;
-      throw _requestError(response.statusCode, null);
     }
-    if (decoded is! Map<String, dynamic>) {
-      if (success) throw _invalidReply;
-      throw _requestError(response.statusCode, null);
+    if (!success) {
+      final code = switch (decoded) {
+        {'error': {'code': final String code}} => code,
+        _ => null,
+      };
+      final status = response.statusCode;
+      final retrySeconds = int.tryParse(response.headers['retry-after'] ?? '');
+      throw HuddleAdmissionException(
+        switch ((status, code)) {
+          (_, 'disabled') => 'Huddles are unavailable on this relay.',
+          (404, _) || (_, 'not_found') => 'This Huddle is no longer available.',
+          (_, 'not_member') => 'not a member',
+          (401 || 403, _) || (_, 'denied') => 'Huddle access denied.',
+          _ => 'Unable to get a Huddle admission.',
+        },
+        retryAfter: status == 429 || status >= 500
+            ? Duration(
+                seconds: retrySeconds != null && retrySeconds > 0
+                    ? retrySeconds.clamp(1, 120)
+                    : 5,
+              )
+            : null,
+      );
     }
-    if (!success || decoded['ok'] != true) {
-      throw _requestError(response.statusCode, decoded['code']);
-    }
+    if (decoded is! Map<String, dynamic>) throw _invalidReply;
     return (decoded, pubkey);
   }
 }
-
-HuddleAdmissionException _requestError(int status, Object? code) =>
-    HuddleAdmissionException(switch ((status, code)) {
-      (_, 'disabled') => 'Huddles are unavailable on this relay.',
-      (_, 'not_found') => 'This Huddle is no longer available.',
-      (_, 'not_member') => 'not a member',
-      (401 || 403, _) || (_, 'denied') => 'Huddle access denied.',
-      _ => 'Unable to get a Huddle admission.',
-    });
 
 const _invalidReply = HuddleAdmissionException(
   'The relay returned an invalid Huddle admission.',
@@ -162,10 +178,11 @@ HuddleGrant _grant(
           room.isNotEmpty &&
           admission.isNotEmpty &&
           identity == '$pubkey:$admission' &&
-          deadline > 0 &&
-          deadline < 8640000000000) {
+          deadline > 0) {
+    final expiry = huddleDeadline(deadline);
     final uri = Uri.tryParse(url);
-    if (uri != null &&
+    if (expiry != null &&
+        uri != null &&
         uri.hasAuthority &&
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty &&
@@ -180,10 +197,7 @@ HuddleGrant _grant(
         room: room,
         admission: admission,
         identity: identity,
-        deadline: DateTime.fromMillisecondsSinceEpoch(
-          deadline * 1000,
-          isUtc: true,
-        ),
+        deadline: expiry,
       );
     }
   }

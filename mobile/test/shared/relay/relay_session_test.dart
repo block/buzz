@@ -33,18 +33,25 @@ void main() {
       };
       final requests = <http.Request>[];
       var fail = false;
+      var denied = false;
       final socketReady = Completer<_ControlledRelaySocket>();
       final sockets = <_ControlledRelaySocket>[];
       final session = RelaySessionNotifier(
         httpClient: http_testing.MockClient((request) async {
           requests.add(request);
           if (fail) throw http.ClientException('reply lost');
+          if (denied) {
+            return http.Response('{"error":{"code":"denied"}}', 403);
+          }
           final command = jsonDecode(request.body) as Map<String, dynamic>;
           return http.Response(
             jsonEncode({
-              'ok': true,
               if (command['op'] == 'join') 'grant': grant,
-              if (command['op'] == 'side_rooms') 'grants': [],
+              if (command['op'] == 'renew') 'deadline': 1800000060,
+              if (command['op'] == 'side_rooms')
+                'grants': [
+                  {...grant, 'room': 'scoped-room:agent:agent-admission'},
+                ],
             }),
             200,
           );
@@ -95,19 +102,22 @@ void main() {
         parentChannelId: 'parent',
         ephemeralChannelId: _channelId,
       );
-      final main = await admission.join(parameters, startedEventId: 'started');
+      final main = await admission.join(parameters);
       expect(main.room, 'scoped-room');
       expect(main.deadline.millisecondsSinceEpoch, 1800000000000);
-      expect(await admission.sideRooms(parameters, main), isEmpty);
+      expect(
+        (await admission.renew(parameters, main)).millisecondsSinceEpoch,
+        1800000060000,
+      );
+      final sides = await admission.sideRooms(parameters, main);
+      expect(sides.single.identity, main.identity);
+      expect(sides.single.room, 'scoped-room:agent:agent-admission');
       await admission.leave(parameters, main);
       expect(requests.map((request) => jsonDecode(request.body)), [
-        {
-          'op': 'join',
-          'parent_channel_id': 'parent',
-          'started_event_id': 'started',
-        },
+        {'op': 'join', 'parent_channel_id': 'parent'},
+        {'op': 'renew', 'admission': 'seat'},
         {'op': 'side_rooms', 'admission': 'seat'},
-        {'op': 'leave', 'admission': 'seat', 'room': 'scoped-room'},
+        {'op': 'leave', 'admission': 'seat'},
       ]);
 
       final proofIds = <String>{};
@@ -141,6 +151,19 @@ void main() {
         expect(proofIds.add(proof.id), isTrue);
       }
 
+      denied = true;
+      await expectLater(
+        admission.renew(parameters, main),
+        throwsA(
+          isA<HuddleAdmissionException>()
+              .having(
+                (error) => error.message,
+                'message',
+                'Huddle access denied.',
+              )
+              .having((error) => error.retryAfter, 'retryAfter', isNull),
+        ),
+      );
       fail = true;
       await expectLater(
         admission.join(parameters),
@@ -157,7 +180,7 @@ void main() {
         ),
         throwsStateError,
       );
-      expect(requests, hasLength(4));
+      expect(requests, hasLength(6));
       expect(sockets, hasLength(1));
       expect(session.state.status, SessionStatus.disconnected);
       expect(

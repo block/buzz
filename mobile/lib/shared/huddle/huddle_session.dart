@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../features/age_gate/age_signal_provider.dart';
@@ -210,24 +212,17 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
         return;
       }
       state = state.copyWith(phase: HuddleSessionPhase.connecting);
-      final grant = await call.admissions.join(
-        parameters,
-        startedEventId: startedEventId,
-      );
+      final grant = await call.admissions.join(parameters);
       if (!_current(call)) {
         call.release(grant);
         return;
       }
       call.grant = grant;
-      final remaining = grant.deadline.difference(DateTime.now());
-      if (remaining <= Duration.zero) {
+      if (!grant.deadline.isAfter(clock.now())) {
         await _fail(call, 'This Huddle admission expired.');
         return;
       }
-      call.expiry = Timer(
-        remaining,
-        () => unawaited(_fail(call, 'This Huddle admission expired.')),
-      );
+      _setDeadline(call, grant.deadline);
 
       call.audioStart = call.audio.start();
       await call.audioStart;
@@ -239,12 +234,17 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
       );
       await room.connect(grant);
       if (!_current(call)) return;
+      if (!call.deadline!.isAfter(clock.now())) {
+        await _fail(call, 'This Huddle admission expired.');
+        return;
+      }
       await room.setMuted(state.isMuted);
       if (!_current(call)) return;
       state = state.copyWith(
         phase: HuddleSessionPhase.connected,
         wasAdmitted: true,
       );
+      _scheduleRenewal(call, call.deadline!.difference(clock.now()) ~/ 2);
       _updateRoster(call);
       _queueSideRefresh(call);
     } on HuddleAdmissionException catch (error) {
@@ -252,6 +252,52 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
     } catch (_) {
       await _fail(call, 'Unable to connect to the Huddle.');
     }
+  }
+
+  void _setDeadline(_HuddleCall call, DateTime deadline) {
+    call.deadline = deadline;
+    call.expiry?.cancel();
+    call.expiry = Timer(
+      deadline.difference(clock.now()),
+      () => unawaited(_fail(call, 'This Huddle admission expired.')),
+    );
+  }
+
+  void _scheduleRenewal(_HuddleCall call, Duration delay) {
+    const minimum = Duration(seconds: 1);
+    if (delay < minimum) delay = minimum;
+    if (delay >= call.deadline!.difference(clock.now())) return;
+    call.renewal = Timer(delay, () {
+      if (_current(call) && call.deadline!.isAfter(clock.now())) {
+        call.renewing = _renewLease(call);
+      }
+    });
+  }
+
+  Future<void> _renewLease(_HuddleCall call) async {
+    Duration? retry;
+    try {
+      final renewed = await call.admissions.renew(call.parameters, call.grant!);
+      if (!_current(call) || !call.deadline!.isAfter(clock.now())) return;
+      final unchanged = renewed.isAtSameMomentAs(call.deadline!);
+      _setDeadline(call, renewed);
+      _scheduleRenewal(
+        call,
+        unchanged
+            ? const Duration(seconds: 5)
+            : renewed.difference(clock.now()) ~/ 2,
+      );
+      return;
+    } on HuddleAdmissionException catch (error) {
+      retry = error.retryAfter;
+    } on TimeoutException {
+      retry = const Duration(seconds: 5);
+    } on http.ClientException {
+      retry = const Duration(seconds: 5);
+    } catch (_) {
+      // The current lease still applies if the relay cannot confirm renewal.
+    }
+    if (_current(call) && retry != null) _scheduleRenewal(call, retry);
   }
 
   Future<bool> openMicrophoneSettings() =>
@@ -333,6 +379,8 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
         unawaited(_fail(call, 'The Huddle connection ended.'));
       case HuddleRoomChange.hint:
         _queueSideRefresh(call);
+      case HuddleRoomChange.deadline:
+        break;
     }
   }
 
@@ -369,28 +417,38 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
         for (final grant in grants) {
           if (!_current(call)) return;
           if (call.sides.containsKey(grant.room)) continue;
-          final remaining = grant.deadline.difference(DateTime.now());
+          final remaining = grant.deadline.difference(clock.now());
           if (remaining <= Duration.zero) continue;
           final side = _HuddleSideRoom(call.createRoom(true));
           call.sides[grant.room] = side;
-          side.expiry = Timer(
-            remaining,
-            () => _endSide(call, grant.room, side),
-          );
+          _setSideDeadline(call, grant.room, side, grant.deadline);
           side.changes = side.room.changes.listen((change) {
             if (change == HuddleRoomChange.closed) {
-              _endSide(call, grant.room, side);
+              unawaited(_endSide(call, grant.room, side));
+            } else if (change == HuddleRoomChange.deadline ||
+                change == HuddleRoomChange.reconnected) {
+              if (!_current(call) || call.sides[grant.room] != side) return;
+              if (side.room.admissionDeadline case final deadline?) {
+                _setSideDeadline(call, grant.room, side, deadline);
+              }
             }
           });
           try {
             await side.room.connect(grant);
             if (!_current(call)) return;
             if (call.sides[grant.room] != side) continue;
+            final deadline = side.room.admissionDeadline ?? grant.deadline;
+            if (!deadline.isAfter(clock.now())) {
+              await _endSide(call, grant.room, side);
+              continue;
+            }
+            _setSideDeadline(call, grant.room, side, deadline);
             side.ready = true;
             await side.room.setMuted(state.isMuted);
           } catch (_) {
-            if (call.sides[grant.room] == side)
+            if (call.sides[grant.room] == side) {
               await call.closeSide(grant.room);
+            }
             rethrow;
           }
         }
@@ -404,14 +462,33 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
     }
   }
 
-  void _endSide(_HuddleCall call, String room, _HuddleSideRoom side) {
+  void _setSideDeadline(
+    _HuddleCall call,
+    String room,
+    _HuddleSideRoom side,
+    DateTime deadline,
+  ) {
+    side.expiry?.cancel();
+    side.expiry = Timer(deadline.difference(clock.now()), () {
+      unawaited(_endSide(call, room, side, refresh: true));
+    });
+  }
+
+  Future<void> _endSide(
+    _HuddleCall call,
+    String room,
+    _HuddleSideRoom side, {
+    bool refresh = false,
+  }) async {
     if (!_current(call) || call.sides[room] != side) return;
-    unawaited(
-      call.closeSide(room).onError((_, _) {
-        debugPrint('Unable to finish agent audio cleanup.');
-      }),
-    );
     state = state.copyWith(issue: 'Agent audio is unavailable.');
+    try {
+      await call.closeSide(room);
+    } catch (_) {
+      debugPrint('Unable to finish agent audio cleanup.');
+      return;
+    }
+    if (refresh && _current(call)) _queueSideRefresh(call);
   }
 
   bool _current(_HuddleCall call) => ref.mounted && identical(_call, call);
@@ -451,7 +528,10 @@ final class _HuddleCall {
   HuddleRoom? main;
   Future<void>? audioStart;
   StreamSubscription<HuddleRoomChange>? mainChanges;
+  DateTime? deadline;
   Timer? expiry;
+  Timer? renewal;
+  Future<void>? renewing;
   final sides = <String, _HuddleSideRoom>{};
   bool sideRefreshRequested = false;
   bool sideRefreshRunning = false;
@@ -466,6 +546,7 @@ final class _HuddleCall {
 
   Future<void> close() async {
     expiry?.cancel();
+    renewal?.cancel();
     _cancel(mainChanges);
     try {
       await Future.wait([
@@ -500,10 +581,17 @@ final class _HuddleCall {
   void release(HuddleGrant grant) {
     // Local capture is already stopped. A dead relay cannot keep it open.
     unawaited(
-      admissions.leave(parameters, grant).onError((_, _) {
+      _leaveAfterRenewal(grant).onError((_, _) {
         debugPrint('Unable to release the Huddle admission.');
       }),
     );
+  }
+
+  Future<void> _leaveAfterRenewal(HuddleGrant grant) async {
+    // Let a request already in flight settle before sending leave. Media
+    // cleanup and the UI never wait for either request.
+    if (renewing case final pending?) await pending;
+    await admissions.leave(parameters, grant);
   }
 }
 

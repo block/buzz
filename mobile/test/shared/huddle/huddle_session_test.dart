@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:buzz/features/age_gate/age_signal_provider.dart';
 import 'package:buzz/shared/huddle/huddle.dart';
+import 'package:clock/clock.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -58,6 +60,93 @@ void main() {
     },
   );
 
+  test('renews the main lease and observes the side lease independently', () {
+    fakeAsync((time) {
+      final harness = _Harness();
+      final start = clock.now();
+      harness.admissions.mainDeadline = start.add(const Duration(seconds: 120));
+      harness.admissions.side = _grant(
+        'side',
+        deadline: start.add(const Duration(seconds: 100)),
+      );
+
+      unawaited(harness.controller.join(_parameters));
+      time.flushMicrotasks();
+      expect(harness.side.connects, 1);
+
+      final renewal = Completer<DateTime>();
+      harness.admissions.renewResponse = renewal.future;
+      time.elapse(const Duration(seconds: 59));
+      expect(harness.admissions.renewals, 0);
+      time.elapse(const Duration(seconds: 1));
+      expect(harness.admissions.renewals, 1);
+      renewal.completeError(
+        const HuddleAdmissionException(
+          'temporarily unavailable',
+          retryAfter: Duration(seconds: 3),
+        ),
+      );
+      time.flushMicrotasks();
+
+      final retry = Completer<DateTime>();
+      harness.admissions.renewResponse = retry.future;
+      time.elapse(const Duration(seconds: 3));
+      expect(harness.admissions.renewals, 2);
+      retry.complete(start.add(const Duration(seconds: 183)));
+      time.flushMicrotasks();
+
+      harness.side.admissionDeadline = start.add(const Duration(seconds: 150));
+      harness.side.emit(HuddleRoomChange.deadline);
+      time.elapse(const Duration(seconds: 58));
+      expect(harness.main.closed.isCompleted, isFalse);
+      expect(harness.side.closed.isCompleted, isFalse);
+
+      final late = Completer<DateTime>();
+      harness.admissions.renewResponse = late.future;
+      time.elapse(const Duration(seconds: 2));
+      expect(harness.admissions.renewals, 3);
+      harness.admissions.side = null;
+      time.elapse(const Duration(seconds: 27));
+      expect(harness.side.closed.isCompleted, isTrue);
+      expect(harness.main.closed.isCompleted, isFalse);
+      unawaited(harness.controller.leave());
+      time.flushMicrotasks();
+      expect(harness.state.phase, HuddleSessionPhase.idle);
+      expect(harness.audio.running, isFalse);
+      expect(harness.side.closed.isCompleted, isTrue);
+      expect(harness.admissions.departures, isEmpty);
+      late.complete(start.add(const Duration(seconds: 243)));
+      time.elapse(const Duration(minutes: 3));
+      expect(harness.admissions.departures, ['main']);
+      expect(harness.admissions.renewals, 3);
+    });
+  });
+
+  test('closes local media when renewal never succeeds before expiry', () {
+    fakeAsync((time) {
+      final harness = _Harness();
+      harness.admissions.mainDeadline = clock.now().add(
+        const Duration(seconds: 120),
+      );
+      final pending = Completer<DateTime>();
+      harness.admissions.renewResponse = pending.future;
+      unawaited(harness.controller.join(_parameters));
+      time.flushMicrotasks();
+
+      time.elapse(const Duration(seconds: 119));
+      expect(harness.audio.running, isTrue);
+      expect(harness.admissions.renewals, 1);
+      time.elapse(const Duration(seconds: 1));
+      expect(harness.audio.running, isFalse);
+      expect(harness.state.phase, HuddleSessionPhase.failed);
+
+      pending.complete(clock.now().add(const Duration(minutes: 2)));
+      time.elapse(const Duration(minutes: 2));
+      expect(harness.admissions.renewals, 1);
+      expect(harness.state.phase, HuddleSessionPhase.failed);
+    });
+  });
+
   test('retiring a call discards a pending side-room response', () async {
     final harness = _Harness();
     final completion = Completer<List<HuddleGrant>>();
@@ -88,13 +177,13 @@ void main() {
   );
 }
 
-HuddleGrant _grant(String room) => HuddleGrant(
+HuddleGrant _grant(String room, {DateTime? deadline}) => HuddleGrant(
   url: 'wss://livekit.example',
   token: 'test-grant',
   room: room,
   admission: room,
   identity: 'owner:$room',
-  deadline: DateTime.now().add(const Duration(hours: 1)),
+  deadline: deadline ?? clock.now().add(const Duration(hours: 1)),
 );
 
 final class _Harness {
@@ -135,14 +224,24 @@ final class _Age extends AgeSignalNotifier {
 final class _Admissions implements HuddleAdmissionClient {
   HuddleGrant? side;
   Future<List<HuddleGrant>>? sideResponse;
+  DateTime? mainDeadline;
+  Future<DateTime>? renewResponse;
+  int renewals = 0;
   final sideRequested = Completer<void>();
   final departures = <String>[];
 
   @override
-  Future<HuddleGrant> join(
-    HuddleConnectionParameters parameters, {
-    String? startedEventId,
-  }) async => _grant('main');
+  Future<HuddleGrant> join(HuddleConnectionParameters parameters) async =>
+      _grant('main', deadline: mainDeadline);
+
+  @override
+  Future<DateTime> renew(
+    HuddleConnectionParameters parameters,
+    HuddleGrant main,
+  ) async {
+    renewals++;
+    return renewResponse ?? main.deadline;
+  }
 
   @override
   Future<List<HuddleGrant>> sideRooms(
@@ -190,6 +289,9 @@ final class _Room implements HuddleRoom {
   final closed = Completer<void>();
   final muteChanges = <bool>[];
   var connects = 0;
+
+  @override
+  DateTime? admissionDeadline;
 
   @override
   List<String> get pubkeys => ['owner', 'someone'];

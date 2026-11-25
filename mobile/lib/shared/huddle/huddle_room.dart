@@ -24,6 +24,10 @@ final class HuddleGrant {
   final DateTime deadline;
 }
 
+DateTime? huddleDeadline(int seconds) => seconds > 0 && seconds < 8640000000000
+    ? DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true)
+    : null;
+
 enum HuddleRoomChange {
   roster,
   speakers,
@@ -31,6 +35,7 @@ enum HuddleRoomChange {
   reconnected,
   closed,
   hint,
+  deadline,
 }
 
 /// Media boundary for one independently owned LiveKit Room.
@@ -38,6 +43,7 @@ abstract interface class HuddleRoom {
   Stream<HuddleRoomChange> get changes;
   List<String> get pubkeys;
   Map<String, double> get speakers;
+  DateTime? get admissionDeadline;
   Future<void> connect(HuddleGrant grant);
   Future<void> setMuted(bool muted);
   Future<void> close();
@@ -77,12 +83,21 @@ final class LiveKitHuddleRoom implements HuddleRoom {
       ..on<lk.RoomDisconnectedEvent>((_) {
         if (_joined) _changes.add(HuddleRoomChange.closed);
       })
+      ..on<lk.ParticipantAttributesChanged>((event) {
+        if (_publishOnly &&
+            event.participant == _room.localParticipant &&
+            event.attributes.containsKey(_deadlineAttribute)) {
+          _changes.add(HuddleRoomChange.deadline);
+        }
+      })
       ..on<lk.DataReceivedEvent>((event) {
         if (!_publishOnly && event.topic == hintTopic && event.data.isEmpty) {
           _changes.add(HuddleRoomChange.hint);
         }
       });
   }
+
+  static const _deadlineAttribute = 'buzz.deadline';
 
   final bool _publishOnly;
   final lk.Room _room;
@@ -112,6 +127,13 @@ final class LiveKitHuddleRoom implements HuddleRoom {
       }
     }
     return levels;
+  }
+
+  @override
+  DateTime? get admissionDeadline {
+    final value = _room.localParticipant?.attributes[_deadlineAttribute];
+    final seconds = value == null ? null : int.tryParse(value);
+    return seconds == null ? null : huddleDeadline(seconds);
   }
 
   @override

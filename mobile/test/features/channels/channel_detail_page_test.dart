@@ -23683,17 +23683,21 @@ final class _HuddleTestAudio implements HuddlePlatformAudio {
 
 final class _FakeHuddleAdmission implements HuddleAdmissionClient {
   @override
-  Future<HuddleGrant> join(
-    HuddleConnectionParameters parameters, {
-    String? startedEventId,
-  }) async => HuddleGrant(
-    url: 'wss://livekit.example',
-    room: parameters.ephemeralChannelId,
-    token: 'test-grant',
-    identity: 'self:admission',
-    admission: 'admission',
-    deadline: DateTime.now().add(const Duration(hours: 1)),
-  );
+  Future<HuddleGrant> join(HuddleConnectionParameters parameters) async =>
+      HuddleGrant(
+        url: 'wss://livekit.example',
+        room: parameters.ephemeralChannelId,
+        token: 'test-grant',
+        identity: 'self:admission',
+        admission: 'admission',
+        deadline: DateTime.now().add(const Duration(hours: 1)),
+      );
+
+  @override
+  Future<DateTime> renew(
+    HuddleConnectionParameters parameters,
+    HuddleGrant main,
+  ) async => main.deadline;
 
   @override
   Future<List<HuddleGrant>> sideRooms(
@@ -23744,6 +23748,9 @@ final class _HuddleTestRoom implements HuddleRoom {
   void emitFailure() {
     scheduleMicrotask(() => _changes.add(HuddleRoomChange.closed));
   }
+
+  @override
+  DateTime? get admissionDeadline => null;
 
   @override
   List<String> get pubkeys => _peers.values.toList();
