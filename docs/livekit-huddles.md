@@ -120,18 +120,26 @@ lease. A failed renew is not an eviction; the deadline is.
 
 An attribute change makes LiveKit refresh the token at once
 (`participant.go:859-890`, `roommanager.go:627-632`), and that update can
-land arbitrarily late, after a loss of authority or a removal. The model has
-it as its own step, unguarded; it is harmless because the relay decides a
-renew only for a valid seat, the deadline it sets never revives one that has
-passed, and the sweep still removes the participant (`renew-unchecked`
-breaks `Eviction`).
+land arbitrarily late, after a loss of authority, a removal, or the deadline
+it extends. LiveKit has no compare-and-set on attributes, so nothing fences
+the write: a renew decided at 119 s for a deadline of 120 s may land at 121 s
+and bring the admission back to 239 s, and another pod then sees a live
+deadline and may renew again. That is the client's own renewal, asked for in
+time, so it is accepted rather than fenced. What bounds it: the relay decides
+a renew only for a valid admission, the deadline written is absolute
+(decision time + lease, never extended on apply), and the sweep removes on
+any loss of authority whatever the deadline (`renew-unchecked` breaks
+`Eviction`). So an admission retires within one lease plus one sweep tick of
+its last renew decision. The model makes the late write revive the deadline;
+the coverage check `RenewBeforeDeadline` must be violated to show it does.
 
 `leave` removes at once, but changes no Buzz fact, so a join of the same
 admission already past LiveKit's check can register afterwards and the sweep
 keeps it until the deadline. The client never renews an admission it left, so
 **the deadline is what retires an admission**: after a leave, a lost join
-reply, or a crash, within one lease plus one sweep tick. The model checks this
-as `Retirement`.
+reply, or a crash, within one lease plus one sweep tick of the last renew
+decision. The model checks this as `Retirement`: once the deadline has passed
+and no renew is in flight, the admission eventually holds no seat.
 
 Side-room hint: when an agent is seated, the relay sends RoomService
 `SendData`, reliable, topic `buzz.huddle.side-room`, empty payload, with
@@ -298,7 +306,7 @@ Bad fixtures for each live beside the existing ones.
 
 | Layer | What | Where |
 |---|---|---|
-| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`; seeded faults; the coverage check | `docs/spec/LiveKitHuddle.tla`, `check.sh livekit` |
+| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`; seeded faults; the coverage checks `NeverRejoinAfterRemove` and `RenewBeforeDeadline` | `docs/spec/LiveKitHuddle.tla`, `check.sh livekit` |
 | Policy | Verus proves `decide` meets the model's rules; Cargo compiles the same body | `crates/buzz-huddle-gate`, `just verify-huddle-gate` |
 | Runtime | Traces replayed by the independent checker; CI fails on an illegal step | `crates/buzz-conformance` |
 | System | Live e2e against the pinned livekit-server; each gate runs its failing control first | `crates/buzz-test-client/tests/e2e_livekit.rs` |
@@ -331,7 +339,7 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
 | `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
-| `DecideRenew`, `ApplyRenew` | the `renew` op's `decide`; `UpdateParticipant` and LiveKit's refresh on claims change |
+| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` on every dependent seat, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SweepStep` fairness | the webhook, hook and tick triggers above |
