@@ -60,10 +60,25 @@ pub enum ReadIntent {
         /// Fixed anchor; retry must not substitute the latest message.
         message_id: String,
     },
-    /// Flag a context unread until the next `mark_through`.
+    /// Read one message without moving the context's read position. Only
+    /// what the list draws per message changes: a mention of the person
+    /// stops being unread. A message that does not tag them changes nothing.
+    MarkRead {
+        /// Channel or canonical thread the message belongs to.
+        target: ReadTarget,
+        /// The message read.
+        message_id: String,
+    },
+    /// Flag a context unread until the next `mark_through`. With a message,
+    /// also move the read position back to just before it, if it had
+    /// passed it: that message and everything after it is unread again,
+    /// mentions included. Nothing before it is read by this.
     MarkUnread {
         /// Channel or canonical thread being flagged.
         target: ReadTarget,
+        /// The first message to show unread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     /// Follow, mute or reset a context.
     SetState {
@@ -79,7 +94,8 @@ impl ReadIntent {
     pub fn target(&self) -> &ReadTarget {
         match self {
             ReadIntent::MarkThrough { target, .. }
-            | ReadIntent::MarkUnread { target }
+            | ReadIntent::MarkRead { target, .. }
+            | ReadIntent::MarkUnread { target, .. }
             | ReadIntent::SetState { target, .. } => target,
         }
     }
@@ -95,4 +111,35 @@ pub enum IntentOutcome {
     Blocked,
     /// Invalid operands; no changes committed for this intent.
     Invalid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn intents_parse_strictly() {
+        let target = json!({"channel_id": Uuid::nil()});
+        let parse = |value: serde_json::Value| serde_json::from_value::<ReadIntent>(value);
+        assert!(matches!(
+            parse(json!({"type":"mark_unread","target":target})),
+            Ok(ReadIntent::MarkUnread {
+                message_id: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({"type":"mark_unread","target":target,"message_id":"ab"})),
+            Ok(ReadIntent::MarkUnread {
+                message_id: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({"type":"mark_read","target":target,"message_id":"ab"})),
+            Ok(ReadIntent::MarkRead { .. })
+        ));
+        assert!(parse(json!({"type":"mark_read","target":target})).is_err());
+    }
 }
