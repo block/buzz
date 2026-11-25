@@ -195,7 +195,9 @@ Valid(p) ==
 
 -----------------------------------------------------------------------------
 \* LiveKit's revocation check (pkg/service/auth.go:114-125, 144-155).  A
-\* token with no room skips it and joins whatever room the request names.
+\* token with no room skips it.  Under the empty-room fault it then joins
+\* any room, the worst case: today the server refuses it later (utils.go:387),
+\* which is the only fence, so the relay never mints one.
 Holds(s) == s.adm \in roomless \/ tok[s] = "fresh" \/ (tok[s] = "stale" /\ s \notin tomb)
 
 Init ==

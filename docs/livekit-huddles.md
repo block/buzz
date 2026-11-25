@@ -47,7 +47,9 @@ Room names never come from the client. Community is the request host's
 community (row zero of [multi-tenant-conformance.md](multi-tenant-conformance.md));
 the huddle is the path's channel id. Every token names exactly one nonempty
 room: LiveKit skips its revocation check for a token without one
-(`pkg/service/auth.go:114`), and such a token can join any room.
+(`pkg/service/auth.go:114`). At the pinned commit the join is then refused
+(`no room name`, `utils.go:387`, Sami's gate G6), but that is the only thing
+standing between a roomless token and any room, so we never mint one.
 
 ## Grants
 
@@ -187,7 +189,10 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   (`roomservice.go:256-262`), although the Rust `livekit-api` 0.11 doc comment
   says milliseconds. A unit test pins seconds.
 - Without `revoke_token_ts`, a tombstone write failure is swallowed
-  (`roomservice.go:268-271`). Always pass it, so a failure surfaces.
+  (`roomservice.go:268-271`), and the cutoff is now with no leeway, so a
+  token issued in the last 60 s still joins (gate G2). Always pass it.
+- The cutoff also refuses the relay's own new mints for that identity for
+  30 s (gate G8). Harmless: every join is a new admission, so a new identity.
 - Removal and tombstone are not atomic: the participant is gone before the
   tombstone write that can fail. Presence is therefore not the retry ledger.
   A token that survives can only rejoin, which the sweep sees and removes
