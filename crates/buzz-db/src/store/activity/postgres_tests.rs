@@ -2140,3 +2140,91 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     };
     assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
 }
+
+/// When only the shared rows fail, the writer's retry leaves the people's rows
+/// it already wrote alone, so "mark unread from here" made between the two
+/// attempts stands.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_writer_retry_keeps_a_rewind_between_attempts() {
+    let f = fixture().await;
+    f.list().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+
+    // A reader's rebuild holds the shared row, so the writer's shared write
+    // times out on its lock and is retried; my own row is written first.
+    let mut holder = f.pool.begin().await.expect("begin holder");
+    sqlx::query(
+        "SELECT 1 FROM channel_heads WHERE community_id = $1 AND channel_id = $2 FOR UPDATE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .execute(&mut *holder)
+    .await
+    .expect("hold the row");
+    let mine = f.event(&f.me, 9, "mine", 30, vec![]);
+    let (_, inserted) =
+        f.db.insert_event_with_thread_metadata(
+            crate::Scope::Channel(f.community, f.channel),
+            &mine,
+            None,
+        )
+        .await
+        .expect("store event");
+    assert!(inserted);
+    // My post moved my position past the mention, before the shared write
+    // failed. Read the row directly: a list read would wait on the held row.
+    let position = || {
+        let (pool, community, channel) = (f.pool.clone(), f.community, f.channel);
+        let me = f.me.public_key().to_bytes();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT through_message_id FROM personal_read_frontiers \
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 \
+                    AND root_id = ''::bytea",
+            )
+            .bind(community.as_uuid())
+            .bind(me.as_slice())
+            .bind(channel)
+            .fetch_optional(&pool)
+            .await
+            .expect("my position")
+            .flatten()
+        }
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while position().await.as_deref() != Some(mine.id.as_bytes().as_slice()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "my post moved my position"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Between the attempts: mark unread from the mention.
+    assert_eq!(
+        f.intent(ReadIntent::MarkUnread {
+            target: f.target(None),
+            message_id: Some(shout.id.to_hex()),
+        })
+        .await,
+        IntentOutcome::Applied
+    );
+    holder.rollback().await.expect("release the row");
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    // The retry ran: the shared row has my post.
+    let head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT head_id FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("head");
+    assert_eq!(head.as_deref(), Some(mine.id.as_bytes().as_slice()));
+    // And it did not move my position past the mention again.
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    assert!(f.conversation().await.unread);
+}

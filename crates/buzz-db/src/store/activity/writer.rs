@@ -582,6 +582,12 @@ async fn write_round(
             continue;
         };
         staged.attempts += 1;
+        if !people_unwritten {
+            // They landed. Writing them again could undo what the person did
+            // since, such as "mark unread from here".
+            staged.people.clear();
+            staged.parents.clear();
+        }
         if staged.attempts < WRITE_ATTEMPTS {
             again.insert(channel, staged);
             continue;
