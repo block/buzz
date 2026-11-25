@@ -1,0 +1,311 @@
+# Huddles on LiveKit
+
+Status: contract for the implementation PR. The formal model is
+[`docs/spec/LiveKitHuddle.tla`](spec/LiveKitHuddle.tla), checked by
+`docs/spec/check.sh livekit` (see [Verification](#verification)).
+
+## Summary
+
+Huddle media runs on a self-hosted LiveKit server, deployed separately from
+the relay. The relay is not a media proxy. It decides who may be in which room,
+mints a short LiveKit token bound to one exact room, and later evicts. The
+client takes the token straight to LiveKit.
+
+```
+  client ──(1) POST /huddle/{id}  NIP-98 + NIP-FI ──► relay ── Postgres (authority)
+    │      ◄─(2) { url, token, room, admission, … } ──┘  │
+    │                                                     │ (4) RoomService over HTTPS:
+    └─(3) WSS + UDP/TCP/TURN, token ──► LiveKit ◄─────────┘     list, remove, update
+                                         │
+                                         └─(5) signed webhooks ──► relay (triggers only)
+```
+
+1. Relay: `decide` from Buzz state; mint; sweep; nothing else.
+2. LiveKit: enforces the token's room and grants; holds revocation tombstones.
+3. Webhooks and timers: tell the relay *when* to look, never *what* is allowed.
+
+The relay keeps **no seat table**. LiveKit's participant list is a cache of
+Buzz authority, and the sweep re-derives every participant's validity from
+Buzz state with the same pure `decide` that minted it. Restarting either side
+loses nothing that matters: the relay re-sweeps, and a restarted single-node
+LiveKit has no participants.
+
+The old WebSocket huddle transport (`crates/buzz-relay/src/audio/`, the
+`/huddle/{id}/audio` route, mesh huddle ownership, `buzz-audio-client`) is
+removed. There is no fallback: without LiveKit configured, huddles are off.
+
+## Names
+
+| Thing | Form | Notes |
+|---|---|---|
+| Admission | 32 lowercase hex (128 random bits) | One per `join`. Opaque to clients. |
+| Identity | `<pubkey hex>:<admission>` | Stable across reconnects; two devices are two admissions. |
+| Main room | `<prefix>:<community uuid>:<huddle uuid>` | `prefix` is `BUZZ_LIVEKIT_ROOM_PREFIX`, default `buzz`. |
+| Side room | `<main room>:agent:<agent identity>` | One per seated agent admission. |
+
+Room names never come from the client. Community is the request host's
+community (row zero of [multi-tenant-conformance.md](multi-tenant-conformance.md));
+the huddle is the path's channel id. Every token names exactly one nonempty
+room: LiveKit skips its revocation check for a token without one
+(`pkg/service/auth.go:114`), and such a token can join any room.
+
+## Grants
+
+Every token sets every grant explicitly. Anything not listed is false.
+
+| Seat | roomJoin | canPublish (sources) | canSubscribe | canPublishData | canUpdateOwnMetadata |
+|---|---|---|---|---|---|
+| Human, main room | true | microphone, camera, screen_share | true | false | false |
+| Agent, main room | true | microphone | **false** | false | false |
+| Agent, its side room | true | none | true | false | false |
+| Agent's owner, side room | true | microphone | **false** | false | false |
+
+Nobody else gets a side-room seat. With `canSubscribe` false in the main room
+and only its owner able to publish in the side room, an agent hears exactly its
+owner (Tyler's owner-only listening rule, enforced by LiveKit, not the client).
+
+Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
+`exp` = `min(deadline, now + 10 min)`, and attributes the client cannot change:
+
+- `buzz.deadline`: Unix seconds, now + 120 s at mint. The admission ends here
+  unless renewed. A side seat's deadline is the earlier of its two
+  admissions' (the agent's and the seat holder's), so a side seat never
+  outlives either one.
+- `buzz.owner`: agent seats only, the owner pubkey from the verified NIP-OA tag.
+- `buzz.fi`: when NIP-FI is on, `<issuer> <iat>` of the verified assertion
+  (and, for an agent, of its owner's), so any pod's sweep can run the same
+  issuer-scoped deny check `nip_fi_http.rs` runs on requests.
+
+## Wire
+
+All requests are `POST /huddle/{channel_id}` with a JSON body, authenticated
+like `/buzz/v1`: NIP-98 with payload hash, NIP-98 replay guard, NIP-FI
+admission and deny map, relay membership, community ban
+(`api/buzz_v1/auth.rs::authorize`). A paused relay WebSocket does not matter:
+a locked phone with call audio can still make an HTTP request. The response
+carries `Cache-Control: private, no-store` and is never logged, persisted or
+fanned out.
+
+| Body | Success (200) |
+|---|---|
+| `{"op":"join","parent_channel_id":"<uuid>"?}` | `{"grant":Grant}` |
+| `{"op":"renew","admission":"…"}` | `{"deadline":<secs>}` |
+| `{"op":"side_rooms","admission":"…"}` | `{"grants":[Grant…]}`: the complete current set; empty means leave all side rooms |
+| `{"op":"leave","admission":"…"}` | `{}`: removes the admission from its main room and every side room |
+
+`Grant = {url, token, room, admission, identity, deadline}`; `deadline` is
+Unix seconds (the Buzz admission deadline, not token expiry). Refusals are
+`403 {"error":{"code":"denied"}}`, and an unreadable dependency is `503` with
+`Retry-After`, the shapes `/buzz/v1` already uses. A NIP-FI refusal keeps the
+NIP-FI wire contract. `parent_channel_id` is the existing ephemeral-huddle
+linkage check, never authority.
+
+Every request carries a fresh NIP-98 proof bound to the body's hash; a retry
+is a new request with a new proof, never a replay of the old one.
+
+`renew` re-runs `decide` against the current request's proof and, on success,
+sets `buzz.deadline` (and `buzz.fi`) on every seat of the admission with
+`UpdateParticipant` (attributes only; no permission change, so no revocation
+side effect, `roomservice.go:345`). Clients renew at half the lease. A failed
+renew is not an eviction; the deadline is.
+
+`leave` removes at once, but changes no Buzz fact, so a join of the same
+admission already past LiveKit's check can register afterwards and the sweep
+keeps it until the deadline. The client never renews an admission it left, so
+**the deadline is what retires an admission**: after a leave, a lost join
+reply, or a crash, within one lease plus one sweep tick. The model checks this
+as `Retirement`.
+
+Side-room hint: when an agent is seated, the relay sends RoomService
+`SendData`, reliable, topic `buzz.huddle.side-room`, empty payload, with
+`destination_identities` = exactly the owner's main-room identities (never
+empty: empty broadcasts, `pkg/rtc/room.go:2146-2177`). It carries no
+authority. On a hint, and on every main-room reconnect, the owner's client
+calls `side_rooms`.
+
+## Authority
+
+`decide(party, room) -> Option<Grant>` is the whole policy, a pure function
+in `crates/buzz-huddle-gate`, verified with Verus (see
+[Verification](#verification)). `party` is the admission's key, its community,
+whether it is an agent and its owner, and `authorized`. `authorized` folds what
+the relay already enforces for huddles today, each read from Postgres or the
+request:
+
+- relay membership and community ban;
+- channel exists, not archived, write role in the huddle and in its lifecycle
+  parent (the rules of `check_membership_for_admission` today, ported with
+  their tests);
+- `buzz.deadline` is in the future, and so is the deadline of every
+  admission a side seat depends on;
+- no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
+  restores);
+- for an agent, the NIP-OA owner link, and the owner's own authority.
+
+The sweep takes the community and huddle from the room name alone, never from
+the request or webhook that triggered it. A room with another prefix is not
+ours and is skipped; a room in our prefix naming an unknown or deleted
+community is invalid. A side room's name embeds the agent's exact identity
+and a side seat's identity is the holder's exact main identity, so another
+admission of the same key cannot stand in for either.
+
+```
+decide(p, Main{c})          = p.authorized ∧ p.community = c
+                              → { publish: mic (+camera, screen if human), subscribe: ¬agent }
+decide(p, Side{c, agent a}) = p.authorized ∧ a.authorized ∧ a.agent ∧ p.community = a.community = c
+                              ∧ ( p = a             → { publish: none, subscribe: true }
+                                | p.key = a.owner ∧ ¬p.agent → { publish: mic, subscribe: false } )
+```
+
+Mint calls `decide` for the requested seat. The sweep calls it for each
+participant, and also checks that the participant's current permissions equal
+the grant. A `None`, a mismatch, or an identity or room name that does not
+parse is invalid.
+
+### Revocation
+
+Removing a participant is `RemoveParticipant(room, identity, revoke_token_ts =
+now_secs + 30)`. LiveKit then rejects every token for that identity in that
+room issued before the cutoff (`roomservice.go:238-277`). Two traps:
+
+- `revoke_token_ts` is Unix **seconds** within ±60 s of LiveKit's clock
+  (`roomservice.go:256-262`), although the Rust `livekit-api` 0.11 doc comment
+  says milliseconds. A unit test pins seconds.
+- Without `revoke_token_ts`, a tombstone write failure is swallowed
+  (`roomservice.go:268-271`). Always pass it, so a failure surfaces.
+- Removal and tombstone are not atomic: the participant is gone before the
+  tombstone write that can fail. Presence is therefore not the retry ledger.
+  A token that survives can only rejoin, which the sweep sees and removes
+  again, and every token dies at `min(deadline, 10 min)`. The model has a
+  removal whose tombstone fails, with strong fairness only for removals whose
+  tombstone is stored.
+
+LiveKit must run with `token_revocation.enabled: true` and a TTL above the
+longest token (default `11m10s` against our 10 min). This needs a
+livekit-server build that includes livekit/livekit#4344 (merged after
+v1.13.11); the deployment pins that commit.
+
+**What this does not guarantee.** A join that passed LiveKit's revocation
+check before the tombstone was written can register afterwards, and LiveKit
+then refreshes its token with `nbf` = now, which is after the cutoff
+(`roommanager.go:779`; protocol `auth/accesstoken.go:221-222`). No number of
+removals prevents that. The model's `NeverRejoinAfterRemove` check is violated
+on purpose to show this race. What holds instead is **eviction**: the sweep
+removes such a participant again on its join webhook, or on the next tick.
+That eviction is the guarantee, with these bounds:
+
+- **T1:** the sweep removes an invalid participant within one tick, 30 s,
+  well under LiveKit's 5 min refresh interval (`roommanager.go:63`);
+- **T2:** a join registers within 30 s of passing the check (LiveKit gives up
+  after three attempts of 3-5 s, `rtcservice.go:408`).
+
+Under T1 and T2 a refreshed token can only be fresh for a participant the
+sweep would keep. Established media keeps flowing until the removal lands,
+so huddle authority ends within one sweep tick, not instantly.
+
+### The sweep
+
+The sweep runs `valid` on LiveKit participants and removes the invalid ones.
+It runs:
+
+- for one participant, on a verified `participant_joined` webhook;
+- for one pubkey's identities, on a ban, NIP-FI disconnect, owner revoke or
+  membership or role change (the existing disconnect hooks);
+- for every `<prefix>:` room, on a jittered 30 s tick (`ListRooms`,
+  `ListParticipants`). With Redis configured, one pod at a time holds the
+  tick, through a short `SET NX EX` lease. Either way the tick is idempotent.
+
+Webhooks are verified with the LiveKit API secret, and a forged, duplicated,
+late or reordered webhook changes nothing: it only makes the relay look. Huddle
+lifecycle events (`48101` joined, `48102` left, `48103` ended) are signed by
+the relay from verified webhooks of *valid* participants. Liveness (`48104`)
+comes from `ListParticipants`. Join authority never comes from either.
+
+## Configuration
+
+| Variable | Meaning |
+|---|---|
+| `BUZZ_LIVEKIT_URL` | Client-facing `wss://` URL, returned in grants. Huddles are off when unset. |
+| `BUZZ_LIVEKIT_API_URL` | RoomService base URL, default derived from `BUZZ_LIVEKIT_URL`. |
+| `BUZZ_LIVEKIT_API_KEY`, `BUZZ_LIVEKIT_API_SECRET` | Shared with LiveKit; signs tokens, RoomService calls and webhooks. |
+| `BUZZ_LIVEKIT_ROOM_PREFIX` | Room name prefix, default `buzz`. Lets one LiveKit serve several relays. |
+
+`docker-compose.yml` gains a `livekit` service at the pinned commit with
+`token_revocation.enabled: true` and `webhook` pointed at the relay.
+
+## Trace and conformance
+
+The relay emits one trace step per authority effect, at one seam (the
+`livekit` module's effect calls). The independent checker in
+`crates/buzz-conformance` replays a trace per huddle against the model. The
+trace scope is one huddle across many requests, because the races the model
+covers span requests (Dawn's proposal). Steps, each carrying the community
+and huddle:
+
+| Step | Fields |
+|---|---|
+| `mint` | `party`, `room`, `grant`, `decision` (the `decide` inputs) |
+| `refuse` | `party`, `room` |
+| `sweep` | `identity`, `room`, `valid`, the `decide` inputs |
+| `remove` | `identity`, `room`, `revoke_ts_s` |
+| `webhook` | `event`, `identity`, `room` |
+
+The checker rejects a trace where:
+
+- a `mint`'s room is outside its host community, or its grant differs from
+  the model's;
+- two identities from different communities share a room;
+- a side-room publisher is not the agent's owner;
+- a `sweep` with `valid = false` has no following `remove`;
+- `revoke_ts_s` is not seconds within 60 s of the step's time;
+- a webhook precedes a mint, or is the cause of any `mint`.
+
+Bad fixtures for each live beside the existing ones.
+
+## Verification
+
+| Layer | What | Where |
+|---|---|---|
+| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`; seeded faults; the coverage check | `docs/spec/LiveKitHuddle.tla`, `check.sh livekit` |
+| Policy | Verus proves `decide` meets the model's rules; Cargo compiles the same body | `crates/buzz-huddle-gate`, `just verify-huddle-gate` |
+| Runtime | Traces replayed by the independent checker; CI fails on an illegal step | `crates/buzz-conformance` |
+| System | Live e2e against the pinned livekit-server; each gate runs its failing control first | `crates/buzz-test-client/tests/e2e_livekit.rs` |
+
+Seeded design errors and the property each must break:
+
+| Fault | Breaks |
+|---|---|
+| `client-community`: room community from client input | `MintAuthorized` |
+| `room-no-community`: room name without the community | `CommunitySeparation` |
+| `side-unscoped`: side room grant across communities | `CommunitySeparation` |
+| `empty-room`: token with no room | `CommunitySeparation` |
+| `side-any-member`: any human may publish in a side room | `SidePublishOwnerOnly` |
+| `agent-publishes-side`: agent may publish in its side room | `SidePublishOwnerOnly` |
+| `agent-hears-main`: agent subscribes in the main room | `AgentDeafInMain` |
+| `no-revocation`: remove without a tombstone | `Eviction` |
+| `single-remove`: never remove a seat twice | `Eviction` |
+| `sweep-main-only`: sweep skips side rooms | `Eviction` |
+| `webhook-authority`: a join webhook vouches for a seat | `Eviction` |
+| `no-deadline`: the sweep ignores `buzz.deadline` | `Retirement` |
+| `side-agent-unbound`: a side seat outlives the agent admission | `Retirement` |
+
+## Implementation correspondence
+
+| Model action | Code |
+|---|---|
+| `MintMain`, `MintSide` | `livekit::grant` (`join`, `side_rooms` ops) → `buzz_huddle_gate::decide` → token |
+| `Valid` | `buzz_huddle_gate::decide` via `livekit::sweep::valid` |
+| `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
+| `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
+| `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
+| `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
+| `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
+| `SweepStep` fairness | the webhook, hook and tick triggers above |
+
+## Not covered
+
+- Media already flowing between a loss of authority and the removal (bounded
+  by T1). LiveKit closes established media only on removal.
+- A LiveKit server whose clock is more than 60 s off the relay's: every
+  removal then fails loudly, and the sweep keeps retrying.
+- Desktop (block/buzz-app) client work, in its own PR.

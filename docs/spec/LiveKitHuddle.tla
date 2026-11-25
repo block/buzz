@@ -1,0 +1,364 @@
+---------------------------- MODULE LiveKitHuddle ----------------------------
+(***************************************************************************)
+(* Huddle media authority: client <-> Buzz relay <-> LiveKit.              *)
+(*                                                                         *)
+(* The relay is not a media proxy.  It decides, mints a short LiveKit JWT  *)
+(* bound to one exact room, and later evicts.  The client takes the token  *)
+(* straight to LiveKit.  LiveKit presence is a cache of Buzz authority:    *)
+(* the relay keeps no seat table, and a sweep re-derives every seat's      *)
+(* validity from Buzz state (docs/livekit-huddles.md).                     *)
+(*                                                                         *)
+(* WHAT IS CHECKED                                                         *)
+(*                                                                         *)
+(*   Safety (invariants):                                                  *)
+(*     MintAuthorized        the relay mints only for a key that holds     *)
+(*                           authority in the room's own community.        *)
+(*     CommunitySeparation   participants who share a room were admitted   *)
+(*                           in the same community.                        *)
+(*     SidePublishOwnerOnly  in an agent's side room only the agent's      *)
+(*                           owner can publish, so the agent hears only    *)
+(*                           its owner.                                    *)
+(*     AgentDeafInMain       an agent never subscribes in a main room.     *)
+(*   Liveness:                                                             *)
+(*     Eviction              once a key loses authority in a community,    *)
+(*                           eventually it holds no seat there, and no     *)
+(*                           side room of its admissions has anyone, for   *)
+(*                           good.                                         *)
+(*     Retirement            once an admission's deadline passes, it and   *)
+(*                           its side room eventually hold no seat, for    *)
+(*                           good.  An explicit leave removes at once, but *)
+(*                           a join already past LiveKit's check outlives  *)
+(*                           it, so the deadline is what retires an        *)
+(*                           admission (leave, lost join reply, crash).    *)
+(*                                                                         *)
+(*   "A revoked seat never rejoins" is NOT a property of this design, and  *)
+(*   cannot be one on LiveKit: a join that passed LiveKit's revocation     *)
+(*   check before the tombstone was written registers afterwards, and the  *)
+(*   server then hands it a refreshed token issued after the cutoff.  The  *)
+(*   coverage check NeverRejoinAfterRemove must be violated to show the    *)
+(*   model reaches that race; Eviction shows the sweep closes it.          *)
+(*                                                                         *)
+(* HOW IT IS CHECKED                                                       *)
+(*                                                                         *)
+(*   docs/spec/check.sh livekit-* runs TLC.  The design as specified must  *)
+(*   pass.  Each element of Faults is a seeded design error and must       *)
+(*   violate the property check.sh names for it.                           *)
+(*                                                                         *)
+(* MODELING DECISIONS                                                      *)
+(*                                                                         *)
+(*   - One huddle id exists in every community, the worst case for         *)
+(*     separation: only the community distinguishes the two huddles.      *)
+(*   - auth[k] is the set of communities where key k may be in the huddle *)
+(*     now.  It folds membership, role, ban, archive, NIP-FI assertion and *)
+(*     agent-owner link: each only ever removes authority here.  Regaining *)
+(*     authority is a fresh admission, so it is left out.  An admission's  *)
+(*     own deadline is separate (gone): only its client renews it, and     *)
+(*     renewing never revives a deadline that has passed.                  *)
+(*   - The sweep reads the community from the room name alone, never from  *)
+(*     the request or webhook that triggered it.                           *)
+(*   - Every token ever issued, by the relay or by LiveKit's refresh, may  *)
+(*     be presented any number of times: bearer tokens leak.  A seat (an   *)
+(*     identity in a room) holds its best token: fresh, stale or none.     *)
+(*   - LiveKit's join is two steps, as in the server (pkg/service/         *)
+(*     auth.go:114-125 then rtcservice.go:402-410): the revocation check,  *)
+(*     then registration.  Anything may happen in between.                 *)
+(*   - No clock.  RemoveParticipant with revoke_token_ts = now + 30 s      *)
+(*     rejects every token of that identity and room issued before then    *)
+(*     (roomservice.go:256-262 adds the leeway that auth.go:154 takes      *)
+(*     away), so a removal makes the seat's tokens stale.  A token LiveKit *)
+(*     refreshes later is fresh, which is the worst case for the 30 s.     *)
+(*   - Timing.  LiveKit refreshes a participant's token on join and every *)
+(*     5 min (roommanager.go:63, 779-790).  A refreshed token beats a      *)
+(*     removal only if issued 30 s or more after it.  So a removed seat   *)
+(*     cannot come back if                                                 *)
+(*       T1  the relay removes an invalid participant within its sweep     *)
+(*           period, which is well under 5 min, and                        *)
+(*       T2  a join registers within 30 s of passing LiveKit's check (the  *)
+(*           server gives up after 3 attempts of 3-5 s, rtcservice.go:408).*)
+(*     Under T1 and T2 the only refresh that is not stale is one for a     *)
+(*     participant the sweep would keep.                                   *)
+(*   - Webhooks and the periodic tick both just run the sweep for one      *)
+(*     participant, so they are one action.  A forged or replayed webhook  *)
+(*     is harmless because it only triggers a check against Buzz state.    *)
+(*   - RemoveParticipant removes, then writes the tombstone, and the write *)
+(*     can fail (roomservice.go:265-273).  The participant is gone either  *)
+(*     way, so presence is no retry ledger; the next use of a surviving    *)
+(*     token is.  Strong fairness: the revocation store is not down for    *)
+(*     ever.                                                               *)
+(***************************************************************************)
+EXTENDS Naturals
+
+CONSTANTS
+    Humans, Agents,     \* keys
+    Owner,              \* Owner[g]: the human who owns agent g
+    Communities,
+    InitAuth,           \* InitAuth[k]: communities where key k starts authorized
+    Main, None, NoAdm,  \* model values: the main room, a room name without a
+                        \* community, no admission
+    MaxRestarts,        \* bound on LiveKit restarts
+    Leaves,             \* model explicit leaves and deadlines
+    History,            \* record removals, for the coverage check
+    Faults              \* seeded design errors; {} for the design as specified
+
+Keys == Humans \cup Agents
+FaultNames ==
+    {"client-community", "room-no-community", "side-unscoped", "side-any-member",
+     "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
+     "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
+     "side-agent-unbound"}
+
+ASSUME Owner \in [Agents -> Humans]
+ASSUME InitAuth \in [Keys -> SUBSET Communities]
+ASSUME Leaves \in BOOLEAN /\ History \in BOOLEAN /\ Faults \subseteq FaultNames
+Fault(f) == f \in Faults
+
+VARIABLES
+    auth,      \* Buzz state: [Keys -> SUBSET Communities]
+    adms,      \* adms[<<k, hc>>]: the community of key k's admission on host
+               \* hc, or NoAdm.  The relay stores none of this: it is what
+               \* the identity and the room name encode.  One admission per
+               \* key and host suffices; a second device repeats the checks.
+    tok,       \* tok[s]: the best token seat s holds: "fresh", "stale", "none"
+    roomless,  \* admissions holding a token that names no room
+    pending,   \* seats whose join passed LiveKit's check, not yet registered
+    present,   \* LiveKit participants
+    tomb,      \* seats in LiveKit's revocation store
+    restarts,  \* LiveKit restarts so far
+    gone,      \* admissions whose deadline has passed
+    removed,   \* history: seats the relay has removed
+    unauth     \* history: the relay minted without authority
+vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+
+Adm == Keys \X Communities
+Live == {i \in Adm : adms[i] # NoAdm}
+Key(i) == i[1]
+Com(i) == adms[i]
+Agent(i) == Key(i) \in Agents
+
+\* A room name: the huddle's main room (side = Main), or the side room of
+\* agent admission side.
+Rooms == [c : Communities \cup {None}, side : {Main} \cup (Agents \X Communities)]
+RoomName(c, side) == [c |-> IF Fault("room-no-community") THEN None ELSE c, side |-> side]
+Seats == [adm : Adm, room : Rooms]
+Seat(i, r) == [adm |-> i, room |-> r]
+LiveRooms == {RoomName(c, a) : c \in Communities, a \in {Main} \cup (Live \cap (Agents \X Communities))}
+
+-----------------------------------------------------------------------------
+\* The relay's decision (crates/buzz-huddle-gate).  LiveKit enforces the
+\* grants a token carries; they are a function of the admission and room.
+
+\* canPublish (microphone) and canSubscribe for admission i in room r.
+Pub(i, r) == IF r.side = Main THEN TRUE ELSE ~Agent(i) \/ Fault("agent-publishes-side")
+Sub(i, r) == IF r.side = Main THEN ~Agent(i) \/ Fault("agent-hears-main") ELSE Agent(i)
+
+\* May the holder of main admission m get a seat in agent admission a's
+\* side room?  The agent itself, or its owner, in the same community.
+SideOk(m, a) ==
+    /\ Agent(a)
+    /\ Com(m) = Com(a) \/ Fault("side-unscoped")
+    /\ \/ m = a
+       \/ Key(m) = Owner[Key(a)]
+       \/ Fault("side-any-member") /\ ~Agent(m)
+    /\ Com(m) \in auth[Key(m)]
+    /\ Com(a) \in auth[Key(a)]
+    /\ m \notin gone /\ a \notin gone
+
+\* The sweep's verdict for a LiveKit participant, from Buzz state and the
+\* participant's identity, room name and relay-set attributes alone.
+Valid(p) ==
+    \/ LET c == p.room.c IN
+       /\ c \in auth[Key(p.adm)]
+       /\ p.adm \notin gone \/ Fault("no-deadline")
+       \* A side room's name embeds its main room and the agent's identity,
+       \* so the sweep binds both exact admissions: the seat's identity
+       \* must be the one admitted in that main room (so its community is
+       \* c), and another admission of the same key cannot stand in for a.
+       /\ p.room.side # Main =>
+            LET a == p.room.side IN
+            /\ Com(p.adm) = c
+            /\ c \in auth[Key(a)]
+            /\ a \notin gone \/ Fault("side-agent-unbound")
+            /\ p.adm = a \/ Key(p.adm) = Owner[Key(a)]
+    \* The relay trusts LiveKit's report that a participant joined.
+    \/ Fault("webhook-authority")
+
+-----------------------------------------------------------------------------
+\* LiveKit's revocation check (pkg/service/auth.go:114-125, 144-155).  A
+\* token with no room skips it and joins whatever room the request names.
+Holds(s) == s.adm \in roomless \/ tok[s] = "fresh" \/ (tok[s] = "stale" /\ s \notin tomb)
+
+Init ==
+    /\ auth = InitAuth
+    /\ adms = [i \in Adm |-> NoAdm]
+    /\ tok = [s \in Seats |-> "none"]
+    /\ roomless = {}
+    /\ pending = {}
+    /\ present = {}
+    /\ tomb = {}
+    /\ restarts = 0
+    /\ gone = {}
+    /\ removed = {}
+    /\ unauth = FALSE
+
+Mint(i, r, ok) ==
+    /\ IF Fault("empty-room")
+       THEN roomless' = roomless \cup {i} /\ UNCHANGED tok
+       ELSE tok' = [tok EXCEPT ![Seat(i, r)] = "fresh"] /\ UNCHANGED roomless
+    /\ unauth' = (unauth \/ ~ok)
+
+\* Key k asks the relay on host community hc for a main-room seat.  The
+\* community comes from the request host, never from the client: under the
+\* fault, a client-claimed community cc is used instead.
+MintMain(k, hc, cc) ==
+    LET c == IF Fault("client-community") THEN cc ELSE hc
+        i == <<k, hc>>
+    IN /\ adms[i] = NoAdm
+       /\ hc \in auth[k]
+       /\ adms' = [adms EXCEPT ![i] = c]
+       /\ Mint(i, RoomName(c, Main), c \in auth[k])
+       /\ UNCHANGED <<auth, pending, present, tomb, restarts, gone, removed>>
+
+\* The holder of main admission m asks for its seat in agent admission a's
+\* side room, which is named in a's community.  Asking again re-mints.
+MintSide(m, a) ==
+    /\ SideOk(m, a)
+    /\ Mint(m, RoomName(Com(a), a), Com(a) \in auth[Key(m)] /\ m \notin gone /\ a \notin gone)
+    /\ UNCHANGED <<auth, adms, pending, present, tomb, restarts, gone, removed>>
+
+\* LiveKit step 1: a holder presents a token for seat s.  The seat may be
+\* present already: a second join of one identity replaces the first, as a
+\* reconnecting client's does.
+Pass(s) ==
+    /\ s \notin pending
+    /\ Holds(s)
+    /\ pending' = pending \cup {s}
+    /\ UNCHANGED <<auth, adms, tok, roomless, present, tomb, restarts, gone, removed, unauth>>
+
+\* LiveKit step 2: the join registers (rtcservice.go:402-410).  Anything may
+\* happen between the two steps.
+Register(p) ==
+    /\ pending' = pending \ {p}
+    /\ present' = present \cup {p}
+    /\ UNCHANGED <<auth, adms, tok, roomless, tomb, restarts, gone, removed, unauth>>
+
+\* LiveKit refreshes a participant's token, issued now (roommanager.go:779,
+\* 789, 1175; protocol auth/accesstoken.go:221-222 sets nbf to now).  Only
+\* a valid participant gets a fresh one, by timing assumptions T1 and T2
+\* (see MODELING DECISIONS): every other refresh lands inside the window
+\* revoke_token_ts covers and is stale, which changes nothing here.
+Refresh(p) ==
+    /\ Valid(p)
+    /\ tok[p] # "fresh"
+    /\ tok' = [tok EXCEPT ![p] = "fresh"]
+    /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+
+\* RemoveParticipant with revoke_token_ts (roomservice.go:238-277): the
+\* participant goes, and if the tombstone is stored every token the seat
+\* holds is stale.
+Remove(p, stored) ==
+    /\ present' = present \ {p}
+    /\ IF Fault("no-revocation") \/ ~stored THEN UNCHANGED <<tok, tomb>>
+       ELSE /\ tomb' = tomb \cup {p}
+            /\ tok' = [tok EXCEPT ![p] = IF @ = "none" THEN "none" ELSE "stale"]
+    /\ removed' = IF History \/ Fault("single-remove") THEN removed \cup {p} ELSE removed
+
+\* The relay sweeps one participant: on a tick, a verified webhook, or a
+\* ban or NIP-FI disconnect.
+Sweep(p, stored) ==
+    /\ ~Valid(p)
+    /\ Fault("sweep-main-only") => p.room.side = Main
+    /\ Fault("single-remove") => p \notin removed
+    /\ Remove(p, stored)
+    /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, unauth>>
+
+\* An explicit leave removes every seat of admission i and of its side
+\* room.  It changes no Buzz fact, so a join of i already past LiveKit's
+\* check registers afterwards and the sweep keeps it until i's deadline.
+Leave(i) ==
+    \E p \in present :
+        /\ p.adm = i \/ p.room.side = i
+        /\ Remove(p, TRUE)
+        /\ UNCHANGED <<auth, adms, roomless, pending, restarts, gone, unauth>>
+
+\* Admission i's deadline passes: its client left, lost the join reply,
+\* or stopped renewing.
+Expire(i) ==
+    /\ gone' = gone \cup {i}
+    /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, removed, unauth>>
+
+\* Buzz state changes: a ban, a role or membership change, an archive, a
+\* NIP-FI deny, or an owner unlinking an agent.  Regaining
+\* authority is a fresh admission, so it is left out.
+LoseAuthority(k, c) ==
+    /\ c \in auth[k]
+    /\ auth' = [auth EXCEPT ![k] = @ \ {c}]
+    /\ UNCHANGED <<adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
+
+\* A single-node LiveKit restart drops every participant and, with the
+\* in-memory store, every revocation.
+Restart ==
+    /\ restarts < MaxRestarts
+    /\ restarts' = restarts + 1
+    /\ present' = {} /\ pending' = {} /\ tomb' = {}
+    /\ UNCHANGED <<auth, adms, tok, roomless, gone, removed, unauth>>
+
+SweepStep == \E p \in present : Sweep(p, TRUE)
+
+Next ==
+    \/ \E k \in Keys, hc \in Communities :
+         \E cc \in IF Fault("client-community") THEN Communities ELSE {hc} :
+           MintMain(k, hc, cc)
+    \/ \E m, a \in Live : MintSide(m, a)
+    \/ \E i \in Live, r \in LiveRooms : Pass(Seat(i, r))
+    \/ \E p \in pending : Register(p)
+    \/ \E p \in present : Refresh(p)
+    \/ \E p \in present, stored \in BOOLEAN : Sweep(p, stored)
+    \/ \E i \in Live : Leaves /\ (Leave(i) \/ (i \notin gone /\ Expire(i)))
+    \/ \E k \in Keys, c \in Communities : LoseAuthority(k, c)
+    \/ Restart
+
+Spec == Init /\ [][Next]_vars /\ SF_vars(SweepStep)
+
+-----------------------------------------------------------------------------
+\* Properties
+
+TypeOK ==
+    /\ pending \subseteq [adm : Live, room : Rooms]
+    /\ present \subseteq [adm : Live, room : Rooms]
+    /\ tok \in [Seats -> {"fresh", "stale", "none"}]
+    /\ gone \subseteq Live
+
+\* The relay never mints for a key without authority where the room is.
+MintAuthorized == ~unauth
+
+\* Two participants share a room only if admitted in the same community.
+CommunitySeparation == \A p, q \in present : p.room = q.room => Com(p.adm) = Com(q.adm)
+
+\* In a side room only the agent's owner publishes: the agent hears its
+\* owner and no one else.
+SidePublishOwnerOnly ==
+    \A p \in present : p.room.side # Main /\ Pub(p.adm, p.room) =>
+        Key(p.adm) = Owner[Key(p.room.side)]
+
+\* An agent never subscribes in a main room.
+AgentDeafInMain == \A p \in present : Agent(p.adm) /\ p.room.side = Main => ~Sub(p.adm, p.room)
+
+Safety == TypeOK /\ MintAuthorized /\ CommunitySeparation
+          /\ SidePublishOwnerOnly /\ AgentDeafInMain
+
+\* Once a key loses authority in a community, eventually it holds no seat
+\* there and no side room of its admissions there has anyone, for good.
+Gone(k, c) ==
+    \A p \in present :
+        /\ ~(Key(p.adm) = k /\ Com(p.adm) = c)
+        /\ ~(p.room.side # Main /\ Key(p.room.side) = k /\ Com(p.room.side) = c)
+Eviction == \A k \in Keys, c \in Communities : (c \notin auth[k]) ~> []Gone(k, c)
+
+\* Once an admission's deadline passes, eventually neither it nor its side
+\* room holds a seat, for good.
+Retired(i) == \A p \in present : p.adm # i /\ p.room.side # i
+Retirement == \A i \in Adm : (i \in gone) ~> []Retired(i)
+
+\* Coverage: must be violated.  A seat the relay removed is back.
+NeverRejoinAfterRemove == \A p \in present : p \notin removed
+=============================================================================
