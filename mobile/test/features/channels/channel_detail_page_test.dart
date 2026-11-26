@@ -10470,9 +10470,9 @@ void main() {
       await tester.pump();
       expect(find.bySemanticsLabel('Pollen, speaking'), findsOneWidget);
 
-      // Let the active-speaker window close before the independently
-      // transported typing signal arrives.
-      await tester.pump(const Duration(milliseconds: 650));
+      // LiveKit publishes a new active-speaker snapshot when audio stops.
+      transport.clearSpeakers();
+      await tester.pump();
       typing.setEntries([
         TypingEntry(
           pubkey: 'agent',
@@ -10537,7 +10537,8 @@ void main() {
       // Turn 1: audio speaks, then late same-turn typing must stay suppressed.
       transport.emitSpeaker(peerIndex: 2);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 650));
+      transport.clearSpeakers();
+      await tester.pump();
       typing.setEntries([
         TypingEntry(
           pubkey: 'agent',
@@ -10630,11 +10631,9 @@ void main() {
         final baseline = relaySession.profileSubscriptions;
         expect(baseline, greaterThan(0));
 
-        // Drive continuous speaker-level flushes: each frame within the 600 ms
-        // active window refreshes the level and schedules a 50 ms flush that
-        // republishes the whole session state.
+        // Send successive normalized speaker levels while the roster is stable.
         for (var i = 0; i < 10; i++) {
-          transport.emitSpeaker(peerIndex: 2, sequence: i + 1);
+          transport.emitSpeaker(peerIndex: 2, level: 0.4 + i * 0.02);
           await tester.pump(const Duration(milliseconds: 50));
         }
         await tester.pumpAndSettle();
@@ -10722,7 +10721,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(glass('huddle-speaker-toggle').isSelected, isTrue);
           expect(glass('huddle-speaker-toggle').semanticLabel, 'Speaker on');
-          transport.emitSpeaker(levelDbov: -10);
+          transport.emitSpeaker(level: 0.8);
           await tester.pump(const Duration(milliseconds: 50));
           await tester.pump();
           expect(
@@ -11187,7 +11186,7 @@ void main() {
             .first;
         expect(mediumSpeakingScale, closeTo(1.0273, 0.01));
 
-        transport.emitSpeaker(levelDbov: -10, sequence: 2);
+        transport.emitSpeaker(level: 0.8);
         await tester.pump(const Duration(milliseconds: 50));
         await tester.pump(const Duration(milliseconds: 70));
         final loudScaleMidTransition = tester
@@ -12736,8 +12735,8 @@ void main() {
         (lifecycle as _TestAppLifecycleNotifier).setLifecycle(
           AppLifecycleState.paused,
         );
-        await oldMedia.stopStarted.future;
         await tester.pump();
+        expect(oldMedia.stopStarted.isCompleted, isTrue);
         await container
             .read(mobileHuddleControllerProvider.notifier)
             .join(
@@ -12769,12 +12768,14 @@ void main() {
               startedEventId: 'next-community-call',
             );
         lifecycle.setLifecycle(AppLifecycleState.paused);
-        await nextMedia.stopStarted.future;
         await tester.pump();
+        expect(nextMedia.stopStarted.isCompleted, isTrue);
         expect(nextMedia.active, isFalse);
         oldHumanCount.complete(2);
         await tester.pump();
       },
+      // On iOS and Android a paused app keeps the active call open.
+      variant: TargetPlatformVariant({TargetPlatform.macOS}),
     );
 
     testWidgets(
@@ -23738,11 +23739,16 @@ final class _HuddleTestRoom implements HuddleRoom {
     _changes.add(HuddleRoomChange.speakers);
   }
 
-  void emitSpeaker({int peerIndex = 1, int levelDbov = -30, int sequence = 1}) {
+  void emitSpeaker({int peerIndex = 1, double level = 0.455}) {
     if (_peers[peerIndex] case final pubkey?) {
-      _speakers[pubkey] = (127 + levelDbov) / 127;
+      _speakers[pubkey] = level;
       _changes.add(HuddleRoomChange.speakers);
     }
+  }
+
+  void clearSpeakers() {
+    _speakers.clear();
+    _changes.add(HuddleRoomChange.speakers);
   }
 
   void emitFailure() {
