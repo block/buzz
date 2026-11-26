@@ -54,6 +54,7 @@ pub(crate) async fn handle(
             let parsed = parse_admission(&admission)?;
             control
                 .leave(
+                    &evidence.request,
                     principal.tenant.community().as_uuid().as_u128(),
                     huddle.as_u128(),
                     Key::from_bytes(actor),

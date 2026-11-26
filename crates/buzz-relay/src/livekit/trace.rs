@@ -1,9 +1,10 @@
 //! Typed effect traces. Tokens, FI assertions and API credentials never enter them.
 use super::Control;
 use buzz_conformance::livekit::{
-    Decision, Grant, HuddleAction, HuddleStep, Party, Sources, HUDDLE_SCHEMA_VERSION,
+    Cause, Decision, Grant, HuddleAction, HuddleStep, Party, Sources, Wire, HUDDLE_SCHEMA_VERSION,
 };
-use buzz_huddle_gate::{parse_room, Name, Parsed, Room};
+use buzz_huddle_gate::Room;
+use livekit_protocol::{ParticipantInfo, ParticipantPermission};
 use uuid::Uuid;
 
 fn party(p: &buzz_huddle_gate::Party) -> Party {
@@ -25,64 +26,99 @@ impl Control {
         name: &str,
         grant: buzz_huddle_gate::Grant,
     ) {
-        let (community, huddle, agent) = match room {
-            Room::Main { community, huddle } => (*community, *huddle, None),
-            Room::Side {
-                community,
-                huddle,
-                agent,
-            } => (*community, *huddle, Some(party(agent))),
+        let agent = match room {
+            Room::Main { .. } => None,
+            Room::Side { agent, .. } => Some(party(agent)),
         };
-        self.emit(
-            community,
-            huddle,
-            HuddleAction::Mint {
-                request: hex::encode(request),
-                room: name.into(),
-                grant: Grant {
-                    publish: match grant.publish {
-                        buzz_huddle_gate::Sources::None => Sources::None,
-                        buzz_huddle_gate::Sources::Mic => Sources::Mic,
-                        buzz_huddle_gate::Sources::MicCameraScreen => Sources::MicCameraScreen,
-                    },
-                    subscribe: grant.subscribe,
+        self.emit(HuddleAction::Mint {
+            request: hex::encode(request),
+            room: name.into(),
+            grant: Grant {
+                publish: match grant.publish {
+                    buzz_huddle_gate::Sources::None => Sources::None,
+                    buzz_huddle_gate::Sources::Mic => Sources::Mic,
+                    buzz_huddle_gate::Sources::MicCameraScreen => Sources::MicCameraScreen,
                 },
-                decision: Decision {
-                    party: party(holder),
-                    agent,
-                },
+                subscribe: grant.subscribe,
             },
-        );
+            decision: Decision {
+                party: party(holder),
+                agent,
+            },
+        });
     }
 
-    pub(super) fn trace_remove(&self, room: &str, identity: &str, revoke_ts_s: u64) {
-        let Parsed::Ours(name) = parse_room(&self.config.prefix, room) else {
-            // Malformed names have no trustworthy huddle scope for this schema.
+    pub(super) fn trace_remove(&self, cause: &Cause, room: &str, identity: &str, revoke_ts_s: u64) {
+        self.emit(HuddleAction::Remove {
+            cause: cause.clone(),
+            identity: identity.into(),
+            room: room.into(),
+            revoke_ts_s,
+        });
+    }
+
+    pub(super) fn trace_listing(
+        &self,
+        scope: &Cause,
+        room: &str,
+        participants: Option<&[ParticipantInfo]>,
+    ) {
+        self.emit(HuddleAction::Listing {
+            scope: scope.clone(),
+            room: room.into(),
+            identities: participants.map(|p| p.iter().map(|p| p.identity.clone()).collect()),
+        });
+    }
+
+    pub(super) fn trace_deny(&self, pass: &str, room: &str, identity: &str) {
+        self.emit(HuddleAction::Deny {
+            pass: pass.into(),
+            room: room.into(),
+            identity: identity.into(),
+        });
+    }
+
+    pub(super) fn trace_unavailable(&self, pass: &str, room: &str, identity: &str) {
+        self.emit(HuddleAction::Unavailable {
+            pass: pass.into(),
+            room: room.into(),
+            identity: identity.into(),
+        });
+    }
+
+    pub(super) fn trace_keep(
+        &self,
+        pass: &str,
+        name: &str,
+        info: &ParticipantInfo,
+        holder: &buzz_huddle_gate::Party,
+        room: &Room,
+    ) {
+        // A kept decision has already required a present permission.
+        let Some(permission) = info.permission.as_ref() else {
+            tracing::error!("kept seat is missing its observed permission");
+            self.trace_unavailable(pass, name, &info.identity);
             return;
         };
-        let (community, huddle) = match name {
-            Name::Main { community, huddle }
-            | Name::Side {
-                community, huddle, ..
-            } => (community, huddle),
-        };
-        self.emit(
-            community,
-            huddle,
-            HuddleAction::Remove {
-                identity: identity.into(),
-                room: room.into(),
-                revoke_ts_s,
+        self.emit(HuddleAction::Keep {
+            pass: pass.into(),
+            room: name.into(),
+            identity: info.identity.clone(),
+            decision: Decision {
+                party: party(holder),
+                agent: match room {
+                    Room::Main { .. } => None,
+                    Room::Side { agent, .. } => Some(party(agent)),
+                },
             },
-        );
+            seat: wire(permission),
+        });
     }
 
-    fn emit(&self, community: u128, huddle: u128, action: HuddleAction) {
+    pub(super) fn emit(&self, action: HuddleAction) {
         let step = HuddleStep {
             schema_version: HUDDLE_SCHEMA_VERSION,
             at_s: chrono::Utc::now().timestamp() as u64,
-            community: Uuid::from_u128(community),
-            huddle: Uuid::from_u128(huddle),
             action,
         };
         #[cfg(test)]
@@ -93,6 +129,35 @@ impl Control {
                 Err(_) => tracing::warn!("huddle trace serialization failed"),
             }
         }
+    }
+}
+
+// Exhaustive destructuring makes a protocol upgrade require a trace review.
+#[allow(deprecated)]
+fn wire(permission: &ParticipantPermission) -> Wire {
+    let ParticipantPermission {
+        can_publish,
+        can_subscribe,
+        can_publish_data,
+        can_publish_sources,
+        can_update_metadata,
+        hidden,
+        recorder,
+        agent,
+        can_subscribe_metrics,
+        can_manage_agent_session,
+    } = permission;
+    Wire {
+        can_publish: *can_publish,
+        can_subscribe: *can_subscribe,
+        can_publish_data: *can_publish_data,
+        can_publish_sources: can_publish_sources.clone(),
+        can_update_metadata: *can_update_metadata,
+        hidden: *hidden,
+        recorder: *recorder,
+        agent: *agent,
+        can_subscribe_metrics: *can_subscribe_metrics,
+        can_manage_agent_session: *can_manage_agent_session,
     }
 }
 
@@ -194,24 +259,36 @@ mod tests {
                     .cloned()
                     .unwrap_or(serde_json::json!([]))
             );
+            let pass = Uuid::new_v4().to_string();
+            mock.control.emit(HuddleAction::Pass {
+                pass: pass.clone(),
+                rooms: vec![response.room.clone()],
+            });
+            mock.control.emit(HuddleAction::Listing {
+                scope: Cause::Pass(pass.clone()),
+                room: response.room.clone(),
+                identities: Some(vec![response.identity.clone()]),
+            });
             mock.control
-                .remove(&response.room, &response.identity)
+                .trace_deny(&pass, &response.room, &response.identity);
+            mock.control
+                .remove(&Cause::Pass(pass), &response.room, &response.identity)
                 .await
                 .unwrap();
         }
         let steps = mock.control.trace_steps.lock().unwrap().clone();
-        assert_eq!(steps.len(), 8);
-        buzz_conformance::livekit::check_huddle("buzz-http-test", &steps).unwrap();
+        assert_eq!(steps.len(), 20);
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
         let encoded = serde_json::to_string(&steps).unwrap();
         assert!(!encoded.contains("test-secret"));
         assert!(!encoded.contains("buzz.fi"));
         let roundtrip: Vec<HuddleStep> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(steps, roundtrip);
         mock.fail_removals.lock().unwrap().insert(("buzz-http-test:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002".into(), "failed".into()));
-        assert!(mock.control.remove("buzz-http-test:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002", "failed").await.is_err());
+        assert!(mock.control.remove(&Cause::Pass("failed".into()), "buzz-http-test:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002", "failed").await.is_err());
         assert_eq!(
             mock.control.trace_steps.lock().unwrap().len(),
-            8,
+            20,
             "failed removal must not claim success"
         );
         mock.server.abort();

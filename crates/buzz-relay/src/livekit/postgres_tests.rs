@@ -159,7 +159,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     )
     .unwrap();
     assert_eq!(request_id, &event.id.to_hex());
-    buzz_conformance::livekit::check_huddle("buzz-http-test", &emitted).unwrap();
+    buzz_conformance::livekit::check_log("buzz-http-test", &emitted).unwrap();
     let grant = &response["grant"];
     assert_eq!(
         grant["room"],

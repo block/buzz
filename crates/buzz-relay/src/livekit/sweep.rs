@@ -4,6 +4,7 @@ use super::{
     Control, ControlError,
 };
 use crate::state::AppState;
+use buzz_conformance::livekit::{Cause, HuddleAction};
 use buzz_huddle_gate::{decide, identity, parse_room, room_name, Name, Parsed, Room};
 use futures_util::{stream, StreamExt};
 use livekit_protocol::ParticipantInfo;
@@ -23,23 +24,29 @@ impl Control {
             .list_rooms(vec![])
             .await
             .map_err(|_| ControlError::Unavailable)?;
+        let pass = Uuid::new_v4().to_string();
+        let cause = Cause::Pass(pass.clone());
+        let rooms: Vec<_> = rooms
+            .into_iter()
+            .filter_map(|room| {
+                let parsed = parse_room(&self.config.prefix, &room.name);
+                (!matches!(parsed, Parsed::Foreign)).then_some((room.name, parsed))
+            })
+            .collect();
+        self.emit(HuddleAction::Pass {
+            pass: pass.clone(),
+            rooms: rooms.iter().map(|(name, _)| name.clone()).collect(),
+        });
         let mut failed = false;
         let mut snapshots = Vec::new();
         let mut unlisted = HashSet::new();
-        let mut listing = stream::iter(
-            rooms
-                .into_iter()
-                .filter_map(|room| {
-                    let parsed = parse_room(&self.config.prefix, &room.name);
-                    (!matches!(parsed, Parsed::Foreign)).then_some((room.name, parsed))
-                })
-                .map(|(name, parsed)| async move {
-                    let result = self.rooms.list_participants(&name).await;
-                    (name, parsed, result)
-                }),
-        )
+        let mut listing = stream::iter(rooms.into_iter().map(|(name, parsed)| async move {
+            let result = self.rooms.list_participants(&name).await;
+            (name, parsed, result)
+        }))
         .buffer_unordered(CONCURRENCY);
         while let Some((name, parsed, result)) = listing.next().await {
+            self.trace_listing(&cause, &name, result.as_ref().ok().map(|p| p.as_slice()));
             match result {
                 Ok(participants) => snapshots.push((name, parsed, participants)),
                 Err(_) => {
@@ -61,16 +68,28 @@ impl Control {
         }
         let mut tasks = Vec::new();
         for (name, community, huddle, info) in main_work {
+            let pass = &pass;
+            let cause = &cause;
             tasks.push(async move {
                 let (seat, mut failed) = match main_seat(state, community, huddle, info).await {
                     Ok(seat) => (seat, false),
                     Err(ControlError::Unavailable) => {
-                        return (name.clone(), info.identity.clone(), None, true, true)
+                        self.trace_unavailable(pass, name, &info.identity);
+                        return (name.clone(), info.identity.clone(), None, true, true);
                     }
                     Err(ControlError::Denied) => (None, false),
                 };
-                if seat.is_none() && self.remove(name, &info.identity).await.is_err() {
-                    failed = true;
+                if let Some(seat) = &seat {
+                    self.trace_keep(
+                        pass,
+                        name,
+                        info,
+                        &seat.party,
+                        &Room::Main { community, huddle },
+                    );
+                } else {
+                    self.trace_deny(pass, name, &info.identity);
+                    failed |= self.remove(cause, name, &info.identity).await.is_err();
                 }
                 (name.clone(), info.identity.clone(), seat, failed, false)
             });
@@ -95,6 +114,8 @@ impl Control {
         }
         let mut tasks = Vec::new();
         for (name, parsed, info) in side_work {
+            let pass = &pass;
+            let cause = &cause;
             let mains = &mains;
             let unlisted = &unlisted;
             let unavailable = &unavailable;
@@ -123,17 +144,27 @@ impl Control {
                             buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
                         match state.db.lookup_community_host(community).await {
                             Ok(None) => {}
-                            _ => return true,
+                            _ => {
+                                self.trace_unavailable(pass, name, &info.identity);
+                                return true;
+                            }
                         }
                     }
                 }
-                let (valid, mut failed) = match self.side_valid(state, parsed, info, mains).await {
-                    Ok(valid) => (valid, false),
-                    Err(ControlError::Unavailable) => return true,
-                    Err(ControlError::Denied) => (false, false),
-                };
-                if !valid && self.remove(name, &info.identity).await.is_err() {
-                    failed = true;
+                let (decision, mut failed) =
+                    match self.side_decision(state, parsed, info, mains).await {
+                        Ok(decision) => (decision, false),
+                        Err(ControlError::Unavailable) => {
+                            self.trace_unavailable(pass, name, &info.identity);
+                            return true;
+                        }
+                        Err(ControlError::Denied) => (None, false),
+                    };
+                if let Some((holder, room)) = decision {
+                    self.trace_keep(pass, name, info, &holder, &room);
+                } else {
+                    self.trace_deny(pass, name, &info.identity);
+                    failed |= self.remove(cause, name, &info.identity).await.is_err();
                 }
                 failed
             });

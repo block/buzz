@@ -87,7 +87,12 @@ impl Control {
     }
 
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
-    pub async fn remove(&self, room: &str, identity: &str) -> Result<(), ControlError> {
+    pub async fn remove(
+        &self,
+        cause: &buzz_conformance::livekit::Cause,
+        room: &str,
+        identity: &str,
+    ) -> Result<(), ControlError> {
         if matches!(parse_room(&self.config.prefix, room), Parsed::Foreign) {
             return Err(ControlError::Denied);
         }
@@ -104,7 +109,7 @@ impl Control {
             )
             .await
             .map_err(|_| ControlError::Unavailable)?;
-        self.trace_remove(room, identity, cutoff as u64);
+        self.trace_remove(cause, room, identity, cutoff as u64);
         Ok(())
     }
 
@@ -287,12 +292,25 @@ mod tests {
         let control = Control::connect(config).await.unwrap();
         rx.recv().await.unwrap();
         assert!(matches!(
-            control.remove("other:room", "holder").await,
+            control
+                .remove(
+                    &buzz_conformance::livekit::Cause::Pass("test".into()),
+                    "other:room",
+                    "holder"
+                )
+                .await,
             Err(ControlError::Denied)
         ));
         assert!(rx.try_recv().is_err());
         let before = now_seconds().unwrap();
-        control.remove("buzz-test:room", "holder").await.unwrap();
+        control
+            .remove(
+                &buzz_conformance::livekit::Cause::Pass("test".into()),
+                "buzz-test:room",
+                "holder",
+            )
+            .await
+            .unwrap();
         let remove = rx.recv().await.unwrap();
         assert_eq!(remove.room, "buzz-test:room");
         assert_eq!(remove.identity, "holder");

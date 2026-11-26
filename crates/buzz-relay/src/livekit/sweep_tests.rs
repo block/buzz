@@ -228,6 +228,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         assert_eq!(checked_huddle, huddle.as_u128());
         assert_eq!(fields(checked_agent), fields(agent));
     }
+    mock.control.trace_steps.lock().unwrap().clear();
     *mock.rooms.lock().unwrap() = baseline.clone();
     let main_room = main_name.clone();
     mock.fail_lists.lock().unwrap().insert(main_room.clone());
@@ -235,6 +236,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     assert!(
         removals(&mock).is_empty(),
         "failed main listing must preserve dependent seats"
+    );
+    let outage_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &outage_steps).unwrap();
+    assert_eq!(
+        outage_steps
+            .iter()
+            .filter(|s| matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Unavailable { .. }
+            ))
+            .count(),
+        2
     );
     mock.fail_lists.lock().unwrap().clear();
     mock.rooms.lock().unwrap().remove(&main_name);
@@ -249,6 +262,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         absent_expected,
         "an absent main must evict both sides"
     );
+    let denied_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &denied_steps).unwrap();
+    let without_removals: Vec<_> = denied_steps
+        .into_iter()
+        .filter(|s| {
+            !matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Remove { .. }
+            )
+        })
+        .collect();
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &without_removals).is_err());
     *mock.rooms.lock().unwrap() = baseline.clone();
     let mut outage = state.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -261,11 +286,50 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         removals(&mock).is_empty(),
         "DB outage must preserve all seats"
     );
+    let unavailable_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &unavailable_steps).unwrap();
     mock.control.sweep(&state).await.unwrap();
     assert!(
         removals(&mock).is_empty(),
         "all four permitted seats survive"
     );
+
+    let kept_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &kept_steps).unwrap();
+    assert_eq!(
+        kept_steps
+            .iter()
+            .filter(|s| matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Keep { .. }
+            ))
+            .count(),
+        4
+    );
+    let mut missing_seat = kept_steps.clone();
+    let index = missing_seat
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Keep { .. }
+            )
+        })
+        .unwrap();
+    missing_seat.remove(index);
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &missing_seat).is_err());
+    let mut missing_room = kept_steps;
+    let index = missing_room
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Listing { .. }
+            )
+        })
+        .unwrap();
+    missing_room.remove(index);
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &missing_room).is_err());
 
     // Exercise permission drift through the real RoomClient update RPC. The
     // periodic worker must retire the widened side seat before lease expiry.
@@ -318,6 +382,8 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         vec![(side_name.clone(), agent_side.identity.clone())]
     );
     assert!((chrono::Utc::now().timestamp() as u64) < deadline);
+    let drift_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &drift_steps).unwrap();
     *mock.rooms.lock().unwrap() = baseline.clone();
 
     // Another device of the owner cannot replace the missing exact main identity.
@@ -446,10 +512,12 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     expected.push((main_name, agent_main.identity));
     expected.sort();
     assert_eq!(removals(&mock), expected);
+    mock.control.trace_steps.lock().unwrap().clear();
     // An agent's leave removes its exact main and every dependent side seat,
     // including the owner's distinct identity, without removing owner main.
     mock.control
         .leave(
+            &[9; 32],
             owner.community,
             huddle.as_u128(),
             agent.key,
@@ -458,6 +526,38 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .await
         .unwrap();
     assert_eq!(removals(&mock), expected);
+    let leave_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &leave_steps).unwrap();
+    // ListRooms outage still tombstones the main, even without a side manifest.
+    mock.fail_rooms
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(mock
+        .control
+        .leave(
+            &[10; 32],
+            owner.community,
+            huddle.as_u128(),
+            agent.key,
+            agent.admission
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        removals(&mock),
+        vec![(
+            expected
+                .iter()
+                .find(|(room, _)| !room.contains(":agent:"))
+                .unwrap()
+                .0
+                .clone(),
+            buzz_huddle_gate::identity(agent.key, agent.admission)
+        )]
+    );
+    let failed_listing = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &failed_listing).unwrap();
+    mock.fail_rooms
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     mock.server.abort();
     let _ = mock.server.await;
 }
