@@ -22,6 +22,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.endswith("/ListParticipants") and os.path.exists(FAIL):
             room = open(FAIL).read().strip()
             if room and room_of(body) == room:
+                if body[:1] == b"\n":  # protobuf: the relay, not the test's JSON control
+                    open(FAIL + ".hit", "w").close()
                 self.send_response(503); self.end_headers(); return
         req = urllib.request.Request("http://127.0.0.1:7880" + self.path, data=body, method="POST",
             headers={k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")})

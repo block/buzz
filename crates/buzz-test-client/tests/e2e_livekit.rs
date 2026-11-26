@@ -876,6 +876,8 @@ async fn side_seat_survives_an_unreadable_main_room() {
         side["room"].as_str().unwrap(),
         side["identity"].as_str().unwrap(),
     );
+    let hit = format!("{fail}.hit");
+    let _ = std::fs::remove_file(&hit);
     std::fs::write(&fail, &main).unwrap();
     // The control the proxy works: the relay's own path to the room fails.
     let proxied = reqwest::Client::new()
@@ -892,6 +894,10 @@ async fn side_seat_survives_an_unreadable_main_room() {
     Seat::window(seat.joined, now());
     let still = participant(room, identity).await;
     std::fs::remove_file(&fail).unwrap();
+    assert!(
+        std::path::Path::new(&hit).exists(),
+        "relay never listed the unreadable main"
+    );
     assert!(
         now() < side["deadline"].as_i64().unwrap(),
         "test too slow: deadline passed"
