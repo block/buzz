@@ -41,7 +41,11 @@ fn lk_url() -> String {
     std::env::var("LIVEKIT_HTTP_URL").unwrap_or_else(|_| "http://127.0.0.1:7880".into())
 }
 const KEY: &str = "devkey";
-const SECRET: &str = "secret";
+/// The API secret LiveKit and the relay share: `secret` natively, the compose
+/// `deploy/livekit/dev.yaml` value under the `huddles` profile.
+fn secret() -> String {
+    std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into())
+}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -62,7 +66,7 @@ fn token(video: Value, identity: &str, nbf: i64) -> String {
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(SECRET.as_bytes()),
+        &EncodingKey::from_secret(secret().as_bytes()),
     )
     .unwrap()
 }
@@ -1443,7 +1447,7 @@ async fn a_seat_registered_after_its_leave_retires_at_its_deadline() {
         encode(
             &Header::default(),
             c,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(secret().as_bytes()),
         )
         .unwrap()
     };
