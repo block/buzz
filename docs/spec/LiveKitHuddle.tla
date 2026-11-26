@@ -181,10 +181,10 @@ SideOk(m, a) ==
 
 \* The sweep's verdict for a LiveKit participant, from Buzz state and the
 \* participant's identity, room name and relay-set attributes alone.
-Valid(p) ==
+ValidIn(p, g) ==
     \/ LET c == p.room.c IN
        /\ c \in auth[Key(p.adm)]
-       /\ p.adm \notin gone \/ Fault("no-deadline")
+       /\ p.adm \notin g \/ Fault("no-deadline")
        \* A side room's name embeds its main room and the agent's identity,
        \* so the sweep binds both exact admissions: the seat's identity
        \* must be the one admitted in that main room (so its community is
@@ -193,10 +193,12 @@ Valid(p) ==
             LET a == p.room.side IN
             /\ Com(p.adm) = c
             /\ c \in auth[Key(a)]
-            /\ a \notin gone \/ Fault("side-agent-unbound")
+            /\ a \notin g \/ Fault("side-agent-unbound")
             /\ p.adm = a \/ Key(p.adm) = Owner[Key(a)]
     \* The relay trusts LiveKit's report that a participant joined.
     \/ Fault("webhook-authority")
+
+Valid(p) == ValidIn(p, gone)
 
 -----------------------------------------------------------------------------
 \* LiveKit's revocation check (pkg/service/auth.go:114-125, 144-155).  A
@@ -284,6 +286,7 @@ Remove(p, stored) ==
 \* The relay sweeps one participant: on a tick, a verified webhook, or a
 \* ban or NIP-FI disconnect.
 Sweep(p, stored) ==
+    /\ p \in present
     /\ ~Valid(p)
     /\ Fault("sweep-main-only") => p.room.side = Main
     /\ Fault("single-remove") => p \notin removed
@@ -311,16 +314,26 @@ DecideRenew(i) ==
     /\ renewing' = renewing \cup {i}
     /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
 
-\* The relay sets buzz.deadline on every dependent seat, and LiveKit
-\* refreshes each one's token on the change.  This may land after the old
-\* deadline and bring it back (Meli's interleaving: deadline 120, renew
-\* decided at 119, applied at 121).  UpdateParticipant fails for an absent
-\* participant (roomservice.go:335-341), so only present seats refresh.
+\* The relay sets buzz.deadline on every dependent seat it found valid,
+\* and LiveKit refreshes each one's token on the change.  This may land
+\* after the old deadline and bring it back (Meli's interleaving: deadline
+\* 120, renew decided at 119, applied at 121).  UpdateParticipant fails for
+\* an absent participant (roomservice.go:335-341), so only present seats
+\* refresh.  livekit::renew skips a dependent that fails main_seat or
+\* side_decision at decision; one that turns invalid before the update gets a
+\* stale token by T1 and T2, as in Refresh.  So only seats valid once the
+\* deadline moves refresh.
 ApplyRenew(i) ==
     /\ renewing' = renewing \ {i}
     /\ gone' = gone \ {i}
-    /\ tok' = [s \in Seats |-> IF s \in Dependent(i) THEN "fresh" ELSE tok[s]]
+    /\ tok' = [s \in Seats |->
+         IF s \in Dependent(i) /\ (ValidIn(s, gone') \/ Fault("renew-unchecked")) THEN "fresh" ELSE tok[s]]
     /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, removed, unauth>>
+\* The relay drops a decided renew: the recheck, the commit or the
+\* old-deadline check before the update refuses it (livekit/http.rs).
+AbandonRenew(i) ==
+    /\ renewing' = renewing \ {i}
+    /\ UNCHANGED <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, removed, unauth>>
 
 \* Admission i's deadline passes: its client left, lost the join reply,
 \* or stopped renewing.
@@ -344,7 +357,6 @@ Restart ==
     /\ present' = {} /\ pending' = {} /\ tomb' = {}
     /\ UNCHANGED <<auth, adms, tok, roomless, gone, renewing, removed, unauth>>
 
-SweepStep == \E p \in present : Sweep(p, TRUE)
 
 Next ==
     \/ \E k \in Keys, hc \in Communities :
@@ -357,11 +369,25 @@ Next ==
     \/ \E p \in present, stored \in BOOLEAN : Sweep(p, stored)
     \/ \E i \in Live : Leaves /\ (Leave(i) \/ (i \notin gone /\ Expire(i)))
     \/ \E i \in Live : Leaves /\ DecideRenew(i)
-    \/ \E i \in renewing : ApplyRenew(i)
+    \/ \E i \in renewing : ApplyRenew(i) \/ AbandonRenew(i)
     \/ \E k \in Keys, c \in Communities : LoseAuthority(k, c)
     \/ Restart
 
-Spec == Init /\ [][Next]_vars /\ SF_vars(SweepStep)
+\* The seats the relay mints when no fault is seeded: in the admission's own
+\* community, and a side room in its agent's community.  TypeOK checks that
+\* no other seat is ever present then.
+Minted == {s \in Seats : s.room.c = s.adm[2] /\ (s.room.side # Main => s.room.side[2] = s.room.c)}
+
+\* Strong fairness per seat: the revocation store is not down for ever for
+\* any one seat.  Fairness over "some seat" is too weak: an agent that keeps
+\* renewing late is swept again and again, and that alone would satisfy it
+\* while a retired seat's tombstone never lands.  Fairness for fewer seats
+\* only admits more behaviours, so leaving out seats that never exist is
+\* sound, and it keeps TLC's temporal check small.  Sweep must require
+\* p \in present itself: fairness reads ENABLED of the action alone, and
+\* a sweep of an absent seat, a step Next never takes, would rule out real
+\* behaviours (it hid the single-remove counterexample).
+Spec == Init /\ [][Next]_vars /\ \A p \in Minted : SF_vars(Sweep(p, TRUE))
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -372,6 +398,8 @@ TypeOK ==
     /\ tok \in [Seats -> {"fresh", "stale", "none"}]
     /\ gone \subseteq Live
     /\ renewing \subseteq Live
+    /\ Faults \cap {"client-community", "side-unscoped", "room-no-community", "empty-room"} = {}
+         => present \cup pending \subseteq Minted
 
 \* The relay never mints for a key without authority where the room is.
 MintAuthorized == ~unauth

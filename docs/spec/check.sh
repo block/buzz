@@ -135,7 +135,8 @@ livekit() {
   sed "${args[@]}" MCLiveKitHuddle.cfg >"$cfg"
   case "$expect" in
     pass) ;;
-    Eviction | Retirement) echo "PROPERTY $expect" >>"$cfg" ;;
+    # TypeOK stays: fairness over Minted is sound only while it holds.
+    Eviction | Retirement) printf 'INVARIANT TypeOK\nPROPERTY %s\n' "$expect" >>"$cfg" ;;
     *) echo "INVARIANT $expect" >>"$cfg" ;;
   esac
   start=$(date +%s)

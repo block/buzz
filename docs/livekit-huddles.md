@@ -210,7 +210,7 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   10 min (`roommanager.go:1183-1199`), so a present participant's token
   outlives our `exp`. The deadline is a sweep condition, never a token
   property. The model has a removal whose tombstone fails, with strong
-  fairness only for removals whose tombstone is stored.
+  fairness per seat only for removals whose tombstone is stored.
 
 LiveKit must run with `token_revocation.enabled: true` and a TTL above the
 longest token (default `11m10s`, against 10 min for ours and LiveKit's
@@ -339,10 +339,10 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
 | `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
-| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` on every dependent seat, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
+| `DecideRenew(i)`, `ApplyRenew(i)`, `AbandonRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` on every dependent seat still valid, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh; or the plan dropped when the recheck, commit or old-deadline check refuses it |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
-| `SweepStep` fairness | the webhook, hook and tick triggers above |
+| `SF_vars(Sweep(p, TRUE))` for each seat in `Minted` | the webhook, hook and tick triggers above, retried for each seat |
 
 ## Not covered
 
