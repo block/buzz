@@ -822,3 +822,87 @@ fn every_privilege_outside_the_table_is_uncovered() {
         assert!(!covers(grant, &w), "source {source}");
     }
 }
+
+#[test]
+fn a_concurrent_deny_and_leave_may_each_remove_once() {
+    // The sweep denies the agent's main seat while the agent leaves; both
+    // tombstones succeed: Deny(P), Leave(R), Remove(P), Remove(R).
+    let mut t: Vec<HuddleStep> = good()[..14].to_vec();
+    let main = main_room(C);
+    let agent_id = id(&agent());
+    if let HuddleAction::Keep { .. } = &t[9].action {
+        t[9].action = HuddleAction::Deny {
+            pass: pass(),
+            room: main.clone(),
+            identity: agent_id.clone(),
+        };
+    }
+    let remove = |n: u64, cause: Cause| {
+        step(
+            n,
+            HuddleAction::Remove {
+                cause,
+                room: main.clone(),
+                identity: agent_id.clone(),
+                revoke_ts_s: T + n + 30,
+            },
+        )
+    };
+    let leave_step = step(
+        15,
+        HuddleAction::Leave {
+            request: leave(),
+            room: main.clone(),
+            identity: agent_id.clone(),
+            rooms: Some(vec![]),
+        },
+    );
+    t.push(leave_step);
+    t.push(remove(16, Cause::Pass(pass())));
+    t.push(remove(17, Cause::Leave(leave())));
+    assert_eq!(check_log(PREFIX, &t), Ok(()));
+    // Each cause removes once: a third removal by either fails.
+    for cause in [Cause::Pass(pass()), Cause::Leave(leave())] {
+        let mut extra = t.clone();
+        extra.push(remove(18, cause));
+        assert_eq!(check_log(PREFIX, &extra).unwrap_err().step, t.len());
+    }
+    // An unavailable verdict in a later pass adds no cause.
+    let mut later = t.clone();
+    later.extend([
+        step(
+            20,
+            HuddleAction::Pass {
+                pass: "pass-2".into(),
+                rooms: vec![main.clone()],
+            },
+        ),
+        step(
+            20,
+            HuddleAction::Listing {
+                scope: Cause::Pass("pass-2".into()),
+                room: main.clone(),
+                identities: Some(vec![agent_id.clone(), id(&owner())]),
+            },
+        ),
+        step(
+            20,
+            HuddleAction::Unavailable {
+                pass: "pass-2".into(),
+                room: main.clone(),
+                identity: agent_id.clone(),
+            },
+        ),
+        step(
+            20,
+            HuddleAction::Unavailable {
+                pass: "pass-2".into(),
+                room: main.clone(),
+                identity: id(&owner()),
+            },
+        ),
+    ]);
+    assert_eq!(check_log(PREFIX, &later), Ok(()));
+    later.push(remove(21, Cause::Pass("pass-2".into())));
+    assert_eq!(check_log(PREFIX, &later).unwrap_err().step, later.len() - 1);
+}

@@ -394,8 +394,9 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
     let mut unlisted: HashMap<(Cause, String), usize> = HashMap::new();
     // Each identity a pass listed and must judge exactly once.
     let mut unjudged: HashMap<(String, Seat), usize> = HashMap::new();
-    // Each seat owed a removal, the causes that owe it, and since when.
-    let mut owed: HashMap<Seat, (HashSet<Cause>, usize)> = HashMap::new();
+    // Per seat: the causes that may still remove it (each at most once), and
+    // the step since which it is owed a removal, if it is.
+    let mut owed: HashMap<Seat, (HashSet<Cause>, Option<usize>)> = HashMap::new();
 
     for (i, s) in trace.iter().enumerate() {
         let fail = |detail: String| HuddleError { step: i, detail };
@@ -424,10 +425,9 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
             Ok(table(d, c, agent.is_some()))
         };
         let mut owe = |room: &str, identity: &str, cause: Cause| {
-            owed.entry((room.into(), identity.into()))
-                .or_insert_with(|| (HashSet::new(), i))
-                .0
-                .insert(cause);
+            let (causes, since) = owed.entry((room.into(), identity.into())).or_default();
+            causes.insert(cause);
+            since.get_or_insert(i);
         };
         let mut verdict = |pass: &str, room: &str, identity: &str| {
             unjudged
@@ -565,13 +565,16 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
                         s.at_s
                     )));
                 }
-                let seat = (room.clone(), identity.clone());
-                if !owed.get(&seat).is_some_and(|(c, _)| c.contains(cause)) {
+                // Any owed cause satisfies the seat; the others stay valid, so
+                // a concurrent deny and leave may each remove it once.
+                let owing = owed.get_mut(&(room.clone(), identity.clone()));
+                let Some((causes, since)) = owing.filter(|(c, _)| c.contains(cause)) else {
                     return Err(fail(format!(
                         "removed {identity} from {room}, which {cause:?} does not owe"
                     )));
-                }
-                owed.remove(&seat);
+                };
+                causes.remove(cause);
+                *since = None;
             }
             HuddleAction::Webhook { identity, room, .. } => {
                 canonical(room)?;
@@ -585,7 +588,8 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
     }
     let open = owed
         .values()
-        .map(|(_, i)| (*i, "a seat owed a removal was never removed"))
+        .filter_map(|(_, since)| *since)
+        .map(|i| (i, "a seat owed a removal was never removed"))
         .chain(
             unlisted
                 .values()
