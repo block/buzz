@@ -318,8 +318,10 @@ the actual decision inputs and every wire permission field. Set
 `huddle_step` log field. Mints and leaves carry the verified NIP-98 request ID.
 Credentials, tokens and FI assertions are excluded. Tests compare emitted grants
 with signed JWTs and replay sweep and leave journeys through the independent
-checker. Refusal and webhook emission remain pending; this partial stream does
-not establish complete runtime conformance.
+checker. Table rejections at the mint boundary emit `refuse` with the actual
+inputs; deadline failures are not table rejections. Earlier HTTP admission
+refusals and webhook emission remain pending; this partial stream does not
+establish complete runtime conformance.
 
 The relay emits one trace step per authority effect, at one seam (the
 `livekit` module's effect calls). The independent checker in

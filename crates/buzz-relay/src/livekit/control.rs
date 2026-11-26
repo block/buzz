@@ -130,7 +130,13 @@ impl Control {
             deadline,
             attributes,
             now_seconds()? as u64,
-        )?;
+        )
+        .inspect_err(|error| {
+            // A deadline refusal is not a rejection by the grant table.
+            if matches!(error, ControlError::Denied) && decide(party, room).is_none() {
+                self.trace_refuse(party, room);
+            }
+        })?;
         self.trace_mint(request, party, room, &response.room, grant);
         Ok(response)
     }

@@ -48,6 +48,38 @@ impl Control {
         });
     }
 
+    pub(super) fn trace_refuse(&self, holder: &buzz_huddle_gate::Party, room: &Room) {
+        let (name, agent) = match room {
+            Room::Main { community, huddle } => (
+                buzz_huddle_gate::Name::Main {
+                    community: *community,
+                    huddle: *huddle,
+                },
+                None,
+            ),
+            Room::Side {
+                community,
+                huddle,
+                agent,
+            } => (
+                buzz_huddle_gate::Name::Side {
+                    community: *community,
+                    huddle: *huddle,
+                    agent: agent.key,
+                    admission: agent.admission,
+                },
+                Some(party(agent)),
+            ),
+        };
+        self.emit(HuddleAction::Refuse {
+            room: buzz_huddle_gate::room_name(&self.config.prefix, name),
+            decision: Decision {
+                party: party(holder),
+                agent,
+            },
+        });
+    }
+
     pub(super) fn trace_remove(&self, cause: &Cause, room: &str, identity: &str, revoke_ts_s: u64) {
         self.emit(HuddleAction::Remove {
             cause: cause.clone(),
@@ -276,8 +308,32 @@ mod tests {
                 .await
                 .unwrap();
         }
+        for room in [&main, &side] {
+            let denied = buzz_huddle_gate::Party {
+                authorized: false,
+                ..human
+            };
+            assert!(matches!(
+                mock.control.mint(
+                    &[9; 32],
+                    &denied,
+                    room,
+                    chrono::Utc::now().timestamp() as u64 + 20,
+                    HashMap::new()
+                ),
+                Err(super::super::ControlError::Denied)
+            ));
+            let steps = mock.control.trace_steps.lock().unwrap();
+            assert!(matches!(steps.last().unwrap().action,
+                HuddleAction::Refuse { ref decision, .. } if !decision.party.authorized));
+        }
+        // A table-allowed seat with an elapsed deadline is not a table refusal.
+        assert!(mock
+            .control
+            .mint(&[10; 32], &human, &main, 1, HashMap::new())
+            .is_err());
         let steps = mock.control.trace_steps.lock().unwrap().clone();
-        assert_eq!(steps.len(), 20);
+        assert_eq!(steps.len(), 22);
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
         let encoded = serde_json::to_string(&steps).unwrap();
         assert!(!encoded.contains("test-secret"));
@@ -288,7 +344,7 @@ mod tests {
         assert!(mock.control.remove(&Cause::Pass("failed".into()), "buzz-http-test:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002", "failed").await.is_err());
         assert_eq!(
             mock.control.trace_steps.lock().unwrap().len(),
-            20,
+            22,
             "failed removal must not claim success"
         );
         mock.server.abort();
