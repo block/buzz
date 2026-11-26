@@ -1158,3 +1158,78 @@ async fn only_the_owner_publishes_in_a_side_room_and_only_a_microphone() {
         "agent in its side room publishes nothing"
     );
 }
+
+/// `UpdateParticipant` the live seat's whole permission (LiveKit replaces it).
+async fn set_permission(room: &str, identity: &str, permission: Value) {
+    let admin = token(
+        json!({"roomAdmin": true, "room": room}),
+        "buzz-e2e",
+        now() - 5,
+    );
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/twirp/livekit.RoomService/UpdateParticipant",
+            lk_url()
+        ))
+        .bearer_auth(admin)
+        .json(&json!({"room": room, "identity": identity, "permission": permission}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        res.status().is_success(),
+        "UpdateParticipant {}",
+        res.status()
+    );
+}
+
+/// A live side seat whose wire permission drifts wider than its grant is
+/// removed within one tick and before its own `buzz.deadline`. Control in the
+/// same run: rewriting the exact granted permission (mic only, no subscribe)
+/// keeps the seat past a tick, so the write itself never evicts.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn side_seat_widened_on_the_wire_is_removed() {
+    let granted = json!({"canPublish": true, "canPublishSources": [2], "canSubscribe": false});
+    let widened = [
+        (
+            "canSubscribe",
+            json!({"canPublish": true, "canPublishSources": [2], "canSubscribe": true}),
+        ),
+        (
+            "canPublishData",
+            json!({"canPublish": true, "canPublishSources": [2], "canPublishData": true}),
+        ),
+        (
+            "camera",
+            json!({"canPublish": true, "canPublishSources": [2, 1]}),
+        ),
+    ];
+    for (what, permission) in widened {
+        let (side, seat, _main, _mains) = owner_agent_side_seat().await;
+        let (room, id) = (
+            side["room"].as_str().unwrap(),
+            side["identity"].as_str().unwrap(),
+        );
+        let deadline = seat_deadline(&participant(room, id).await.unwrap());
+        set_permission(room, id, granted.clone()).await;
+        tokio::time::sleep(std::time::Duration::from_secs((TICK + 1) as u64)).await;
+        assert!(
+            participant(room, id).await.is_some(),
+            "control: rewriting the granted permission evicted the seat"
+        );
+        let widened_at = now();
+        assert!(widened_at + TICK + 1 < deadline, "test too slow for {what}");
+        set_permission(room, id, permission).await;
+        let gone = seat.gone(widened_at + TICK + 1).await.expect("seat kept");
+        assert!(
+            gone <= widened_at + TICK + 1 && gone < deadline,
+            "{what}: widened at {widened_at}, gone {gone}, deadline {deadline}"
+        );
+        eprintln!(
+            "{what}: gone {} s after widening, {} s before its deadline",
+            gone - widened_at,
+            deadline - gone
+        );
+    }
+}
