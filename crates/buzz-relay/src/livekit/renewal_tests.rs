@@ -94,6 +94,49 @@ pub(super) async fn router_renewal(
             }],
         );
     }
+    // Unrelated occupants must not add authority reads to a renewal.
+    let main_room = mock
+        .rooms
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, infos)| infos.iter().any(|info| info.identity == mains[1].identity))
+        .unwrap()
+        .0
+        .clone();
+    let mut counts = Vec::new();
+    for unrelated in [0, 32] {
+        let mut infos = mains.to_vec();
+        for _ in 0..unrelated {
+            let mut info = mains[0].clone();
+            info.identity = buzz_huddle_gate::identity(
+                buzz_huddle_gate::Key::from_bytes(Keys::generate().public_key().to_bytes()),
+                1,
+            );
+            infos.push(info);
+        }
+        mock.rooms.lock().unwrap().insert(main_room.clone(), infos);
+        mock.control
+            .renewal_checks
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let body = serde_json::to_vec(&json!({"op":"renew","admission":admission})).unwrap();
+        let signed = proof(owner, host, path, &body);
+        let (status, response) =
+            request_with_tag(state.clone(), host, path, &signed, &body, None).await;
+        assert_eq!(status, StatusCode::OK, "{response:?}");
+        counts.push(
+            mock.control
+                .renewal_checks
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        take_updates(mock, &mut trace_cursor);
+    }
+    assert_eq!(
+        counts,
+        vec![mains.len(), mains.len()],
+        "unrelated participants added renewal authority checks"
+    );
+    mock.rooms.lock().unwrap().insert(main_room, mains.to_vec());
     // Renewal must not depend on a global room enumeration.
     mock.fail_rooms
         .store(true, std::sync::atomic::Ordering::Relaxed);

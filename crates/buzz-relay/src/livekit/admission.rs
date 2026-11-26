@@ -1,4 +1,4 @@
-//! Shared huddle membership admission, retained while the media transport migrates.
+//! Shared huddle membership admission.
 
 use crate::state::AppState;
 use buzz_core::TenantContext;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 /// deferred into the caller-owned admission transaction.
 #[derive(Debug, Clone)]
 pub(crate) enum MembershipAdmission {
-    /// Caller is already a member of the audio channel.
+    /// Caller is already a member of the huddle channel.
     Existing { parent_channel_id: Uuid },
     /// Caller is a member of the parent channel and needs auto-add to the
     /// huddle channel. The write is deferred into the admission transaction.
@@ -38,7 +38,7 @@ impl std::fmt::Display for AdmissionRefusal {
     }
 }
 
-/// Validate membership for audio admission — **no durable write**.
+/// Validate membership for huddle admission — **no durable write**.
 ///
 /// Loads the channel, checks archival status, resolves the parent-channel
 /// linkage for ephemeral channels, and checks existing membership and parent

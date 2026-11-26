@@ -168,9 +168,9 @@ the relay already enforces for huddles today, each read from Postgres or the
 request:
 
 - relay membership and community ban;
-- channel exists, not archived, write role in the huddle and in its lifecycle
-  parent (the rules of `check_membership_for_admission` today, ported with
-  their tests);
+- huddle and parent channels exist and are not archived; write role in the
+  huddle and in its lifecycle parent (the rules of
+  `check_membership_for_admission` today, ported with their tests);
 - `buzz.deadline` is in the future, and so is the deadline of every
   admission a side seat depends on;
 - no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
@@ -436,7 +436,7 @@ Seeded design errors and the property each must break:
 | `MintMain`, `MintSide` | `livekit::http` (`join`, `side_rooms` ops) → `Control::mint` → `buzz_huddle_gate::decide` → token |
 | `Valid` | `livekit::sweep::{main_seat, side_decision}` and `presence::authorized`, then `buzz_huddle_gate::decide` |
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options`; a side seat’s own expiry or known attribute mismatch is checked before deferring on an unreadable main |
-| `LoseAuthority` | existing ban, membership, role, archive, channel deletion and NIP-FI paths; a definitive missing channel denies authority |
+| `LoseAuthority` | existing ban, membership, role, archive, channel deletion and NIP-FI paths; a definitive missing huddle or parent channel denies authority |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
 | `DecideRenew(i)`, `ApplyRenew(i)`, `AbandonRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_decision` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh; or the plan dropped when the recheck, commit or old-deadline check refuses it |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |

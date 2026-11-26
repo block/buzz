@@ -49,6 +49,18 @@ impl Control {
         let mut mains = HashMap::<(String, String), Seat>::new();
         let mut proofs = HashMap::new();
         for info in &infos {
+            let Some(candidate) = super::presence::seat(info, community, decided_at) else {
+                continue;
+            };
+            if info.identity != own
+                && candidate.party.owner != Some(party.key)
+                && party.owner != Some(candidate.party.key)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            self.renewal_checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(seat) = main_seat(state, community, huddle.as_u128(), info).await? {
                 proofs.insert(
                     info.identity.clone(),
