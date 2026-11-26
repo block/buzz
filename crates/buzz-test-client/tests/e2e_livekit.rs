@@ -309,13 +309,39 @@ async fn channel(host: &str, keys: &Keys) -> String {
 
 async fn channel_with(host: &str, keys: &Keys, visibility: &str) -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    let event = EventBuilder::new(Kind::Custom(9007), "")
-        .tags([
-            Tag::parse(["h", &id]).unwrap(),
-            Tag::parse(["name", &format!("lk-e2e-{id}")]).unwrap(),
-            Tag::parse(["channel_type", "stream"]).unwrap(),
-            Tag::parse(["visibility", visibility]).unwrap(),
-        ])
+    let tags = [
+        ["name", &format!("lk-e2e-{id}")],
+        ["channel_type", "stream"],
+        ["visibility", visibility],
+    ];
+    submit(host, keys, 9007, &id, tags).await;
+    id
+}
+
+/// `keys` adds (9000) or removes (9001) `who` in the 127.0.0.1 channel `ch`.
+async fn moderate(keys: &Keys, kind: u16, ch: &str, who: &Keys) {
+    submit(
+        "127.0.0.1",
+        keys,
+        kind,
+        ch,
+        [["p", &who.public_key().to_hex()]],
+    )
+    .await;
+}
+
+async fn submit<const N: usize>(
+    host: &str,
+    keys: &Keys,
+    kind: u16,
+    ch: &str,
+    tags: [[&str; 2]; N],
+) {
+    let event = EventBuilder::new(Kind::Custom(kind), "")
+        .tags(
+            std::iter::once(Tag::parse(["h", ch]).unwrap())
+                .chain(tags.map(|t| Tag::parse(t).unwrap())),
+        )
         .sign_with_keys(keys)
         .unwrap();
     let res = relay_client()
@@ -327,8 +353,7 @@ async fn channel_with(host: &str, keys: &Keys, visibility: &str) -> String {
         .await
         .expect("relay unreachable");
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["accepted"], true, "create channel: {body}");
-    id
+    assert_eq!(body["accepted"], true, "kind {kind}: {body}");
 }
 
 /// The relay's answer to one huddle op: `Ok(body)` on 200, else the status.
@@ -783,6 +808,81 @@ async fn renew_extends_the_seat_in_place() {
         .await
         .expect("renewed seat never removed");
     assert!((d1..=d1 + TICK + 1).contains(&gone), "gone {gone}, d1 {d1}");
+}
+
+/// Hold the relay's next `ListParticipants` for `room` at lkproxy for `secs`:
+/// a renew's listing precedes its decision.
+fn hold(room: &str, secs: u64) {
+    let f = std::env::var("LKPROXY_FAIL").unwrap();
+    let _ = std::fs::remove_file(format!("{f}.held"));
+    std::fs::write(format!("{f}.tmp"), format!("{room} {secs}")).unwrap();
+    std::fs::rename(format!("{f}.tmp"), format!("{f}.hold")).unwrap();
+}
+
+/// Whether the proxy claimed the hold, clearing an unclaimed one.
+fn release() -> bool {
+    let f = std::env::var("LKPROXY_FAIL").unwrap();
+    let _ = std::fs::remove_file(format!("{f}.hold"));
+    std::fs::remove_file(format!("{f}.held")).is_ok()
+}
+
+/// Gate 8, delayed renewal. A renew held past the seat's deadline is refused
+/// (`old_deadline <= now`) and the seat goes at that deadline, not before and
+/// within a tick; a renew held while the owner removes the member keeps the
+/// seat no longer than a tick. Control: `HOLD = 0` applies the renew in time,
+/// and the first arm fails on "seat outlived its deadline".
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay behind lkproxy, the pinned livekit-server"]
+async fn a_renew_held_past_its_deadline_or_a_revoke_keeps_no_seat() {
+    const HOLD: u64 = 3;
+    let owner = Keys::generate();
+    let (ch, grant, seat) = grant_and_seat(&owner).await;
+    let (room, identity) = (
+        grant["room"].as_str().unwrap(),
+        grant["identity"].as_str().unwrap(),
+    );
+    let old = seat_deadline(&participant(room, identity).await.expect("registered"));
+    tokio::time::sleep(std::time::Duration::from_secs((old - 2 - now()) as u64)).await;
+    hold(room, HOLD);
+    let renew = json!({"op": "renew", "admission": grant["admission"]});
+    let renewed = huddle("127.0.0.1", &owner, &ch, renew).await;
+    assert!(release(), "the relay never listed the held room");
+    let gone = seat.gone(old + TICK + 1).await.expect("seat never removed");
+    assert!(
+        gone >= old,
+        "seat removed {} s before its deadline",
+        old - gone
+    );
+    assert!(
+        gone <= old + TICK + 1,
+        "seat outlived its deadline by {} s",
+        gone - old
+    );
+    assert_eq!(renewed.err(), Some(403), "renew decided past its deadline");
+
+    let member = Keys::generate();
+    moderate(&owner, 9000, &ch, &member).await;
+    let grant = join("127.0.0.1", &member, &ch).await.expect("member joins");
+    let seat = Seat::hold(grant["token"].as_str().unwrap(), 120).await;
+    hold(room, 2);
+    let renew = json!({"op": "renew", "admission": grant["admission"]});
+    let revoke = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        moderate(&owner, 9001, &ch, &member).await;
+        now()
+    };
+    let (renewed, revoked) = tokio::join!(huddle("127.0.0.1", &member, &ch, renew), revoke);
+    assert!(release(), "the relay never listed the held room");
+    assert_eq!(renewed.err(), Some(403), "renew applied across the revoke");
+    let gone = seat
+        .gone(revoked + TICK + 1)
+        .await
+        .expect("revoked seat kept");
+    assert!(
+        gone <= revoked + TICK + 1 && gone < grant["deadline"].as_i64().unwrap(),
+        "revoked at {revoked}, gone {gone}, deadline {}",
+        grant["deadline"]
+    );
 }
 
 /// Leave removes a live, registered seat at once, not at its deadline.

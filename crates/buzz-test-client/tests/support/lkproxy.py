@@ -1,6 +1,6 @@
 # RoomService proxy :7890 -> :7880 for e2e_livekit. While $LKPROXY_FAIL holds a
 # room name, ListParticipants for that room answers 503 (a failed listing).
-import http.server, urllib.request, json, os
+import http.server, urllib.request, json, os, time
 FAIL = os.environ["LKPROXY_FAIL"]
 def room_of(body):
     # JSON (tests) or protobuf field 1 (relay): the exact room, never a prefix.
@@ -19,6 +19,13 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        # FAIL.hold "<room> <secs>": the relay's next listing of that room waits,
+        # once (claimed by renaming it to FAIL.held), so later sweeps run on time.
+        if self.path.endswith("/ListParticipants") and body[:1] == b"\n" and os.path.exists(FAIL + ".hold"):
+            room, secs = open(FAIL + ".hold").read().split()
+            if room_of(body) == room:
+                try: os.rename(FAIL + ".hold", FAIL + ".held"); time.sleep(float(secs))
+                except FileNotFoundError: pass
         if self.path.endswith("/ListParticipants") and os.path.exists(FAIL):
             room = open(FAIL).read().strip()
             if room and room_of(body) == room:
