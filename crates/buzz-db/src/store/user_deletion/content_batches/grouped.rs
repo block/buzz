@@ -252,6 +252,7 @@ pub(super) async fn verify_remaining(
         .collect::<Result<_>>()?;
     let relay = start["trusted_relay_pubkey"].as_str();
     let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
+        OR EXISTS(SELECT 1 FROM scheduled_messages WHERE community_id=$1 AND owner=ANY($2))
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))

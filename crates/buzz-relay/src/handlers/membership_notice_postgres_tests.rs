@@ -459,6 +459,466 @@ async fn moderation_dm_notifies_the_recipient_once_visible() {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn dm_message_from_someone_else_unhides_it() {
+    dm_message_resurfaces_with_atomic_snapshot(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_dm_message_resurfaces_with_atomic_snapshot() {
+    dm_message_resurfaces_with_atomic_snapshot(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_message_is_refused_after_destination_membership_is_removed() {
+    let (state, tenant) = fixture().await;
+    let sender = Keys::generate();
+    let channel = create_channel(&state, &tenant, &sender, &[]).await;
+    let now = chrono::Utc::now().timestamp();
+    let message = EventBuilder::new(Kind::Custom(9), "Only if I am still a member")
+        .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
+        .custom_created_at(nostr::Timestamp::from(now as u64))
+        .sign_with_keys(&sender)
+        .unwrap();
+    let owner = sender.public_key().to_bytes();
+    state
+        .db
+        .scheduled_mutate(
+            tenant.community(),
+            &owner,
+            Uuid::new_v4(),
+            None,
+            Some(&serde_json::to_value(&message).unwrap()),
+            now,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3")
+        .bind(tenant.community().as_uuid()).bind(channel).bind(owner.as_slice())
+        .execute(state.db.pool()).await.unwrap();
+    assert_eq!(
+        crate::api::scheduled_messages::dispatch_due(&state)
+            .await
+            .unwrap(),
+        0
+    );
+    let rows = state
+        .db
+        .scheduled_list(tenant.community(), &owner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "failed");
+    assert!(rows[0]
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("access")));
+    assert!(state
+        .db
+        .get_event_by_id(tenant.community(), message.id.as_bytes())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_delivery_holds_membership_through_channel_insert() {
+    let (mut state, tenant) = fixture().await;
+    Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).require_relay_membership = true;
+    let owner = Keys::generate();
+    let sender = Keys::generate();
+    let channel = state
+        .db
+        .create_channel(
+            tenant.community(),
+            "scheduled-membership-race",
+            buzz_core::channel::ChannelType::Stream,
+            buzz_core::channel::ChannelVisibility::Open,
+            None,
+            owner.public_key().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let pubkey = sender.public_key().to_bytes();
+    state
+        .db
+        .ensure_user(tenant.community(), &pubkey)
+        .await
+        .unwrap();
+    let relay_member = sender.public_key().to_hex();
+    let added = state
+        .db
+        .add_relay_member(
+            tenant.community(),
+            &relay_member,
+            "member",
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .unwrap();
+    assert!(added.outcome);
+    state
+        .db
+        .add_member(
+            tenant.community(),
+            channel,
+            &pubkey,
+            buzz_core::channel::MemberRole::Member,
+            Some(owner.public_key().as_bytes()),
+        )
+        .await
+        .unwrap();
+    let message = queue_test_message(&state, &tenant, channel, &sender, &[]).await;
+    let mut barrier = notice_barrier::install(message.id.as_bytes());
+    let delivery = tokio::spawn({
+        let state = state.clone();
+        async move {
+            crate::api::scheduled_messages::dispatch_due(&state)
+                .await
+                .unwrap()
+        }
+    });
+
+    let (_, removal) = at_receipt(&mut barrier, async |_| {
+        // A role update and a removal must both wait for the same final relay
+        // membership check. KEY SHARE, for example, lets role updates through.
+        let error = sqlx::query(
+            "SELECT 1 FROM relay_members WHERE community_id=$1 AND pubkey=$2 FOR NO KEY UPDATE NOWAIT",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(&relay_member)
+        .fetch_optional(state.db.pool())
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|error| error.code()).as_deref(),
+            Some("55P03")
+        );
+        let removal = tokio::spawn({
+            let state = state.clone();
+            let community = tenant.community();
+            async move {
+                state
+                    .db
+                    .remove_member(community, channel, &pubkey, &pubkey)
+                    .await
+                    .unwrap();
+                assert!(
+                    state
+                        .db
+                        .get_event_by_id(community, message.id.as_bytes())
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "the membership removal commits after delivery"
+                );
+            }
+        });
+        wait_for_membership_lock(&state, &tenant, &channel.to_string(), &removal).await;
+        removal
+    })
+    .await;
+    assert_eq!(delivery.await.unwrap(), 1);
+    removal.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_thread_read_failure_retries_the_exact_event() {
+    let (state, tenant) = fixture().await;
+    let sender = Keys::generate();
+    let channel = create_channel(&state, &tenant, &sender, &[]).await;
+    let root = EventBuilder::new(Kind::Custom(9), "Thread root")
+        .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
+        .sign_with_keys(&sender)
+        .unwrap();
+    ingest_event(&state, &tenant, root.clone(), http_auth(&sender))
+        .await
+        .unwrap();
+    let root_hex = root.id.to_hex();
+    let reply = queue_test_message(
+        &state,
+        &tenant,
+        channel,
+        &sender,
+        &[
+            &["e", &root_hex, "", "root"],
+            &["e", &root_hex, "", "reply"],
+        ],
+    )
+    .await;
+
+    let pool = state.db.pool();
+    // Force the real ancestry read to fail while leaving queue and event
+    // operations available. The Postgres lane gives this test its own database.
+    sqlx::query("ALTER TABLE thread_metadata RENAME TO scheduled_test_thread_metadata")
+        .execute(pool)
+        .await
+        .unwrap();
+    let first = crate::api::scheduled_messages::dispatch_due(&state).await;
+    sqlx::query("ALTER TABLE scheduled_test_thread_metadata RENAME TO thread_metadata")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(first.unwrap(), 0);
+    let owner = sender.public_key().to_bytes();
+    let rows = state
+        .db
+        .scheduled_list(tenant.community(), &owner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status, "scheduled");
+    assert!(rows[0].error.is_some());
+    let (attempts, delay): (i32, i64) = sqlx::query_as(
+        "SELECT attempts,next_attempt_at-ceil(extract(epoch FROM updated_at))::bigint FROM scheduled_messages WHERE id=$1")
+        .bind(rows[0].id).fetch_one(pool).await.unwrap();
+    assert_eq!((attempts, delay), (1, 1));
+
+    sqlx::query("UPDATE scheduled_messages SET next_attempt_at=1 WHERE id=$1")
+        .bind(rows[0].id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::api::scheduled_messages::dispatch_due(&state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        state
+            .db
+            .get_event_by_id(tenant.community(), reply.id.as_bytes())
+            .await
+            .unwrap()
+            .unwrap()
+            .event,
+        reply
+    );
+    let rows = state
+        .db
+        .scheduled_list(tenant.community(), &owner)
+        .await
+        .unwrap();
+    assert_eq!((rows[0].status.as_str(), rows[0].revision), ("sent", 1));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_ephemeral_reply_allows_the_ordinary_reply_to_commit_first() {
+    use chrono::Utc;
+
+    let (state, tenant) = fixture().await;
+    let sender = Keys::generate();
+    let community = tenant.community();
+    let channel = state
+        .db
+        .create_channel(
+            community,
+            "scheduled-ephemeral-thread",
+            buzz_core::channel::ChannelType::Stream,
+            buzz_core::channel::ChannelVisibility::Open,
+            None,
+            sender.public_key().as_bytes(),
+            Some(3600),
+        )
+        .await
+        .unwrap()
+        .id;
+    let channel_hex = channel.to_string();
+    let root = EventBuilder::new(Kind::Custom(9), "Ephemeral root")
+        .tags([Tag::parse(["h", &channel_hex]).unwrap()])
+        .sign_with_keys(&sender)
+        .unwrap();
+    ingest_event(&state, &tenant, root.clone(), http_auth(&sender))
+        .await
+        .unwrap();
+    let root_hex = root.id.to_hex();
+    let refs: &[&[&str]] = &[
+        &["e", &root_hex, "", "root"],
+        &["e", &root_hex, "", "reply"],
+    ];
+    let scheduled = queue_test_message(&state, &tenant, channel, &sender, refs).await;
+    let ordinary = EventBuilder::new(Kind::Custom(9), "Ordinary reply")
+        .tags(
+            std::iter::once(Tag::parse(["h", &channel_hex]).unwrap()).chain(
+                refs.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            ),
+        )
+        .sign_with_keys(&sender)
+        .unwrap();
+    let ordinary_thread =
+        super::ingest::resolve_nip10_thread_meta(community, &ordinary, channel, &state)
+            .await
+            .unwrap()
+            .unwrap();
+    let initial_deadline: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE channels SET ttl_deadline=clock_timestamp()+interval '1 minute'
+         WHERE community_id=$1 AND id=$2 RETURNING ttl_deadline",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+
+    // Park the ordinary production write after it holds the parent's counter
+    // and before its admitted commit takes the channel TTL lock.
+    let mut ordinary_tx = state
+        .db
+        .begin_event_write_transaction(community)
+        .await
+        .unwrap();
+    let (_, inserted) = buzz_db::event::insert_event_with_thread_metadata_in_transaction(
+        &mut ordinary_tx,
+        &ordinary,
+        Some(channel),
+        Some(ordinary_thread.as_params()),
+    )
+    .await
+    .unwrap();
+    assert!(inserted);
+    let mut barrier = notice_barrier::install(scheduled.id.as_bytes());
+    let delivery = tokio::spawn({
+        let state = state.clone();
+        async move {
+            crate::api::scheduled_messages::dispatch_due(&state)
+                .await
+                .unwrap()
+        }
+    });
+    at_receipt(&mut barrier, async |_| {
+        tokio::time::timeout(std::time::Duration::from_secs(3), ordinary_tx.commit())
+            .await
+            .expect("the scheduler must leave the ordinary TTL commit unblocked")
+            .unwrap();
+        let refreshed: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT ttl_deadline FROM channels WHERE community_id=$1 AND id=$2")
+                .bind(community.as_uuid())
+                .bind(channel)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert!(refreshed > initial_deadline + chrono::Duration::minutes(30));
+    })
+    .await;
+    assert_eq!(delivery.await.unwrap(), 1);
+    for signed in [&ordinary, &scheduled] {
+        assert_eq!(
+            state
+                .db
+                .get_event_by_id(community, signed.id.as_bytes())
+                .await
+                .unwrap()
+                .unwrap()
+                .event,
+            *signed,
+        );
+    }
+    let thread = state
+        .db
+        .get_thread_metadata_by_event(community, root.id.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(thread.reply_count, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_role_read_failure_retries_the_exact_event() {
+    let (state, tenant) = fixture().await;
+    let sender = Keys::generate();
+    let community = tenant.community();
+    let owner = sender.public_key().to_bytes();
+    let channel = create_channel(&state, &tenant, &sender, &[]).await;
+    let message = queue_test_message(&state, &tenant, channel, &sender, &[]).await;
+    assert!(state
+        .is_member_cached(community, channel, &owner)
+        .await
+        .unwrap());
+
+    // The real writer's SELECT of cm.role fails while membership remains.
+    // This Postgres fixture is isolated from the serving database.
+    let pool = state.db.pool();
+    sqlx::query("ALTER TABLE channel_members RENAME COLUMN role TO test_paused_role")
+        .execute(pool)
+        .await
+        .unwrap();
+    let first = crate::api::scheduled_messages::dispatch_due(&state).await;
+    sqlx::query("ALTER TABLE channel_members RENAME COLUMN test_paused_role TO role")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(first.unwrap(), 0);
+    let pending = state.db.scheduled_list(community, &owner).await.unwrap();
+    assert_eq!(
+        (pending[0].status.as_str(), pending[0].revision),
+        ("scheduled", 1)
+    );
+    assert!(pending[0].error.is_some());
+    sqlx::query("UPDATE scheduled_messages SET next_attempt_at=1 WHERE community_id=$1 AND id=$2")
+        .bind(community.as_uuid())
+        .bind(pending[0].id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::api::scheduled_messages::dispatch_due(&state)
+            .await
+            .unwrap(),
+        1
+    );
+    let delivered = state
+        .db
+        .get_event_by_id(community, message.id.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.event, message);
+    let sent = state.db.scheduled_list(community, &owner).await.unwrap();
+    assert_eq!((sent[0].status.as_str(), sent[0].revision), ("sent", 1));
+}
+
+async fn queue_test_message(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    keys: &Keys,
+    extra: &[&[&str]],
+) -> nostr::Event {
+    let now = chrono::Utc::now().timestamp();
+    let event = EventBuilder::new(Kind::Custom(9), "Scheduled message")
+        .tags(
+            std::iter::once(Tag::parse(["h", &channel.to_string()]).unwrap()).chain(
+                extra
+                    .iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            ),
+        )
+        .custom_created_at(nostr::Timestamp::from(now as u64))
+        .sign_with_keys(keys)
+        .unwrap();
+    state
+        .db
+        .scheduled_mutate(
+            tenant.community(),
+            keys.public_key().as_bytes(),
+            Uuid::new_v4(),
+            None,
+            Some(&serde_json::to_value(&event).unwrap()),
+            now,
+        )
+        .await
+        .unwrap();
+    event
+}
+
+async fn dm_message_resurfaces_with_atomic_snapshot(scheduled: bool) {
     let (state, tenant) = fixture().await;
     let reader = Keys::generate();
     let sender = Keys::generate();
@@ -516,10 +976,28 @@ async fn dm_message_from_someone_else_unhides_it() {
 
     let filter = json!({"kinds": [9], "#h": [dm]});
     let mut live = subscribe(&state, &tenant, &reader, filter, Some(dm.parse().unwrap()));
-    let message = EventBuilder::new(Kind::Custom(9), "")
+    let now = chrono::Utc::now().timestamp();
+    let message = EventBuilder::new(Kind::Custom(9), "DM to resurface")
         .tags([Tag::parse(["h", dm.as_str()]).unwrap()])
+        .custom_created_at(nostr::Timestamp::from(now as u64))
         .sign_with_keys(&sender)
         .expect("sign");
+    let queue_id = Uuid::new_v4();
+    let owner = sender.public_key().to_bytes();
+    if scheduled {
+        state
+            .db
+            .scheduled_mutate(
+                tenant.community(),
+                &owner,
+                queue_id,
+                None,
+                Some(&serde_json::to_value(&message).unwrap()),
+                now,
+            )
+            .await
+            .expect("queue message");
+    }
     let stored = async || {
         let filter = json!({"kinds": [9], "#h": [dm], "ids": [message.id.to_hex()]});
         read_tags(&state, &tenant, &reader, filter, "h").await
@@ -539,14 +1017,34 @@ async fn dm_message_from_someone_else_unhides_it() {
     .execute(pool)
     .await
     .expect("install snapshot refusal");
-    let refused = ingest_event(&state, &tenant, message.clone(), http_auth(&sender)).await;
+    if scheduled {
+        assert_eq!(
+            crate::api::scheduled_messages::dispatch_due(&state)
+                .await
+                .unwrap(),
+            0,
+            "queue reported a message without its snapshot"
+        );
+        let pending = state
+            .db
+            .scheduled_list(tenant.community(), &owner)
+            .await
+            .unwrap();
+        assert_eq!(pending[0].status, "scheduled");
+        assert!(
+            pending[0].error.is_some(),
+            "snapshot failure must record a retry"
+        );
+    } else {
+        let refused = ingest_event(&state, &tenant, message.clone(), http_auth(&sender)).await;
+        assert!(refused.is_err(), "message accepted without its snapshot");
+    }
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER {refuse} ON events; DROP FUNCTION {refuse}();"
     )))
     .execute(pool)
     .await
     .expect("remove snapshot refusal");
-    assert!(refused.is_err(), "message accepted without its snapshot");
     assert!(
         stored().await.is_empty(),
         "message stored without its snapshot"
@@ -558,19 +1056,54 @@ async fn dm_message_from_someone_else_unhides_it() {
     );
 
     // Park the resend at its fan-out and read as a client does on receipt.
+    if scheduled {
+        sqlx::query(
+            "UPDATE scheduled_messages SET next_attempt_at=$3 WHERE community_id=$1 AND id=$2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(queue_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     let mut barrier = notice_barrier::install(&sender.public_key().to_bytes());
     let resend = tokio::spawn({
         let (state, tenant, message) = (state.clone(), tenant.clone(), message.clone());
         let auth = http_auth(&sender);
-        async move { ingest_event(&state, &tenant, message, auth).await }
+        async move {
+            if scheduled {
+                assert_eq!(
+                    crate::api::scheduled_messages::dispatch_due(&state)
+                        .await
+                        .unwrap(),
+                    1
+                );
+            } else {
+                let resent = ingest_event(&state, &tenant, message, auth)
+                    .await
+                    .expect("resend");
+                assert!(
+                    resent.accepted && !resent.message.starts_with("duplicate"),
+                    "resend refused: {}",
+                    resent.message
+                );
+            }
+        }
     });
-    let (_, hidden_on_receipt) = at_receipt(&mut barrier, async |_| hidden().await).await;
-    let resent = resend.await.expect("task").expect("resend");
-    assert!(
-        resent.accepted && !resent.message.starts_with("duplicate"),
-        "resend refused: {}",
-        resent.message
-    );
+    let (_, hidden_on_receipt) = at_receipt(&mut barrier, async |_| {
+        if scheduled {
+            let rows = state
+                .db
+                .scheduled_list(tenant.community(), &owner)
+                .await
+                .unwrap();
+            assert_eq!(rows[0].status, "sent", "queue status committed with the DM");
+        }
+        hidden().await
+    })
+    .await;
+    resend.await.expect("task");
     assert!(
         hidden_on_receipt.is_empty(),
         "someone else's message unhides the DM before it is delivered"
@@ -647,28 +1180,7 @@ async fn dm_hide_racing_a_message_lands_after_it() {
         });
         // The hide must wait for the message's shared hold, exclusively, on
         // this DM's membership key, not commit underneath it.
-        let key = format!("buzz_channel_membership:{}:{dm}", tenant.community().as_uuid());
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-                     AND NOT granted AND mode = 'ExclusiveLock' \
-                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                     AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
-                )
-                .bind(&key)
-                .fetch_one(state.db.pool())
-                .await
-                .expect("observe the hide waiting");
-                if waiting {
-                    break;
-                }
-                assert!(!hide.is_finished(), "hide committed under the message");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("hide never waited on the message");
+        wait_for_membership_lock(&state, &tenant, &dm, &hide).await;
         // Released when this returns; the hide then follows the message.
         Some(hide)
     })
@@ -679,4 +1191,37 @@ async fn dm_hide_racing_a_message_lands_after_it() {
     let filter = json!({"kinds": [KIND_DM_VISIBILITY], "#p": [reader.public_key().to_hex()]});
     let hidden = read_tags(&state, &tenant, &reader, filter, "h").await;
     assert_eq!(hidden, [dm], "the later hide is kept");
+}
+
+async fn wait_for_membership_lock<T>(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: &str,
+    task: &tokio::task::JoinHandle<T>,
+) {
+    let key = format!(
+        "buzz_channel_membership:{}:{channel}",
+        tenant.community().as_uuid()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted AND mode = 'ExclusiveLock' \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&key)
+                .fetch_one(state.db.pool())
+                .await
+                .expect("observe the membership mutation waiting");
+                if waiting {
+                    break;
+                }
+                assert!(!task.is_finished(), "membership changed before the message committed");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("membership mutation never waited on the message");
 }

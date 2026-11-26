@@ -1056,7 +1056,13 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 106);
+        assert_eq!(migrations.len(), 108);
+        assert_eq!(migrations[107].version, 108);
+        assert!(strip_sql_comments(migrations[107].sql.as_str())
+            .contains("CREATE INDEX scheduled_messages_expiry"));
+        assert_eq!(migrations[106].version, 107);
+        assert!(strip_sql_comments(migrations[106].sql.as_str())
+            .contains("CREATE TABLE scheduled_messages"));
         assert_eq!(migrations[105].version, 106);
         assert!(
             strip_sql_comments(migrations[105].sql.as_str()).contains("CREATE TABLE search_outbox")
@@ -1733,6 +1739,7 @@ mod postgres_tests {
             "nip_fi_profile_heads",
             "media_uploaders",
             "media_publications",
+            "scheduled_messages",
             "search_outbox",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
@@ -3508,6 +3515,7 @@ mod postgres_tests {
             .expect("apply migrations for schema parity");
 
         for table in [
+            "scheduled_messages",
             "media_uploaders",
             "audit_log",
             "media_publications",
@@ -3599,6 +3607,7 @@ mod postgres_tests {
         for table in [
             "communities",
             "community_auth_upgrades",
+            "scheduled_messages",
             "entity_deletion_requests",
             "entity_deletion_stage_history",
             "user_deletion_fences",

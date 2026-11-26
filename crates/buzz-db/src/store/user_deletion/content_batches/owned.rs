@@ -8,6 +8,9 @@ pub(super) async fn plan(
     output: &mut Output<'_, impl Write>,
 ) -> Result<()> {
     let reason = json!({"type": "owned_resource"});
+    rows(conn, output, "scheduled_messages", "SELECT jsonb_build_object('id',id,'owner',encode(owner,'hex')) AS row_key,
+        NULL::text AS warning FROM scheduled_messages WHERE community_id=$1 AND owner=ANY($2::bytea[])",
+        targets, &reason, "would_delete").await?;
     // Workflow state can contain another user's approvals or work. Leave it
     // intact in this initial ownership-only content pass.
     rows(conn, output, "push_wake_outbox", "SELECT jsonb_build_object('id',id) AS row_key,

@@ -1138,6 +1138,7 @@ class ThreadDetailPage extends HookConsumerWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       ComposeBar(
+                        schedulingChannel: channel,
                         channelId: channelId,
                         focusNode: composerFocusNode,
                         onFocusRestorerChanged: (restoreFocus) =>
@@ -1153,20 +1154,13 @@ class ThreadDetailPage extends HookConsumerWidget {
                                 ...replies,
                               ],
                         onFocusRequested: followThreadTailFromComposer,
-                        onSend:
-                            (
-                              content,
-                              mentionPubkeys, {
-                              mediaTags = const <List<String>>[],
-                            }) => sendMessage.call(
-                              channelId: channelId,
-                              content: content,
-                              mentionPubkeys: mentionPubkeys,
-                              channel: channel,
-                              parentEventId: threadHead.id,
-                              rootEventId: effectiveRootId,
-                              mediaTags: mediaTags,
-                            ),
+                        onSend: _threadReplySender(
+                          sendMessage,
+                          channelId: channelId,
+                          channel: channel,
+                          parentId: threadHead.id,
+                          rootId: effectiveRootId,
+                        ),
                       ),
                     ],
                   ),

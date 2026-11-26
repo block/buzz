@@ -994,6 +994,9 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                       BestieTranscriptionStatus(channelId: channel.id),
                       ?assistant.pendingNotice,
                       ComposeBar(
+                        schedulingChannel: placementKnown && !personalChat
+                            ? resolvedChannel
+                            : null,
                         channelId: channel.id,
                         focusNode: composerFocusNode,
                         prefillScopeMessages:

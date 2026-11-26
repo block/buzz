@@ -10,6 +10,9 @@ import 'app.dart';
 import 'diagnostic_screens.dart';
 import 'features/age_gate/age_signal_push_bootstrap.dart';
 import 'features/agents/agents_page.dart';
+import 'features/activity/activity_page.dart';
+import 'features/channels/compose_bar.dart';
+import 'shared/scheduled/scheduled_presentation.dart';
 import 'features/invites/invite_join_provider.dart';
 import 'shared/agents/agents_surface.dart';
 import 'shared/diagnostics/diagnostic_member_binding.dart';
@@ -83,6 +86,11 @@ ProviderScope buildRootProviderScope({
   // everything else.
   retry: relayProviderRetry,
   overrides: [
+    openScheduledActivityProvider.overrideWithValue(openScheduledActivity),
+    editScheduledMessageProvider.overrideWithValue(
+      showScheduledMessageEditSheet,
+    ),
+    recoverScheduledDraftProvider.overrideWithValue(recoverScheduledDraft),
     agentCreationSurfaceProvider.overrideWithValue(
       (context, link) async => unawaited(showAgents(context, draft: link)),
     ),

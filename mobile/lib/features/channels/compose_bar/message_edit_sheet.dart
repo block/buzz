@@ -27,11 +27,47 @@ void showMessageEditSheet({
   );
 }
 
+/// Uses the existing mention editor for a checked scheduled revision.
+Future<void> showScheduledMessageEditSheet(
+  BuildContext context,
+  ScheduledMessage row,
+  ScheduledRelay relay,
+) async {
+  final event = row.event;
+  final sheet = _MessageEditSheet(
+    message: TimelineMessage(
+      id: event.id,
+      pubkey: event.pubkey,
+      content: event.content,
+      createdAt: event.createdAt,
+      tags: event.tags,
+      mentionPubkeys: mentionedPubkeysFromTags(event.tags).toList(),
+    ),
+    channelId: row.channelId,
+    scheduled: row,
+    scheduleRelay: relay,
+  );
+  await showBuzzModalBottomSheet<void>(
+    context: context,
+    title: 'Edit scheduled message',
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (_) => sheet,
+  );
+}
+
 class _MessageEditSheet extends HookConsumerWidget {
   final TimelineMessage message;
   final String channelId;
+  final ScheduledMessage? scheduled;
+  final ScheduledRelay? scheduleRelay;
 
-  const _MessageEditSheet({required this.message, required this.channelId});
+  const _MessageEditSheet({
+    required this.message,
+    required this.channelId,
+    this.scheduled,
+    this.scheduleRelay,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -46,6 +82,11 @@ class _MessageEditSheet extends HookConsumerWidget {
     );
     useEffect(() => stylusHandwriting.dispose, [stylusHandwriting]);
     final isModifyingText = useRef(false);
+    final saving = useState(false);
+    final saveError = useState<String?>(null);
+    final canSaveScheduled =
+        scheduled == null ||
+        identical(scheduleRelay, ref.watch(scheduledRelayProvider));
     final lastObservedEditingValue = useRef(controller.value);
 
     final currentPubkey = ref.watch(currentPubkeyProvider);
@@ -192,7 +233,147 @@ class _MessageEditSheet extends HookConsumerWidget {
           send: null,
         );
 
+    Future<void> saveScheduled(ScheduledMessage row) async {
+      final relay = scheduleRelay!;
+      bool current() =>
+          context.mounted && identical(relay, ref.read(scheduledRelayProvider));
+      if (!current() || saving.value) return;
+      final navigator = Navigator.of(context);
+      saving.value = true;
+      saveError.value = null;
+      try {
+        final seconds = row.time.isAfter(relay.now())
+            ? row.event.createdAt
+            : await pickScheduledTime(
+                context,
+                now: relay.now,
+                existing: row.time,
+              );
+        if (seconds == null || !current()) return;
+        final queue = ref.read(scheduledQueueProvider.notifier);
+        final unchanged =
+            seeded.value != null &&
+            _sameEditedDraft(seeded.value!, currentDraft());
+        if (unchanged) {
+          if (seconds != row.event.createdAt) {
+            await queue.update(row, seconds: seconds);
+          }
+          if (current()) navigator.pop();
+          return;
+        }
+        final draft = controller.text;
+        final roster = memberCandidates();
+        final memberKeys = roster.map((member) => member.pubkey).toSet();
+        final original = readMentionTags(row.event.tags);
+        final implicitDmKeys = channel?.isDm == true
+            ? dmParticipantPubkeys(channel!, membersAsync.value).toSet()
+            : const <String>{};
+        final originalBindings =
+            seeded.value?.bound.map((item) => item.$2).toSet() ??
+            const <String>{};
+        if (channel == null ||
+            !originalBindings.containsAll(
+              {
+                ...original.mentions,
+                ...original.references,
+              }.difference(implicitDmKeys),
+            )) {
+          throw const ScheduledFailure(
+            'Mobile could not resolve this message’s original mentions. Its schedule is unchanged.',
+          );
+        }
+        final code = controller._styledCodeRanges(draft);
+        final (recipients: resolved, :nameEnds) = _resolveComposerMentions(
+          draft,
+          controller.mentions,
+          mentionsInvalid: controller.mentionsInvalid,
+          members: _MemberMentions(roster),
+          code: code,
+          restoredCandidates: roster,
+        );
+        final displayOnly = originalBindings.difference({
+          ...original.mentions,
+          ...original.references,
+        });
+        final text = _qualifiedMentionContent(
+          draft,
+          controller.mentions,
+          nameEnds: nameEnds,
+          displayOnly: displayOnly,
+        ).trim();
+        if (text.isEmpty) {
+          throw const ScheduledFailure('Enter a message to save.');
+        }
+        final notify = <String>[];
+        final references = <List<String>>[];
+        for (final mention in resolved) {
+          final key = mention.pubkey.toLowerCase();
+          if (displayOnly.contains(key)) continue;
+          final member = memberKeys.contains(key);
+          final reference = original.references.contains(key);
+          if (reference || !member) references.add(['mention', key]);
+          if (member && (!reference || original.mentions.contains(key))) {
+            notify.add(key);
+          }
+        }
+        final emoji = buildCustomEmojiTags(
+          text,
+          ref.read(customEmojiListProvider),
+        );
+        final media = [
+          ...references,
+          ...emoji,
+          for (final tag in retainedScheduledMedia(row.event, text))
+            if (!emoji.any(
+              (choice) => tag[0] == 'emoji' && choice[1] == tag[1],
+            ))
+              tag,
+        ];
+        final tags = await ref
+            .read(sendMessageProvider)
+            .prepareTags(
+              channelId: channelId,
+              content: text,
+              channel: channel,
+              mentionPubkeys: notify,
+              mediaTags: media,
+            );
+        if (!current()) return;
+        await queue.update(
+          row,
+          seconds: seconds,
+          text: text,
+          tags: [
+            for (final tag in row.event.tags)
+              if (const {'h', 'e', 'broadcast'}.contains(tag.firstOrNull)) tag,
+            ..._recoveredRecipientTags(
+              tags,
+              row.event,
+              notify,
+              isDm: channel.isDm,
+            ).where((tag) => tag.firstOrNull != 'h'),
+          ],
+        );
+        if (current()) navigator.pop();
+      } catch (error) {
+        if (current()) {
+          saveError.value = switch (error) {
+            ScheduledFailure() => error.message,
+            FormatException() => error.message,
+            _ =>
+              'Couldn’t confirm the edit. You can retry the saved change in Scheduled.',
+          };
+        }
+      } finally {
+        if (current()) saving.value = false;
+      }
+    }
+
     void save() {
+      if (scheduled case final row?) {
+        unawaited(saveScheduled(row));
+        return;
+      }
       final draft = controller.text;
       final text = _editedMentionContent(
         draft,
@@ -268,6 +449,7 @@ class _MessageEditSheet extends HookConsumerWidget {
                   controller: controller,
                   focusNode: focusNode,
                   autofocus: true,
+                  readOnly: saving.value,
                   minLines: 1,
                   maxLines: 5,
                   stylusHandwritingEnabled: stylusHandwritingEnabled,
@@ -276,6 +458,15 @@ class _MessageEditSheet extends HookConsumerWidget {
                 ),
               ),
             ),
+            if (scheduled case final row?)
+              Padding(
+                padding: const EdgeInsets.only(top: Grid.xs),
+                child: Text(
+                  'Send time · ${scheduledTimeLabel(context, row.time)}',
+                ),
+              ),
+            if (saveError.value case final error?)
+              Text(error, style: TextStyle(color: context.colors.error)),
             const SizedBox(height: Grid.xxs),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -285,7 +476,10 @@ class _MessageEditSheet extends HookConsumerWidget {
                   child: const Text('Cancel'),
                 ),
                 const SizedBox(width: Grid.half),
-                FilledButton(onPressed: save, child: const Text('Save')),
+                FilledButton(
+                  onPressed: saving.value || !canSaveScheduled ? null : save,
+                  child: const Text('Save'),
+                ),
               ],
             ),
           ],

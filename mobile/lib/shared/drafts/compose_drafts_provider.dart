@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../mentions/bound_mentions.dart';
 import '../mentions/mention_bindings.dart';
@@ -110,7 +112,13 @@ class ComposeDraft {
   /// Recording whose transcript is included in this same persisted snapshot.
   final String? transcriptionId;
 
+  /// Original checked wire payload from a cancelled schedule.
+  final NostrEvent? scheduledEvent;
+
   final int updatedAt; // unix seconds
+
+  /// Local edit identity, including edits that land in the same second.
+  final String? revisionToken;
 
   const ComposeDraft({
     required this.key,
@@ -121,6 +129,8 @@ class ComposeDraft {
     this.mentions = const [],
     this.mentionsInvalid = false,
     this.transcriptionId,
+    this.scheduledEvent,
+    this.revisionToken,
   });
 
   Map<String, dynamic> toJson() => {
@@ -133,7 +143,9 @@ class ComposeDraft {
         ? null
         : [for (final mention in mentions) mention.toJson()],
     if (transcriptionId != null) 'transcription_id': transcriptionId,
+    if (scheduledEvent != null) 'scheduled_event': scheduledEvent!.toJson(),
     'updated_at': updatedAt,
+    if (revisionToken != null) 'revision_token': revisionToken,
   };
 
   static ComposeDraft? fromJson(Object? raw) {
@@ -157,7 +169,12 @@ class ComposeDraft {
       transcriptionId: raw['transcription_id'] is String
           ? raw['transcription_id'] as String
           : null,
+      scheduledEvent: switch (raw['scheduled_event']) {
+        final Map<String, dynamic> event => NostrEvent.fromJson(event),
+        _ => null,
+      },
       updatedAt: updatedAt is int ? updatedAt : 0,
+      revisionToken: raw['revision_token'] as String?,
     );
   }
 
@@ -231,6 +248,9 @@ class ComposeDraft {
 String composeDraftKey(String channelId, {String? threadHeadId}) =>
     threadHeadId == null ? channelId : '$channelId:$threadHeadId';
 
+/// The outcome of trying to make a cancelled message an ordinary draft.
+enum ScheduledPromotion { saved, occupied, storageFailed }
+
 /// SharedPreferences-backed store of unsent composer drafts, newest first.
 ///
 /// Drafts are plaintext, so persistence is namespaced by community (relay)
@@ -239,7 +259,9 @@ String composeDraftKey(String channelId, {String? threadHeadId}) =>
 /// identity's draft text.
 class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
   late String _prefsKey;
-  Future<bool> _pendingWrite = Future.value(true);
+  final _writes = <String, _ComposeDraftWrite>{};
+  final _promotions = <String, _ScheduledDraftWrite>{};
+  Set<String> _transfers = {};
 
   @override
   List<ComposeDraft> build() {
@@ -248,14 +270,25 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
     final config = ref.watch(relayConfigProvider);
     final pubkey = ref.watch(myPubkeyProvider) ?? 'anon';
     _prefsKey = _storeKey(config.baseUrl, pubkey);
-    _pendingWrite = Future.value(true);
-    return _readStore(config, pubkey);
+    final (drafts, transfers) = _readStore(config, pubkey);
+    _transfers = transfers;
+    return drafts;
   }
 
   static String _storeKey(String origin, String pubkey) =>
       '$_draftsPrefsKey:$origin:$pubkey';
 
-  List<ComposeDraft> _readStore(RelayConfig config, String pubkey) {
+  (List<ComposeDraft>, Set<String>) _readStore(
+    RelayConfig config,
+    String pubkey,
+  ) {
+    final scope = _storeKey(config.baseUrl, pubkey);
+    final activeWrite = _writes[scope];
+    final pending = (activeWrite?.next ?? activeWrite)?.snapshot;
+    if (pending != null) return (pending.drafts, pending.transfers);
+    if (_promotions[scope] case final promotion?) {
+      return (promotion.latest.drafts, promotion.latest.transfers);
+    }
     final prefs = ref.read(savedPrefsProvider);
     final raw = readMigratedPref<String>(
       prefs,
@@ -264,18 +297,29 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
       read: prefs.getString,
       write: prefs.setString,
     );
-    if (raw == null) return const [];
+    if (raw == null) return (const [], {});
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return const [];
-      final drafts = decoded
-          .map(ComposeDraft.fromJson)
+      final items = decoded is Map ? decoded['drafts'] : decoded;
+      final receipts = decoded is Map ? decoded['transfers'] : null;
+      if (items is! List) return (const [], {});
+      final drafts = items
+          .map((item) {
+            try {
+              return ComposeDraft.fromJson(item);
+            } on TypeError {
+              return null;
+            }
+          })
           .whereType<ComposeDraft>()
           .toList();
       drafts.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      return drafts;
-    } catch (_) {
-      return const [];
+      return (
+        drafts,
+        receipts is List ? receipts.whereType<String>().toSet() : {},
+      );
+    } on FormatException {
+      return (const [], {});
     }
   }
 
@@ -292,7 +336,9 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
   }) {
     final pubkey = pubkeyFromNsec(config.nsec) ?? 'anon';
     final selected = _storeKey(config.baseUrl, pubkey) == _prefsKey;
-    final drafts = selected ? state : _readStore(config, pubkey);
+    final (drafts, transfers) = selected
+        ? (state, _transfers)
+        : _readStore(config, pubkey);
     final existing = drafts.where((d) => d.key == key).firstOrNull;
     final existingText = existing?.text.trimRight() ?? '';
     final draft = ComposeDraft(
@@ -303,13 +349,18 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
       mentions: existing?.mentions ?? const [],
       mentionsInvalid: existing?.mentionsInvalid ?? false,
       transcriptionId: existing?.transcriptionId,
+      scheduledEvent: existing?.scheduledEvent,
+      revisionToken: const Uuid().v4(),
       updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
     );
     final next = [draft, ...drafts.where((d) => d.key != key)];
     final kept = next.length > _maxDrafts ? next.sublist(0, _maxDrafts) : next;
-    if (!selected) return _write(_storeKey(config.baseUrl, pubkey), kept);
-    state = List.unmodifiable(kept);
-    return _write(_prefsKey, kept);
+    if (selected) state = List.unmodifiable(kept);
+    return _write(_storeKey(config.baseUrl, pubkey), kept, transfers).then((
+      saved,
+    ) {
+      if (!saved) throw StateError('Could not save draft');
+    });
   }
 
   /// Persist [text] for the composer identified by [key]. Empty text removes
@@ -343,6 +394,8 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
       mentions: List.unmodifiable(mentions),
       mentionsInvalid: mentionsInvalid,
       transcriptionId: insertion,
+      scheduledEvent: existing?.scheduledEvent,
+      revisionToken: const Uuid().v4(),
       updatedAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
     );
     final next = [draft, ...state.where((d) => d.key != key)];
@@ -363,7 +416,9 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
     return () {
       if (submitted == null || !ref.mounted) return;
       final selected = scope == _prefsKey;
-      final drafts = selected ? state : _readStore(config, pubkey);
+      final (drafts, transfers) = selected
+          ? (state, _transfers)
+          : _readStore(config, pubkey);
       final current = drafts.where((draft) => draft.key == key).firstOrNull;
       if (current == null ||
           jsonEncode(current.toJson()) != jsonEncode(submitted.toJson())) {
@@ -372,7 +427,9 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
       if (selected) {
         remove(key);
       } else {
-        unawaited(_write(scope, drafts.where((d) => d.key != key).toList()));
+        unawaited(
+          _write(scope, drafts.where((d) => d.key != key).toList(), transfers),
+        );
       }
     };
   }
@@ -386,33 +443,193 @@ class ComposeDraftsNotifier extends Notifier<List<ComposeDraft>> {
   /// Confirms the draft snapshot reached storage before dropping its source.
   Future<bool> ensurePersisted() async {
     final scope = _prefsKey;
-    await _pendingWrite;
-    if (_prefsKey != scope) return false;
-    // A rebuilt provider may have read a cache entry from a failed platform
-    // write. Confirm the current snapshot durably before releasing its audio.
-    return _pendingWrite = _writeDrafts(state);
+    final saved = await _write(scope, state, _transfers);
+    return saved && ref.mounted && scope == _prefsKey;
+  }
+
+  /// Whether the selected community has room for this draft.
+  bool canPromoteScheduled(ComposeDraft draft) =>
+      draftFor(draft.key) == null &&
+      state.length < _maxDrafts &&
+      _transfers.length < _maxDrafts;
+
+  /// Commits a cancelled message only into a free draft slot. The receipt and
+  /// the draft share the same durable write, including after reopening.
+  Future<ScheduledPromotion> promoteScheduled(
+    ComposeDraft draft,
+    String transferId,
+  ) async {
+    if (_transfers.contains(transferId)) {
+      return await ensurePersisted()
+          ? ScheduledPromotion.saved
+          : ScheduledPromotion.storageFailed;
+    }
+    final scope = _prefsKey;
+    if (!canPromoteScheduled(draft) || _promotions.containsKey(scope)) {
+      return ScheduledPromotion.occupied;
+    }
+    final priorDrafts = state;
+    final priorTransfers = _transfers;
+    final promotion = _promotions[scope] = _ScheduledDraftWrite(
+      draft,
+      transferId,
+      (drafts: priorDrafts, transfers: priorTransfers),
+    );
+    final saved = await _write(scope, priorDrafts, priorTransfers);
+    final written = saved && promotion.written;
+    final active = _writes[scope];
+    final latest = (active?.next ?? active)?.snapshot ?? promotion.latest;
+    _promotions.remove(scope);
+    if (!ref.mounted) return ScheduledPromotion.storageFailed;
+    if (scope != _prefsKey) {
+      if (!saved) await _write(scope, latest.drafts, latest.transfers);
+      return ScheduledPromotion.storageFailed;
+    }
+    if (!written || !canPromoteScheduled(draft)) {
+      // SharedPreferences caches even a failed write. Replace the staged
+      // representation with the ordinary snapshot before releasing it.
+      await ensurePersisted();
+      return saved
+          ? ScheduledPromotion.occupied
+          : ScheduledPromotion.storageFailed;
+    }
+    _transfers = {..._transfers, transferId};
+    final promoted = List<ComposeDraft>.unmodifiable([draft, ...state]);
+    // A write queued while the slot was reserved may still be waiting to run.
+    // Rebase that write before exposing the now-durable draft.
+    if (_writes.containsKey(scope)) {
+      unawaited(_write(scope, promoted, _transfers));
+    }
+    state = promoted;
+    return ScheduledPromotion.saved;
+  }
+
+  /// Drops a receipt after its pending transfer was durably retired.
+  Future<bool> retireScheduledTransfer(String transferId) {
+    _transfers = {..._transfers}..remove(transferId);
+    return ensurePersisted();
+  }
+
+  /// Retires only the exact submitted snapshot, even after a process restart.
+  Future<bool> retireScheduledSource(ComposeDraft snapshot) {
+    final current = draftFor(snapshot.key);
+    if (current != null &&
+        jsonEncode(snapshot.toJson()) == jsonEncode(current.toJson())) {
+      state = List.unmodifiable(
+        state.where((draft) => draft.key != snapshot.key),
+      );
+    }
+    return ensurePersisted();
+  }
+
+  /// An attachment changed after submission. Fence this still-current text
+  /// from retirement when the acknowledged operation is replayed on restart.
+  Future<bool> keepScheduledSource(ComposeDraft snapshot) {
+    final current = draftFor(snapshot.key);
+    if (current != null &&
+        jsonEncode(current.toJson()) == jsonEncode(snapshot.toJson())) {
+      state = List.unmodifiable([
+        for (final draft in state)
+          if (identical(draft, current))
+            ComposeDraft.fromJson({
+              ...draft.toJson(),
+              'revision_token': const Uuid().v4(),
+            })!
+          else
+            draft,
+      ]);
+    }
+    return ensurePersisted();
   }
 
   void _persist(List<ComposeDraft> drafts) {
     state = List.unmodifiable(drafts);
-    _pendingWrite = _writeDrafts(drafts);
+    unawaited(ensurePersisted());
   }
 
-  Future<bool> _writeDrafts(List<ComposeDraft> drafts) async {
+  Future<bool> _write(
+    String key,
+    List<ComposeDraft> drafts,
+    Set<String> transfers,
+  ) {
     final prefs = ref.read(savedPrefsProvider);
-    try {
-      return await prefs.setString(
-        _prefsKey,
-        jsonEncode([for (final d in drafts) d.toJson()]),
-      );
-    } catch (_) {
-      return false;
+    final snapshot = (drafts: drafts, transfers: transfers);
+    final active = _writes[key];
+    if (active != null) {
+      final pending = active.next ??= _ComposeDraftWrite(snapshot);
+      pending.snapshot = snapshot;
+      return pending.done.future;
+    }
+    final write = _writes[key] = _ComposeDraftWrite(snapshot);
+    unawaited(_flushWrites(prefs, key, write));
+    return write.done.future;
+  }
+
+  Future<void> _flushWrites(
+    SharedPreferences prefs,
+    String key,
+    _ComposeDraftWrite first,
+  ) async {
+    _ComposeDraftWrite? write = first;
+    while (write != null) {
+      bool saved;
+      try {
+        final snapshot = write.snapshot;
+        final promotion = _promotions[key];
+        if (promotion != null) promotion.latest = snapshot;
+        final ready =
+            promotion != null &&
+            snapshot.drafts.length < _maxDrafts &&
+            !snapshot.drafts.any((draft) => draft.key == promotion.draft.key);
+        if (!ready && promotion != null) promotion.written = false;
+        final rows = [
+          if (ready) promotion.draft.toJson(),
+          for (final draft in snapshot.drafts) draft.toJson(),
+        ];
+        final transfers = {...snapshot.transfers, if (ready) promotion.receipt};
+        saved = await prefs.setString(
+          key,
+          jsonEncode(
+            transfers.isEmpty
+                ? rows
+                : {'drafts': rows, 'transfers': transfers.toList()},
+          ),
+        );
+        if (saved && ready) promotion.written = true;
+      } catch (_) {
+        saved = false;
+      }
+      final next = write.next;
+      if (next == null) {
+        _writes.remove(key);
+      } else {
+        _writes[key] = next;
+      }
+      write.done.complete(saved);
+      write = next;
     }
   }
+}
 
-  Future<void> _write(String prefsKey, List<ComposeDraft> drafts) => ref
-      .read(savedPrefsProvider)
-      .setString(prefsKey, jsonEncode([for (final d in drafts) d.toJson()]));
+class _ScheduledDraftWrite {
+  _ScheduledDraftWrite(this.draft, this.receipt, this.latest);
+  final ComposeDraft draft;
+  final String receipt;
+  _ComposeDraftSnapshot latest;
+  bool written = false;
+}
+
+typedef _ComposeDraftSnapshot = ({
+  List<ComposeDraft> drafts,
+  Set<String> transfers,
+});
+
+/// Keep at most one active and one pending write per account/community.
+class _ComposeDraftWrite {
+  _ComposeDraftWrite(this.snapshot);
+  _ComposeDraftSnapshot snapshot;
+  final done = Completer<bool>();
+  _ComposeDraftWrite? next;
 }
 
 final composeDraftsProvider =

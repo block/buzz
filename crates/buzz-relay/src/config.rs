@@ -183,6 +183,8 @@ pub struct Config {
     /// Whether REST API requests must present a valid token. Independent of
     /// WebSocket protocol auth, which is *always* required by REQ/EVENT/COUNT.
     pub require_auth_token: bool,
+    /// Enable scheduled delivery only after the reservation-aware fleet rollout.
+    pub scheduled_messages_enabled: bool,
     /// Opt-in private accessory API; disabled until explicitly deployed.
     pub buzz_v1_enabled: bool,
     /// Opt-in NIP-CL compact membership projection; dark by default.
@@ -802,6 +804,13 @@ impl Config {
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(50);
+        let scheduled_messages_enabled =
+            std::env::var("BUZZ_SCHEDULED_MESSAGES").is_ok_and(|value| value == "on");
+        if scheduled_messages_enabled && db_pool_size < 2 {
+            return Err(ConfigError::InvalidValue(
+                "BUZZ_SCHEDULED_MESSAGES requires BUZZ_DB_POOL_SIZE of at least 2".to_string(),
+            ));
+        }
 
         let db_read_pool_size = std::env::var("BUZZ_DB_READ_POOL_SIZE")
             .ok()
@@ -1560,6 +1569,7 @@ impl Config {
             client_ip_header,
             auth,
             require_auth_token,
+            scheduled_messages_enabled,
             buzz_v1_enabled,
             membership_snapshot_enabled: std::env::var("BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED")
                 .is_ok_and(|v| v == "true"),

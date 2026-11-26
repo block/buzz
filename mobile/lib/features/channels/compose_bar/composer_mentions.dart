@@ -298,6 +298,7 @@ String _qualifiedMentionContent(
   String text,
   List<_ComposerMention> mentions, {
   required Map<int, int> nameEnds,
+  Set<String> displayOnly = const {},
 }) {
   final keysByName = <String, Set<String>>{};
   for (final mention in mentions) {
@@ -307,6 +308,15 @@ String _qualifiedMentionContent(
   }
   var content = text;
   for (final mention in mentions.reversed) {
+    if (displayOnly.contains(mention.pubkey)) {
+      final label = mention.label(text);
+      content = content.replaceRange(
+        mention.start,
+        mention.end,
+        mentionIdentityLink('@$label', mention.pubkey),
+      );
+      continue;
+    }
     if (keysByName[foldMentionLabel(mention.label(text))]!.length < 2 &&
         (nameEnds[mention.start] ?? 0) <= mention.end) {
       continue;

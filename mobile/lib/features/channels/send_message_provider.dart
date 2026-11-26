@@ -71,82 +71,23 @@ class SendMessage {
     void Function()? validateDelivery,
     Future<bool> Function()? mayPublish,
   }) async {
-    _ensureDeliveryValid();
-    // Use explicitly passed pubkeys, or resolve @mentions against
-    // channel members to avoid matching the wrong user.
-    final explicitMentions =
-        mentionPubkeys ?? await _resolveMentions(content, channelId);
-    final authorPubkey = _signedEventRelay.pubkey;
-    final dmRecipientPubkeys = channel?.isDm == true
-        ? await _fetchDmRecipientPubkeys(channelId, channel!, authorPubkey)
-        : null;
-    final resolvedMentions = dmRecipientPubkeys != null
-        ? messageMentionPubkeys(
-            channel: channel!,
-            senderPubkey: authorPubkey,
-            explicitMentions: explicitMentions,
-            dmRecipientPubkeys: dmRecipientPubkeys,
-          )
-        : explicitMentions;
-
-    // Normalize mentions: lowercase, deduplicate, exclude self (matching
-    // the desktop's normalizeMentionPubkeys).
-    final selfLower = authorPubkey?.toLowerCase();
-    final seenMentions = <String>{?selfLower};
-    final normalizedMentions = <String>[
-      for (final pk in resolvedMentions)
-        if (seenMentions.add(pk.toLowerCase())) pk,
-    ];
-
-    // Two-field `mention` tags are references; they go through the same
-    // writer as recipients so a bad key rejects the message.
-    bool isReference(List<String> tag) =>
-        tag.length == 2 && tag[0] == 'mention';
-    final references = [
-      for (final tag in mediaTags)
-        if (isReference(tag)) tag[1],
-    ];
-    final mentionTags = writeMentionTags(
-      recipients: normalizedMentions,
-      references: references,
-      members: normalizedMentions.isEmpty
-          ? const {}
-          : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
+    final tags = await prepareTags(
+      channelId: channelId,
+      content: content,
+      parentEventId: parentEventId,
+      rootEventId: rootEventId,
+      mentionPubkeys: mentionPubkeys,
+      channel: channel,
+      mediaTags: mediaTags,
     );
-
-    final tags = <List<String>>[
-      ['h', channelId],
-      if (parentEventId != null) ..._buildReplyTags(parentEventId, rootEventId),
-      ...mentionTags,
-      for (final tag in mediaTags)
-        if (!isReference(tag)) tag,
-    ];
-
-    _ensureDeliveryValid();
-    NostrEvent? localMessage;
-    try {
-      await _signedEventRelay.submit(
-        kind: EventKind.streamMessage,
-        content: content,
-        tags: tags,
-        onSigned: (event) async {
-          await beforePublish?.call(event);
-          _ensureDeliveryValid();
-          validateDelivery?.call();
-          localMessage = event;
-          _markLocalMessageForAnimation(channelId, event.id);
-          _addLocalMessage(channelId, event);
-          ComposerSendOrigin.didInsertLocalMessage();
-        },
-        mayPublish: mayPublish,
-      );
-      final event = localMessage;
-      if (event != null) _completeLocalMessage(channelId, event.id);
-    } catch (_) {
-      final event = localMessage;
-      if (event != null) _removeLocalMessage(channelId, event.id);
-      rethrow;
-    }
+    await publishPrepared(
+      channelId: channelId,
+      content: content,
+      tags: tags,
+      beforePublish: beforePublish,
+      validateDelivery: validateDelivery,
+      mayPublish: mayPublish,
+    );
   }
 
   /// Resolve every identity that is actually a current member of this DM.
@@ -268,6 +209,112 @@ class SendMessage {
       ['e', root, '', 'root'],
       ['e', parentEventId, '', 'reply'],
     ];
+  }
+}
+
+/// Prepared delivery lets scheduling share tag construction without inserting
+/// any optimistic row into the ordinary conversation timeline.
+extension PreparedMessageSender on SendMessage {
+  /// Builds the same kind-9 tags for immediate and scheduled delivery.
+  Future<List<List<String>>> prepareTags({
+    required String channelId,
+    required String content,
+    String? parentEventId,
+    String? rootEventId,
+    List<String>? mentionPubkeys,
+    Channel? channel,
+    List<List<String>> mediaTags = const [],
+  }) async {
+    _ensureDeliveryValid();
+    // Use explicitly passed pubkeys, or resolve @mentions against
+    // channel members to avoid matching the wrong user.
+    final explicitMentions =
+        mentionPubkeys ?? await _resolveMentions(content, channelId);
+    final authorPubkey = _signedEventRelay.pubkey;
+    final dmRecipientPubkeys = channel?.isDm == true
+        ? await _fetchDmRecipientPubkeys(channelId, channel!, authorPubkey)
+        : null;
+    final resolvedMentions = dmRecipientPubkeys != null
+        ? messageMentionPubkeys(
+            channel: channel!,
+            senderPubkey: authorPubkey,
+            explicitMentions: explicitMentions,
+            dmRecipientPubkeys: dmRecipientPubkeys,
+          )
+        : explicitMentions;
+
+    // Normalize mentions: lowercase, deduplicate, exclude self (matching
+    // the desktop's normalizeMentionPubkeys).
+    final selfLower = authorPubkey?.toLowerCase();
+    final seenMentions = <String>{?selfLower};
+    final normalizedMentions = <String>[
+      for (final pk in resolvedMentions)
+        if (seenMentions.add(pk.toLowerCase())) pk,
+    ];
+
+    // Two-field `mention` tags are references; they go through the same
+    // writer as recipients so a bad key rejects the message.
+    bool isReference(List<String> tag) =>
+        tag.length == 2 && tag[0] == 'mention';
+    final references = [
+      for (final tag in mediaTags)
+        if (isReference(tag)) tag[1],
+    ];
+    final mentionTags = writeMentionTags(
+      recipients: normalizedMentions,
+      references: references,
+      members: normalizedMentions.isEmpty
+          ? const {}
+          : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
+    );
+
+    final tags = <List<String>>[
+      ['h', channelId],
+      if (parentEventId != null)
+        ...SendMessage._buildReplyTags(parentEventId, rootEventId),
+      ...mentionTags,
+      for (final tag in mediaTags)
+        if (!isReference(tag)) tag,
+    ];
+
+    _ensureDeliveryValid();
+    return tags;
+  }
+
+  /// Publishes the already prepared payload through ordinary optimistic send.
+  Future<void> publishPrepared({
+    required String channelId,
+    required String content,
+    required List<List<String>> tags,
+    FutureOr<void> Function(NostrEvent)? beforePublish,
+    void Function()? validateDelivery,
+    Future<bool> Function()? mayPublish,
+  }) async {
+    _ensureDeliveryValid();
+    NostrEvent? localMessage;
+    try {
+      await _signedEventRelay.submit(
+        kind: EventKind.streamMessage,
+        content: content,
+        tags: tags,
+        onSigned: (event) async {
+          await beforePublish?.call(event);
+          _ensureDeliveryValid();
+          validateDelivery?.call();
+          localMessage = event;
+          _markLocalMessageForAnimation(channelId, event.id);
+          _addLocalMessage(channelId, event);
+          ComposerSendOrigin.didInsertLocalMessage();
+        },
+        mayPublish: mayPublish,
+      );
+      final event = localMessage;
+      if (event != null) _completeLocalMessage(channelId, event.id);
+    } catch (_) {
+      final event = localMessage;
+      if (event != null) _removeLocalMessage(channelId, event.id);
+      rethrow;
+    }
   }
 }
 
