@@ -154,9 +154,7 @@ async fn check(
         return Err(ControlError::Denied);
     }
     let mode = crate::nip_fi_policy::effective(state.config.nip_fi.mode, policy.requires_nip_fi);
-    if mode == buzz_auth::NipFiMode::DenyProtected
-        || (mode.enforces() && !fi_allowed(state, info, seat, true)?)
-    {
+    if mode.denies_unconditionally() || (mode.enforces() && !fi_allowed(state, info, seat, true)?) {
         return Err(ControlError::Denied);
     }
     let actor = seat.party.key.to_bytes();
