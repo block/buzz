@@ -70,6 +70,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         }
     }
     let mock = Mock::start().await;
+    state.livekit = Some(mock.control.clone());
     let party = Party {
         key: Key::from_bytes(creator.public_key().to_bytes()),
         admission: 1,
@@ -117,6 +118,16 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         .insert(grant.room.clone(), vec![info]);
     mock.control.sweep(&state).await.unwrap();
     assert!(mock.removed.lock().unwrap().is_empty());
+    super::liveness_tests::query_presence(
+        &state,
+        &mock,
+        community,
+        parent,
+        child,
+        &creator,
+        &grant.room,
+    )
+    .await;
     sqlx::query("UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND id=$2")
         .bind(community.as_uuid())
         .bind(real_link)

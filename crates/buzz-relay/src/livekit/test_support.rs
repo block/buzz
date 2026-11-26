@@ -71,6 +71,7 @@ impl Mock {
                             .keys()
                             .map(|name| livekit_protocol::Room {
                                 name: name.clone(),
+                                sid: format!("RM_{name}"),
                                 ..Default::default()
                             })
                             .collect();

@@ -268,7 +268,10 @@ Webhooks are verified with the LiveKit API secret, and a forged, duplicated,
 late or reordered webhook changes nothing: it only makes the relay look. Huddle
 lifecycle events (`48101` joined, `48102` left, `48103` ended) are signed by
 the relay from verified webhooks of *valid* participants. Liveness (`48104`)
-comes from `ListParticipants`. Join authority never comes from either.
+comes from `ListParticipants` after the existing authorized parent/session lookup.
+It reports only a currently valid main participant, uses the LiveKit room SID
+as `generation`, and returns unavailable on RoomService errors rather than
+falling back to legacy media state. Join authority never comes from either.
 
 ## Configuration
 

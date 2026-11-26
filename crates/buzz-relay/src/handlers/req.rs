@@ -1680,7 +1680,27 @@ async fn handle_huddle_liveness_req(
     };
 
     for (session_id, parent_channel_id, _creator) in linked_sessions {
-        let generation = if let Some(mesh) = state.mesh() {
+        let generation = if let Some(control) = &state.livekit {
+            match control
+                .live_generation(state, conn.tenant.community(), session_id)
+                .await
+            {
+                Ok(Some(generation)) => generation,
+                Ok(None) => continue,
+                Err(_) => {
+                    super::close::close_if_owner(
+                        sub_id,
+                        owner,
+                        Some("error: liveness unavailable"),
+                        conn,
+                        state,
+                    )
+                    .await;
+                    access.error("liveness_unavailable");
+                    return;
+                }
+            }
+        } else if let Some(mesh) = state.mesh() {
             match mesh
                 .directory
                 .lookup(conn.tenant.community(), session_id)
