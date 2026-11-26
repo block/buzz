@@ -222,6 +222,8 @@ check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 # liveness faults use one community.  That loses nothing: TypeOK, checked over
 # two, puts every seat in its own admission's community, and ValidIn reads only
 # that community, so a second community cannot change whether a seat is swept.
+# Restarts are checked twice: liveness with one human, and safety with two, so
+# a non-owner human still meets a restart.
 ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
 RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
 HISTORY='s/History = FALSE/History = TRUE/'
@@ -233,6 +235,7 @@ echo
 echo "LiveKit huddles as specified (must satisfy every property)"
 livekit livekit                pass "$SAFETY_ONLY"
 livekit livekit-restart        pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$RESTART"
+livekit livekit-restart-safety pass "$ONE_COMMUNITY" "$RESTART" "$SAFETY_ONLY"
 livekit livekit-leave          pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
