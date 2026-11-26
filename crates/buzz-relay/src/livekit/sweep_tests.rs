@@ -368,6 +368,43 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         vec![(main_name.clone(), agent_main.identity.clone())]
     );
 
+    // A different, fully authorized owner cannot replace the stored owner.
+    let other_owner = Keys::generate();
+    let other_bytes = other_owner.public_key().to_bytes();
+    state.db.ensure_user(community, &other_bytes).await.unwrap();
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &other_owner.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .add_member(
+            community,
+            huddle,
+            &other_bytes,
+            buzz_db::channel::MemberRole::Member,
+            Some(&owner_key.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let mut wrong_owner = agent_main.clone();
+    wrong_owner
+        .attributes
+        .insert("buzz.owner".into(), other_owner.public_key().to_hex());
+    *mock.rooms.lock().unwrap() = HashMap::from([(main_name.clone(), vec![wrong_owner])]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "present owner must match the stored policy owner"
+    );
     Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::DenyProtected;
     *mock.rooms.lock().unwrap() = only_agent;
     mock.control.sweep(&state).await.unwrap();
