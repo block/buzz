@@ -19,11 +19,14 @@ impl Control {
     /// Inspect owned rooms with bounded concurrency, evicting invalid seats.
     /// Foreign rooms are untouched; failures propagate after other evictions.
     pub async fn sweep(&self, state: &AppState) -> Result<(), ControlError> {
-        let rooms = self
-            .rooms
-            .list_rooms(vec![])
-            .await
-            .map_err(|_| ControlError::Unavailable)?;
+        let rooms = self.rooms.list_rooms(vec![]).await.map_err(|error| {
+            tracing::warn!(
+                operation = "ListRooms",
+                error = super::control::service_error(&error),
+                "LiveKit RoomService failed"
+            );
+            ControlError::Unavailable
+        })?;
         let pass = Uuid::new_v4().to_string();
         let cause = Cause::Pass(pass.clone());
         let rooms: Vec<_> = rooms
@@ -49,7 +52,8 @@ impl Control {
             self.trace_listing(&cause, &name, result.as_ref().ok().map(|p| p.as_slice()));
             match result {
                 Ok(participants) => snapshots.push((name, parsed, participants)),
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(operation = "ListParticipants", room = %name, error = super::control::service_error(&error), "LiveKit RoomService failed");
                     failed = true;
                     unlisted.insert(name);
                 }

@@ -108,7 +108,15 @@ impl Control {
                 },
             )
             .await
-            .map_err(|_| ControlError::Unavailable)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    operation = "RemoveParticipant",
+                    room,
+                    error = service_error(&error),
+                    "LiveKit RoomService failed"
+                );
+                ControlError::Unavailable
+            })?;
         self.trace_remove(cause, room, identity, cutoff as u64);
         Ok(())
     }
@@ -139,6 +147,21 @@ impl Control {
         })?;
         self.trace_mint(request, party, room, &response.room, grant);
         Ok(response)
+    }
+}
+
+// Log categories only: SDK messages, URLs and response bodies may contain secrets.
+pub(super) fn service_error(error: &livekit_api::services::ServiceError) -> &str {
+    use livekit_api::services::{ServerError, ServiceError};
+    match error {
+        ServiceError::Twirp(ServerError::Twirp(error)) => &error.code,
+        ServiceError::Twirp(ServerError::Request(error)) if error.is_timeout() => "timeout",
+        ServiceError::Twirp(ServerError::Request(error)) if error.is_decode() => "response_decode",
+        ServiceError::Twirp(ServerError::Request(_)) => "transport",
+        ServiceError::Twirp(ServerError::Url(_)) => "url",
+        ServiceError::Twirp(ServerError::Prost(_)) => "decode",
+        ServiceError::AccessToken(_) => "access_token",
+        ServiceError::Env(_) => "environment",
     }
 }
 

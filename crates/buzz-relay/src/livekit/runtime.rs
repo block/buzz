@@ -86,8 +86,8 @@ impl Control {
             } else {
                 self.coordinated_sweep(&state, &shutdown).await
             };
-            if result.is_err() {
-                tracing::warn!("LiveKit sweep failed; next tick will retry");
+            if let Err(error) = result {
+                tracing::warn!(%error, triggered, "LiveKit sweep failed; next tick will retry");
             }
             if started.elapsed() >= tick {
                 tracing::warn!(
