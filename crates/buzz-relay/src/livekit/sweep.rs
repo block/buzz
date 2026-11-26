@@ -162,7 +162,7 @@ impl Control {
     }
 }
 
-async fn main_seat(
+pub(super) async fn main_seat(
     state: &AppState,
     community: u128,
     huddle: u128,

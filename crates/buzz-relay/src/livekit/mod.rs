@@ -7,6 +7,7 @@ pub(crate) mod http;
 mod leave;
 mod presence;
 mod runtime;
+mod side;
 mod sweep;
 mod transaction;
 

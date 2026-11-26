@@ -28,6 +28,7 @@ use uuid::Uuid;
 enum Request {
     Join { parent_channel_id: Option<Uuid> },
     Leave { admission: String },
+    SideRooms { admission: String },
 }
 
 pub(crate) async fn handle(
@@ -46,12 +47,9 @@ pub(crate) async fn handle(
     let request: Request = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
     let control = state.livekit.as_ref().ok_or_else(Error::unavailable)?;
     let actor = principal.actor.to_bytes();
-    let parent_channel_id = match request {
+    let (parent_channel_id, side_id) = match request {
         Request::Leave { admission } => {
-            let parsed = u128::from_str_radix(&admission, 16).map_err(|_| denied())?;
-            if format!("{parsed:032x}") != admission {
-                return Err(denied());
-            }
+            let parsed = parse_admission(&admission)?;
             control
                 .leave(
                     principal.tenant.community().as_uuid().as_u128(),
@@ -63,7 +61,8 @@ pub(crate) async fn handle(
                 .map_err(|_| Error::unavailable())?;
             return auth::response(serde_json::json!({}));
         }
-        Request::Join { parent_channel_id } => parent_channel_id,
+        Request::Join { parent_channel_id } => (parent_channel_id, None),
+        Request::SideRooms { admission } => (None, Some(parse_admission(&admission)?)),
     };
     let owner = principal.token_owner.or_else(|| {
         relay_members::extract_nip_oa_owner(
@@ -84,18 +83,37 @@ pub(crate) async fn handle(
             return Err(denied());
         }
     }
-    let admission = check_membership_for_admission(
-        &state,
-        &principal.tenant,
-        huddle,
-        &actor,
-        parent_channel_id,
-    )
-    .await
-    .map_err(|error| match error {
-        AdmissionRefusal::Denied(_) => denied(),
-        AdmissionRefusal::Dependency(_) => Error::unavailable(),
-    })?;
+    let side = match side_id {
+        Some(id) => {
+            let side = control
+                .side_admission(
+                    &state,
+                    principal.tenant.community().as_uuid().as_u128(),
+                    huddle,
+                    Key::from_bytes(actor),
+                    id,
+                )
+                .await
+                .map_err(control_error)?;
+            if side.holder.party.owner != owner.map(|key| Key::from_bytes(key.to_bytes())) {
+                return Err(denied());
+            }
+            Some(side)
+        }
+        None => None,
+    };
+    let admission = if let Some(side) = &side {
+        MembershipAdmission::Existing {
+            parent_channel_id: side.holder.parent,
+        }
+    } else {
+        check_membership_for_admission(&state, &principal.tenant, huddle, &actor, parent_channel_id)
+            .await
+            .map_err(|error| match error {
+                AdmissionRefusal::Denied(_) => denied(),
+                AdmissionRefusal::Dependency(_) => Error::unavailable(),
+            })?
+    };
     let now = Utc::now();
     let mut deadline = now
         .timestamp()
@@ -181,11 +199,32 @@ pub(crate) async fn handle(
     recheck_fi(&state, &evidence)?;
     let party = Party {
         key: Key::from_bytes(actor),
-        admission: Uuid::new_v4().as_u128(),
+        admission: side_id.unwrap_or_else(|| Uuid::new_v4().as_u128()),
         community: principal.tenant.community().as_uuid().as_u128(),
         owner: owner_bytes.map(Key::from_bytes),
         authorized: true,
     };
+    if let Some(side) = side {
+        let mut grants = Vec::new();
+        for agent in side.agents {
+            let room = Room::Side {
+                community: party.community,
+                huddle: huddle.as_u128(),
+                agent: agent.party,
+            };
+            let bound = (deadline as u64)
+                .min(side.holder.deadline)
+                .min(agent.deadline);
+            grants.push(
+                control
+                    .mint(&party, &room, bound, attributes.clone())
+                    .map_err(control_error)?,
+            );
+        }
+        recheck_fi(&state, &evidence)?;
+        tracing::debug!(request = %hex::encode(evidence.request), "huddle side grants minted");
+        return auth::response(serde_json::json!({"grants":grants}));
+    }
     let room = Room::Main {
         community: party.community,
         huddle: huddle.as_u128(),
@@ -199,6 +238,21 @@ pub(crate) async fn handle(
     // Correlation comes from the verified NIP-98 event, never a client nonce.
     tracing::debug!(request = %hex::encode(evidence.request), "huddle grant minted");
     auth::response(serde_json::json!({"grant": grant}))
+}
+
+fn parse_admission(raw: &str) -> Result<u128, Error> {
+    let value = u128::from_str_radix(raw, 16).map_err(|_| denied())?;
+    if format!("{value:032x}") != raw {
+        return Err(denied());
+    }
+    Ok(value)
+}
+
+fn control_error(error: ControlError) -> Error {
+    match error {
+        ControlError::Denied => denied(),
+        ControlError::Unavailable => Error::unavailable(),
+    }
 }
 
 fn recheck_fi(state: &AppState, evidence: &Evidence) -> Result<(), Error> {

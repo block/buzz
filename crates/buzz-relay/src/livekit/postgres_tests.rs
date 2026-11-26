@@ -35,16 +35,27 @@ async fn request(
     proof: &str,
     body: &[u8],
 ) -> (StatusCode, Value) {
+    request_with_tag(state, host, path, proof, body, None).await
+}
+
+async fn request_with_tag(
+    state: Arc<crate::state::AppState>,
+    host: &str,
+    path: &str,
+    proof: &str,
+    body: &[u8],
+    tag: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", host)
+        .header("authorization", proof);
+    if let Some(tag) = tag {
+        builder = builder.header("x-auth-tag", tag);
+    }
     let response = crate::router::build_router(state)
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(path)
-                .header("host", host)
-                .header("authorization", proof)
-                .body(Body::from(body.to_vec()))
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::from(body.to_vec())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -64,6 +75,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).require_relay_membership = true;
+    Arc::make_mut(&mut state.config).allow_nip_oa_auth = true;
     state.nip98_replay = Arc::new(buzz_pubsub::RedisNip98ReplayGuard::new(
         state.redis_pool.clone(),
     ));
@@ -176,6 +188,167 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         removed.lock().unwrap().is_empty(),
         "valid seat must survive"
     );
+    // Side requests retain the exact owner admission and use the shorter agent
+    // deadline. Two device admissions yield two separately room-bound grants.
+    let agent = Keys::generate();
+    state
+        .db
+        .ensure_user(community, &actor.public_key().to_bytes())
+        .await
+        .unwrap();
+    state
+        .db
+        .ensure_user(community, &agent.public_key().to_bytes())
+        .await
+        .unwrap();
+    assert!(state
+        .db
+        .set_agent_owner(
+            community,
+            &agent.public_key().to_bytes(),
+            &actor.public_key().to_bytes()
+        )
+        .await
+        .unwrap());
+    state
+        .db
+        .add_member(
+            community,
+            channel,
+            &agent.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(&creator.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let short_deadline = (chrono::Utc::now().timestamp() + 10) as u64;
+    let mut mains = vec![participant.clone()];
+    for admission in [7, 8] {
+        let party = buzz_huddle_gate::Party {
+            key: buzz_huddle_gate::Key::from_bytes(agent.public_key().to_bytes()),
+            admission,
+            community: community.as_uuid().as_u128(),
+            owner: Some(buzz_huddle_gate::Key::from_bytes(
+                actor.public_key().to_bytes(),
+            )),
+            authorized: true,
+        };
+        let grant = control
+            .mint(
+                &party,
+                &buzz_huddle_gate::Room::Main {
+                    community: party.community,
+                    huddle: channel.as_u128(),
+                },
+                short_deadline,
+                std::collections::HashMap::from([("buzz.parent".into(), channel.to_string())]),
+            )
+            .unwrap();
+        let claims = jsonwebtoken::decode::<Value>(
+            &grant.token,
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::Validation::default(),
+        )
+        .unwrap()
+        .claims;
+        mains.push(ParticipantInfo {
+            identity: grant.identity,
+            attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+            permission: Some(ParticipantPermission {
+                can_publish: true,
+                can_subscribe: false,
+                can_publish_sources: vec![TrackSource::Microphone as i32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    rooms.lock().unwrap().insert(room.clone(), mains.clone());
+    let side_body =
+        serde_json::to_vec(&json!({"op":"side_rooms", "admission":grant["admission"]})).unwrap();
+    let signed = proof(&actor, &host, &path, &side_body);
+    let (status, side_response) = request(state.clone(), &host, &path, &signed, &side_body).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", side_response.get("error"));
+    let side_grants = side_response["grants"].as_array().unwrap();
+    assert_eq!(side_grants.len(), 2);
+    assert_ne!(side_grants[0]["room"], side_grants[1]["room"]);
+    for side in side_grants {
+        assert_eq!(side["identity"], participant.identity);
+        assert_eq!(side["deadline"], short_deadline);
+        let claims = jsonwebtoken::decode::<Value>(
+            side["token"].as_str().unwrap(),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::Validation::default(),
+        )
+        .unwrap()
+        .claims;
+        assert_eq!(claims["video"]["canPublishSources"], json!(["microphone"]));
+        assert_eq!(claims["video"]["canSubscribe"], false);
+    }
+    let agent_body =
+        serde_json::to_vec(&json!({"op":"side_rooms", "admission":format!("{:032x}",7)})).unwrap();
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&actor, &agent.public_key(), "").unwrap();
+    let signed = proof(&agent, &host, &path, &agent_body);
+    let (status, response) = request_with_tag(
+        state.clone(),
+        &host,
+        &path,
+        &signed,
+        &agent_body,
+        Some(&tag),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", response.get("error"));
+    let agent_grants = response["grants"].as_array().unwrap();
+    assert_eq!(
+        agent_grants.len(),
+        1,
+        "agent must not join its other admission's side"
+    );
+    assert_eq!(agent_grants[0]["identity"], mains[1].identity);
+    let claims = jsonwebtoken::decode::<Value>(
+        agent_grants[0]["token"].as_str().unwrap(),
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    assert_eq!(claims["video"]["canPublish"], false);
+    assert_eq!(claims["video"]["canSubscribe"], true);
+    // Current DB authority still wins over the protected future deadline.
+    state
+        .db
+        .add_member(
+            community,
+            channel,
+            &agent.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Guest,
+            Some(&creator.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let signed = proof(&actor, &host, &path, &side_body);
+    let (status, response) = request(state.clone(), &host, &path, &signed, &side_body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["grants"].as_array().unwrap().len(), 0);
+    // Another admission of the same owner key cannot satisfy the request.
+    mains[0].identity = format!("{}:{:032x}", actor.public_key().to_hex(), 999);
+    rooms.lock().unwrap().insert(room.clone(), mains);
+    let signed = proof(&actor, &host, &path, &side_body);
+    assert_eq!(
+        request(state.clone(), &host, &path, &signed, &side_body)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    rooms
+        .lock()
+        .unwrap()
+        .insert(room.clone(), vec![participant.clone()]);
+    let signed = proof(&actor, &host, &path, &side_body);
+    let (status, empty) = request(state.clone(), &host, &path, &signed, &side_body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty, json!({"grants":[]}));
     // Wider permissions invalidate a seat even when its DB authority remains.
     let mut widened = participant.clone();
     widened.permission.as_mut().unwrap().can_publish_data = true;
