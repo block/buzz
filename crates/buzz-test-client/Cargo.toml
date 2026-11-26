@@ -32,6 +32,8 @@ toml = "1.0"
 
 [dev-dependencies]
 jsonwebtoken = { workspace = true }
+livekit-protocol = "=0.9.0"
+prost = "0.14"
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 futures-util = { workspace = true }

@@ -17,7 +17,16 @@
 //!
 //! Relay-wired gates further down also need the relay (`RELAY_HTTP_PORT`,
 //! default 3311) with `BUZZ_LIVEKIT_*` on the same server and key, lease 20 s
-//! and sweep 5 s, and `GATES_BIN`, a Go SDK client that holds one real seat.
+//! and sweep 5 s. Seats are held over the signal WebSocket alone (no WebRTC).
+//!
+//! The relay boots its git object-store probe against MinIO; Homebrew MinIO
+//! (RELEASE.2025-09-06) answers `If-None-Match: *` PUTs with 404, so with it
+//! run the relay with `BUZZ_GIT_CONFORMANCE_PROBE=false`. The compose Silo
+//! image needs no flag; use it for the release run.
+//!
+//! The unreadable-main gate needs the relay's `BUZZ_LIVEKIT_API_URL` to point
+//! at a RoomService proxy that answers 503 for the room in `LKPROXY_FAIL`
+//! (`LKPROXY_URL`), e.g. `tests/support/lkproxy.py`.
 //!
 //! Joins are checked through `/rtc/validate`, which runs the same auth
 //! middleware (signature, revocation) and room checks as `/rtc` without
@@ -535,43 +544,108 @@ async fn renew_refuses_an_unregistered_or_malformed_admission() {
 
 // ── Relay-wired seat lifecycle ───────────────────────────────────────────────
 //
-// A real WebRTC seat, held by the Go SDK rig (`GATES_BIN`, mode `hold`), so
-// the relay's sweep and renew act on a registered participant. Run the relay
+// A registered seat, held over LiveKit's signal WebSocket alone, so the
+// relay's sweep and renew act on a real participant. Run the relay
 // with `BUZZ_LIVEKIT_LEASE_SECONDS=20 BUZZ_LIVEKIT_SWEEP_SECONDS=5`.
 
 const LEASE: i64 = 20;
 const TICK: i64 = 5;
+/// LiveKit's join timeout for a participant that never goes ACTIVE.
+const SEAT_LIFE: i64 = 60;
 
-/// A seat held open by a real client until LiveKit drops it or `secs` pass.
+/// A seat held by a signal-only client: the `/rtc` WebSocket, JoinResponse,
+/// pings, and nothing else (no SDP, no ICE). `pinging: false` is the control
+/// that LiveKit drops a client that goes silent.
 struct Seat {
-    child: tokio::process::Child,
-    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    joined: i64,
+    task: tokio::task::JoinHandle<Option<i64>>,
 }
 
 impl Seat {
     async fn hold(token: &str, secs: u64) -> Self {
-        use tokio::io::AsyncBufReadExt;
-        let bin = std::env::var("GATES_BIN").expect("GATES_BIN: the Go seat rig");
-        let mut child = tokio::process::Command::new(bin)
-            .args(["hold", &secs.to_string()])
-            .env("TOKEN", token)
-            .env("LIVEKIT_URL", lk_url().replace("http", "ws"))
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let first = lines.next_line().await.unwrap().unwrap_or_default();
-        assert!(first.starts_with("JOINED"), "seat did not join: {first}");
-        Self { child, lines }
+        Self::connect(token, secs, true).await
+    }
+
+    async fn connect(token: &str, secs: u64, pinging: bool) -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use livekit_protocol::{
+            signal_request, signal_response, Ping, SignalRequest, SignalResponse,
+        };
+        use prost::Message as _;
+        use tokio_tungstenite::tungstenite::Message;
+        let url = format!(
+            "{}/rtc?access_token={token}",
+            lk_url().replacen("http", "ws", 1)
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("signal connect");
+        let interval = loop {
+            let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+                panic!("seat did not join");
+            };
+            if let Some(signal_response::Message::Join(join)) =
+                SignalResponse::decode(bytes).unwrap().message
+            {
+                break join.ping_interval.max(1) as u64;
+            }
+        };
+        let task = tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let mut ping = tokio::time::interval(std::time::Duration::from_secs(interval));
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => {
+                        let _ = ws.close(None).await;
+                        return None;
+                    }
+                    _ = ping.tick(), if pinging => {
+                        let req = SignalRequest {
+                            message: Some(signal_request::Message::PingReq(Ping {
+                                timestamp: now() * 1000,
+                                rtt: 0,
+                            })),
+                        };
+                        if ws.send(Message::Binary(req.encode_to_vec().into())).await.is_err() {
+                            return Some(now());
+                        }
+                    }
+                    frame = ws.next() => match frame {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            if let Ok(SignalResponse {
+                                message: Some(signal_response::Message::Leave(_)),
+                            }) = SignalResponse::decode(bytes)
+                            {
+                                return Some(now());
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        _ => return Some(now()),
+                    },
+                }
+            }
+        });
+        Self {
+            joined: now(),
+            task,
+        }
+    }
+
+    /// Fail a gate whose decisive moment is not safely before LiveKit's own
+    /// removal of a signal-only seat joined at `joined`.
+    fn window(joined: i64, by: i64) {
+        assert!(
+            by < joined + SEAT_LIFE - 10,
+            "gate window +{} s reaches the seat's join timeout",
+            by - joined
+        );
     }
 
     /// Unix second LiveKit dropped the seat, or `None` if the hold ran out.
-    async fn gone(mut self) -> Option<i64> {
-        let line = self.lines.next_line().await.unwrap().unwrap_or_default();
-        self.child.wait().await.unwrap();
-        line.strip_prefix("GONE ")
-            .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+    /// `by` is the latest second the gate allows, checked against the window.
+    async fn gone(self, by: i64) -> Option<i64> {
+        Self::window(self.joined, by);
+        self.task.await.unwrap()
     }
 }
 
@@ -620,7 +694,7 @@ async fn grant_and_seat(owner: &Keys) -> (String, Value, Seat) {
 /// Without renewal the sweep removes the seat after its deadline, within one
 /// tick, and not before (the control: present until the deadline).
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server"]
 async fn unrenewed_seat_is_swept_after_its_deadline() {
     let owner = Keys::generate();
     let (_, grant, seat) = grant_and_seat(&owner).await;
@@ -632,7 +706,10 @@ async fn unrenewed_seat_is_swept_after_its_deadline() {
     .await
     .expect("control: seat registered");
     assert_eq!(seat_deadline(&p), deadline);
-    let gone = seat.gone().await.expect("seat was never removed");
+    let gone = seat
+        .gone(deadline + TICK + 1)
+        .await
+        .expect("seat was never removed");
     assert!(
         gone >= deadline,
         "removed at {gone}, before deadline {deadline}"
@@ -646,7 +723,7 @@ async fn unrenewed_seat_is_swept_after_its_deadline() {
 /// Renewal extends `buzz.deadline` in place (same sid, no reconnect), and the
 /// renewed seat outlives its first deadline by more than a tick.
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server"]
 async fn renew_extends_the_seat_in_place() {
     let owner = Keys::generate();
     let (ch, grant, seat) = grant_and_seat(&owner).await;
@@ -680,20 +757,26 @@ async fn renew_extends_the_seat_in_place() {
         participant(room, identity).await.is_some(),
         "renewed seat swept at the old deadline"
     );
-    let gone = seat.gone().await.expect("renewed seat never removed");
+    let gone = seat
+        .gone(d1 + TICK + 1)
+        .await
+        .expect("renewed seat never removed");
     assert!((d1..=d1 + TICK + 1).contains(&gone), "gone {gone}, d1 {d1}");
 }
 
 /// Leave removes a live, registered seat at once, not at its deadline.
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server"]
 async fn leave_removes_a_live_seat() {
     let owner = Keys::generate();
     let (ch, grant, seat) = grant_and_seat(&owner).await;
     let leave = json!({"op": "leave", "admission": grant["admission"]});
     let left = now();
     huddle("127.0.0.1", &owner, &ch, leave).await.unwrap();
-    let gone = seat.gone().await.expect("seat not removed by leave");
+    let gone = seat
+        .gone(left + 2)
+        .await
+        .expect("seat not removed by leave");
     assert!(gone <= left + 2, "left {left}, gone {gone}");
     assert!(gone < grant["deadline"].as_i64().unwrap());
 }
@@ -703,7 +786,7 @@ async fn leave_removes_a_live_seat() {
 /// main admission left and must be removed within one tick. Default-deny: an
 /// absent room is not an unreadable one.
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server"]
 async fn side_seat_dies_with_its_main_room() {
     let (side, seat, main, _mains) = owner_agent_side_seat().await;
     let deadline = side["deadline"].as_i64().unwrap();
@@ -721,7 +804,10 @@ async fn side_seat_dies_with_its_main_room() {
         deadline - deleted > TICK + 2,
         "test too slow: no margin before the deadline"
     );
-    let gone = seat.gone().await.expect("side seat outlived its main room");
+    let gone = seat
+        .gone(deleted + TICK + 1)
+        .await
+        .expect("side seat outlived its main room");
     assert!(
         gone <= deleted + TICK + 1,
         "deleted {deleted}, gone {gone}, deadline {deadline}"
@@ -733,7 +819,7 @@ async fn side_seat_dies_with_its_main_room() {
 /// `LKPROXY_URL` (`.scratch/lkproxy.py`), which answers 503 for the room
 /// named in `LKPROXY_FAIL`.
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay behind lkproxy, the pinned livekit-server and GATES_BIN"]
+#[ignore = "requires a LiveKit-wired relay behind lkproxy, the pinned livekit-server"]
 async fn side_seat_survives_an_unreadable_main_room() {
     let fail = std::env::var("LKPROXY_FAIL").expect("LKPROXY_FAIL: the proxy's fail file");
     let (side, seat, main, _mains) = owner_agent_side_seat().await;
@@ -754,6 +840,7 @@ async fn side_seat_survives_an_unreadable_main_room() {
         .unwrap();
     assert_eq!(proxied.status().as_u16(), 503);
     tokio::time::sleep(std::time::Duration::from_secs((2 * TICK + 1) as u64)).await;
+    Seat::window(seat.joined, now());
     let still = participant(room, identity).await;
     std::fs::remove_file(&fail).unwrap();
     assert!(
@@ -817,4 +904,42 @@ async fn owner_agent_side_seat() -> (Value, Seat, String, (Seat, Seat)) {
         mine["room"].as_str().unwrap().to_owned(),
         (_m, _a),
     )
+}
+
+/// The seat rig's own control. LiveKit removes a participant that never goes
+/// ACTIVE (ICE) one minute after joining, pinging or not (room.go:502-506,
+/// `Verify`), so a signal-only seat lives exactly [join, join + 60 s). Every
+/// relay gate here ends well inside that window (lease 20 s), and this test
+/// proves both sides: still listed past lease + tick, gone by LiveKit itself at
+/// about 60 s. A gate whose bound reached 60 s could pass on that timeout, so
+/// [`Seat::window`] refuses one.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server"]
+async fn signal_only_seat_lives_for_livekits_join_timeout() {
+    let r = room("seat");
+    let (pinging, silent) = ("pk:pinging", "pk:silent");
+    let a = Seat::hold(&join_token(&r, pinging, now()), 120).await;
+    let b = Seat::connect(&join_token(&r, silent, now()), 120, false).await;
+    let joined = now();
+    tokio::time::sleep(std::time::Duration::from_secs((LEASE + TICK + 2) as u64)).await;
+    assert!(
+        participant(&r, pinging).await.is_some(),
+        "seat lost before lease + tick"
+    );
+    assert!(
+        participant(&r, silent).await.is_some(),
+        "silent seat lost before lease + tick"
+    );
+    for seat in [a, b] {
+        let gone = seat
+            .task
+            .await
+            .unwrap()
+            .expect("LiveKit never dropped a signal-only seat");
+        assert!(
+            (joined + SEAT_LIFE - 5..=joined + SEAT_LIFE + 5).contains(&gone),
+            "dropped at +{}",
+            gone - joined
+        );
+    }
 }
