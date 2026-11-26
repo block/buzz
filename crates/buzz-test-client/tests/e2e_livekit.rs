@@ -986,3 +986,175 @@ async fn signal_only_seat_lives_for_livekits_join_timeout() {
         );
     }
 }
+
+/// What LiveKit answers to an `AddTrack` for each source, signal-only: `Some(true)`
+/// is `TrackPublishedResponse`, `Some(false)` is `RequestResponse{NOT_ALLOWED}`
+/// (participant.go `AddTrack` checks `CanPublishSource` first), `None` is
+/// silence. No media flows; the server judges the request against the token.
+async fn publish(token: &str, sources: &[livekit_protocol::TrackSource]) -> Vec<Option<bool>> {
+    use futures_util::{SinkExt, StreamExt};
+    use livekit_protocol::{
+        request_response, signal_request, signal_response, AddTrackRequest, SignalRequest,
+        SignalResponse, TrackType,
+    };
+    use prost::Message as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let url = format!(
+        "{}/rtc?access_token={token}",
+        lk_url().replacen("http", "ws", 1)
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("signal connect");
+    loop {
+        let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+            panic!("publisher did not join");
+        };
+        if let Some(signal_response::Message::Join(_)) =
+            SignalResponse::decode(bytes).unwrap().message
+        {
+            break;
+        }
+    }
+    for (i, source) in sources.iter().enumerate() {
+        let audio = matches!(
+            source,
+            livekit_protocol::TrackSource::Microphone
+                | livekit_protocol::TrackSource::ScreenShareAudio
+        );
+        let req = SignalRequest {
+            message: Some(signal_request::Message::AddTrack(AddTrackRequest {
+                cid: format!("t{i}"),
+                name: format!("t{i}"),
+                r#type: if audio {
+                    TrackType::Audio
+                } else {
+                    TrackType::Video
+                } as i32,
+                source: *source as i32,
+                width: if audio { 0 } else { 640 },
+                height: if audio { 0 } else { 480 },
+                ..Default::default()
+            })),
+        };
+        ws.send(Message::Binary(req.encode_to_vec().into()))
+            .await
+            .unwrap();
+    }
+    let mut out = vec![None; sources.len()];
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let slot = |cid: &str| cid.strip_prefix('t').and_then(|n| n.parse::<usize>().ok());
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Binary(bytes) = frame else {
+            continue;
+        };
+        match SignalResponse::decode(bytes).unwrap().message {
+            Some(signal_response::Message::TrackPublished(t)) => {
+                if let Some(i) = slot(&t.cid) {
+                    out[i] = Some(true);
+                }
+            }
+            Some(signal_response::Message::RequestResponse(r))
+                if r.reason == request_response::Reason::NotAllowed as i32 =>
+            {
+                if let Some(request_response::Request::AddTrack(t)) = r.request {
+                    if let Some(i) = slot(&t.cid) {
+                        out[i] = Some(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+    out
+}
+
+/// E6b: in a side room only the agent's owner publishes, and only a microphone;
+/// the agent itself publishes nothing; another human gets no side grant at all.
+/// LiveKit judges every minted token. Controls in the same run: the owner's
+/// microphone and the agent's main-room microphone must be *published*, so a
+/// refusal is never the probe failing to see an answer.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn only_the_owner_publishes_in_a_side_room_and_only_a_microphone() {
+    use livekit_protocol::TrackSource::{Camera, Microphone, ScreenShare};
+    let (owner, agent, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let ch = channel_with("127.0.0.1", &owner, "open").await;
+    let mine = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let theirs = huddle_as(
+        "127.0.0.1",
+        &agent,
+        Some(&owner),
+        &ch,
+        json!({"op": "join"}),
+    )
+    .await
+    .expect("agent joins under its owner")["grant"]
+        .clone();
+    let stranger = join("127.0.0.1", &other, &ch)
+        .await
+        .expect("other human joins");
+    // Control: the agent publishes its microphone in the main room.
+    assert_eq!(
+        publish(theirs["token"].as_str().unwrap(), &[Microphone]).await,
+        [Some(true)],
+        "control: agent microphone in the main room"
+    );
+    let _seats = (
+        Seat::hold(mine["token"].as_str().unwrap(), 50).await,
+        Seat::hold(theirs["token"].as_str().unwrap(), 50).await,
+        Seat::hold(stranger["token"].as_str().unwrap(), 50).await,
+    );
+    let side_of = |grants: Value| {
+        grants["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| {
+                g["room"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(theirs["identity"].as_str().unwrap())
+            })
+            .cloned()
+    };
+    let op = |admission: &Value| json!({"op": "side_rooms", "admission": admission});
+    let owners = side_of(
+        huddle("127.0.0.1", &owner, &ch, op(&mine["admission"]))
+            .await
+            .unwrap(),
+    )
+    .expect("owner gets the side room");
+    let agents = side_of(
+        huddle_as(
+            "127.0.0.1",
+            &agent,
+            Some(&owner),
+            &ch,
+            op(&theirs["admission"]),
+        )
+        .await
+        .unwrap(),
+    )
+    .expect("agent gets its side room");
+    assert_eq!(owners["room"], agents["room"]);
+    match huddle("127.0.0.1", &other, &ch, op(&stranger["admission"])).await {
+        Ok(body) => assert!(side_of(body).is_none(), "another human got a side grant"),
+        Err(code) => assert_eq!(code, 403),
+    }
+    assert_eq!(
+        publish(
+            owners["token"].as_str().unwrap(),
+            &[Microphone, Camera, ScreenShare]
+        )
+        .await,
+        [Some(true), Some(false), Some(false)],
+        "owner in the side room: microphone only"
+    );
+    assert_eq!(
+        publish(agents["token"].as_str().unwrap(), &[Microphone, Camera]).await,
+        [Some(false), Some(false)],
+        "agent in its side room publishes nothing"
+    );
+}
