@@ -113,7 +113,7 @@ sets `buzz.deadline` (and `buzz.fi`) with `UpdateParticipant`, attributes
 only (no permission change, so no revocation side effect,
 `roomservice.go:345`), on its validated main and eligible dependent seats:
 its own side seats and, for an agent, owner seats in its side room. Each
-included dependent must pass `main_seat` and `side_valid` during that decision.
+included dependent must pass `main_seat` and `side_decision` during that decision.
 The plan freezes this set; application does not rediscover or add dependents.
 A seat invalidated after the decision can receive that already-decided update,
 but a new decision cannot include it while it remains invalid.
@@ -319,9 +319,12 @@ the actual decision inputs and every wire permission field. Set
 Credentials, tokens and FI assertions are excluded. Tests compare emitted grants
 with signed JWTs and replay sweep and leave journeys through the independent
 checker. Table rejections at the mint boundary emit `refuse` with the actual
-inputs; deadline failures are not table rejections. Earlier HTTP admission
-refusals and webhook emission remain pending; this partial stream does not
-establish complete runtime conformance.
+inputs; deadline failures are not table rejections. Verified webhooks emit
+observations before lifecycle handling, including stale and room-only events.
+Renewals record their frozen decision inputs and permissions, followed by one
+update step per attempted call, including failures. Earlier HTTP admission
+refusals are outside the table-refusal trace. This stream does not establish
+complete runtime conformance.
 
 The relay emits one trace step per authority effect, at one seam (the
 `livekit` module's effect calls). The independent checker in
@@ -366,10 +369,11 @@ Replay proves, strictly by the end of the trace:
 
 It does not prove that any deny was necessary, nor what caused a mint (that
 a webhook never mints is the emitter's and the model's obligation), nor
-that a decided deadline is right, nor that `main_seat`/`side_valid`
+that a decided deadline is right, nor that `main_seat`/`side_decision`
 checks beyond the table (expiry, parent binding, presence) excluded a seat:
-the relay's renewal journey binds those rejections to the plan. No step carries `buzz.fi`. A failed
-removal emits nothing, so its obligation stays open until a later pass.
+the relay tests must establish those checks separately. No step carries
+`buzz.fi`. A failed removal emits nothing, so its obligation stays open until
+a later pass.
 Bad fixtures for each live beside the existing ones.
 
 ## Verification
@@ -409,7 +413,7 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
 | `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
-| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_valid` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
+| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_decision` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SweepStep` fairness | the webhook, hook and tick triggers above |

@@ -177,6 +177,9 @@ pub(crate) async fn handle(
     } else {
         None
     };
+    if let Some(plan) = &renewal {
+        control.trace_renew(&evidence.request, plan);
+    }
     let tx = transaction::prepare(
         &state,
         &principal.tenant,
@@ -231,7 +234,10 @@ pub(crate) async fn handle(
         if plan.old_deadline <= Utc::now().timestamp() as u64 {
             return Err(denied());
         }
-        let deadline = control.apply_renewal(plan).await.map_err(control_error)?;
+        let deadline = control
+            .apply_renewal(&evidence.request, plan)
+            .await
+            .map_err(control_error)?;
         return auth::response(serde_json::json!({"deadline":deadline}));
     }
     if let Some(side) = side {

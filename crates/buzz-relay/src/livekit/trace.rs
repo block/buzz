@@ -1,7 +1,8 @@
 //! Typed effect traces. Tokens, FI assertions and API credentials never enter them.
 use super::Control;
 use buzz_conformance::livekit::{
-    Cause, Decision, Grant, HuddleAction, HuddleStep, Party, Sources, Wire, HUDDLE_SCHEMA_VERSION,
+    Cause, Decision, Grant, HuddleAction, HuddleStep, Party, Renewed, Sources, Wire,
+    HUDDLE_SCHEMA_VERSION,
 };
 use buzz_huddle_gate::Room;
 use livekit_protocol::{ParticipantInfo, ParticipantPermission};
@@ -17,7 +18,35 @@ fn party(p: &buzz_huddle_gate::Party) -> Party {
     }
 }
 
+pub(super) fn decision(holder: &buzz_huddle_gate::Party, room: &Room) -> Decision {
+    Decision {
+        party: party(holder),
+        agent: match room {
+            Room::Main { .. } => None,
+            Room::Side { agent, .. } => Some(party(agent)),
+        },
+    }
+}
+
 impl Control {
+    pub(super) fn trace_renew(&self, request: &[u8; 32], plan: &super::renew::Renewal) {
+        self.emit(HuddleAction::Renew {
+            request: hex::encode(request),
+            room: plan.main.room.clone(),
+            identity: plan.main.identity.clone(),
+            seats: std::iter::once(&plan.main)
+                .chain(&plan.sides)
+                .map(|update| Renewed {
+                    room: update.room.clone(),
+                    identity: update.identity.clone(),
+                    decision: update.decision.clone(),
+                    seat: update.seat.clone(),
+                    deadline_s: update.deadline,
+                })
+                .collect(),
+        });
+    }
+
     pub(super) fn trace_mint(
         &self,
         request: &[u8; 32],
@@ -166,7 +195,7 @@ impl Control {
 
 // Exhaustive destructuring makes a protocol upgrade require a trace review.
 #[allow(deprecated)]
-fn wire(permission: &ParticipantPermission) -> Wire {
+pub(super) fn wire(permission: &ParticipantPermission) -> Wire {
     let ParticipantPermission {
         can_publish,
         can_subscribe,

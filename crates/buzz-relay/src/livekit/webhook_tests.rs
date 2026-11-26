@@ -5,6 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::Engine;
+use buzz_conformance::livekit::{check_log, HuddleAction};
 use livekit_protocol::ParticipantInfo;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -23,7 +24,9 @@ pub(super) async fn post(
     body: &str,
     token: &str,
 ) -> StatusCode {
-    crate::router::build_router(state)
+    let control = state.livekit.as_ref().unwrap().clone();
+    let before = control.trace_steps.lock().unwrap().len();
+    let status = crate::router::build_router(state)
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -35,7 +38,43 @@ pub(super) async fn post(
         )
         .await
         .unwrap()
-        .status()
+        .status();
+    let steps = control.trace_steps.lock().unwrap();
+    let observed: Vec<_> = steps[before..]
+        .iter()
+        .filter_map(|step| match &step.action {
+            HuddleAction::Webhook {
+                event,
+                identity,
+                room,
+            } => Some((event.clone(), identity.clone(), room.clone())),
+            _ => None,
+        })
+        .collect();
+    if status == StatusCode::UNAUTHORIZED {
+        assert!(observed.is_empty(), "unverified webhook must not be traced");
+    } else {
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            observed,
+            vec![(
+                payload["event"].as_str().unwrap().to_owned(),
+                payload["participant"]["identity"]
+                    .as_str()
+                    .map(str::to_owned),
+                payload["room"]["name"].as_str().map(str::to_owned)
+            )]
+        );
+    }
+    assert!(
+        !steps[before..].iter().any(|step| matches!(
+            step.action,
+            HuddleAction::Mint { .. } | HuddleAction::Renew { .. } | HuddleAction::Update { .. }
+        )),
+        "webhooks cannot mint or renew"
+    );
+    check_log("buzz-http-test", &steps).unwrap();
+    status
 }
 
 pub(super) async fn router_webhook(
@@ -45,6 +84,17 @@ pub(super) async fn router_webhook(
     room: &str,
     mains: &[ParticipantInfo],
 ) {
+    for payload in [
+        json!({"event":"room_finished"}),
+        json!({"event":"room_finished","room":{"name":"foreign:room"}}),
+        json!({"event":"participant_left","room":{"name":"buzz-http-test:malformed"},"participant":{"identity":"pre-log-seat"}}),
+    ] {
+        let body = payload.to_string();
+        assert_eq!(
+            post(state.clone(), host, &body, &sign(&body, "test-secret")).await,
+            StatusCode::NO_CONTENT
+        );
+    }
     let mut live = mains.to_vec();
     live[1].sid = "PA_current".into();
     let mut second_owner = live[0].clone();

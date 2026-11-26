@@ -256,7 +256,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         };
         let grant = control
             .mint(
-                &[1; 32],
+                &[admission as u8; 32],
                 &party,
                 &buzz_huddle_gate::Room::Main {
                     community: party.community,

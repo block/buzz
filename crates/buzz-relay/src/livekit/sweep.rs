@@ -180,19 +180,6 @@ impl Control {
         }
     }
 
-    pub(super) async fn side_valid(
-        &self,
-        state: &AppState,
-        parsed: &Parsed,
-        info: &ParticipantInfo,
-        mains: &Mains,
-    ) -> Result<bool, ControlError> {
-        Ok(self
-            .side_decision(state, parsed, info, mains)
-            .await?
-            .is_some())
-    }
-
     // Return the exact parties passed to decide so tracing never reauthorizes
     // against a newer snapshot or invents inputs for an early refusal.
     pub(super) async fn side_decision(

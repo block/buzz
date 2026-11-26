@@ -5,10 +5,48 @@ use super::{
     test_support::Mock,
 };
 use axum::http::StatusCode;
+use buzz_conformance::livekit::{check_log, HuddleAction};
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use nostr::Keys;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
+
+fn take_updates(
+    mock: &Mock,
+    cursor: &mut usize,
+) -> Vec<livekit_protocol::UpdateParticipantRequest> {
+    let sent = std::mem::take(&mut *mock.updates.lock().unwrap());
+    let steps = mock.control.trace_steps.lock().unwrap();
+    let recorded: Vec<_> = steps[*cursor..]
+        .iter()
+        .filter_map(|step| match &step.action {
+            HuddleAction::Update {
+                room,
+                identity,
+                deadline_s,
+                ..
+            } => Some((room.clone(), identity.clone(), *deadline_s)),
+            _ => None,
+        })
+        .collect();
+    let actual: Vec<_> = sent
+        .iter()
+        .map(|update| {
+            (
+                update.room.clone(),
+                update.identity.clone(),
+                update.attributes["buzz.deadline"].parse::<u64>().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded, actual,
+        "every attempted update, including failures, must be traced exactly"
+    );
+    check_log("buzz-http-test", &steps).unwrap();
+    *cursor = steps.len();
+    sent
+}
 
 pub(super) async fn router_renewal(
     state: Arc<crate::state::AppState>,
@@ -19,6 +57,7 @@ pub(super) async fn router_renewal(
     grants: &[Value],
     admission: &str,
 ) {
+    let mut trace_cursor = mock.control.trace_steps.lock().unwrap().len();
     let mut state = (*state).clone();
     state.nip_fi_deny_map = Some(Arc::new(buzz_auth::NipFiDenyMap::new(
         32,
@@ -93,13 +132,25 @@ pub(super) async fn router_renewal(
         );
     }
     assert!(mock.updates.lock().unwrap().is_empty());
+    {
+        let steps = mock.control.trace_steps.lock().unwrap();
+        let HuddleAction::Renew { seats, .. } = &steps.last().unwrap().action else {
+            panic!("missing frozen renewal before apply")
+        };
+        let recorded: Vec<_> = seats
+            .iter()
+            .map(|seat| (seat.room.clone(), seat.identity.clone(), seat.deadline_s))
+            .collect();
+        assert_eq!(recorded, snapshot.updates);
+        check_log("buzz-http-test", &steps).unwrap();
+    }
     // Hold longer than the five-second tick so send-time stamping violates the bound.
     tokio::time::sleep(Duration::from_millis(5100)).await;
     barrier.release.notify_one();
     let (status, response) = renewing.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{response:?}");
     assert_eq!(response["deadline"], snapshot.decided_at + 20);
-    let sent = std::mem::take(&mut *mock.updates.lock().unwrap());
+    let sent = take_updates(mock, &mut trace_cursor);
     for (update, expected) in sent.iter().zip(&snapshot.updates) {
         assert_eq!((&update.room, &update.identity), (&expected.0, &expected.1));
         assert_eq!(update.attributes["buzz.deadline"], expected.2.to_string());
@@ -129,7 +180,7 @@ pub(super) async fn router_renewal(
     let (status, response) =
         request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag)).await;
     assert_eq!(status, StatusCode::OK, "{response:?}");
-    let sent = std::mem::take(&mut *mock.updates.lock().unwrap());
+    let sent = take_updates(mock, &mut trace_cursor);
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].identity, mains[1].identity);
     assert_eq!(sent[1].identity, mains[0].identity);
@@ -166,7 +217,7 @@ pub(super) async fn router_renewal(
         let (status, response) =
             request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag)).await;
         assert_eq!(status, StatusCode::OK, "{response:?}");
-        let updates = std::mem::take(&mut *mock.updates.lock().unwrap());
+        let updates = take_updates(mock, &mut trace_cursor);
         assert_eq!(
             updates.len(),
             1,
@@ -201,7 +252,7 @@ pub(super) async fn router_renewal(
         "main failure must stop fanout"
     );
     mock.fail_updates.lock().unwrap().clear();
-    mock.updates.lock().unwrap().clear();
+    take_updates(mock, &mut trace_cursor);
     let side_key = (sent[1].room.clone(), sent[1].identity.clone());
     let previous = mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.deadline"].clone();
     mock.fail_updates.lock().unwrap().insert(side_key.clone());
@@ -218,7 +269,7 @@ pub(super) async fn router_renewal(
     );
     assert_eq!(mock.updates.lock().unwrap().len(), 2);
     mock.fail_updates.lock().unwrap().clear();
-    mock.updates.lock().unwrap().clear();
+    take_updates(mock, &mut trace_cursor);
     // A successful empty listing is harmless; an unreadable side is not empty.
     let side = mock.rooms.lock().unwrap().remove(&side_key.0).unwrap();
     let signed = proof(agent, host, path, &body);
@@ -229,7 +280,7 @@ pub(super) async fn router_renewal(
         StatusCode::OK
     );
     assert_eq!(mock.updates.lock().unwrap().len(), 1);
-    mock.updates.lock().unwrap().clear();
+    take_updates(mock, &mut trace_cursor);
     mock.fail_lists.lock().unwrap().insert(side_key.0.clone());
     let signed = proof(agent, host, path, &body);
     assert_eq!(
@@ -257,6 +308,11 @@ pub(super) async fn router_renewal(
         mock.updates.lock().unwrap().is_empty(),
         "expired admissions cannot decide renew"
     );
+    take_updates(mock, &mut trace_cursor);
+    let encoded = serde_json::to_string(&*mock.control.trace_steps.lock().unwrap()).unwrap();
+    assert!(!encoded.contains("buzz.fi"));
+    assert!(!encoded.contains("issuer-a"));
+    assert!(!encoded.contains("issuer-b"));
     // Restore the surrounding journey's original presence snapshot.
     let mut rooms = mock.rooms.lock().unwrap();
     for grant in grants {

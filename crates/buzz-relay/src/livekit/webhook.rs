@@ -36,6 +36,14 @@ pub(crate) async fn handle(
     let event = receiver
         .receive(body, token)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    control.emit(buzz_conformance::livekit::HuddleAction::Webhook {
+        event: event.event.clone(),
+        identity: event
+            .participant
+            .as_ref()
+            .map(|participant| participant.identity.clone()),
+        room: event.room.as_ref().map(|room| room.name.clone()),
+    });
     control
         .lifecycle(&state, &event)
         .await

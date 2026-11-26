@@ -1,7 +1,7 @@
 //! Renewal decisions contain absolute values; sending never extends a lease.
 use super::{presence::Seat, sweep::main_seat, Control, ControlError};
 use crate::state::AppState;
-use buzz_huddle_gate::{identity, room_name, Name, Parsed, Party};
+use buzz_huddle_gate::{identity, room_name, Name, Parsed, Party, Room};
 use livekit_api::services::room::UpdateParticipantOptions;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -11,6 +11,8 @@ pub(super) struct Update {
     pub identity: String,
     pub deadline: u64,
     pub fi: String,
+    pub decision: buzz_conformance::livekit::Decision,
+    pub seat: buzz_conformance::livekit::Wire,
 }
 
 pub(super) struct Renewal {
@@ -61,6 +63,19 @@ impl Control {
         if holder.party.owner != party.owner || deadline <= decided_at {
             return Err(ControlError::Denied);
         }
+        let main_info = infos
+            .iter()
+            .find(|info| info.identity == own)
+            .ok_or(ControlError::Denied)?;
+        let main_wire =
+            super::trace::wire(main_info.permission.as_ref().ok_or(ControlError::Denied)?);
+        let main_decision = super::trace::decision(
+            &holder.party,
+            &Room::Main {
+                community,
+                huddle: huddle.as_u128(),
+            },
+        );
         let old_deadline = holder.deadline;
         let new_fi = attributes.get("buzz.fi").cloned().unwrap_or_default();
         let mut sides = Vec::new();
@@ -87,9 +102,11 @@ impl Control {
                 if info.identity != own && agent_id != own {
                     continue;
                 }
-                if !self.side_valid(state, &parsed, &info, &mains).await? {
+                let Some((judged, judged_room)) =
+                    self.side_decision(state, &parsed, &info, &mains).await?
+                else {
                     continue;
-                }
+                };
                 let holder = &mains[&(main.clone(), info.identity.clone())];
                 let agent = &mains[&(main.clone(), agent_id.clone())];
                 let holder_deadline = if info.identity == own {
@@ -106,6 +123,8 @@ impl Control {
                     room: room.clone(),
                     identity: info.identity.clone(),
                     deadline: holder_deadline.min(agent_deadline),
+                    decision: super::trace::decision(&judged, &judged_room),
+                    seat: super::trace::wire(info.permission.as_ref().ok_or(ControlError::Denied)?),
                     fi: if info.identity == own {
                         new_fi.clone()
                     } else {
@@ -122,12 +141,18 @@ impl Control {
                 identity: own,
                 deadline,
                 fi: new_fi,
+                decision: main_decision,
+                seat: main_wire,
             },
             sides,
         })
     }
 
-    pub(super) async fn apply_renewal(&self, plan: Renewal) -> Result<u64, ControlError> {
+    pub(super) async fn apply_renewal(
+        &self,
+        request: &[u8; 32],
+        plan: Renewal,
+    ) -> Result<u64, ControlError> {
         // The authenticated handler validates before handing off this decision.
         // An already-decided update may land late; there is no remote CAS.
         #[cfg(test)]
@@ -138,16 +163,22 @@ impl Control {
             }
         }
         tracing::debug!(decided_at = plan.decided_at, "applying huddle renewal");
-        self.apply_update(&plan.main).await?;
+        self.apply_update(request, &plan.main).await?;
         for update in &plan.sides {
-            if self.apply_update(update).await.is_err() {
+            if self.apply_update(request, update).await.is_err() {
                 tracing::warn!("LiveKit dependent renewal failed; seat retains its prior deadline");
             }
         }
         Ok(plan.main.deadline)
     }
 
-    async fn apply_update(&self, update: &Update) -> Result<(), ControlError> {
+    async fn apply_update(&self, request: &[u8; 32], update: &Update) -> Result<(), ControlError> {
+        self.emit(buzz_conformance::livekit::HuddleAction::Update {
+            request: hex::encode(request),
+            room: update.room.clone(),
+            identity: update.identity.clone(),
+            deadline_s: update.deadline,
+        });
         self.rooms
             .update_participant(
                 &update.room,
