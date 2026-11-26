@@ -468,6 +468,33 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .collect::<Vec<_>>();
     all.sort();
     assert_eq!(removals(&mock), all);
+    // A redelivered issuance cutoff must remove old seats but preserve fresh ones.
+    state.nip_fi_deny_map = Some(deny_map());
+    let cutoff = chrono::Utc::now().timestamp() - 1;
+    let entry = buzz_auth::DenyEntry {
+        until: chrono::Utc::now() + chrono::Duration::seconds(60),
+        scope: buzz_auth::DenyScope::IssuedThrough(cutoff),
+    };
+    for _ in 0..2 {
+        state
+            .nip_fi_deny_map
+            .as_ref()
+            .unwrap()
+            .merge_cross_pod_deny("issuer-a", &owner_key.public_key(), entry, chrono::Utc::now);
+        for (issued, evicted) in [(cutoff, true), (cutoff + 1, false)] {
+            let mut seats = baseline.clone();
+            for room in seats.values_mut() {
+                for seat in room {
+                    seat.attributes
+                        .insert("buzz.fi".into(), format!("issuer-a {issued}"));
+                }
+            }
+            *mock.rooms.lock().unwrap() = seats;
+            mock.control.sweep(&state).await.unwrap();
+            assert_eq!(removals(&mock), if evicted { all.clone() } else { vec![] });
+        }
+    }
+    *mock.rooms.lock().unwrap() = baseline.clone();
     state.nip_fi_deny_map = Some(deny_map());
     state.nip_fi_deny_map.as_ref().unwrap().begin_restore();
     mock.fail_removals

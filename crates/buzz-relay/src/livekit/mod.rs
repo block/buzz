@@ -42,3 +42,6 @@ mod liveness_tests;
 mod lifecycle_tests;
 
 mod trace;
+
+#[cfg(test)]
+mod authorization_tests;
