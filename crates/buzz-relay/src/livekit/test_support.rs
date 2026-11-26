@@ -12,6 +12,7 @@ pub(super) struct Mock {
     pub rooms: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
     pub removed: Arc<Mutex<Vec<(String, String)>>>,
     pub control: Arc<super::Control>,
+    pub data: Arc<Mutex<Vec<livekit_protocol::SendDataRequest>>>,
     pub updates: Arc<Mutex<Vec<livekit_protocol::UpdateParticipantRequest>>>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
@@ -49,6 +50,8 @@ impl Mock {
         let list_failures = fail_lists.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let removal_failures = fail_removals.clone();
+        let data = Arc::new(Mutex::new(Vec::<livekit_protocol::SendDataRequest>::new()));
+        let sent_data = data.clone();
         let written = updates.clone();
         let failures = fail_updates.clone();
         let updated_rooms = rooms.clone();
@@ -90,6 +93,11 @@ impl Mock {
                         }
                     }),
                 )
+                .route("/twirp/livekit.RoomService/SendData", post(move |body: axum::body::Bytes| {
+                    let req = livekit_protocol::SendDataRequest::decode(body).unwrap();
+                    sent_data.lock().unwrap().push(req);
+                    async { Vec::<u8>::new() }
+                }))
                 .route("/twirp/livekit.RoomService/UpdateParticipant", post(move |body: axum::body::Bytes| {
                     let req = livekit_protocol::UpdateParticipantRequest::decode(body).unwrap();
                     written.lock().unwrap().push(req.clone());
@@ -142,6 +150,7 @@ impl Mock {
             removed,
             control,
             updates,
+            data,
             fail_updates,
             fail_removals,
             fail_lists,

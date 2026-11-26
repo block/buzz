@@ -73,12 +73,19 @@ impl Control {
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + jitter, tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
+            let triggered = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = interval.tick() => {}
-            }
+                _ = interval.tick() => false,
+                _ = self.wake.notified() => true,
+            };
             let started = tokio::time::Instant::now();
-            let result = self.coordinated_sweep(&state, &shutdown).await;
+            let result = if triggered {
+                // A notification may arrive after another pod took its snapshot.
+                // Do not discard it just because that pod holds the tick lease.
+                tokio::select! { _ = shutdown.cancelled() => return, result = self.sweep(&state) => result }
+            } else {
+                self.coordinated_sweep(&state, &shutdown).await
+            };
             if result.is_err() {
                 tracing::warn!("LiveKit sweep failed; next tick will retry");
             }
@@ -242,6 +249,121 @@ mod tests {
         runtime.shutdown().await;
         mock.server.abort();
         let _ = mock.server.await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn verified_webhook_wakes_worker_even_while_another_pod_holds_tick_lease() {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let mock = crate::livekit::test_support::Mock::start().await;
+        let mut state = (*fixture).clone();
+        state.livekit = Some(mock.control.clone());
+        let state = Arc::new(state);
+        let key = mock.control.lease_key();
+        assert_eq!(
+            acquire(&state.redis_pool, &key, "other-pod", 30).await,
+            Ok(true)
+        );
+        mock.rooms.lock().unwrap().insert(
+            "buzz-http-test:malformed".into(),
+            vec![livekit_protocol::ParticipantInfo {
+                identity: "invalid".into(),
+                ..Default::default()
+            }],
+        );
+        let shutdown = CancellationToken::new();
+        let worker = tokio::spawn(mock.control.clone().run(state.clone(), shutdown.clone()));
+        let body = r#"{"event":"participant_left","room":{"name":"buzz-http-test:malformed"}}"#;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            crate::livekit::webhook_tests::sign(body, "test-secret")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            crate::livekit::webhook::handle(
+                axum::extract::State(state.clone()),
+                headers,
+                axum::body::Bytes::from_static(body.as_bytes())
+            )
+            .await
+            .unwrap(),
+            axum::http::StatusCode::NO_CONTENT
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mock
+                    .removed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, id)| id == "invalid")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("notification must bypass the other pod's tick lease");
+        // The same owned worker handles local and received authority-change hooks.
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        for hook in [
+            "membership",
+            "restriction",
+            "visibility",
+            "deletion",
+            "disconnect",
+        ] {
+            let who = format!("invalid-{hook}");
+            mock.rooms.lock().unwrap().insert(
+                "buzz-http-test:malformed".into(),
+                vec![livekit_protocol::ParticipantInfo {
+                    identity: who.clone(),
+                    ..Default::default()
+                }],
+            );
+            match hook {
+                "membership" => {
+                    state.invalidate_membership_local(community, uuid::Uuid::new_v4(), &[1; 32])
+                }
+                "restriction" => state.invalidate_restrictions_local(community),
+                "visibility" => {
+                    state.invalidate_channel_visibility_local(community, uuid::Uuid::new_v4())
+                }
+                "deletion" => state.invalidate_channel_deleted_local(community),
+                "disconnect" => {
+                    state.disconnect_pubkey_local(community, &[1; 32], "test", "test", false);
+                }
+                _ => unreachable!(),
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if mock
+                        .removed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, id)| id == &who)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("authority hook must request fresh eviction work");
+        }
+        shutdown.cancel();
+        worker.await.unwrap();
+        assert_eq!(
+            lease_action(&state.redis_pool, RELEASE_LEASE, &key, "other-pod", 30).await,
+            Ok(true)
+        );
+        mock.server.abort();
     }
 
     #[tokio::test]

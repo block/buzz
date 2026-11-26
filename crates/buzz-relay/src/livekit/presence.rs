@@ -153,7 +153,7 @@ async fn check(
     }
     let mode = crate::nip_fi_policy::effective(state.config.nip_fi.mode, policy.requires_nip_fi);
     if mode == buzz_auth::NipFiMode::DenyProtected
-        || !fi_allowed(state, info, seat, mode == buzz_auth::NipFiMode::Enforce)?
+        || (mode.enforces() && !fi_allowed(state, info, seat, true)?)
     {
         return Err(ControlError::Denied);
     }

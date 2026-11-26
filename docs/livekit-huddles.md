@@ -258,6 +258,12 @@ It runs:
   `ListParticipants`). With Redis configured, one pod at a time holds the
   tick, through a short `SET NX EX` lease. Either way the tick is idempotent.
 
+The webhook endpoint is `POST /livekit/webhook`, authenticated by LiveKit’s
+body-hash JWT in `Authorization`, using the configured API key and secret.
+It does not use NIP-98 or a client NIP-FI assertion. Notifications coalesce
+into the owned sweep worker; a notification is not discarded when another
+pod holds the periodic sweep lease.
+
 Webhooks are verified with the LiveKit API secret, and a forged, duplicated,
 late or reordered webhook changes nothing: it only makes the relay look. Huddle
 lifecycle events (`48101` joined, `48102` left, `48103` ended) are signed by

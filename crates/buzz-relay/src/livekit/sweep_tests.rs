@@ -73,6 +73,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).require_relay_membership = true;
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
     state.nip_fi_deny_map = Some(deny_map());
     let mock = Mock::start().await;
     let community = state
@@ -295,6 +296,15 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         now + chrono::Duration::seconds(60),
         || now,
     );
+    for mode in [buzz_auth::NipFiMode::Off, buzz_auth::NipFiMode::Shadow] {
+        Arc::make_mut(&mut state.config).nip_fi.mode = mode;
+        mock.control.sweep(&state).await.unwrap();
+        assert!(
+            removals(&mock).is_empty(),
+            "non-enforcing FI mode must not evict on a deny entry"
+        );
+    }
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
     mock.control.sweep(&state).await.unwrap();
     let mut all = baseline
         .iter()

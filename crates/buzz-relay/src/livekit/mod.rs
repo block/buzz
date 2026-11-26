@@ -3,6 +3,7 @@
 pub(crate) mod admission;
 mod config;
 mod control;
+mod hooks;
 pub(crate) mod http;
 mod leave;
 mod presence;
@@ -11,6 +12,7 @@ mod runtime;
 mod side;
 mod sweep;
 mod transaction;
+pub(crate) mod webhook;
 
 pub use config::LiveKitConfig;
 pub use control::{Control, ControlError, GrantResponse};
@@ -27,3 +29,6 @@ mod test_support;
 
 #[cfg(test)]
 mod renewal_tests;
+
+#[cfg(test)]
+mod webhook_tests;

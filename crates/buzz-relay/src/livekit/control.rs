@@ -45,6 +45,7 @@ pub struct GrantResponse {
 pub struct Control {
     pub(super) config: LiveKitConfig,
     pub(super) rooms: RoomClient,
+    pub(super) wake: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) renewal_barrier:
         std::sync::Mutex<Option<std::sync::Arc<super::renew::RenewalBarrier>>>,
@@ -75,6 +76,7 @@ impl Control {
         Ok(Self {
             config,
             rooms,
+            wake: tokio::sync::Notify::new(),
             #[cfg(test)]
             renewal_barrier: std::sync::Mutex::new(None),
         })

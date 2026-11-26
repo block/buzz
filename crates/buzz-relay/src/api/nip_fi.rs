@@ -148,6 +148,7 @@ pub async fn disconnect(
                 )
             });
             let closed = if !state.config.nip_fi.mode.observes_only() {
+                state.request_livekit_sweep();
                 state
                     .conn_manager
                     .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes, scope)
@@ -694,6 +695,7 @@ fn close_nip_fi_sessions(
         let sessions = &state.nip_fi_shadow_sessions;
         return sessions.would_close(&message.issuer, &message.pubkey_bytes, scope);
     }
+    state.request_livekit_sweep();
     let closed =
         state
             .conn_manager

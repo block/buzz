@@ -127,6 +127,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/api/join-policy",
     // Webhook trigger — secret-header auth; subtree for /hooks/{id}
     "/hooks/",
+    // LiveKit body-hash JWT authentication runs in its handler.
+    "/livekit/webhook",
     // Huddle audio WebSocket — WS-NIP-FI governs WebSocket; subtree
     "/huddle/",
     // Testbed-only mesh probe — no auth; subtree
@@ -563,6 +565,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Mesh demo echo probe — testbed-only; 404 unless BUZZ_MESH=on and
         // BUZZ_MESH_DEMO_ECHO=on (see api::mesh_demo).
         .route("/_mesh/demo/echo", post(api::mesh_demo::demo_echo))
+        .route("/livekit/webhook", post(crate::livekit::webhook::handle))
         // Private LiveKit control, plus the legacy transport during migration.
         .route("/huddle/{channel_id}", post(crate::livekit::http::handle))
         .route(
