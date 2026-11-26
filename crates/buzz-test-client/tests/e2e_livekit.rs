@@ -567,6 +567,14 @@ impl Seat {
     }
 
     async fn connect(token: &str, secs: u64, pinging: bool) -> Self {
+        Self::open(token, secs, pinging)
+            .await
+            .expect("signal connect refused")
+    }
+
+    /// [`Seat::connect`], or `None` when LiveKit refuses the token at its
+    /// revocation check (HTTP 401 on the upgrade).
+    async fn open(token: &str, secs: u64, pinging: bool) -> Option<Self> {
         use futures_util::{SinkExt, StreamExt};
         use livekit_protocol::{
             signal_request, signal_response, Ping, SignalRequest, SignalResponse,
@@ -577,9 +585,13 @@ impl Seat {
             "{}/rtc?access_token={token}",
             lk_url().replacen("http", "ws", 1)
         );
-        let (mut ws, _) = tokio_tungstenite::connect_async(url)
-            .await
-            .expect("signal connect");
+        let mut ws = match tokio_tungstenite::connect_async(url).await {
+            Ok((ws, _)) => ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401 => {
+                return None
+            }
+            Err(e) => panic!("signal connect: {e}"),
+        };
         let interval = loop {
             let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
                 panic!("seat did not join");
@@ -625,10 +637,10 @@ impl Seat {
                 }
             }
         });
-        Self {
+        Some(Self {
             joined: now(),
             task,
-        }
+        })
     }
 
     /// Drop the socket without `leave`, as a crashed client would.
@@ -1341,4 +1353,134 @@ async fn staggered_renewal_carries_the_side_seat_on_the_earlier_deadline() {
         gone - bound
     );
     drop(h.mains);
+}
+
+/// Leave race. `leave` tombstones the admission with a cutoff 30 s ahead, so
+/// a token presented after it is refused; but a join already past LiveKit's
+/// revocation check (rtcservice.go:387) registers (:410) whenever it gets
+/// there, and if that is after the leave's RemoveParticipant nothing removes
+/// it but its deadline. Race many joins against their leave: each seat is
+/// refused, removed by the leave, or registers past it and is then gone
+/// within one tick after its deadline and not before. Nothing else.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn a_join_in_flight_across_leave_lives_until_its_deadline() {
+    const TRIALS: i64 = 40;
+    let trials = (0..TRIALS).map(|i| async move {
+        let owner = Keys::generate();
+        let ch = channel_with("127.0.0.1", &owner, "open").await;
+        let grant = join("127.0.0.1", &owner, &ch).await.unwrap();
+        let token = grant["token"].as_str().unwrap().to_owned();
+        let leave = json!({"op": "leave", "admission": grant["admission"]});
+        // Spread the leave across the join's connect, ±25 ms.
+        let skew = std::time::Duration::from_millis((i * 50 / TRIALS) as u64);
+        let seat = async {
+            tokio::time::sleep(skew).await;
+            Seat::open(&token, 120, true).await
+        };
+        let left = async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let t = now();
+            huddle("127.0.0.1", &owner, &ch, leave).await.unwrap();
+            t
+        };
+        let (seat, left) = tokio::join!(seat, left);
+        (grant["deadline"].as_i64().unwrap(), left, seat)
+    });
+    let results = futures_util::future::join_all(trials).await;
+    let (mut refused, mut by_leave, mut in_flight) = (0, 0, 0);
+    for (deadline, left, seat) in results {
+        let Some(seat) = seat else {
+            refused += 1;
+            continue;
+        };
+        let gone = seat
+            .gone(deadline + TICK + 1)
+            .await
+            .expect("seat never removed");
+        if gone <= left + 2 {
+            by_leave += 1;
+        } else {
+            assert!(
+                (deadline..=deadline + TICK + 1).contains(&gone),
+                "seat past its leave at {left} gone at {gone}, deadline {deadline}"
+            );
+            in_flight += 1;
+        }
+    }
+    eprintln!("refused {refused}, removed by leave {by_leave}, in flight across leave {in_flight}");
+    assert!(
+        refused > 0 && by_leave > 0,
+        "race never straddled the leave"
+    );
+}
+
+/// The leave race's in-flight arm, made deterministic. Present the relay's
+/// own grant re-signed with `nbf` past the leave's cutoff: to LiveKit that
+/// is exactly a join that passed its revocation check before the tombstone
+/// and registers after the leave. Identity, room and `buzz.deadline` are the
+/// relay's. Control: the same claims at their minted `nbf` are refused, so
+/// only the shifted `nbf` admits. The relay must keep it until its deadline
+/// (leave changes no Buzz fact) and remove it within one tick after.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn a_seat_registered_after_its_leave_retires_at_its_deadline() {
+    let owner = Keys::generate();
+    let ch = channel_with("127.0.0.1", &owner, "open").await;
+    let grant = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let deadline = grant["deadline"].as_i64().unwrap();
+    let left = now();
+    huddle(
+        "127.0.0.1",
+        &owner,
+        &ch,
+        json!({"op": "leave", "admission": grant["admission"]}),
+    )
+    .await
+    .unwrap();
+    let mut c = claims(&grant);
+    let sign = |c: &Value| {
+        encode(
+            &Header::default(),
+            c,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    };
+    assert!(
+        Seat::open(&sign(&c), 120, true).await.is_none(),
+        "control: the left admission's token still admits"
+    );
+    c["nbf"] = json!(left + 31);
+    let seat = Seat::open(&sign(&c), 120, true)
+        .await
+        .expect("a token past the cutoff is refused");
+    let (room, id) = (
+        grant["room"].as_str().unwrap(),
+        grant["identity"].as_str().unwrap(),
+    );
+    let p = participant(room, id)
+        .await
+        .expect("in-flight seat registered");
+    assert_eq!(seat_deadline(&p), deadline);
+    tokio::time::sleep(std::time::Duration::from_secs(
+        (deadline - now() - 2).max(0) as u64,
+    ))
+    .await;
+    assert!(
+        participant(room, id).await.is_some(),
+        "seat removed before its deadline"
+    );
+    let gone = seat
+        .gone(deadline + TICK + 1)
+        .await
+        .expect("seat kept past its deadline");
+    assert!(
+        (deadline..=deadline + TICK + 1).contains(&gone),
+        "left {left}, gone {gone}, deadline {deadline}"
+    );
+    eprintln!(
+        "registered after leave; gone {} s after its deadline",
+        gone - deadline
+    );
 }
