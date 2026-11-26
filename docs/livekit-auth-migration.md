@@ -29,3 +29,10 @@ RoomService and issuer verification are external boundaries. Database writes,
 NIP-98 proofs, route authorization, owner linking, transaction fences and minting
 remain real. These tests are not live-server timing evidence; the pinned LiveKit
 E2E suite supplies that separately.
+
+The admission pool regression sends eight concurrent HTTP joins with pools of
+one and four connections, for humans and FI agents. Shared owner-link prechecks
+finish before the admission transaction; final membership and effective-ban
+reads use its connection. The owner journey also removes relay membership after
+prechecks while admission is paused, and the FI journey inserts a ban there.
+Both must refuse before minting.

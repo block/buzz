@@ -37,6 +37,15 @@ pub async fn is_relay_member(pool: &PgPool, community: CommunityId, pubkey: &str
     is_relay_member_on(&mut conn, community, pubkey).await
 }
 
+/// Read current relay membership on the admitted transaction's own connection.
+pub async fn is_relay_member_in_transaction(
+    tx: &mut crate::AdmittedTx,
+    pubkey: &str,
+) -> Result<bool> {
+    let community = tx.community();
+    is_relay_member_on(tx.conn(), community, pubkey).await
+}
+
 /// [`is_relay_member`] on a specific session — the replica-routing path runs
 /// the lookup on the exact reader connection whose heartbeat observation
 /// proved fence coverage.

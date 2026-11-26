@@ -180,7 +180,10 @@ pub(crate) async fn handle(
     if let Some(plan) = &renewal {
         control.trace_renew(&evidence.request, plan);
     }
-    let tx = transaction::prepare(
+    // Shared HTTP admission may persist an owner link. Finish that precheck
+    // before taking channel locks or retaining a pooled connection.
+    auth::recheck(&state, &headers, &principal).await?;
+    let mut tx = transaction::prepare(
         &state,
         &principal.tenant,
         huddle,
@@ -189,32 +192,32 @@ pub(crate) async fn handle(
         &admission,
     )
     .await?;
-    auth::recheck(&state, &headers, &principal).await?;
+    // Commit-time authority reads share the admitted transaction. Acquiring
+    // from the pool here deadlocks a burst once every connection holds a tx.
+    let delegated_owner = principal
+        .token_owner
+        .or_else(|| state.config.allow_nip_oa_auth.then_some(owner).flatten());
     for key in std::iter::once(principal.actor).chain(owner) {
-        let membership = relay_members::check_relay_membership_authoritative(
-            &state,
-            principal.tenant.community(),
-            &key.to_bytes(),
-            if key == principal.actor {
-                relay_members::extract_auth_tag_header(&headers)
-            } else {
-                None
-            },
-            principal.signed_at,
-            if key == principal.actor {
-                principal.token_owner
-            } else {
-                None
-            },
-        )
-        .await
-        .map_err(|_| Error::unavailable())?;
-        if matches!(membership, relay_members::MembershipDecision::Denied) {
-            return Err(denied());
+        if state.config.require_relay_membership {
+            let mut member =
+                buzz_db::relay_members::is_relay_member_in_transaction(&mut tx, &key.to_hex())
+                    .await
+                    .map_err(|_| Error::unavailable())?;
+            if !member && key == principal.actor {
+                if let Some(owner) = delegated_owner {
+                    member = buzz_db::relay_members::is_relay_member_in_transaction(
+                        &mut tx,
+                        &owner.to_hex(),
+                    )
+                    .await
+                    .map_err(|_| Error::unavailable())?;
+                }
+            }
+            if !member {
+                return Err(denied());
+            }
         }
-        if state
-            .db
-            .moderation_restriction_state(principal.tenant.community(), &key.to_bytes())
+        if buzz_db::moderation::restriction_state_in_transaction(&mut tx, &key.to_bytes())
             .await
             .map_err(|_| Error::unavailable())?
             .banned

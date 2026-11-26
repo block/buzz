@@ -355,6 +355,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
         "banned",
         "other-owner",
         "owner-guest",
+        "late-owner-removal",
     ] {
         let mut f = Fixture::new().await;
         let owner = Keys::generate();
@@ -436,7 +437,31 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             vec![chrono::Utc::now() + chrono::Duration::minutes(5)],
         )
         .with_owner_for_test(owner.public_key()));
-        let (status, response) = f.with_fi().await;
+        let (status, response) = if case == "late-owner-removal" {
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(f.community);
+            let joining = tokio::spawn(Fixture::fi_join(
+                f.state.clone(),
+                f.host.clone(),
+                f.child,
+                f.parent,
+                f.actor.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(10), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = f
+                .state
+                .db
+                .remove_relay_member(f.community, &owner.public_key().to_hex(), &f.creator)
+                .await
+                .unwrap();
+            release.notify_one();
+            joining.await.unwrap()
+        } else {
+            f.with_fi().await
+        };
         assert_eq!(
             status,
             if case == "member" {
@@ -697,4 +722,64 @@ async fn quiescing_community_refuses_http_join_without_waiting_for_channel_lock(
     assert!(!status.is_success(), "{status}: {response}");
     assert!(f.mock.control.trace_steps.lock().unwrap().is_empty());
     held.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn concurrent_http_joins_need_only_one_pool_connection_each() {
+    for (pool_size, agent) in [(1, false), (4, false), (1, true), (4, true)] {
+        let mut f = Fixture::new().await;
+        f.role(f.parent, &f.actor, Some("member")).await;
+        f.role(f.child, &f.actor, Some("member")).await;
+        if agent {
+            let owner = Keys::generate();
+            for scope in [f.parent, f.child] {
+                f.role(scope, &owner, Some("member")).await;
+            }
+            let _ = f
+                .state
+                .db
+                .add_relay_member(
+                    f.community,
+                    &owner.public_key().to_hex(),
+                    "member",
+                    None,
+                    &f.creator,
+                )
+                .await
+                .unwrap();
+            Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).require_relay_membership = true;
+            f.fi(buzz_auth::VerifiedAssertion::for_test(
+                Some(f.actor.public_key()),
+                vec![chrono::Utc::now() + chrono::Duration::minutes(5)],
+            )
+            .with_owner_for_test(owner.public_key()));
+        }
+        let options = f.state.db.pool().connect_options().as_ref().clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(pool_size)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_with(options.application_name("livekit-single-connection-test"))
+            .await
+            .unwrap();
+        Arc::make_mut(&mut f.state).db = buzz_db::Db::from_pool(pool);
+        let requests = (0..8).map(|_| {
+            Fixture::fi_join(
+                f.state.clone(),
+                f.host.clone(),
+                f.child,
+                f.parent,
+                f.actor.clone(),
+            )
+        });
+        let results = tokio::time::timeout(
+            Duration::from_secs(15),
+            futures_util::future::join_all(requests),
+        )
+        .await
+        .expect("joins stalled while holding pooled connections");
+        for (status, response) in results {
+            assert_eq!(status, StatusCode::OK, "pool {pool_size}: {response}");
+        }
+    }
 }
