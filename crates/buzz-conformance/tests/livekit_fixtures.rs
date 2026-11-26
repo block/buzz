@@ -14,6 +14,7 @@ const PREFIX: &str = "buzz";
 const T: u64 = 1_795_640_000;
 const C: Uuid = Uuid::from_u128(0xaaaa_0000_0000_0000_0000_0000_0000_0001);
 const D: Uuid = Uuid::from_u128(0xbbbb_0000_0000_0000_0000_0000_0000_0002);
+const H2: Uuid = Uuid::from_u128(0xcafe_0000_0000_0000_0000_0000_0000_0020);
 const H: Uuid = Uuid::from_u128(0xcafe_0000_0000_0000_0000_0000_0000_0010);
 
 fn key(b: char) -> String {
@@ -244,7 +245,54 @@ fn good() -> Vec<HuddleStep> {
                 revoke_ts_s: T + 48,
             },
         ),
+        mint(19, side_room(), owner(), Some(agent()), Sources::Mic, false),
+        step(20, renew()),
+        update(21, main_room(C)),
+        update(22, side_room()),
     ]
+}
+
+fn renew_request() -> String {
+    format!("{:064x}", 98)
+}
+/// The owner renews its main seat and its seat in its agent's side room.
+fn renew() -> HuddleAction {
+    let seat = |room: String, agent: Option<Party>, wire: Wire| Renewed {
+        room,
+        identity: id(&owner()),
+        decision: Decision {
+            party: owner(),
+            agent,
+        },
+        seat: wire,
+        deadline_s: T + 140,
+    };
+    HuddleAction::Renew {
+        request: renew_request(),
+        room: main_room(C),
+        identity: id(&owner()),
+        seats: vec![
+            seat(main_room(C), None, wire(&[CAMERA, MIC, 3], true)),
+            seat(side_room(), Some(agent()), wire(&[MIC], false)),
+        ],
+    }
+}
+fn update(n: u64, room: String) -> HuddleStep {
+    step(
+        n,
+        HuddleAction::Update {
+            request: renew_request(),
+            room,
+            identity: id(&owner()),
+            deadline_s: T + 140,
+        },
+    )
+}
+fn renewed(t: &mut [HuddleStep]) -> &mut Vec<Renewed> {
+    match action(t, 19) {
+        HuddleAction::Renew { seats, .. } => seats,
+        _ => unreachable!(),
+    }
 }
 
 fn edit(f: impl FnOnce(&mut Vec<HuddleStep>)) -> Vec<HuddleStep> {
@@ -261,7 +309,9 @@ fn action(t: &mut [HuddleStep], i: usize) -> &mut HuddleAction {
 /// Good steps: 0-3 mints, 4 webhook, 5 refuse, 6 pass, 7-8 listings,
 /// 9 keep agent main, 10 unavailable owner main, 11 keep agent side,
 /// 12 deny owner side, 13 remove it, 14 agent leaves, 15 remove its main,
-/// 16 the leave lists its side room, 17 remove its side seat.
+/// 16 the leave lists its side room, 17 remove its side seat,
+/// 18 the owner rejoins the side room, 19 the owner's renewal is decided,
+/// 20-21 it is applied to the main and side seat.
 ///
 /// A bare keep without `decide` inputs is not representable: `Keep` requires
 /// them, and there is no keep outcome on `Deny`/`Unavailable`.
@@ -629,6 +679,113 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             }),
             Some(14),
         ),
+        // The invariant: a seat the decision did not record is never updated.
+        (
+            "livekit_bad_renew_unrecorded",
+            edit(|t| {
+                renewed(t).pop();
+            }),
+            Some(21),
+        ),
+        // One decision refreshes a seat at most once.
+        (
+            "livekit_bad_renew_applied_twice",
+            edit(|t| t.push(update(23, side_room()))),
+            Some(22),
+        ),
+        // A dependent failing `side_valid` (here, widened) cannot be recorded.
+        (
+            "livekit_bad_renew_invalid_side",
+            edit(|t| renewed(t)[1].seat.can_publish_data = true),
+            Some(19),
+        ),
+        // A dependent failing `main_seat` cannot be recorded.
+        (
+            "livekit_bad_renew_unauthorized",
+            edit(|t| renewed(t)[1].decision.party.authorized = false),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_identity",
+            edit(|t| renewed(t)[0].decision.party = other()),
+            Some(19),
+        ),
+        // A renewal reaches only the caller's own seats in its own huddle.
+        (
+            "livekit_bad_renew_foreign_side",
+            edit(|t| renewed(t)[1].room = format!("{PREFIX}:{C}:{H2}:agent:{}", id(&agent()))),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_not_callers",
+            edit(|t| {
+                renewed(t)[1] = Renewed {
+                    room: side_room(),
+                    identity: id(&agent()),
+                    decision: Decision {
+                        party: agent(),
+                        agent: Some(agent()),
+                    },
+                    seat: wire(&[], true),
+                    deadline_s: T + 140,
+                }
+            }),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_other_huddle",
+            edit(|t| {
+                let mut s = renewed(t)[0].clone();
+                s.room = format!("{PREFIX}:{C}:{H2}");
+                renewed(t).push(s)
+            }),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_other_main",
+            edit(|t| {
+                let mut s = renewed(t)[0].clone();
+                s.identity = id(&other());
+                s.decision.party = other();
+                renewed(t).push(s)
+            }),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_without_main",
+            edit(|t| {
+                renewed(t).remove(0);
+            }),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_side_room",
+            edit(|t| {
+                if let HuddleAction::Renew { room, .. } = action(t, 19) {
+                    *room = side_room()
+                }
+            }),
+            Some(19),
+        ),
+        (
+            "livekit_bad_renew_unrequested",
+            edit(|t| {
+                if let HuddleAction::Renew { request, .. } = action(t, 19) {
+                    request.clear()
+                }
+            }),
+            Some(19),
+        ),
+        // Sending never extends a lease beyond what was decided.
+        (
+            "livekit_bad_renew_deadline",
+            edit(|t| {
+                if let HuddleAction::Update { deadline_s, .. } = action(t, 20) {
+                    *deadline_s += 1
+                }
+            }),
+            Some(20),
+        ),
         (
             "livekit_bad_leave_unrequested",
             edit(|t| {
@@ -905,4 +1062,67 @@ fn a_concurrent_deny_and_leave_may_each_remove_once() {
     assert_eq!(check_log(PREFIX, &later), Ok(()));
     later.push(remove(21, Cause::Pass("pass-2".into())));
     assert_eq!(check_log(PREFIX, &later).unwrap_err().step, later.len() - 1);
+}
+
+#[test]
+fn a_decided_renewal_may_land_after_its_seat_is_denied() {
+    // The model's late ApplyRenew: the decision recorded a valid side seat,
+    // a pass denies it, and the update still lands once; the removal stays owed.
+    let mut t = good();
+    let applied = t.pop().unwrap();
+    let side = side_room();
+    let owner_id = id(&owner());
+    t.extend([
+        step(
+            22,
+            HuddleAction::Pass {
+                pass: "pass-2".into(),
+                rooms: vec![side.clone()],
+            },
+        ),
+        step(
+            22,
+            HuddleAction::Listing {
+                scope: Cause::Pass("pass-2".into()),
+                room: side.clone(),
+                identities: Some(vec![owner_id.clone()]),
+            },
+        ),
+        step(
+            22,
+            HuddleAction::Deny {
+                pass: "pass-2".into(),
+                room: side.clone(),
+                identity: owner_id.clone(),
+            },
+        ),
+        applied,
+    ]);
+    assert_eq!(check_log(PREFIX, &t).unwrap_err().step, t.len() - 2);
+    t.push(step(
+        23,
+        HuddleAction::Remove {
+            cause: Cause::Pass("pass-2".into()),
+            room: side,
+            identity: owner_id,
+            revoke_ts_s: T + 53,
+        },
+    ));
+    assert_eq!(check_log(PREFIX, &t), Ok(()));
+    // A decided renewal need never be applied: the lease just lapses.
+    let mut unapplied = good();
+    unapplied.truncate(20);
+    assert_eq!(check_log(PREFIX, &unapplied), Ok(()));
+    // A renewal is of a main seat, never of a side seat alone.
+    let mut side_only = good();
+    if let HuddleAction::Renew { room, seats, .. } = &mut side_only[19].action {
+        *room = side_room();
+        seats.remove(0);
+    }
+    side_only.truncate(20);
+    assert_eq!(check_log(PREFIX, &side_only).unwrap_err().step, 19);
+    // A renew request decides once.
+    let mut reused = good();
+    reused.insert(20, step(20, renew()));
+    assert_eq!(check_log(PREFIX, &reused).unwrap_err().step, 20);
 }

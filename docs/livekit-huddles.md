@@ -327,7 +327,7 @@ The relay emits one trace step per authority effect, at one seam (the
 `livekit` module's effect calls). The independent checker in
 `crates/buzz-conformance` (`check_log`) replays the whole trace; each step's
 scope is its room's name. Races span requests, so traces do too (Dawn's
-proposal). Steps (schema 2):
+proposal). Steps (schema 3):
 
 | Step | Fields |
 |---|---|
@@ -339,6 +339,8 @@ proposal). Steps (schema 2):
 | `deny` / `unavailable` | `pass`, `room`, `identity` |
 | `leave` | `request`, `room` (main), `identity`, `rooms` (this huddle's side rooms seen) |
 | `remove` | `cause` (pass or leave), `room`, `identity`, `revoke_ts_s`; successful calls only |
+| `renew` | `request`, `room` (main), `identity`, `seats` (each `room`, `identity`, `decision`, `seat`, `deadline_s`) |
+| `update` | `request` (its renew), `room`, `identity`, `deadline_s`; every `UpdateParticipant`, traced before it is sent |
 | `webhook` | `event`, `identity`, `room` |
 
 Replay proves, strictly by the end of the trace:
@@ -354,11 +356,18 @@ Replay proves, strictly by the end of the trace:
   `unavailable` is not removed by that pass;
 - mints and refusals agree with the table on their own inputs and name the
   room's agent; one request may mint several rooms, never one room twice;
+- a `renew` records only the caller's main seat and the caller's side seats
+  in its own huddle (as holder or agent), each judged as a `keep` is, so a
+  dependent failing `main_seat` or `side_valid` cannot be recorded. An
+  `update` must name a seat its renew recorded, with the decided deadline,
+  at most once. It may land after that seat is denied (the model's late
+  `ApplyRenew`); the removal stays owed. A renewal never applied is legal;
 - `revoke_ts_s` is seconds within 60 s of its step; a webhook names a minted
   seat.
 
 It does not prove that any deny was necessary, nor what caused a mint (that
-a webhook never mints is the emitter's and the model's obligation). A failed
+a webhook never mints is the emitter's and the model's obligation), nor
+that a decided deadline is right. No step carries `buzz.fi`. A failed
 removal emits nothing, so its obligation stays open until a later pass.
 Bad fixtures for each live beside the existing ones.
 

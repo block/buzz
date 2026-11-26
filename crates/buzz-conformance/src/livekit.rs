@@ -26,6 +26,11 @@
 //!   SidePublishOwnerOnly, AgentDeafInMain), name the room's own agent, and
 //!   carry a NIP-98 request id. One request may mint several rooms
 //!   (`side_rooms`), never one room twice;
+//! - **renew records only valid seats; update applies only those**: a
+//!   `renew` is the frozen decision (the caller's main seat and its side seats
+//!   in its huddle, each judged as a `keep` is), and each `update` names a
+//!   seat it recorded, at the decided deadline, at most once, possibly after
+//!   that seat is denied;
 //! - a `webhook` names a minted seat, and `revoke_ts_s` is Unix seconds
 //!   within 60 s of its step.
 //!
@@ -40,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Schema version of [`HuddleStep`].
-pub const HUDDLE_SCHEMA_VERSION: u32 = 2;
+pub const HUDDLE_SCHEMA_VERSION: u32 = 3;
 
 /// LiveKit's tolerance for `revoke_token_ts` (`roomservice.go:256-262`).
 pub const REVOKE_SKEW_S: u64 = 60;
@@ -116,6 +121,21 @@ pub struct Wire {
     pub can_subscribe_metrics: bool,
     /// May manage an agent session.
     pub can_manage_agent_session: bool,
+}
+
+/// One seat a renewal decided to refresh, judged as a `keep` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Renewed {
+    /// The room.
+    pub room: String,
+    /// The participant's identity.
+    pub identity: String,
+    /// What `decide` was given.
+    pub decision: Decision,
+    /// What LiveKit says the seat may do.
+    pub seat: Wire,
+    /// The absolute deadline decided for it.
+    pub deadline_s: u64,
 }
 
 /// Why a seat may be removed, and the scope of a listing.
@@ -220,6 +240,29 @@ pub enum HuddleAction {
         identity: String,
         /// The cutoff sent to LiveKit.
         revoke_ts_s: u64,
+    },
+    /// An authenticated renewal, as decided: the frozen set of seats it may
+    /// refresh. It may be applied late, or never.
+    Renew {
+        /// The NIP-98 event id of the renew request.
+        request: String,
+        /// The main room.
+        room: String,
+        /// The renewing identity.
+        identity: String,
+        /// The caller's main seat and the side seats valid at decision time.
+        seats: Vec<Renewed>,
+    },
+    /// An `UpdateParticipant` of a renewal, traced before it is sent.
+    Update {
+        /// The renewal it applies.
+        request: String,
+        /// The room.
+        room: String,
+        /// The participant's identity.
+        identity: String,
+        /// The `buzz.deadline` it sets.
+        deadline_s: u64,
     },
     /// A verified LiveKit webhook arrived.
     Webhook {
@@ -390,6 +433,8 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
     let mut requests: HashSet<Seat> = HashSet::new();
     let mut passes: HashSet<String> = HashSet::new();
     let mut leaves: HashMap<String, String> = HashMap::new();
+    // Per renew request, each seat it may still refresh once, and its deadline.
+    let mut renewals: HashMap<String, HashMap<Seat, u64>> = HashMap::new();
     // Each room a pass or leave must list, and the step that owes it.
     let mut unlisted: HashMap<(Cause, String), usize> = HashMap::new();
     // Each identity a pass listed and must judge exactly once.
@@ -575,6 +620,68 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
                 };
                 causes.remove(cause);
                 *since = None;
+            }
+            HuddleAction::Renew {
+                request,
+                room,
+                identity,
+                seats,
+            } => {
+                let (c, h, agent) = canonical(room)?;
+                if agent.is_some() || parse_ident(identity).is_none() {
+                    return Err(fail("renew of a non-main room or a bad identity".into()));
+                }
+                if !hex(request, 64) || renewals.contains_key(request) {
+                    return Err(fail(format!(
+                        "renew without a request, or reused ({request:?})"
+                    )));
+                }
+                let mut decided = HashMap::new();
+                for r in seats {
+                    let (sc, sh, agent) = canonical(&r.room)?;
+                    let caller = r.identity == *identity;
+                    let mine = match &agent {
+                        None => r.room == *room && caller,
+                        Some(a) => (sc, sh) == (c, h) && (caller || ident(&a.0, &a.1) == *identity),
+                    };
+                    if !mine {
+                        return Err(fail(format!(
+                            "renewal of {} in {}, which is not the caller's to renew",
+                            r.identity, r.room
+                        )));
+                    }
+                    let p = &r.decision.party;
+                    if r.identity != ident(&p.key, &p.admission) {
+                        return Err(fail("renewed a different identity than it judged".into()));
+                    }
+                    let grant = judge(&r.room, &r.decision)?;
+                    if !grant.is_some_and(|g| covers(g, &r.seat)) {
+                        return Err(fail(format!(
+                            "renewed {:?}, table allows {grant:?}",
+                            r.seat
+                        )));
+                    }
+                    decided.insert((r.room.clone(), r.identity.clone()), r.deadline_s);
+                }
+                if !decided.contains_key(&(room.clone(), identity.clone())) {
+                    return Err(fail("renewal without the caller's main seat".into()));
+                }
+                renewals.insert(request.clone(), decided);
+            }
+            HuddleAction::Update {
+                request,
+                room,
+                identity,
+                deadline_s,
+            } => {
+                let decided = renewals
+                    .get_mut(request)
+                    .and_then(|d| d.remove(&(room.clone(), identity.clone())));
+                if decided != Some(*deadline_s) {
+                    return Err(fail(format!(
+                        "updated {identity} in {room} to {deadline_s}, which renewal {request:?} did not decide, or already applied"
+                    )));
+                }
             }
             HuddleAction::Webhook { identity, room, .. } => {
                 canonical(room)?;
