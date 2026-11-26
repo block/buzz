@@ -114,19 +114,12 @@ export function AppShell() {
   useWebviewScrollBoundaryLock();
   const communitiesHook = useCommunities();
   const {
-    handleHuddleCompanionOpen,
-    handleHuddleEnded,
-    handleHuddleStartPendingChange,
-    handleHuddleStarted,
-    handleHuddleVisibilityChange,
     handleSidebarChannelSelect,
     huddleBackingChannelIds,
     revealedHuddleChannelIds,
-    isHuddleCompanionOpen,
     isHuddleDrawerOpen,
     isHuddleRoom,
     isHuddleRoomStarting,
-    showHuddleInMainApp,
     viewHuddleChannel,
   } = useHuddlePresentation();
   const hasCommunityRail = communitiesHook.communities.length > 1;
@@ -751,15 +744,8 @@ export function AppShell() {
         >
           <AppHuddleShell
             currentPubkey={identityQuery.data?.pubkey}
-            isCompanionOpen={isHuddleCompanionOpen}
-            isDrawerOpen={isHuddleDrawerOpen}
-            isRoom={isHuddleRoom}
-            onCompanionOpen={handleHuddleCompanionOpen}
-            onHuddleStartPendingChange={handleHuddleStartPendingChange}
-            onHuddleStarted={handleHuddleStarted}
-            onShowHuddleInMainApp={showHuddleInMainApp}
             onViewHuddleChannel={viewHuddleChannel}
-            onVisibilityChange={handleHuddleVisibilityChange}
+            revealedHuddleChannelIds={revealedHuddleChannelIds}
           >
             {hasCommunityRail && !isHuddleRoom ? (
               <CommunityRail
@@ -844,7 +830,6 @@ export function AppShell() {
                           isCreatingForum={createForumMutation.isPending}
                           isLoading={channelsQuery.isLoading}
                           isCreateChannelOpen={isCreateChannelOpen}
-                          isHuddleCompanionOpen={isHuddleCompanionOpen}
                           isPresencePending={presenceSession.isPending}
                           onAddCommunity={(community) => {
                             const id = communitiesHook.addCommunity({
@@ -872,7 +857,6 @@ export function AppShell() {
                           onCreateChannel={handleCreateChannel}
                           onCreateForum={handleCreateForum}
                           onHideDm={handleHideDm}
-                          onHuddleEnded={handleHuddleEnded}
                           onMarkAllChannelsRead={markAllChannelsRead}
                           onMarkChannelRead={markChannelRead}
                           onMarkChannelUnread={markChannelUnread}

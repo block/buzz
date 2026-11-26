@@ -311,10 +311,10 @@ final class MobileHuddleController extends Notifier<bool> {
   final Set<Future<void>> _lifecycleCleanups = {};
 
   Future<void> _onPause() async {
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android) {
       final session = ref.read(huddleSessionProvider);
-      // The active iOS voice session keeps the separate audio socket alive.
-      // The main relay can still disconnect on its normal background schedule.
+      // The OS audio session keeps LiveKit active while Buzz pauses its socket.
       if (session.wasAdmitted &&
           session.isInSession &&
           session.phase != HuddleSessionPhase.leaving) {

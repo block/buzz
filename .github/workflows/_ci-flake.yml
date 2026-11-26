@@ -317,7 +317,7 @@ jobs:
           key: pub-${{ runner.os }}-${{ hashFiles('mobile/pubspec.lock') }}
           restore-keys: pub-${{ runner.os }}-
       - name: Install dependencies
-        run: cd mobile && flutter pub get
+        run: just mobile-install
       - name: Repeat changed Flutter tests
         env:
           SELECTED: ${{ needs.flake-select.outputs.dart }}

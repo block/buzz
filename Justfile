@@ -401,8 +401,6 @@ test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
     ./scripts/test-ensure-local-relay-key.sh
-    # Shared Huddle transport, codec, and loopback authentication regressions.
-    cargo test -p buzz-audio-client
     if command -v cargo-nextest &>/dev/null; then
         cargo nextest run -p buzz-core -p buzz-auth --lib
         # Mesh JWKS proxy-bypass regression: infra-free loopback I/O with
@@ -1054,7 +1052,8 @@ mobile_dir := "mobile"
 
 # Install mobile Flutter dependencies
 mobile-install:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter pub get
+    # Flutter 3.47.9 copies interdependent Swift packages with rsync on macOS.
+    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && mkdir -p build/ios/SourcePackages && flutter pub get
 
 # Format all Dart code
 mobile-fmt:

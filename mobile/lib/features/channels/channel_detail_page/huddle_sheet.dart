@@ -833,6 +833,9 @@ class _MobileHuddleCallPage extends ConsumerWidget {
           content: Column(
             children: [
               _HuddleAgentConnectionNotice(invite: invite),
+              if (session.issue case final String issue
+                  when session.isConnected)
+                Semantics(liveRegion: true, child: Text(issue)),
               Expanded(
                 child: _HuddleCallParticipants(
                   connected: connected,

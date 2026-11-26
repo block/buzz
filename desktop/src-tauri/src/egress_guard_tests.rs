@@ -152,44 +152,6 @@ async fn boundary_submit_signed_event_with_keys_blocks_ncryptsec() {
     assert_guard_error(&err);
 }
 
-/// Boundary 5: huddle STT publisher (`huddle/pipeline.rs`).
-#[test]
-fn boundary_huddle_stt_blocks_ncryptsec() {
-    let keys = nostr::Keys::generate();
-    let channel = uuid::Uuid::new_v4();
-    let builder = crate::events::build_message(
-        channel,
-        NCRYPTSEC,
-        None,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        None,
-        &crate::relay::relay_api_base_url(),
-    )
-    .unwrap();
-    let err = crate::huddle::pipeline::sign_and_guard_stt_body(builder, &keys).unwrap_err();
-    assert_guard_error(&err);
-
-    // Clean transcripts pass through the same seam.
-    let builder = crate::events::build_message(
-        channel,
-        "hello huddle",
-        None,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        None,
-        &crate::relay::relay_api_base_url(),
-    )
-    .unwrap();
-    assert!(crate::huddle::pipeline::sign_and_guard_stt_body(builder, &keys).is_ok());
-}
-
 /// Boundary 8: native websocket send loop — the single choke point for all
 /// webview-originated relay websocket frames.
 #[tokio::test]

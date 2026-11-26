@@ -65,7 +65,6 @@ import os.log
   private var hostedHpkeChannel: FlutterMethodChannel?
   private var browserAuthBridge: BuzzBrowserAuthBridge?
   private var deviceTranscriptionPlugin: DeviceTranscriptionPlugin?
-  private var huddleMediaPlugin: HuddleMediaPlugin?
 
   override func application(
     _ application: UIApplication,
@@ -139,7 +138,6 @@ import os.log
       }
     }
     deviceTranscriptionPlugin = DeviceTranscriptionPlugin(messenger: messenger)
-    huddleMediaPlugin = HuddleMediaPlugin(messenger: messenger)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzIosNavigationBar") {
       registrar.register(IosNavigationBarFactory(messenger: messenger, parent: registrar.viewController), withId: "buzz/ios_navigation_bar")
     }

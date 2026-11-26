@@ -39,6 +39,10 @@ post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
     target.build_configurations.each do |config|
+      if target.name == 'permission_handler_apple'
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['$(inherited)']
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] << 'PERMISSION_MICROPHONE=1'
+      end
       minimum = Gem::Version.new('16.0')
       current = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
       if current && Gem::Version.new(current) < minimum

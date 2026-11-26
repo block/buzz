@@ -50,7 +50,6 @@ import {
 } from "@/features/sidebar/ui/CustomChannelSection";
 import { CreateChannelDialog } from "@/features/sidebar/ui/CreateChannelDialog";
 import { SidebarProfileCard } from "@/features/sidebar/ui/SidebarProfileCard";
-import { HuddleProfileControl } from "@/features/huddle";
 import type {
   AppSidebarProps,
   CollapsibleSidebarGroup,
@@ -135,8 +134,6 @@ export function AppSidebar({
   isPresencePending,
   onNewMessage,
   isCreateChannelOpen: isCreateChannelOpenProp,
-  isHuddleCompanionOpen = false,
-  onHuddleEnded,
   onCreateChannelOpenChange,
   mutedChannelIds,
   onMuteChannel,
@@ -852,11 +849,6 @@ export function AppSidebar({
                 />
               </div>
             ) : null}
-            <HuddleProfileControl
-              channels={channels}
-              onHuddleEnded={onHuddleEnded}
-              visible={isHuddleCompanionOpen}
-            />
             <SidebarMenu>
               <SidebarMenuItem>
                 <SidebarProfileCard

@@ -42,6 +42,7 @@ part 'relay_session_diagnostics.dart';
 part 'relay_session_test_hooks.dart';
 part 'relay_session_subscriptions.dart';
 part 'relay_session_snapshot.dart';
+part 'relay_session_huddle.dart';
 
 class RelaySessionNotifier extends Notifier<SessionState> {
   RelaySessionNotifier({
@@ -106,7 +107,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   int _pauses = 0;
   DateTime? _connectedAt;
   DateTime? _connectStartedAt;
-  // The relay sent its terminal authorization denial on this connection.
   bool _authorizationDenied = false;
   DateTime? _lastInboundAt;
   Duration? _lastFrameElapsed;
@@ -134,6 +134,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   /// session in place, so work begun for another community compares this
   /// before reading from or publishing through it.
   String? get relayUrl => _relayUrl;
+  RelayConfig get _currentConfig => ref.read(relayConfigProvider);
 
   /// Changes when a rebuild (e.g. auth completing) drops every live
   /// subscription without a CLOSED, so a holder can tell its own is gone.
@@ -837,7 +838,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     final eventJson = data[2] as Map<String, dynamic>;
     final event = NostrEvent.fromJson(eventJson);
 
-    // History subscriptions accumulate immediately.
     final historySub = _historySubscriptions[subId];
     if (historySub != null) {
       historySub.events.add(event);

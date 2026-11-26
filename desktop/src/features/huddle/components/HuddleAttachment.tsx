@@ -1,7 +1,5 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { Headphones, MessageSquareText } from "lucide-react";
 import * as React from "react";
-import { toast } from "sonner";
 
 import type { TimelineMessage } from "@/features/messages/types";
 import { relayClient } from "@/shared/api/relayClient";
@@ -24,7 +22,6 @@ import {
 } from "@/shared/ui/attachment";
 import { useHuddle } from "../HuddleContext";
 import { isHuddleStartStale } from "../lib/huddleCardState";
-import { formatHuddleActionError } from "../lib/huddleError";
 
 type HuddleAttachmentProps = {
   channelId: string | null;
@@ -122,15 +119,7 @@ export function HuddleAttachment({
     () => parseEphemeralChannelId(message.body),
     [message.body],
   );
-  const {
-    activeEphemeralChannelId,
-    isStarting,
-    joinHuddle,
-    showHuddleInMainApp,
-    viewHuddleChannel,
-  } = useHuddle();
-  const queryClient = useQueryClient();
-  const [isJoining, setIsJoining] = React.useState(false);
+  const { viewHuddleChannel } = useHuddle();
   const [lifecycleState, setLifecycleState] =
     React.useState<HuddleLifecycleState>(() => ({
       ended: false,
@@ -205,32 +194,7 @@ export function HuddleAttachment({
 
   const participantCount = Math.max(1, lifecycleState.participants.size);
   const isEnded = lifecycleState.ended;
-  const isCurrentHuddle =
-    Boolean(ephemeralChannelId) &&
-    activeEphemeralChannelId === ephemeralChannelId;
-  const isStaleUnconfirmedHuddle =
-    !isCurrentHuddle && isHuddleStartStale(message.createdAt);
-  const canJoin = Boolean(
-    channelId &&
-      ephemeralChannelId &&
-      !isEnded &&
-      !isCurrentHuddle &&
-      !isStaleUnconfirmedHuddle,
-  );
-  const displayEnded = isEnded || isStaleUnconfirmedHuddle;
-
-  async function handleJoin() {
-    if (!channelId || !ephemeralChannelId || isJoining || isStarting) return;
-    setIsJoining(true);
-    try {
-      await joinHuddle(channelId, ephemeralChannelId, message.id);
-      void queryClient.invalidateQueries({ queryKey: ["channels"] });
-    } catch (error) {
-      toast.error(formatHuddleActionError(error, "join"));
-    } finally {
-      setIsJoining(false);
-    }
-  }
+  const displayEnded = isEnded || isHuddleStartStale(message.createdAt);
 
   if (!ephemeralChannelId) {
     return (
@@ -277,35 +241,16 @@ export function HuddleAttachment({
         </AttachmentDescription>
       </AttachmentContent>
       <AttachmentActions>
-        {canJoin ? (
-          <AttachmentAction
-            disabled={isJoining || isStarting}
-            onClick={() => void handleJoin()}
-            size="sm"
-            type="button"
-            variant="secondary"
-          >
-            <Headphones className="h-4 w-4" />
-            {isJoining || isStarting ? "Joining" : "Join"}
-          </AttachmentAction>
-        ) : isCurrentHuddle || displayEnded ? (
-          <AttachmentAction
-            aria-label="View huddle"
-            onClick={() => {
-              if (isCurrentHuddle) {
-                showHuddleInMainApp(ephemeralChannelId);
-                return;
-              }
-              viewHuddleChannel(ephemeralChannelId);
-            }}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            <MessageSquareText className="h-4 w-4" />
-            View
-          </AttachmentAction>
-        ) : null}
+        <AttachmentAction
+          aria-label="View huddle"
+          onClick={() => viewHuddleChannel(ephemeralChannelId)}
+          size="sm"
+          type="button"
+          variant="ghost"
+        >
+          <MessageSquareText className="h-4 w-4" />
+          View
+        </AttachmentAction>
       </AttachmentActions>
     </Attachment>
   );

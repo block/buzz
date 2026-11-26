@@ -14,10 +14,182 @@ import 'package:buzz/features/channels/agent_activity/observer_models.dart';
 import 'package:buzz/shared/auth/auth_provider.dart';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
+import 'package:buzz/shared/huddle/huddle.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_query_response.dart';
 
 void main() {
+  test(
+    'Huddle commands use signed HTTP while the relay socket is paused',
+    () async {
+      final keys = nostr.Keys.generate();
+      final grant = {
+        'url': 'wss://media.example',
+        'token': 'test-token',
+        'room': 'scoped-room',
+        'admission': 'seat',
+        'identity': '${keys.public}:seat',
+        'deadline': 1800000000,
+      };
+      final requests = <http.Request>[];
+      var fail = false;
+      var denied = false;
+      final socketReady = Completer<_ControlledRelaySocket>();
+      final sockets = <_ControlledRelaySocket>[];
+      final session = RelaySessionNotifier(
+        httpClient: http_testing.MockClient((request) async {
+          requests.add(request);
+          if (fail) throw http.ClientException('reply lost');
+          if (denied) {
+            return http.Response('{"error":{"code":"denied"}}', 403);
+          }
+          final command = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              if (command['op'] == 'join') 'grant': grant,
+              if (command['op'] == 'renew') 'deadline': 1800000060,
+              if (command['op'] == 'side_rooms')
+                'grants': [
+                  {...grant, 'room': 'scoped-room:agent:agent-admission'},
+                ],
+            }),
+            200,
+          );
+        }),
+        socketFactory:
+            ({
+              required wsUrl,
+              required nsec,
+              required onMessage,
+              required onConnected,
+              required onDisconnected,
+            }) {
+              final socket = _ControlledRelaySocket(
+                wsUrl: wsUrl,
+                nsec: nsec,
+                onMessage: onMessage,
+                onConnected: onConnected,
+                onDisconnected: onDisconnected,
+              );
+              sockets.add(socket);
+              if (!socketReady.isCompleted) socketReady.complete(socket);
+              return socket;
+            },
+      );
+      final container = ProviderContainer(
+        overrides: [
+          relayConfigProvider.overrideWith(
+            () => _FakeRelayConfigNotifier(
+              baseUrl: 'https://relay.example',
+              nsec: keys.nsec,
+            ),
+          ),
+          relaySessionProvider.overrideWith(() => session),
+          authProvider.overrideWith(() => _AuthenticatedAuthNotifier()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(authProvider.future);
+      container.read(relaySessionProvider);
+      final socket = await socketReady.future;
+      socket.connectSuccessfully();
+      session.debugPauseNow();
+
+      final admission = container.read(huddleAdmissionProvider);
+      final parameters = HuddleConnectionParameters(
+        relayWebSocketUrl: 'wss://relay.example',
+        nsec: keys.nsec,
+        parentChannelId: 'parent',
+        ephemeralChannelId: _channelId,
+      );
+      final main = await admission.join(parameters);
+      expect(main.room, 'scoped-room');
+      expect(main.deadline.millisecondsSinceEpoch, 1800000000000);
+      expect(
+        (await admission.renew(parameters, main)).millisecondsSinceEpoch,
+        1800000060000,
+      );
+      final sides = await admission.sideRooms(parameters, main);
+      expect(sides.single.identity, main.identity);
+      expect(sides.single.room, 'scoped-room:agent:agent-admission');
+      await admission.leave(parameters, main);
+      expect(requests.map((request) => jsonDecode(request.body)), [
+        {'op': 'join', 'parent_channel_id': 'parent'},
+        {'op': 'renew', 'admission': 'seat'},
+        {'op': 'side_rooms', 'admission': 'seat'},
+        {'op': 'leave', 'admission': 'seat'},
+      ]);
+
+      final proofIds = <String>{};
+      for (final request in requests) {
+        expect(request.method, 'POST');
+        expect(
+          request.url.toString(),
+          'https://relay.example/huddle/$_channelId',
+        );
+        expect(request.followRedirects, isFalse);
+        final auth = request.headers['Authorization']!;
+        expect(auth, startsWith('Nostr '));
+        final proof = NostrEvent.fromJson(
+          jsonDecode(utf8.decode(base64.decode(auth.substring(6))))
+              as Map<String, dynamic>,
+        );
+        final payloadHash = SHA256Digest()
+            .process(request.bodyBytes)
+            .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+            .join();
+        expect(proof.kind, 27235);
+        expect(proof.pubkey, keys.public);
+        expect(
+          proof.tags,
+          containsAll([
+            ['u', request.url.toString()],
+            ['method', 'POST'],
+            ['payload', payloadHash],
+          ]),
+        );
+        expect(proofIds.add(proof.id), isTrue);
+      }
+
+      denied = true;
+      await expectLater(
+        admission.renew(parameters, main),
+        throwsA(
+          isA<HuddleAdmissionException>()
+              .having(
+                (error) => error.message,
+                'message',
+                'Huddle access denied.',
+              )
+              .having((error) => error.retryAfter, 'retryAfter', isNull),
+        ),
+      );
+      fail = true;
+      await expectLater(
+        admission.join(parameters),
+        throwsA(isA<http.ClientException>()),
+      );
+      await expectLater(
+        admission.join(
+          HuddleConnectionParameters(
+            relayWebSocketUrl: 'wss://another.example',
+            nsec: keys.nsec,
+            parentChannelId: 'parent',
+            ephemeralChannelId: _channelId,
+          ),
+        ),
+        throwsStateError,
+      );
+      expect(requests, hasLength(6));
+      expect(sockets, hasLength(1));
+      expect(session.state.status, SessionStatus.disconnected);
+      expect(
+        sockets.single.sent.where((frame) => frame.first == 'EVENT'),
+        isEmpty,
+      );
+    },
+  );
+
   test(
     'confirmed minor tears down retained relay and observer providers',
     () async {
