@@ -476,7 +476,7 @@ async fn migration_schema_scheduled_queue_expands_populated_ordinary_history() {
     let (pool, _scratch) = crate::test_support::ScratchDb::migrated_through(
         &crate::test_support::database_url(),
         "scheduled_upgrade",
-        106,
+        108,
     )
     .await;
     let db = Db::from_pool(pool);
@@ -622,7 +622,7 @@ async fn scheduled_terminal_receipts_compact_expire_and_bound_owner_storage() {
 async fn migration_schema_scheduled_expiry_verifies_prebuilt_index() {
     let url = crate::test_support::database_url();
     let (pool, _scratch) =
-        crate::test_support::ScratchDb::migrated_through(&url, "scheduled_valid_index", 107).await;
+        crate::test_support::ScratchDb::migrated_through(&url, "scheduled_valid_index", 109).await;
     let schema = include_str!("../../../../../schema/tables/public/scheduled_messages.sql");
     let start = schema
         .find("CREATE INDEX scheduled_messages_expiry")
@@ -642,7 +642,7 @@ async fn migration_schema_scheduled_expiry_verifies_prebuilt_index() {
     writer.rollback().await.unwrap();
 
     let (pool, _scratch) =
-        crate::test_support::ScratchDb::migrated_through(&url, "scheduled_wrong_index", 107).await;
+        crate::test_support::ScratchDb::migrated_through(&url, "scheduled_wrong_index", 109).await;
     sqlx::query("CREATE INDEX scheduled_messages_expiry ON scheduled_messages (status)")
         .execute(&pool)
         .await

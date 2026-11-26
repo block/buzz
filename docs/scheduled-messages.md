@@ -47,11 +47,11 @@ ingest authorization reads use another.
    executor and operator CLI** before applying the expansion. That release lists
    `scheduled_messages` in both `PENDING_SCOPED_TABLES` and
    `APPROVAL_FORWARD_TABLES` and is the minimum rollback version after expansion.
-2. Apply migrations 0107 and 0108 or their matching desired-state table and indexes.
-   Migration 0108 verifies an existing exact expiry index before accepting it.
+2. Apply migrations 0109 and 0110 or their matching desired-state table and indexes.
+   Migration 0110 verifies an existing exact expiry index before accepting it.
    For an out-of-band build that needs to keep writers active, prebuild
    the declared `scheduled_messages_expiry` index with
-   `CREATE INDEX CONCURRENTLY`, then apply 0108.
+   `CREATE INDEX CONCURRENTLY`, then apply 0110.
 3. Replace **every relay process sharing this writer**, with the feature still
    off, so every replica-fence probe understands pending queue reservations.
    Confirm that no older probe process remains, including workers and canaries.
@@ -68,7 +68,7 @@ when scheduling resumes. Keep reservation-aware probes deployed while pending
 rows exist. To downgrade to an older version, close replica routing and
 explicitly resolve all queued work first.
 
-Keep the expanded schema during rollback. After 0107 and 0108 have applied,
+Keep the expanded schema during rollback. After 0109 and 0110 have applied,
 disable startup auto-migration (`BUZZ_AUTO_MIGRATE=off`) for older binaries.
 The older SQLx migrator otherwise refuses the unrecognized versions at startup.
 Keep scheduling-aware user deletion executors and operator tools while the
