@@ -631,6 +631,11 @@ impl Seat {
         }
     }
 
+    /// Drop the socket without `leave`, as a crashed client would.
+    fn drop_connection(self) {
+        self.task.abort();
+    }
+
     /// Fail a gate whose decisive moment is not safely before LiveKit's own
     /// removal of a signal-only seat joined at `joined`.
     fn window(joined: i64, by: i64) {
@@ -781,37 +786,65 @@ async fn leave_removes_a_live_seat() {
     assert!(gone < grant["deadline"].as_i64().unwrap());
 }
 
-/// Gate 9, absent main: once the main room is gone from LiveKit (closed after
-/// its departure timeout, here deleted outright), a side seat has no exact
-/// main admission left and must be removed within one tick. Default-deny: an
-/// absent room is not an unreadable one.
+/// Gate 9, absent main. The owner's and agent's main connections drop
+/// without `leave` (leave removes side identities itself and would bypass the
+/// sweep), the main room closes on its departure timeout (1 s, set at
+/// creation), and the side seat, still connected, must be gone within one tick
+/// of the room closing and before its own `buzz.deadline`, so expiry cannot be
+/// what removed it.
 #[tokio::test]
-#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server"]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
 async fn side_seat_dies_with_its_main_room() {
-    let (side, seat, main, _mains) = owner_agent_side_seat().await;
+    let (side, seat, main, (m, a)) = owner_agent_side_seat().await;
     let deadline = side["deadline"].as_i64().unwrap();
-    let admin = token(json!({"roomCreate": true}), "buzz-e2e", now() - 5);
-    let res = reqwest::Client::new()
-        .post(format!("{}/twirp/livekit.RoomService/DeleteRoom", lk_url()))
-        .bearer_auth(admin)
-        .json(&json!({"room": main}))
-        .send()
-        .await
-        .unwrap();
-    assert!(res.status().is_success(), "delete main room");
-    let deleted = now();
+    m.drop_connection();
+    a.drop_connection();
+    let finished = loop {
+        if !rooms().await.contains(&main) {
+            break now();
+        }
+        assert!(now() < deadline, "main room never closed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
     assert!(
-        deadline - deleted > TICK + 2,
-        "test too slow: no margin before the deadline"
+        finished + TICK + 1 < deadline,
+        "test too slow: room closed at {finished}, deadline {deadline}"
     );
     let gone = seat
-        .gone(deleted + TICK + 1)
+        .gone(finished + TICK + 1)
         .await
         .expect("side seat outlived its main room");
     assert!(
-        gone <= deleted + TICK + 1,
-        "deleted {deleted}, gone {gone}, deadline {deadline}"
+        gone <= finished + TICK + 1 && gone < deadline,
+        "room closed {finished}, side gone {gone}, deadline {deadline}"
     );
+    eprintln!(
+        "side gone {} s after the room closed, {} s before its deadline",
+        gone - finished,
+        deadline - gone
+    );
+}
+
+async fn rooms() -> Vec<String> {
+    let admin = token(json!({"roomList": true}), "buzz-e2e", now() - 5);
+    let res: Value = reqwest::Client::new()
+        .post(format!("{}/twirp/livekit.RoomService/ListRooms", lk_url()))
+        .bearer_auth(admin)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("livekit-server unreachable")
+        .json()
+        .await
+        .unwrap();
+    res["rooms"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|r| r["name"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Gate 9, unreadable main: while the main room's listing fails, the side
@@ -871,6 +904,16 @@ async fn owner_agent_side_seat() -> (Value, Seat, String, (Seat, Seat)) {
     .await
     .expect("agent joins under its owner")["grant"]
         .clone();
+    // Pre-create the main room so it closes 1 s after its last departure.
+    let admin = token(json!({"roomCreate": true}), "buzz-e2e", now() - 5);
+    let created = reqwest::Client::new()
+        .post(format!("{}/twirp/livekit.RoomService/CreateRoom", lk_url()))
+        .bearer_auth(admin)
+        .json(&json!({"name": mine["room"], "departureTimeout": 1, "emptyTimeout": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "create main room");
     let _m = Seat::hold(mine["token"].as_str().unwrap(), 120).await;
     let _a = Seat::hold(theirs["token"].as_str().unwrap(), 120).await;
     let sides = huddle(
