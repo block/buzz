@@ -314,31 +314,43 @@ Tests compare emitted grants with the signed JWT and replay these steps through
 the independent checker. Refusal, sweep and webhook coverage remains pending;
 this partial stream does not establish complete runtime conformance.
 
-The complete trace contract requires one step per authority effect, at one seam
-(the `livekit` module's effect calls). The independent checker in
-`crates/buzz-conformance` replays a trace per huddle against the model. The
-trace scope is one huddle across many requests, because the races the model
-covers span requests (Dawn's proposal). Steps, each carrying the community
-and huddle:
+The relay emits one trace step per authority effect, at one seam (the
+`livekit` module's effect calls). The independent checker in
+`crates/buzz-conformance` (`check_log`) replays the whole trace; each step's
+scope is its room's name. Races span requests, so traces do too (Dawn's
+proposal). Steps (schema 2):
 
 | Step | Fields |
 |---|---|
-| `mint` | `party`, `room`, `grant`, `decision` (the `decide` inputs) |
-| `refuse` | `party`, `room` |
-| `sweep` | `identity`, `room`, `valid`, the `decide` inputs |
-| `remove` | `identity`, `room`, `revoke_ts_s` |
+| `mint` | `request` (NIP-98 id), `room`, `grant`, `decision` (the `decide` inputs) |
+| `refuse` | `room`, `decision` |
+| `pass` | `pass`, `rooms` (every non-foreign room `ListRooms` returned) |
+| `listing` | `scope` (pass or leave), `room`, `identities` (`null`: the call failed) |
+| `keep` | `pass`, `room`, `identity`, `decision`, `seat` (LiveKit's `ParticipantPermission`, every field) |
+| `deny` / `unavailable` | `pass`, `room`, `identity` |
+| `leave` | `request`, `room` (main), `identity`, `rooms` (this huddle's side rooms seen) |
+| `remove` | `cause` (pass or leave), `room`, `identity`, `revoke_ts_s`; successful calls only |
 | `webhook` | `event`, `identity`, `room` |
 
-The checker rejects a trace where:
+Replay proves, strictly by the end of the trace:
 
-- a `mint`'s room is outside its host community, or its grant differs from
-  the model's;
-- two identities from different communities share a room;
-- a side-room publisher is not the agent's owner;
-- a `sweep` with `valid = false` has no following `remove`;
-- `revoke_ts_s` is not seconds within 60 s of the step's time;
-- a webhook precedes a mint, or is the cause of any `mint`.
+- every listed seat was judged: each pass room is listed once, and each
+  listed identity gets exactly one `keep`/`deny`/`unavailable` in that pass;
+- kept ⇒ the grant table covers the seat's live permissions (publishing with
+  no source list, or any privilege outside the table, is never covered);
+- deny or leave ⇒ a later `remove`. A leave owes its main seat, its
+  tombstones in the side rooms it saw, and every other seat its own side
+  rooms list;
+- every `remove` is owed by the deny or leave it names, so a seat judged
+  `unavailable` is not removed by that pass;
+- mints and refusals agree with the table on their own inputs and name the
+  room's agent; one request may mint several rooms, never one room twice;
+- `revoke_ts_s` is seconds within 60 s of its step; a webhook names a minted
+  seat.
 
+It does not prove that any deny was necessary, nor what caused a mint (that
+a webhook never mints is the emitter's and the model's obligation). A failed
+removal emits nothing, so its obligation stays open until a later pass.
 Bad fixtures for each live beside the existing ones.
 
 ## Verification

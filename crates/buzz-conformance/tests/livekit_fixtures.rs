@@ -1,5 +1,5 @@
 //! Huddle trace fixtures. `livekit_good.jsonl` is a huddle where an owner
-//! seats an agent, loses authority and is swept out. Each `livekit_bad_*`
+//! seats an agent, a sweep judges every seat, and the agent leaves. Each `livekit_bad_*`
 //! fixture is that trace with ONE edit, so each one fails only for the rule
 //! it names, and the good trace passing shows the edit is what fails it.
 //!
@@ -53,8 +53,6 @@ fn step(n: u64, action: HuddleAction) -> HuddleStep {
     HuddleStep {
         schema_version: HUDDLE_SCHEMA_VERSION,
         at_s: T + n,
-        community: C,
-        huddle: H,
         action,
     }
 }
@@ -78,11 +76,35 @@ fn mint(
     )
 }
 
+fn wire(publish: &[i32], subscribe: bool) -> Wire {
+    Wire {
+        can_subscribe: subscribe,
+        can_publish: !publish.is_empty(),
+        can_publish_data: false,
+        can_publish_sources: publish.to_vec(),
+        hidden: false,
+        recorder: false,
+        can_update_metadata: false,
+        agent: false,
+        can_subscribe_metrics: false,
+        can_manage_agent_session: false,
+    }
+}
+const MIC: i32 = 2;
+const CAMERA: i32 = 1;
+fn pass() -> String {
+    "pass-1".into()
+}
+fn leave() -> String {
+    format!("{:064x}", 99)
+}
+fn other() -> Party {
+    human('2', 'b')
+}
+
+/// An owner seats an agent. A sweep keeps the agent, cannot read the owner's
+/// main authority, and denies the owner's side seat. Then the agent leaves.
 fn good() -> Vec<HuddleStep> {
-    let lost = Party {
-        authorized: false,
-        ..owner()
-    };
     vec![
         mint(
             1,
@@ -108,49 +130,118 @@ fn good() -> Vec<HuddleStep> {
             HuddleAction::Refuse {
                 room: side_room(),
                 decision: Decision {
-                    party: human('2', 'b'),
+                    party: other(),
                     agent: Some(agent()),
                 },
             },
         ),
         step(
             7,
-            HuddleAction::Sweep {
-                identity: id(&owner()),
-                room: side_room(),
-                valid: false,
-                decision: Decision {
-                    party: lost.clone(),
-                    agent: Some(agent()),
-                },
+            HuddleAction::Pass {
+                pass: pass(),
+                rooms: vec![main_room(C), side_room()],
             },
         ),
         step(
             8,
-            HuddleAction::Remove {
-                identity: id(&owner()),
-                room: side_room(),
-                revoke_ts_s: T + 38,
+            HuddleAction::Listing {
+                scope: Cause::Pass(pass()),
+                room: main_room(C),
+                identities: Some(vec![id(&owner()), id(&agent())]),
             },
         ),
         step(
             9,
-            HuddleAction::Sweep {
-                identity: id(&owner()),
-                room: main_room(C),
-                valid: false,
-                decision: Decision {
-                    party: lost,
-                    agent: None,
-                },
+            HuddleAction::Listing {
+                scope: Cause::Pass(pass()),
+                room: side_room(),
+                identities: Some(vec![id(&agent()), id(&owner())]),
             },
         ),
         step(
             10,
-            HuddleAction::Remove {
-                identity: id(&owner()),
+            HuddleAction::Keep {
+                pass: pass(),
                 room: main_room(C),
-                revoke_ts_s: T + 40,
+                identity: id(&agent()),
+                decision: Decision {
+                    party: agent(),
+                    agent: None,
+                },
+                seat: wire(&[MIC], false),
+            },
+        ),
+        step(
+            11,
+            HuddleAction::Unavailable {
+                pass: pass(),
+                room: main_room(C),
+                identity: id(&owner()),
+            },
+        ),
+        step(
+            12,
+            HuddleAction::Keep {
+                pass: pass(),
+                room: side_room(),
+                identity: id(&agent()),
+                decision: Decision {
+                    party: agent(),
+                    agent: Some(agent()),
+                },
+                seat: wire(&[], true),
+            },
+        ),
+        step(
+            13,
+            HuddleAction::Deny {
+                pass: pass(),
+                room: side_room(),
+                identity: id(&owner()),
+            },
+        ),
+        step(
+            14,
+            HuddleAction::Remove {
+                cause: Cause::Pass(pass()),
+                room: side_room(),
+                identity: id(&owner()),
+                revoke_ts_s: T + 44,
+            },
+        ),
+        step(
+            15,
+            HuddleAction::Leave {
+                request: leave(),
+                room: main_room(C),
+                identity: id(&agent()),
+                rooms: Some(vec![side_room()]),
+            },
+        ),
+        step(
+            16,
+            HuddleAction::Remove {
+                cause: Cause::Leave(leave()),
+                room: main_room(C),
+                identity: id(&agent()),
+                revoke_ts_s: T + 46,
+            },
+        ),
+        step(
+            17,
+            HuddleAction::Listing {
+                scope: Cause::Leave(leave()),
+                room: side_room(),
+                identities: Some(vec![id(&agent())]),
+            },
+        ),
+        step(
+            18,
+            HuddleAction::Remove {
+                cause: Cause::Leave(leave()),
+                room: side_room(),
+                identity: id(&agent()),
+                revoke_ts_s: T + 48,
             },
         ),
     ]
@@ -166,6 +257,14 @@ fn action(t: &mut [HuddleStep], i: usize) -> &mut HuddleAction {
 }
 
 /// (fixture, trace, step the checker must name, or None for the good trace)
+///
+/// Good steps: 0-3 mints, 4 webhook, 5 refuse, 6 pass, 7-8 listings,
+/// 9 keep agent main, 10 unavailable owner main, 11 keep agent side,
+/// 12 deny owner side, 13 remove it, 14 agent leaves, 15 remove its main,
+/// 16 the leave lists its side room, 17 remove its side seat.
+///
+/// A bare keep without `decide` inputs is not representable: `Keep` requires
+/// them, and there is no keep outcome on `Deny`/`Unavailable`.
 fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
     vec![
         ("livekit_good", good(), None),
@@ -194,11 +293,11 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
         (
             "livekit_bad_remove_foreign_room",
             edit(|t| {
-                if let HuddleAction::Remove { room, .. } = action(t, 9) {
+                if let HuddleAction::Remove { room, .. } = action(t, 13) {
                     *room = main_room(D)
                 }
             }),
-            Some(9),
+            Some(13),
         ),
         // Fault `side-unscoped`: the agent admission is from D.
         (
@@ -245,7 +344,7 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             "livekit_bad_side_non_owner",
             edit(|t| {
                 if let HuddleAction::Mint { decision, .. } = action(t, 3) {
-                    decision.party = human('2', 'b')
+                    decision.party = other()
                 }
             }),
             Some(3),
@@ -278,27 +377,10 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             "livekit_bad_webhook_unminted",
             edit(|t| {
                 if let HuddleAction::Webhook { identity, .. } = action(t, 4) {
-                    *identity = id(&human('2', 'b'))
+                    *identity = id(&other())
                 }
             }),
             Some(4),
-        ),
-        // Fault `sweep-main-only`: the side room is judged invalid, never removed.
-        (
-            "livekit_bad_unremoved",
-            edit(|t| {
-                t.remove(7);
-            }),
-            Some(6),
-        ),
-        (
-            "livekit_bad_sweep_kept",
-            edit(|t| {
-                if let HuddleAction::Sweep { valid, .. } = action(t, 6) {
-                    *valid = true
-                }
-            }),
-            Some(6),
         ),
         (
             "livekit_bad_refused_owner",
@@ -309,15 +391,252 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             }),
             Some(5),
         ),
+        // A pass omits a room it read: its seats would go unjudged.
+        (
+            "livekit_bad_pass_room_dropped",
+            edit(|t| {
+                if let HuddleAction::Pass { rooms, .. } = action(t, 6) {
+                    rooms.pop();
+                }
+            }),
+            Some(8),
+        ),
+        // A pass names a room it never lists.
+        (
+            "livekit_bad_room_unlisted",
+            edit(|t| {
+                if let HuddleAction::Pass { rooms, .. } = action(t, 6) {
+                    rooms.push(format!("{}:agent:{}", main_room(C), id(&other())));
+                }
+            }),
+            Some(6),
+        ),
+        // A listing omits a participant; judging it is not covered.
+        (
+            "livekit_bad_listing_dropped",
+            edit(|t| {
+                if let HuddleAction::Listing { identities, .. } = action(t, 7) {
+                    identities.as_mut().unwrap().pop();
+                }
+            }),
+            Some(9),
+        ),
+        // A listed participant is never judged (the sweep went silent on it).
+        (
+            "livekit_bad_unjudged",
+            edit(|t| {
+                t.remove(10);
+            }),
+            Some(7),
+        ),
+        // One participant judged twice in a pass.
+        (
+            "livekit_bad_judged_twice",
+            edit(|t| {
+                if let HuddleAction::Unavailable { identity, .. } = action(t, 10) {
+                    *identity = id(&agent())
+                }
+            }),
+            Some(10),
+        ),
+        // A keep whose inputs are someone else's.
+        (
+            "livekit_bad_keep_identity",
+            edit(|t| {
+                if let HuddleAction::Keep { decision, .. } = action(t, 9) {
+                    decision.party = owner()
+                }
+            }),
+            Some(9),
+        ),
+        // Kept a seat the table does not authorize.
+        (
+            "livekit_bad_kept_unauthorized",
+            edit(|t| {
+                if let HuddleAction::Keep { decision, .. } = action(t, 9) {
+                    decision.party.authorized = false
+                }
+            }),
+            Some(9),
+        ),
+        // Kept a seat whose live permissions exceed the grant: a camera.
+        (
+            "livekit_bad_kept_wide",
+            edit(|t| {
+                if let HuddleAction::Keep { seat, .. } = action(t, 9) {
+                    seat.can_publish_sources.push(CAMERA)
+                }
+            }),
+            Some(9),
+        ),
+        // Publishing with an empty source list is publishing anything.
+        (
+            "livekit_bad_kept_unrestricted",
+            edit(|t| {
+                if let HuddleAction::Keep { seat, .. } = action(t, 9) {
+                    seat.can_publish_sources.clear()
+                }
+            }),
+            Some(9),
+        ),
+        // A privilege outside the grant table: data packets.
+        (
+            "livekit_bad_kept_data",
+            edit(|t| {
+                if let HuddleAction::Keep { seat, .. } = action(t, 9) {
+                    seat.can_publish_data = true
+                }
+            }),
+            Some(9),
+        ),
+        // The agent hears the main room after all.
+        (
+            "livekit_bad_kept_hearing",
+            edit(|t| {
+                if let HuddleAction::Keep { seat, .. } = action(t, 9) {
+                    seat.can_subscribe = true
+                }
+            }),
+            Some(9),
+        ),
+        // Fault `sweep-main-only`: the side seat is denied, never removed.
+        (
+            "livekit_bad_unremoved",
+            edit(|t| {
+                t.remove(13);
+            }),
+            Some(12),
+        ),
+        // Unreadable authority is not a denial: no removal this pass.
+        (
+            "livekit_bad_removed_unavailable",
+            edit(|t| {
+                if let HuddleAction::Deny {
+                    pass,
+                    room,
+                    identity,
+                } = action(t, 12).clone()
+                {
+                    t[12].action = HuddleAction::Unavailable {
+                        pass,
+                        room,
+                        identity,
+                    }
+                }
+            }),
+            Some(13),
+        ),
+        // A removal claims a cause that owes nothing yet.
+        (
+            "livekit_bad_remove_wrong_cause",
+            edit(|t| {
+                if let HuddleAction::Remove { cause, .. } = action(t, 13) {
+                    *cause = Cause::Leave(leave())
+                }
+            }),
+            Some(13),
+        ),
         // revoke_token_ts in milliseconds (livekit-api's doc comment).
         (
             "livekit_bad_revoke_ms",
             edit(|t| {
-                if let HuddleAction::Remove { revoke_ts_s, .. } = action(t, 7) {
-                    *revoke_ts_s = (T + 38) * 1000
+                if let HuddleAction::Remove { revoke_ts_s, .. } = action(t, 13) {
+                    *revoke_ts_s = (T + 44) * 1000
                 }
             }),
-            Some(7),
+            Some(13),
+        ),
+        // A dependent of the leaving agent stays in its side room.
+        (
+            "livekit_bad_leave_dependent_kept",
+            edit(|t| {
+                if let HuddleAction::Listing { identities, .. } = action(t, 16) {
+                    identities.as_mut().unwrap().push(id(&owner()))
+                }
+            }),
+            Some(16),
+        ),
+        // The leave never lists its own side room.
+        (
+            "livekit_bad_leave_unlisted",
+            edit(|t| {
+                t.remove(16);
+            }),
+            Some(14),
+        ),
+        // The leave never tombstones its own main seat.
+        (
+            "livekit_bad_leave_main_kept",
+            edit(|t| {
+                t.remove(15);
+            }),
+            Some(14),
+        ),
+        (
+            "livekit_bad_schema",
+            edit(|t| t[0].schema_version = 1),
+            Some(0),
+        ),
+        // The sweep judges a room outside its prefix.
+        (
+            "livekit_bad_pass_foreign",
+            edit(|t| {
+                if let HuddleAction::Pass { rooms, .. } = action(t, 6) {
+                    rooms.push(format!("other:{C}:{H}"));
+                }
+                t.insert(
+                    9,
+                    step(
+                        9,
+                        HuddleAction::Listing {
+                            scope: Cause::Pass(pass()),
+                            room: format!("other:{C}:{H}"),
+                            identities: Some(vec![]),
+                        },
+                    ),
+                );
+            }),
+            Some(6),
+        ),
+        // A leave aimed at a side room rather than a main admission.
+        (
+            "livekit_bad_leave_side",
+            edit(|t| {
+                if let HuddleAction::Leave { room, .. } = action(t, 14) {
+                    *room = side_room()
+                }
+            }),
+            Some(14),
+        ),
+        // A leave that claims, and removes from, a side room of another
+        // community.
+        (
+            "livekit_bad_leave_foreign_side",
+            edit(|t| {
+                let foreign_side = format!("{PREFIX}:{D}:{H}:agent:{}", id(&other()));
+                if let HuddleAction::Leave { rooms, .. } = action(t, 14) {
+                    rooms.as_mut().unwrap().push(foreign_side.clone());
+                }
+                t.push(step(
+                    19,
+                    HuddleAction::Remove {
+                        cause: Cause::Leave(leave()),
+                        room: foreign_side,
+                        identity: id(&agent()),
+                        revoke_ts_s: T + 49,
+                    },
+                ));
+            }),
+            Some(14),
+        ),
+        (
+            "livekit_bad_leave_unrequested",
+            edit(|t| {
+                if let HuddleAction::Leave { request, .. } = action(t, 14) {
+                    request.clear()
+                }
+            }),
+            Some(14),
         ),
     ]
 }
@@ -350,7 +669,7 @@ fn fixtures_replay_with_their_verdicts() {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        let got = check_huddle(PREFIX, &parsed);
+        let got = check_log(PREFIX, &parsed);
         assert_eq!(got.as_ref().err().map(|e| e.step), want, "{name}: {got:?}");
     }
 }
@@ -392,22 +711,19 @@ fn one_request_may_mint_several_rooms() {
         ),
     );
     t.insert(5, mint(4, room, owner(), Some(other), Sources::Mic, false));
-    assert_eq!(check_huddle(PREFIX, &t), Ok(()));
+    assert_eq!(check_log(PREFIX, &t), Ok(()));
     // The request id must still be a NIP-98 event id.
     let mut t = good();
     if let HuddleAction::Mint { request, .. } = &mut t[0].action {
         request.clear();
     }
-    assert_eq!(check_huddle(PREFIX, &t).unwrap_err().step, 0);
+    assert_eq!(check_log(PREFIX, &t).unwrap_err().step, 0);
 }
 
 #[test]
 fn rooms_and_traces_outside_the_huddle_are_refused() {
-    let mut t = good();
-    t[9].community = D;
-    assert_eq!(check_huddle(PREFIX, &t).unwrap_err().step, 9);
-    assert_eq!(check_huddle("other", &good()).unwrap_err().step, 0);
-    assert!(check_huddle(PREFIX, &[]).is_err());
+    assert_eq!(check_log("other", &good()).unwrap_err().step, 0);
+    assert!(check_log(PREFIX, &[]).is_err());
     for room in [
         main_room(C).to_uppercase(),
         format!("{}:", main_room(C)),
@@ -420,6 +736,59 @@ fn rooms_and_traces_outside_the_huddle_are_refused() {
         if let HuddleAction::Mint { room: r, .. } = &mut t[0].action {
             *r = room.clone();
         }
-        assert_eq!(check_huddle(PREFIX, &t).unwrap_err().step, 0, "{room}");
+        assert_eq!(check_log(PREFIX, &t).unwrap_err().step, 0, "{room}");
     }
+}
+
+#[test]
+fn a_failed_removal_is_owed_again_by_the_next_pass() {
+    // Pass 1 denies a malformed participant and its removal fails (no step);
+    // pass 2 denies it again and removes it under its own cause.
+    let junk = "not-an-identity".to_string();
+    let p = |n: u64, pass: &str| {
+        vec![
+            step(
+                n,
+                HuddleAction::Pass {
+                    pass: pass.into(),
+                    rooms: vec![main_room(C)],
+                },
+            ),
+            step(
+                n,
+                HuddleAction::Listing {
+                    scope: Cause::Pass(pass.into()),
+                    room: main_room(C),
+                    identities: Some(vec![junk.clone()]),
+                },
+            ),
+            step(
+                n,
+                HuddleAction::Deny {
+                    pass: pass.into(),
+                    room: main_room(C),
+                    identity: junk.clone(),
+                },
+            ),
+        ]
+    };
+    let remove = step(
+        40,
+        HuddleAction::Remove {
+            cause: Cause::Pass("p2".into()),
+            room: main_room(C),
+            identity: junk.clone(),
+            revoke_ts_s: T + 70,
+        },
+    );
+    let mut t = [p(1, "p1"), p(30, "p2")].concat();
+    assert_eq!(check_log(PREFIX, &t).unwrap_err().step, 2);
+    t.push(remove);
+    assert_eq!(check_log(PREFIX, &t), Ok(()));
+    // A reused pass id would let one listing stand for two passes.
+    let mut reused = t.clone();
+    if let HuddleAction::Pass { pass, .. } = &mut reused[3].action {
+        *pass = "p1".into();
+    }
+    assert_eq!(check_log(PREFIX, &reused).unwrap_err().step, 3);
 }
