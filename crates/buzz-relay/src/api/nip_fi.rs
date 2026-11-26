@@ -152,11 +152,6 @@ pub async fn disconnect(
                 state
                     .conn_manager
                     .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes, scope)
-                    + state.community_connections.disconnect_nip_fi(
-                        &cmd.caller_iss,
-                        &pubkey_bytes,
-                        scope,
-                    )
             } else {
                 state
                     .nip_fi_shadow_sessions
@@ -699,12 +694,7 @@ fn close_nip_fi_sessions(
     let closed =
         state
             .conn_manager
-            .disconnect_nip_fi(&message.issuer, &message.pubkey_bytes, scope)
-            + state.community_connections.disconnect_nip_fi(
-                &message.issuer,
-                &message.pubkey_bytes,
-                scope,
-            );
+            .disconnect_nip_fi(&message.issuer, &message.pubkey_bytes, scope);
     if closed > 0 {
         tracing::debug!(closed, reason = reason, "nip-fi cross-pod: closed sessions");
     }
@@ -1520,159 +1510,12 @@ mod route_integration_tests {
     //  (b) reintroduce issuer-wide blocking → missed-target is_denied assertion fails
     //  (c) consumer skips close_sessions on CapacityExceeded → targeted cancel assertion fails
 
-    #[tokio::test]
-    async fn consumer_capacity_miss_closes_targeted_session_without_map_denial() {
-        use super::apply_nip_fi_disconnect;
-        use super::NipFiDisconnectApplyResult;
-        use crate::state::CommunityConnectionControl;
-        use buzz_auth::CrossPodMergeResult;
-        use tokio_util::sync::CancellationToken;
-
-        let state = {
-            let mut config = crate::config::Config::for_test();
-            // Wire TEST_ISS into the NIP-FI registry so the consumer seam accepts it.
-            config.nip_fi.registry.insert(test_issuer_policy());
-            let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
-            let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
-            let pubsub = Arc::new(
-                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
-                    .await
-                    .unwrap(),
-            );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
-            let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
-                db.clone(),
-                buzz_workflow::WorkflowConfig::default(),
-            ));
-            let media_storage = buzz_media::MediaStorage::new(&config.media).unwrap();
-            let (mut state, _) = crate::state::AppState::new(
-                config,
-                db,
-                redis_pool,
-                audit,
-                pubsub,
-                auth,
-                search,
-                workflow_engine,
-                nostr::Keys::generate(),
-                media_storage,
-            );
-            // Capacity=1, pre-filled with k_a so the second delivery (k_b) hits capacity.
-            let deny_map = Arc::new(buzz_auth::NipFiDenyMap::new(
-                1,
-                vec![buzz_auth::IssuerCapacity {
-                    issuer: TEST_ISS.to_owned(),
-                    capacity: 1,
-                }],
-            ));
-            state.nip_fi_deny_map = Some(Arc::clone(&deny_map));
-            Arc::new(state)
-        };
-
-        let now = chrono::Utc::now();
-        let until_unix = (now + chrono::Duration::seconds(300)).timestamp();
-
-        let k_a = nostr::Keys::generate().public_key();
-        let k_b = nostr::Keys::generate().public_key();
-        let k_unrelated = nostr::Keys::generate().public_key();
-
-        // Pre-fill slot with k_a via the consumer seam.
-        let msg_a = buzz_pubsub::NipFiDisconnect {
-            issuer: TEST_ISS.to_owned(),
-            pubkey_bytes: k_a.to_bytes().to_vec(),
-            until_unix,
-            until_unix_nanos: 0,
-            revoke_through: None,
-        };
-        let result_a = apply_nip_fi_disconnect(&state, &msg_a, || now);
-        assert_eq!(
-            result_a,
-            NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged),
-            "first consumer message must merge"
-        );
-
-        // Register live sessions for targeted (k_b) and unrelated (k_unrelated) peers.
-        let cancel_b = CancellationToken::new();
-        let cancel_unrelated = CancellationToken::new();
-        let registry = &state.community_connections;
-        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
-
-        let ctrl_b = CommunityConnectionControl::new(cancel_b.clone());
-        ctrl_b.set_proven_identity(
-            k_b.to_bytes().to_vec(),
-            Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
-        );
-        let _guard_b = registry.register(uuid::Uuid::new_v4(), community, ctrl_b);
-
-        let ctrl_unrelated = CommunityConnectionControl::new(cancel_unrelated.clone());
-        ctrl_unrelated.set_proven_identity(
-            k_unrelated.to_bytes().to_vec(),
-            Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
-        );
-        let _guard_unrelated = registry.register(uuid::Uuid::new_v4(), community, ctrl_unrelated);
-
-        // Deliver k_b — capacity exhausted, no map entry added.
-        let msg_b = buzz_pubsub::NipFiDisconnect {
-            issuer: TEST_ISS.to_owned(),
-            pubkey_bytes: k_b.to_bytes().to_vec(),
-            until_unix,
-            until_unix_nanos: 0,
-            revoke_through: None,
-        };
-        let result_b = apply_nip_fi_disconnect(&state, &msg_b, || now);
-        assert_eq!(
-            result_b,
-            NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::CapacityExceeded),
-            "second consumer message must hit capacity"
-        );
-
-        // Targeted session (k_b) must be cancelled despite no map entry.
-        assert!(
-            cancel_b.is_cancelled(),
-            "targeted session must be closed even on CapacityExceeded"
-        );
-        // Unrelated session must NOT be cancelled.
-        assert!(
-            !cancel_unrelated.is_cancelled(),
-            "unrelated session must remain open after capacity miss"
-        );
-
-        // Map checks — no issuer-wide denial synthesized.
-        let deny_map = state.nip_fi_deny_map.as_deref().expect("deny map present");
-
-        // k_a is still denied (its entry was not evicted).
-        assert!(
-            deny_map.is_denied(TEST_ISS, &k_a, now),
-            "pre-existing k_a entry must remain denied"
-        );
-        // k_b has no map entry — NOT denied via the map.
-        assert!(
-            !deny_map.is_denied(TEST_ISS, &k_b, now),
-            "missed target k_b must NOT be map-denied after capacity miss"
-        );
-        // Unrelated key is not map-denied.
-        assert!(
-            !deny_map.is_denied(TEST_ISS, &k_unrelated, now),
-            "unrelated key must NOT be denied after capacity miss"
-        );
-        // At exact equality with k_a's TTL, k_a is admitted.
-        let at_ttl = chrono::DateTime::from_timestamp(until_unix, 0).unwrap();
-        assert!(
-            !deny_map.is_denied(TEST_ISS, &k_a, at_ttl),
-            "k_a must be admitted at exact equality with its TTL"
-        );
-    }
-
-    // Disconnect fan-out reaches both registry fixture types, preserves
+    // Disconnect fan-out reaches root connections, preserves
     // unrelated identities, and still closes the target when the deny map is full.
     #[tokio::test]
-    async fn dual_registry_disconnect_witness() {
+    async fn root_disconnect_witness() {
         use super::apply_nip_fi_disconnect;
         use super::NipFiDisconnectApplyResult;
-        use crate::state::CommunityConnectionControl;
         use buzz_auth::CrossPodMergeResult;
         use tokio::sync::mpsc;
         use tokio_util::sync::CancellationToken;
@@ -1760,35 +1603,12 @@ mod route_integration_tests {
         let now = chrono::Utc::now();
         let until_unix = (now + chrono::Duration::seconds(300)).timestamp();
 
-        // Register targeted ordinary WS and registered controls.
+        // Register targeted root connections.
         let (_target_ws_id, cancel_target_ws) = register_ws(&state, target.to_bytes().to_vec());
 
-        // Register a lifecycle-control fixture directly.
-        // Guards must live until after the assertions — declared here, not in a sub-block.
-        let registered_registry = &state.community_connections;
-        let cancel_registered_target = CancellationToken::new();
-        let _registered_target_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_registered_target.clone());
-            ctrl.set_proven_identity(
-                target.to_bytes().to_vec(),
-                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
-            );
-            registered_registry.register(Uuid::new_v4(), community, ctrl)
-        };
-
-        // Register unrelated ordinary WS and registered controls.
+        // Register unrelated root connections.
         let (_unrelated_ws_id, cancel_unrelated_ws) =
             register_ws(&state, unrelated.to_bytes().to_vec());
-        let cancel_registered_unrelated = CancellationToken::new();
-        let _registered_unrelated_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_registered_unrelated.clone());
-            ctrl.set_proven_identity(
-                unrelated.to_bytes().to_vec(),
-                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
-            );
-            registered_registry.register(Uuid::new_v4(), community, ctrl)
-        };
-
         // Drive apply_nip_fi_disconnect for the target (Merged case).
         let msg = buzz_pubsub::NipFiDisconnect {
             issuer: TEST_ISS.to_owned(),
@@ -1809,20 +1629,10 @@ mod route_integration_tests {
             cancel_target_ws.is_cancelled(),
             "targeted ordinary WS must be cancelled by disconnect fan-out"
         );
-        // The matching lifecycle-control fixture is cancelled.
-        assert!(
-            cancel_registered_target.is_cancelled(),
-            "targeted registered connection must be cancelled via community_connections fan-out"
-        );
         // Claim 3a: unrelated ordinary WS remains open.
         assert!(
             !cancel_unrelated_ws.is_cancelled(),
             "unrelated ordinary WS must remain open"
-        );
-        // Claim 3b: unrelated registered remains open.
-        assert!(
-            !cancel_registered_unrelated.is_cancelled(),
-            "unrelated registered connection must remain open"
         );
 
         // ── Capacity-failure variant ──────────────────────────────────────────────
@@ -1830,18 +1640,8 @@ mod route_integration_tests {
         // (capacity exceeded). Assert target2's sessions still close despite no map entry.
         let target2 = nostr::Keys::generate().public_key();
 
-        // Register target2 ordinary WS and registered.
+        // Register target2 root connections.
         let (_t2_ws_id, cancel_t2_ws) = register_ws(&state, target2.to_bytes().to_vec());
-        let cancel_t2_registered = CancellationToken::new();
-        let _t2_registered_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_t2_registered.clone());
-            ctrl.set_proven_identity(
-                target2.to_bytes().to_vec(),
-                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
-            );
-            registered_registry.register(Uuid::new_v4(), community, ctrl)
-        };
-
         // The map is now at capacity (target is in it from the Merged above, plus we need
         // one more to saturate cap=2). Pre-fill the second slot with a filler key.
         let filler = nostr::Keys::generate().public_key();
@@ -1878,11 +1678,6 @@ mod route_integration_tests {
         assert!(
             cancel_t2_ws.is_cancelled(),
             "target2 ordinary WS must close even on CapacityExceeded"
-        );
-        // Claim 4b: targeted registered still closes despite CapacityExceeded.
-        assert!(
-            cancel_t2_registered.is_cancelled(),
-            "target2 registered must close even on CapacityExceeded"
         );
     }
 
@@ -2364,12 +2159,9 @@ mod route_integration_tests {
 
     const OTHER_ISS: &str = "https://idp-b.test.example.com";
 
-    /// Live root + registered sessions for one (issuer, key), with the tokens the
-    /// close path cancels.  The guard keeps the registered socket registered.
+    /// Live root session for one (issuer, key).
     struct IssuerSessions {
         root: tokio_util::sync::CancellationToken,
-        registered: tokio_util::sync::CancellationToken,
-        _registered_guard: crate::state::CommunityConnectionGuard,
     }
 
     impl IssuerSessions {
@@ -2410,41 +2202,17 @@ mod route_integration_tests {
                     issuer, None, issued_at,
                 )),
             );
-            let registered = CancellationToken::new();
-            let ctrl = CommunityConnectionControl::new(registered.clone());
-            ctrl.set_proven_identity(
-                key.to_bytes().to_vec(),
-                Some(crate::nip_fi_core::NipFiSession::issued_at(
-                    issuer, None, issued_at,
-                )),
-            );
-            let _registered_guard =
-                state
-                    .community_connections
-                    .register(uuid::Uuid::new_v4(), community, ctrl);
-            Self {
-                root,
-                registered,
-                _registered_guard,
-            }
+            Self { root }
         }
 
         fn assert_closed(&self, who: &str) {
             assert!(self.root.is_cancelled(), "{who}: root session must close");
-            assert!(
-                self.registered.is_cancelled(),
-                "{who}: registered session must close"
-            );
         }
 
         fn assert_open(&self, who: &str) {
             assert!(
                 !self.root.is_cancelled(),
                 "{who}: root session must survive"
-            );
-            assert!(
-                !self.registered.is_cancelled(),
-                "{who}: registered session must survive"
             );
         }
     }
@@ -6716,7 +6484,7 @@ return 'claimed'
 
         /// Asserts every retained assertion of K (expected `key`) and the
         /// control key (always admitted), on both pods and in both
-        /// communities, at root, registered and HTTP.
+        /// communities, at root and HTTP.
         async fn check(pods: &[Pod; 2], [k, control]: [&Retained; 2], key: Outcome, phase: &str) {
             for (n, pod) in pods.iter().enumerate() {
                 for (who, retained, expected) in [("K", k, key), ("control", control, Admitted)] {
@@ -6776,7 +6544,7 @@ return 'claimed'
         // key each hold one assertion per community (two exact host bindings
         // in PostgreSQL and config), minted before the revocation and replayed
         // as the same bytes in every phase, on both pods, through a real root
-        // NIP-42 session, the registered deny-set check and a signed NIP-98 request
+        // NIP-42 session and a signed NIP-98 request
         // to a real handler. A disconnect sent to one pod denies K on both. A
         // root session K upgraded before the disconnect is refused at NIP-42
         // by the post-registration deny-set check. Restarting both pods

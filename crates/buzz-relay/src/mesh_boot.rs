@@ -39,15 +39,11 @@ use crate::tunnel::reliable::{ReliableFrame, ReliableInbound, ReliableStreamRout
 /// implementations must hand off promptly (spawn) rather than block.
 pub type SessionStreamHandler = Box<dyn Fn(RuntimeId, StreamHello, MeshStream) + Send + Sync>;
 
-/// Handler for inbound realtime-media datagrams.
-pub type DatagramHandler = Box<dyn Fn(RuntimeId, MeshDatagram) + Send + Sync>;
-
 /// The single [`InboundHandler`] slot owner: fans inbound mesh traffic out to
 /// per-profile consumers.
 ///
-/// The transport has exactly one inbound slot (`set_inbound`), while `ReliableStream`
-/// consumes session streams and an optional consumer
-/// consumes datagrams (`RealtimeMedia`). This dispatcher is installed once by
+/// The transport has exactly one inbound slot (`set_inbound`), and `ReliableStream`
+/// consumes session streams. This dispatcher is installed once by
 /// [`boot_mesh`]; consumers register their entrypoints afterwards via the
 /// `register_*` methods on [`MeshHandle`]'s dispatcher. Traffic arriving
 /// before a slot is registered is logged and dropped — a bounded boot-window
@@ -60,7 +56,6 @@ pub struct MeshInboundDispatcher {
 #[derive(Default)]
 struct DispatcherSlots {
     reliable_stream: OnceLock<SessionStreamHandler>,
-    datagrams: OnceLock<DatagramHandler>,
 }
 
 impl MeshInboundDispatcher {
@@ -70,24 +65,11 @@ impl MeshInboundDispatcher {
             tracing::warn!("mesh dispatcher: reliable_stream handler already registered — ignored");
         }
     }
-
-    /// Register a realtime-media datagram consumer.
-    pub fn register_datagrams(&self, handler: DatagramHandler) {
-        if self.slots.datagrams.set(handler).is_err() {
-            tracing::warn!("mesh dispatcher: datagram handler already registered — ignored");
-        }
-    }
 }
 
 impl InboundHandler for MeshInboundDispatcher {
-    fn on_datagram(&self, from: RuntimeId, dgram: MeshDatagram) {
-        match self.slots.datagrams.get() {
-            Some(handler) => handler(from, dgram),
-            None => tracing::warn!(
-                peer = %from,
-                "mesh dispatcher: datagram before handler registration — dropped"
-            ),
-        }
+    fn on_datagram(&self, from: RuntimeId, _dgram: MeshDatagram) {
+        tracing::debug!(peer = %from, "mesh dispatcher: unsupported datagram dropped");
     }
 
     fn on_session_stream(&self, from: RuntimeId, hello: StreamHello, stream: MeshStream) {
@@ -286,10 +268,9 @@ pub(crate) async fn run_demo_echo(
 /// Wire protocol version advertised in registry/gossip records.
 const PROTO_VERSION: u16 = buzz_relay_mesh::WIRE_VERSION as u16;
 
-/// Capabilities advertised by this build. All three tunnel profiles ship in
-/// the same binary, so the list is static.
+/// Session profiles consumed by this relay build.
 pub(crate) fn capabilities() -> Vec<String> {
-    vec!["reliable-stream".to_string(), "realtime-media".to_string()]
+    vec!["reliable-stream".to_string()]
 }
 
 /// Addresses peers should dial, in preference order:
@@ -680,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_drops_traffic_before_registration_and_keeps_first_handler() {
+    fn dispatcher_drops_unsupported_and_unregistered_traffic() {
         let dispatcher = MeshInboundDispatcher::default();
 
         // Pre-registration traffic must not panic — logged and dropped.
@@ -701,25 +682,5 @@ mod tests {
                 payload: vec![],
             },
         );
-
-        let first: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
-        let f = Arc::clone(&first);
-        dispatcher.register_datagrams(Box::new(move |_, _| *f.lock().unwrap() += 1));
-        // Second registration is ignored; the first handler keeps the slot.
-        dispatcher.register_datagrams(Box::new(|_, _| panic!("second handler must not win")));
-
-        dispatcher.on_datagram(
-            rid(2),
-            MeshDatagram {
-                fenced: FencedHeader {
-                    session_id: uuid::Uuid::nil(),
-                    generation: 1,
-                    owner_runtime_id: rid(2),
-                },
-                seq: 1,
-                payload: vec![],
-            },
-        );
-        assert_eq!(*first.lock().unwrap(), 1);
     }
 }

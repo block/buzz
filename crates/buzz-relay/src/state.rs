@@ -47,8 +47,6 @@ pub(crate) enum CommunityDisconnectReason {
     AuthPolicyUpgraded,
     /// NIP-FI: the connection's proven pubkey was added to the deny set.
     AuthorizationDenied,
-    /// The authenticated pubkey lost access to the community (e.g. a ban).
-    AccessRevoked,
     /// Root-socket ban or roster removal. Its `OK false` frame carries the
     /// reason, so the close stays bare.
     Removed,
@@ -62,7 +60,6 @@ impl CommunityDisconnectReason {
             Self::CommunityDeleted => "community_deleted",
             Self::AuthPolicyUpgraded => "auth_policy_upgraded",
             Self::AuthorizationDenied => "authorization_denied",
-            Self::AccessRevoked => "access_revoked",
             Self::Removed => "removed",
         }
     }
@@ -85,27 +82,8 @@ impl CommunityDisconnectReason {
                 code: axum::extract::ws::close_code::POLICY,
                 reason: WsUtf8Bytes::from_static("authorization denied"),
             })),
-            Self::AccessRevoked => WsMessage::Close(Some(axum::extract::ws::CloseFrame {
-                code: axum::extract::ws::close_code::POLICY,
-                reason: WsUtf8Bytes::from_static("access revoked"),
-            })),
             Self::Removed => WsMessage::Close(None),
         }
-    }
-}
-
-/// NIP-42-proven key and the NIP-FI session a socket was admitted under.
-#[derive(Clone)]
-struct ProvenIdentity {
-    pubkey: Vec<u8>,
-    nip_fi: Option<NipFiSession>,
-}
-
-impl ProvenIdentity {
-    fn matches(&self, issuer: &str, pubkey: &[u8], scope: buzz_auth::DenyScope) -> bool {
-        self.nip_fi
-            .as_ref()
-            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey, scope))
     }
 }
 
@@ -114,17 +92,8 @@ impl ProvenIdentity {
 pub(crate) struct CommunityConnectionControl {
     cancel: CancellationToken,
     reason_tx: watch::Sender<Option<CommunityDisconnectReason>>,
-    /// NIP-42-proven pubkey plus the NIP-FI session it was admitted
-    /// under; matched by the registry's `disconnect_nip_fi` scan.  [FI-TRACE-DENY-SET]
-    proven_identity: Arc<std::sync::RwLock<Option<ProvenIdentity>>>,
-    /// Serializes NIP-FI denial writers across reason-win + terminal enqueue,
-    /// and holds the registered terminal-frame sender (root connections leave it `None`).
-    terminal_frame_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<WsMessage>>>>,
-    /// Pubkey proven by this socket's auth, set once auth succeeds. Sockets
-    /// whose pubkey is tracked by [`ConnectionManager`] leave it unset.
-    pubkey: Arc<std::sync::OnceLock<[u8; 32]>>,
-    /// Owner of an admitted agent; revoking the owner closes this socket.
-    owner: Arc<std::sync::OnceLock<[u8; 32]>>,
+    /// Serializes the terminal reason transition and frame enqueue.
+    terminal_transition: Arc<std::sync::Mutex<()>>,
     /// Shadow-mode observation of this socket; no enforce path reads it.
     nip_fi_shadow: Arc<std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>>,
     /// A shadow upgrade would-deny's line, owned by the connection task.
@@ -141,10 +110,7 @@ impl CommunityConnectionControl {
         Self {
             cancel,
             reason_tx,
-            proven_identity: Arc::new(std::sync::RwLock::new(None)),
-            terminal_frame_tx: Arc::new(std::sync::Mutex::new(None)),
-            pubkey: Arc::default(),
-            owner: Arc::default(),
+            terminal_transition: Arc::new(std::sync::Mutex::new(())),
             nip_fi_shadow: Arc::default(),
             nip_fi_line: Arc::default(),
             nip_fi_enforce: Arc::default(),
@@ -220,28 +186,6 @@ impl CommunityConnectionControl {
         self.nip_fi_shadow.get()
     }
 
-    /// Records the authenticated pubkey so pubkey-scoped disconnects reach this socket.
-    #[cfg(test)]
-    pub(crate) fn bind_pubkey(&self, pubkey: [u8; 32]) {
-        let _ = self.pubkey.set(pubkey);
-    }
-
-    /// Records the admitted agent's owner so revoking the owner reaches this
-    /// socket without a database lookup.
-    #[cfg(test)]
-    pub(crate) fn bind_owner(&self, owner: [u8; 32]) {
-        let _ = self.owner.set(owner);
-    }
-
-    fn matches_revocation(&self, pubkey: &[u8], unowned_only: bool) -> bool {
-        let principal = self.pubkey.get().map(|k| &k[..]) == Some(pubkey);
-        match self.owner.get() {
-            Some(_) if unowned_only => false,
-            Some(owner) => principal || owner[..] == *pubkey,
-            None => principal,
-        }
-    }
-
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -250,32 +194,11 @@ impl CommunityConnectionControl {
         self.reason_tx.subscribe()
     }
 
-    /// Records the NIP-42-proven pubkey and admitting NIP-FI session for this
-    /// connection so the registry can close it via `disconnect_nip_fi`.
-    #[cfg(test)]
-    pub(crate) fn set_proven_identity(&self, pubkey: Vec<u8>, nip_fi: Option<NipFiSession>) {
-        if let Ok(mut slot) = self.proven_identity.write() {
-            *slot = Some(ProvenIdentity { pubkey, nip_fi });
-        }
-    }
-
-    /// Supplies a terminal sender for registry cancellation test fixtures.
-    /// Production root sockets send through `ConnectionManager` instead.
-    #[cfg(test)]
-    pub(crate) fn set_terminal_frame_sender(&self, tx: mpsc::Sender<WsMessage>) {
-        let mut slot = self
-            .terminal_frame_tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(tx);
-    }
-
     /// First-writer-wins `authorization_denied` transition shared by every
     /// NIP-FI denial writer: under the transition lock, publishes
     /// `AuthorizationDenied` only if no reason is set yet or the slot holds the
     /// weak `Removed` claim (which sent no denial of its own), and only the
-    /// winner enqueues `route`'s denial frame — on `frame_tx`, else on the
-    /// sender registered by `set_terminal_frame_sender`. Every writer therefore
+    /// winner enqueues `route`'s denial frame — on `frame_tx`. Every writer therefore
     /// yields the same single frame plus the reason's 1008 close. Does not
     /// cancel. [FI-TRACE-DENIAL-ORACLE]
     /// `enforce` is the NIP-FI end this transition records on the socket's
@@ -284,11 +207,11 @@ impl CommunityConnectionControl {
     fn publish_authorization_denied(
         &self,
         route: crate::nip_fi_session::NipFiWsRoute,
-        frame_tx: Option<&mpsc::Sender<WsMessage>>,
+        frame_tx: &mpsc::Sender<WsMessage>,
         enforce: fn(&crate::nip_fi_shadow::EnforceSession),
     ) {
-        let slot = self
-            .terminal_frame_tx
+        let _transition = self
+            .terminal_transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let won = self.reason_tx.send_if_modified(|current| match current {
@@ -306,12 +229,10 @@ impl CommunityConnectionControl {
                 enforce(session);
             }
         }
-        if let Some(tx) = frame_tx.or(slot.as_ref()) {
-            let _ = tx.try_send(crate::nip_fi_session::denial_frame(
-                route,
-                buzz_auth::DenialClass::AuthorizationDenied,
-            ));
-        }
+        let _ = frame_tx.try_send(crate::nip_fi_session::denial_frame(
+            route,
+            buzz_auth::DenialClass::AuthorizationDenied,
+        ));
     }
 
     /// `authorization_denied` decided on the socket itself (key mismatch,
@@ -323,7 +244,7 @@ impl CommunityConnectionControl {
         frame_tx: &mpsc::Sender<WsMessage>,
         route: crate::nip_fi_session::NipFiWsRoute,
     ) {
-        self.publish_authorization_denied(route, Some(frame_tx), |_| {});
+        self.publish_authorization_denied(route, frame_tx, |_| {});
     }
 
     /// The lease deadline's denial: [`Self::deny_authorization`], recording
@@ -335,7 +256,7 @@ impl CommunityConnectionControl {
     ) {
         self.publish_authorization_denied(
             route,
-            Some(frame_tx),
+            frame_tx,
             crate::nip_fi_shadow::EnforceSession::expire,
         );
     }
@@ -346,17 +267,7 @@ impl CommunityConnectionControl {
     pub(crate) fn manager_disconnect_nip_fi(&self, frame_tx: &mpsc::Sender<WsMessage>) {
         self.publish_authorization_denied(
             crate::nip_fi_session::NipFiWsRoute::Root,
-            Some(frame_tx),
-            crate::nip_fi_shadow::EnforceSession::revoke,
-        );
-        self.cancel.cancel();
-    }
-
-    /// Registry denial transition: publishes the reason and cancels.
-    pub(crate) fn disconnect_nip_fi(&self) {
-        self.publish_authorization_denied(
-            crate::nip_fi_session::NipFiWsRoute::Root,
-            None,
+            frame_tx,
             crate::nip_fi_shadow::EnforceSession::revoke,
         );
         self.cancel.cancel();
@@ -387,32 +298,6 @@ impl CommunityConnectionControl {
 
     fn disconnect_community(&self, reason: CommunityDisconnectReason) {
         self.reason_tx.send_replace(Some(reason));
-        self.cancel.cancel();
-    }
-
-    /// Revoked community access. A NIP-FI socket takes the shared
-    /// `authorization_denied` transition, so its client sees the same denial
-    /// as any other NIP-FI refusal; an Off-mode socket closes `AccessRevoked`.
-    /// Neither overwrites a terminal response already chosen.
-    fn revoke_access(&self) {
-        let nip_fi = self
-            .proven_identity
-            .read()
-            .is_ok_and(|id| id.as_ref().is_some_and(|id| id.nip_fi.is_some()));
-        if nip_fi {
-            self.publish_authorization_denied(
-                crate::nip_fi_session::NipFiWsRoute::Root,
-                None,
-                |_| {},
-            );
-        } else {
-            self.reason_tx.send_if_modified(|current| {
-                current.is_none() && {
-                    *current = Some(CommunityDisconnectReason::AccessRevoked);
-                    true
-                }
-            });
-        }
         self.cancel.cancel();
     }
 }
@@ -531,66 +416,6 @@ impl CommunityConnectionRegistry {
                 && !control.cancel.is_cancelled()
             {
                 control.disconnect_community(CommunityDisconnectReason::AuthPolicyUpgraded);
-                closed += 1;
-            }
-        }
-        closed
-    }
-
-    /// Disconnects every registered socket admitted under NIP-FI `issuer` whose
-    /// proven pubkey matches `pubkey`, across all communities.  A same-key
-    /// socket admitted under a different issuer (or with no assertion) is not
-    /// matched: this issuer's deny entry cannot block it.  [FI-TRACE-DENY-SET]
-    ///
-    /// Called by the admin disconnect route (`api/nip_fi.rs`) and the cross-pod
-    /// apply closure (`apply_nip_fi_disconnect`), each alongside
-    /// `ConnectionManager::disconnect_nip_fi` for Nostr relay connections.
-    /// A match fires `AuthorizationDenied`, which the send loop turns into a 1008
-    /// close frame before the socket shuts down.  Sockets not yet registered with
-    /// a proven identity are not matched; admission registers the identity first
-    /// and then runs the deny-set check, so such a socket is rejected there.
-    ///
-    /// Returns the number of connections closed.
-    pub fn disconnect_nip_fi(
-        &self,
-        issuer: &str,
-        pubkey: &[u8],
-        scope: buzz_auth::DenyScope,
-    ) -> usize {
-        let mut closed = 0;
-        for entry in self.connections.iter() {
-            let matches = entry
-                .value()
-                .1
-                .proven_identity
-                .read()
-                .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey, scope)))
-                .unwrap_or(false);
-            if matches {
-                let control = &entry.value().1;
-                control.disconnect_nip_fi();
-                closed += 1;
-            }
-        }
-        closed
-    }
-
-    /// Disconnects every socket in `community` bound to `pubkey` or admitted
-    /// as an agent `pubkey` owns, attributing the close to revoked access.
-    /// With `unowned_only`, closes only `pubkey`'s sockets admitted without an
-    /// owner. Fenced to `community` like [`ConnectionManager::disconnect_pubkey`].
-    pub fn disconnect_pubkey(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-        unowned_only: bool,
-    ) -> usize {
-        let mut closed = 0;
-        for entry in self.connections.iter() {
-            let (community, control) = entry.value();
-            if *community == community_id && control.matches_revocation(pubkey, unowned_only) {
-                control.revoke_access();
                 closed += 1;
             }
         }
@@ -2348,7 +2173,7 @@ impl AppState {
     }
 
     /// Close everything `pubkey` has open in `community` on this pod: root
-    /// sockets (with a final `OK false` carrying `reason`) and registered sockets.
+    /// sockets (with a final `OK false` carrying `reason`).
     ///
     /// With `unowned_only`, only `pubkey`'s sockets admitted without an owner.
     ///
@@ -2365,9 +2190,6 @@ impl AppState {
         self.request_livekit_sweep();
         self.conn_manager
             .disconnect_pubkey(community, pubkey, event_id, reason, unowned_only)
-            + self
-                .community_connections
-                .disconnect_pubkey(community, pubkey, unowned_only)
     }
 
     /// Close every live session of `pubkey` and of the agents it owns, on
@@ -3372,98 +3194,11 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn nip_fi_disconnect_registered_is_issuer_scoped() {
-        let registry = CommunityConnectionRegistry::new();
-        let community = CommunityId::from_uuid(Uuid::from_u128(0xce));
-        let key = vec![0x42u8; 32];
-        let register = |issuer: Option<&str>| {
-            let cancel = CancellationToken::new();
-            let (terminal_tx, terminal_rx) = mpsc::channel::<WsMessage>(1);
-            let control = CommunityConnectionControl::new(cancel.clone());
-            control.set_proven_identity(
-                key.clone(),
-                issuer.map(|issuer| NipFiSession::new(issuer, None)),
-            );
-            control.set_terminal_frame_sender(terminal_tx);
-            let guard = registry.register(Uuid::new_v4(), community, control);
-            (cancel, terminal_rx, guard)
-        };
-        let (cancel_a, mut frames_a, _ga) = register(Some("https://issuer-a.example"));
-        let (cancel_b, mut frames_b, _gb) = register(Some("https://issuer-b.example"));
-        let (cancel_none, mut frames_none, _gn) = register(None);
-
-        assert_eq!(
-            registry.disconnect_nip_fi(
-                "https://issuer-a.example",
-                &key,
-                buzz_auth::DenyScope::WholeKey
-            ),
-            1
-        );
-
-        assert!(
-            cancel_a.is_cancelled(),
-            "A registered session must be closed"
-        );
-        assert!(
-            frames_a.try_recv().is_ok(),
-            "A registered session must receive the denial frame"
-        );
-        assert!(
-            !cancel_b.is_cancelled(),
-            "B registered session must survive an A deny"
-        );
-        assert!(
-            frames_b.try_recv().is_err(),
-            "B registered session must not get a frame"
-        );
-        assert!(
-            !cancel_none.is_cancelled(),
-            "no-assertion registered session must survive"
-        );
-        assert!(
-            frames_none.try_recv().is_err(),
-            "no-assertion registered session must not get a frame"
-        );
-    }
-
-    #[test]
-    fn nip_fi_disconnect_closes_proven_registered_socket_and_sends_policy_close_reason() {
-        let registry = CommunityConnectionRegistry::new();
-        let community = CommunityId::from_uuid(Uuid::from_u128(0xca));
-        let target_pubkey = vec![0x42u8; 32];
-
-        let cancel = CancellationToken::new();
-        let control = CommunityConnectionControl::new(cancel.clone());
-        let reason_rx = control.disconnect_reason();
-        control.set_proven_identity(
-            target_pubkey.clone(),
-            Some(NipFiSession::new("test-issuer", None)),
-        );
-        let _guard = registry.register(Uuid::new_v4(), community, control);
-
-        assert_eq!(
-            registry.disconnect_nip_fi(
-                "test-issuer",
-                &target_pubkey,
-                buzz_auth::DenyScope::WholeKey
-            ),
-            1
-        );
-        assert!(cancel.is_cancelled(), "registered socket must be cancelled");
-        assert_eq!(
-            *reason_rx.borrow(),
-            Some(CommunityDisconnectReason::AuthorizationDenied),
-            "close reason must be AuthorizationDenied so send_loop sends 1008"
-        );
-    }
-
-    /// A disconnect of an owner reaches its agents' sockets on both the root
-    /// manager and the registered registry, and leaves the owner's other issuer and
+    /// A disconnect of an owner reaches its agents' sockets through the root
+    /// manager and leaves the owner's other issuer and
     /// ownerless sockets of the same key alone.
     #[test]
-    fn nip_fi_owner_disconnect_closes_owned_agent_sockets_on_root_and_registered() {
+    fn nip_fi_owner_disconnect_closes_owned_agent_root_sockets() {
         let (agent, owner) = (vec![0x51u8; 32], [0x52u8; 32]);
         let community = CommunityId::from_uuid(Uuid::from_u128(0xcb));
         let owned = Some(NipFiSession::new("test-issuer", Some(owner)));
@@ -3492,117 +3227,13 @@ pub(crate) mod tests {
         let root_other_issuer = root_conn(Some(NipFiSession::new("other-issuer", Some(owner))));
         let root_ownerless = root_conn(Some(NipFiSession::new("test-issuer", None)));
 
-        let registry = CommunityConnectionRegistry::new();
-        let registered_cancel = CancellationToken::new();
-        let registered = CommunityConnectionControl::new(registered_cancel.clone());
-        registered.set_proven_identity(agent.clone(), owned);
-        let _guard = registry.register(Uuid::new_v4(), community, registered);
-
         assert_eq!(
             mgr.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
             1
         );
-        assert_eq!(
-            registry.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
-            1
-        );
-        assert!(root_owned.is_cancelled() && registered_cancel.is_cancelled());
+        assert!(root_owned.is_cancelled());
         assert!(!root_other_issuer.is_cancelled());
         assert!(!root_ownerless.is_cancelled());
-    }
-
-    #[test]
-    fn nip_fi_disconnect_closes_target_registered_only_and_preserves_collocated_peer() {
-        // Two registered sockets in the same community: only the target's is closed.
-        let registry = CommunityConnectionRegistry::new();
-        let community = CommunityId::from_uuid(Uuid::from_u128(0xcd));
-        let target_pubkey = vec![0x42u8; 32];
-        let peer_pubkey = vec![0x55u8; 32];
-
-        let target_cancel = CancellationToken::new();
-        let target_control = CommunityConnectionControl::new(target_cancel.clone());
-        target_control.set_proven_identity(
-            target_pubkey.clone(),
-            Some(NipFiSession::new("test-issuer", None)),
-        );
-        let _target_guard = registry.register(Uuid::new_v4(), community, target_control);
-
-        let peer_cancel = CancellationToken::new();
-        let peer_control = CommunityConnectionControl::new(peer_cancel.clone());
-        peer_control.set_proven_identity(peer_pubkey, Some(NipFiSession::new("test-issuer", None)));
-        let _peer_guard = registry.register(Uuid::new_v4(), community, peer_control);
-
-        assert_eq!(
-            registry.disconnect_nip_fi(
-                "test-issuer",
-                &target_pubkey,
-                buzz_auth::DenyScope::WholeKey
-            ),
-            1
-        );
-        assert!(
-            target_cancel.is_cancelled(),
-            "target registered socket must be cancelled"
-        );
-        assert!(
-            !peer_cancel.is_cancelled(),
-            "collocated peer must remain connected"
-        );
-    }
-
-    #[test]
-    fn nip_fi_disconnect_does_not_close_different_pubkey_registered_socket() {
-        // A socket whose proven pubkey is different from the target must not
-        // be closed — the scan must be key-exact.
-        let registry = CommunityConnectionRegistry::new();
-        let community = CommunityId::from_uuid(Uuid::from_u128(0xcc));
-        let target_pubkey = vec![0x42u8; 32];
-        let other_pubkey = vec![0x99u8; 32];
-
-        let cancel = CancellationToken::new();
-        let control = CommunityConnectionControl::new(cancel.clone());
-        control.set_proven_identity(other_pubkey, Some(NipFiSession::new("test-issuer", None)));
-        let _guard = registry.register(Uuid::new_v4(), community, control);
-
-        assert_eq!(
-            registry.disconnect_nip_fi(
-                "test-issuer",
-                &target_pubkey,
-                buzz_auth::DenyScope::WholeKey
-            ),
-            0
-        );
-        assert!(
-            !cancel.is_cancelled(),
-            "different-key socket must not be touched"
-        );
-    }
-
-    #[test]
-    fn nip_fi_disconnect_does_not_close_unproven_registered_socket() {
-        // A socket that registered but has not yet completed NIP-42 auth (no
-        // proven pubkey) must not be touched by a targeted disconnect.
-        let registry = CommunityConnectionRegistry::new();
-        let community = CommunityId::from_uuid(Uuid::from_u128(0xcb));
-        let target_pubkey = vec![0x42u8; 32];
-
-        let cancel = CancellationToken::new();
-        let control = CommunityConnectionControl::new(cancel.clone());
-        // Intentionally skip set_proven_pubkey — simulates pre-auth state.
-        let _guard = registry.register(Uuid::new_v4(), community, control);
-
-        assert_eq!(
-            registry.disconnect_nip_fi(
-                "test-issuer",
-                &target_pubkey,
-                buzz_auth::DenyScope::WholeKey
-            ),
-            0
-        );
-        assert!(
-            !cancel.is_cancelled(),
-            "pre-auth socket must not be touched"
-        );
     }
 
     #[test]
@@ -3620,7 +3251,7 @@ pub(crate) mod tests {
             // First writer: the community reason (via disconnect_community).
             control.disconnect_community(reason);
             // Second writer: AuthorizationDenied — must be ignored (via disconnect_nip_fi).
-            control.disconnect_nip_fi();
+            control.manager_disconnect_nip_fi(&mpsc::channel(1).0);
 
             assert_eq!(
                 *reason_rx.borrow(),
@@ -3631,7 +3262,7 @@ pub(crate) mod tests {
     }
 
     /// An enforced socket's NIP-FI end is recorded only by the terminal
-    /// transition that wins: a revocation (either registry's scan) or the
+    /// transition that wins: a revocation (the root manager's scan) or the
     /// deadline after a community close or a cancellation records nothing,
     /// while one that wins records its end once, even when a community close
     /// follows. Mutation: dropping the cancellation guard in
@@ -3644,7 +3275,7 @@ pub(crate) mod tests {
             Cancel,
             NipFi,
         }
-        for nip_fi in ["root_scan", "registered_scan", "deadline"] {
+        for nip_fi in ["root_scan", "deadline"] {
             let end = if nip_fi == "deadline" {
                 "ws end/expired"
             } else {
@@ -3660,7 +3291,7 @@ pub(crate) mod tests {
                         let (terminal_tx, _terminal_rx) = tokio::sync::mpsc::channel(1);
                         let cancel = CancellationToken::new();
                         let control = CommunityConnectionControl::new(cancel.clone());
-                        control.set_terminal_frame_sender(terminal_tx.clone());
+
                         let key = nostr::Keys::generate().public_key();
                         control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
                             "ws",
@@ -3670,7 +3301,6 @@ pub(crate) mod tests {
                         control.nip_fi_enforce().expect("attached").admit(key);
                         let fi = || match nip_fi {
                             "root_scan" => control.manager_disconnect_nip_fi(&terminal_tx),
-                            "registered_scan" => control.disconnect_nip_fi(),
                             _ => control.expire_authorization(
                                 &terminal_tx,
                                 crate::nip_fi_session::NipFiWsRoute::Root,
@@ -3717,12 +3347,11 @@ pub(crate) mod tests {
 
             let cancel = CancellationToken::new();
             let control = CommunityConnectionControl::new(cancel.clone());
-            control.set_terminal_frame_sender(terminal_tx);
 
             // First writer: disconnect_community.
             control.disconnect_community(reason);
             // Second writer: disconnect_nip_fi — loses reason slot.
-            control.disconnect_nip_fi();
+            control.manager_disconnect_nip_fi(&terminal_tx);
 
             assert_eq!(
                 *control.disconnect_reason().borrow(),
@@ -5226,36 +4855,6 @@ pub(crate) mod tests {
             Some("private".to_string()),
             "A's channel deletion must not evict B's cache entries"
         );
-    }
-
-    #[test]
-    fn pubkey_disconnect_reaches_only_that_bound_pubkey_in_that_community() {
-        let registry = CommunityConnectionRegistry::new();
-        let community_a = CommunityId::from_uuid(Uuid::from_u128(0xa));
-        let community_b = CommunityId::from_uuid(Uuid::from_u128(0xb));
-        let (target, other) = ([1u8; 32], [2u8; 32]);
-        let bound = |community, pubkey: Option<[u8; 32]>| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            if let Some(pubkey) = pubkey {
-                control.bind_pubkey(pubkey);
-            }
-            let guard = registry.register(Uuid::new_v4(), community, control.clone());
-            (control, guard)
-        };
-        let (hit, _g1) = bound(community_a, Some(target));
-        let (other_pubkey, _g2) = bound(community_a, Some(other));
-        let (other_community, _g3) = bound(community_b, Some(target));
-        let (unbound, _g4) = bound(community_a, None);
-
-        assert_eq!(registry.disconnect_pubkey(community_a, &target, false), 1);
-        assert!(hit.cancellation_token().is_cancelled());
-        assert_eq!(
-            *hit.disconnect_reason().borrow(),
-            Some(CommunityDisconnectReason::AccessRevoked)
-        );
-        for untouched in [other_pubkey, other_community, unbound] {
-            assert!(!untouched.cancellation_token().is_cancelled());
-        }
     }
 
     #[test]

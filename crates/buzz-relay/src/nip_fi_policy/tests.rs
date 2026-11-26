@@ -231,7 +231,7 @@ async fn protected_routes_cannot_bypass_required_rows() {
             } else if path == "/upload" {
                 req = req.method("PUT");
             }
-            if path == "/" || path.contains("/audio") {
+            if path == "/" {
                 req = req
                     .header("Upgrade", "websocket")
                     .header("Connection", "Upgrade")
@@ -284,7 +284,7 @@ async fn off_routes_ignore_stored_policy_and_unavailable_fi_dependencies() {
                 .method(method)
                 .uri(path)
                 .header(header::HOST, "required.example");
-            if path == "/" || path.contains("/audio") {
+            if path == "/" {
                 req = req
                     .header("Upgrade", "websocket")
                     .header("Connection", "Upgrade")

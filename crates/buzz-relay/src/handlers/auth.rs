@@ -4025,10 +4025,6 @@ mod tests {
                 ISSUER_A,
                 &pubkey_bytes,
                 buzz_auth::DenyScope::WholeKey,
-            ) + state.community_connections.disconnect_nip_fi(
-                ISSUER_A,
-                &pubkey_bytes,
-                buzz_auth::DenyScope::WholeKey,
             );
             assert_eq!(
                 closed, 0,

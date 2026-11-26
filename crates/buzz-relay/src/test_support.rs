@@ -217,3 +217,40 @@ pub(crate) async fn restriction_lookup_failing_db() -> (buzz_db::Db, sqlx::PgPoo
         .expect("failing restriction pool");
     (buzz_db::Db::from_pool(pool), admin, schema)
 }
+
+/// Register an authenticated root connection through the production manager.
+/// The lifecycle guard mirrors the root handler's community registration.
+pub(crate) fn root_connection(
+    state: &crate::state::AppState,
+    community: buzz_core::CommunityId,
+    pubkey: [u8; 32],
+    session: Option<crate::nip_fi_core::NipFiSession>,
+) -> (
+    crate::state::CommunityConnectionControl,
+    crate::state::CommunityConnectionGuard,
+) {
+    use std::sync::{atomic::AtomicU8, Arc};
+    let id = uuid::Uuid::new_v4();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let control = crate::state::CommunityConnectionControl::new(cancel.clone());
+    state.conn_manager.register(
+        id,
+        tokio::sync::mpsc::channel(8).0,
+        tokio::sync::mpsc::channel(8).0,
+        tokio::sync::mpsc::channel(1).0,
+        None,
+        cancel,
+        community,
+        Arc::new(AtomicU8::new(0)),
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        3,
+        control.clone(),
+    );
+    state
+        .conn_manager
+        .set_authenticated_identity(id, pubkey.to_vec(), session);
+    let guard = state
+        .community_connections
+        .register(id, community, control.clone());
+    (control, guard)
+}
