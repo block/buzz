@@ -291,13 +291,17 @@ fn base(host: &str) -> String {
 
 /// An open stream channel in `host`'s community, created by `keys`.
 async fn channel(host: &str, keys: &Keys) -> String {
+    channel_with(host, keys, "private").await
+}
+
+async fn channel_with(host: &str, keys: &Keys, visibility: &str) -> String {
     let id = uuid::Uuid::new_v4().to_string();
     let event = EventBuilder::new(Kind::Custom(9007), "")
         .tags([
             Tag::parse(["h", &id]).unwrap(),
             Tag::parse(["name", &format!("lk-e2e-{id}")]).unwrap(),
             Tag::parse(["channel_type", "stream"]).unwrap(),
-            Tag::parse(["visibility", "private"]).unwrap(),
+            Tag::parse(["visibility", visibility]).unwrap(),
         ])
         .sign_with_keys(keys)
         .unwrap();
@@ -316,10 +320,25 @@ async fn channel(host: &str, keys: &Keys) -> String {
 
 /// The relay's answer to one huddle op: `Ok(body)` on 200, else the status.
 async fn huddle(host: &str, keys: &Keys, channel: &str, op: Value) -> Result<Value, u16> {
+    huddle_as(host, keys, None, channel, op).await
+}
+
+/// `owner` signs a NIP-OA auth tag making `keys` its agent.
+async fn huddle_as(
+    host: &str,
+    keys: &Keys,
+    owner: Option<&Keys>,
+    channel: &str,
+    op: Value,
+) -> Result<Value, u16> {
     let url = format!("{}/huddle/{channel}", base(host));
     let body = serde_json::to_vec(&op).unwrap();
-    let res = relay_client()
-        .post(&url)
+    let mut req = relay_client().post(&url);
+    if let Some(owner) = owner {
+        let tag = buzz_sdk::nip_oa::compute_auth_tag(owner, &keys.public_key(), "").unwrap();
+        req = req.header("x-auth-tag", tag);
+    }
+    let res = req
         .header("Authorization", nip98_header(keys, "POST", &url, &body))
         .header("Content-Type", "application/json")
         .body(body)
@@ -677,4 +696,125 @@ async fn leave_removes_a_live_seat() {
     let gone = seat.gone().await.expect("seat not removed by leave");
     assert!(gone <= left + 2, "left {left}, gone {gone}");
     assert!(gone < grant["deadline"].as_i64().unwrap());
+}
+
+/// Gate 9, absent main: once the main room is gone from LiveKit (closed after
+/// its departure timeout, here deleted outright), a side seat has no exact
+/// main admission left and must be removed within one tick. Default-deny: an
+/// absent room is not an unreadable one.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+async fn side_seat_dies_with_its_main_room() {
+    let (side, seat, main, _mains) = owner_agent_side_seat().await;
+    let deadline = side["deadline"].as_i64().unwrap();
+    let admin = token(json!({"roomCreate": true}), "buzz-e2e", now() - 5);
+    let res = reqwest::Client::new()
+        .post(format!("{}/twirp/livekit.RoomService/DeleteRoom", lk_url()))
+        .bearer_auth(admin)
+        .json(&json!({"room": main}))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "delete main room");
+    let deleted = now();
+    assert!(
+        deadline - deleted > TICK + 2,
+        "test too slow: no margin before the deadline"
+    );
+    let gone = seat.gone().await.expect("side seat outlived its main room");
+    assert!(
+        gone <= deleted + TICK + 1,
+        "deleted {deleted}, gone {gone}, deadline {deadline}"
+    );
+}
+
+/// Gate 9, unreadable main: while the main room's listing fails, the side
+/// seat is kept for retry, not evicted. The relay's RoomService URL must be
+/// `LKPROXY_URL` (`.scratch/lkproxy.py`), which answers 503 for the room
+/// named in `LKPROXY_FAIL`.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay behind lkproxy, the pinned livekit-server and GATES_BIN"]
+async fn side_seat_survives_an_unreadable_main_room() {
+    let fail = std::env::var("LKPROXY_FAIL").expect("LKPROXY_FAIL: the proxy's fail file");
+    let (side, seat, main, _mains) = owner_agent_side_seat().await;
+    let (room, identity) = (
+        side["room"].as_str().unwrap(),
+        side["identity"].as_str().unwrap(),
+    );
+    std::fs::write(&fail, &main).unwrap();
+    // The control the proxy works: the relay's own path to the room fails.
+    let proxied = reqwest::Client::new()
+        .post(format!(
+            "{}/twirp/livekit.RoomService/ListParticipants",
+            std::env::var("LKPROXY_URL").unwrap()
+        ))
+        .json(&json!({"room": main}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied.status().as_u16(), 503);
+    tokio::time::sleep(std::time::Duration::from_secs((2 * TICK + 1) as u64)).await;
+    let still = participant(room, identity).await;
+    std::fs::remove_file(&fail).unwrap();
+    assert!(
+        now() < side["deadline"].as_i64().unwrap(),
+        "test too slow: deadline passed"
+    );
+    assert!(
+        still.is_some(),
+        "side seat evicted while its main was unreadable"
+    );
+    drop((seat, _mains));
+}
+
+/// An owner and its agent seated in a fresh open channel's main room, and the
+/// owner's side seat with that agent: (side grant, side seat, main room,
+/// main seats to keep alive).
+async fn owner_agent_side_seat() -> (Value, Seat, String, (Seat, Seat)) {
+    let (owner, agent) = (Keys::generate(), Keys::generate());
+    let ch = channel_with("127.0.0.1", &owner, "open").await;
+    let mine = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let theirs = huddle_as(
+        "127.0.0.1",
+        &agent,
+        Some(&owner),
+        &ch,
+        json!({"op": "join"}),
+    )
+    .await
+    .expect("agent joins under its owner")["grant"]
+        .clone();
+    let _m = Seat::hold(mine["token"].as_str().unwrap(), 120).await;
+    let _a = Seat::hold(theirs["token"].as_str().unwrap(), 120).await;
+    let sides = huddle(
+        "127.0.0.1",
+        &owner,
+        &ch,
+        json!({"op": "side_rooms", "admission": mine["admission"]}),
+    )
+    .await
+    .expect("owner gets the side room")["grants"]
+        .clone();
+    let side = &sides.as_array().expect("grants")[0];
+    assert!(side["room"]
+        .as_str()
+        .unwrap()
+        .ends_with(theirs["identity"].as_str().unwrap()));
+    let seat = Seat::hold(side["token"].as_str().unwrap(), 120).await;
+    assert!(
+        participant(
+            side["room"].as_str().unwrap(),
+            side["identity"].as_str().unwrap()
+        )
+        .await
+        .is_some(),
+        "control: side seat registered"
+    );
+
+    (
+        side.clone(),
+        seat,
+        mine["room"].as_str().unwrap().to_owned(),
+        (_m, _a),
+    )
 }
