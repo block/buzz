@@ -203,6 +203,19 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         "failed main listing must preserve dependent seats"
     );
     mock.fail_lists.lock().unwrap().clear();
+    mock.rooms.lock().unwrap().remove(&main_name);
+    mock.control.sweep(&state).await.unwrap();
+    let mut absent_expected = vec![
+        (side_name.clone(), owner_side.identity.clone()),
+        (side_name.clone(), agent_side.identity.clone()),
+    ];
+    absent_expected.sort();
+    assert_eq!(
+        removals(&mock),
+        absent_expected,
+        "an absent main must evict both sides"
+    );
+    *mock.rooms.lock().unwrap() = baseline.clone();
     let mut outage = state.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())

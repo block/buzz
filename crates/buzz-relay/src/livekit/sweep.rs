@@ -25,6 +25,7 @@ impl Control {
             .map_err(|_| ControlError::Unavailable)?;
         let mut failed = false;
         let mut snapshots = Vec::new();
+        let mut unlisted = HashSet::new();
         let mut listing = stream::iter(
             rooms
                 .into_iter()
@@ -41,10 +42,12 @@ impl Control {
         while let Some((name, parsed, result)) = listing.next().await {
             match result {
                 Ok(participants) => snapshots.push((name, parsed, participants)),
-                Err(_) => failed = true,
+                Err(_) => {
+                    failed = true;
+                    unlisted.insert(name);
+                }
             }
         }
-        let listed: HashSet<_> = snapshots.iter().map(|(name, _, _)| name.clone()).collect();
         let mut unavailable = HashSet::new();
         let mut mains = Mains::new();
         // This map lasts one pass only, not an authority cache or retry ledger.
@@ -93,7 +96,7 @@ impl Control {
         let mut tasks = Vec::new();
         for (name, parsed, info) in side_work {
             let mains = &mains;
-            let listed = &listed;
+            let unlisted = &unlisted;
             let unavailable = &unavailable;
             tasks.push(async move {
                 if let Parsed::Ours(Name::Side {
@@ -110,11 +113,11 @@ impl Control {
                             huddle: *huddle,
                         },
                     );
-                    if !listed.contains(&main)
+                    if unlisted.contains(&main)
                         || unavailable.contains(&(main.clone(), info.identity.clone()))
                         || unavailable.contains(&(main, identity(*agent, *admission)))
                     {
-                        // An absent snapshot is not evidence of absent authority.
+                        // A failed listing is unknown; a room absent from ListRooms is not.
                         // Unknown/deleted communities still fail closed.
                         let community =
                             buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
