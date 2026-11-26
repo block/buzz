@@ -248,6 +248,19 @@ mod tests {
             grant
         ));
         assert!(!permissions_match(None, grant));
+        // SCREEN_SHARE_AUDIO is a separate wire source, not screen_share.
+        assert!(!permissions_match(
+            Some(&ParticipantPermission {
+                can_publish: true,
+                can_publish_sources: vec![TrackSource::ScreenShareAudio as i32],
+                ..Default::default()
+            }),
+            Grant {
+                publish: Sources::MicCameraScreen,
+                subscribe: true
+            }
+        ));
+
         let mut cases = Vec::new();
         for sources in [vec![], vec![999], vec![TrackSource::Camera as i32]] {
             cases.push(ParticipantPermission {

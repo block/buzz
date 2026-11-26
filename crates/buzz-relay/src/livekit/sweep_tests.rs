@@ -76,7 +76,11 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     Arc::make_mut(&mut state.config).require_relay_membership = true;
     Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
     state.nip_fi_deny_map = Some(deny_map());
-    let mock = Mock::start().await;
+    let mock = Mock::configured(super::test_support::TestConfig {
+        lease: std::time::Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await;
     let community = state
         .db
         .ensure_configured_community(&format!("sweep-{}.local", Uuid::new_v4()))
@@ -140,7 +144,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         )
         .await
         .unwrap();
-    let deadline = (chrono::Utc::now().timestamp() + 20) as u64;
+    let deadline = (chrono::Utc::now().timestamp() + 120) as u64;
     let owner = Party {
         key: Key::from_bytes(owner_key.public_key().to_bytes()),
         admission: 1,
@@ -228,6 +232,151 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         assert_eq!(checked_huddle, huddle.as_u128());
         assert_eq!(fields(checked_agent), fields(agent));
     }
+    // A side snapshot must agree with the frozen main decision even when its
+    // own current authority remains valid. Exercise each binding independently.
+    let holder_key = (main_name.clone(), owner_side.identity.clone());
+    for mismatch in ["deadline", "owner", "parent"] {
+        let holder = mains.get_mut(&holder_key).unwrap();
+        match mismatch {
+            "deadline" => holder.deadline = deadline - 1,
+            "owner" => holder.party.owner = Some(agent.key),
+            "parent" => holder.parent = Uuid::new_v4(),
+            _ => unreachable!(),
+        }
+        assert!(
+            mock.control
+                .side_decision(&state, &parsed, &owner_side, &mains)
+                .await
+                .unwrap()
+                .is_none(),
+            "accepted side/main {mismatch} mismatch"
+        );
+        mains.insert(
+            holder_key.clone(),
+            super::sweep::main_seat(&state, owner.community, huddle.as_u128(), &owner_main)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    // Keep the agent directly admitted so owner loss cannot be masked by the
+    // actor's delegated membership fallback. Channel roles and FI stay valid.
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &agent_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    let only_agent = HashMap::from([(main_name.clone(), vec![agent_main.clone()])]);
+    for banned in [&owner_key, &agent_key] {
+        *mock.rooms.lock().unwrap() = only_agent.clone();
+        mock.control.sweep(&state).await.unwrap();
+        assert!(removals(&mock).is_empty());
+        state
+            .db
+            .ban_community_member(
+                community,
+                &banned.public_key().to_bytes(),
+                &owner_key.public_key().to_bytes(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        mock.control.sweep(&state).await.unwrap();
+        assert_eq!(
+            removals(&mock),
+            vec![(main_name.clone(), agent_main.identity.clone())],
+            "banned actor or owner must revoke the agent main"
+        );
+        state
+            .db
+            .unban_community_member(
+                community,
+                &banned.public_key().to_bytes(),
+                &owner_key.public_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    let _ = state
+        .db
+        .remove_relay_member(community, &owner_key.public_key().to_hex(), &owner_key)
+        .await
+        .unwrap();
+    // Removal cascades to agents. Re-admit this agent independently while its
+    // owner remains absent, isolating the owner's own membership check.
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &agent_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    assert!(state
+        .db
+        .is_relay_member_writer(community, &agent_key.public_key().to_hex())
+        .await
+        .unwrap());
+    assert!(!state
+        .db
+        .is_relay_member_writer(community, &owner_key.public_key().to_hex())
+        .await
+        .unwrap());
+    *mock.rooms.lock().unwrap() = only_agent.clone();
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "direct agent membership must not hide owner membership loss"
+    );
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &owner_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "restored authority must preserve the seat"
+    );
+
+    // A known agent cannot discard its immutable owner and become a human.
+    let mut unowned = agent_main.clone();
+    unowned.attributes.remove("buzz.owner");
+    unowned.permission = owner_main.permission.clone();
+    *mock.rooms.lock().unwrap() = HashMap::from([(main_name.clone(), vec![unowned])]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())]
+    );
+
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::DenyProtected;
+    *mock.rooms.lock().unwrap() = only_agent;
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "DenyProtected must retire otherwise valid protected seats"
+    );
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
     mock.control.trace_steps.lock().unwrap().clear();
     *mock.rooms.lock().unwrap() = baseline.clone();
     let main_room = main_name.clone();
