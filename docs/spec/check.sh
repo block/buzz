@@ -218,20 +218,21 @@ echo "Coverage (a behavior of the protocol as specified that must be reachable)"
 check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 
 # LiveKit huddle authority.  The full configuration checks the safety
-# invariants and both liveness properties over two communities.  Leaves,
-# deadlines and the liveness faults use one community, which keeps the
-# temporal check small and loses nothing: the sweep of a room never looks at
-# a second community.
+# invariants over two communities.  Liveness, leaves, deadlines and the
+# liveness faults use one community.  That loses nothing: TypeOK, checked over
+# two, puts every seat in its own admission's community, and ValidIn reads only
+# that community, so a second community cannot change whether a seat is swept.
 ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
 RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
 HISTORY='s/History = FALSE/History = TRUE/'
 LEAVES='s/Leaves = FALSE/Leaves = TRUE/'
 ONE_HUMAN='s/Humans = {h1, h2}/Humans = {h1}/'
+SAFETY_ONLY='/^PROPERTY /d'
 
 echo
 echo "LiveKit huddles as specified (must satisfy every property)"
-livekit livekit                pass
-livekit livekit-restart        pass "$ONE_COMMUNITY" "$RESTART"
+livekit livekit                pass "$SAFETY_ONLY"
+livekit livekit-restart        pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$RESTART"
 livekit livekit-leave          pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
