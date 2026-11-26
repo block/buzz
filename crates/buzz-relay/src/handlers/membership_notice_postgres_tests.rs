@@ -582,7 +582,7 @@ async fn scheduled_delivery_holds_membership_through_channel_insert() {
         }
     });
 
-    let (_, removal) = at_receipt(&mut barrier, async |_| {
+    let (_, (removal,)) = at_receipt(&mut barrier, async |_| {
         // A role update and a removal must both wait for the same final relay
         // membership check. KEY SHARE, for example, lets role updates through.
         let error = sqlx::query(
@@ -618,7 +618,7 @@ async fn scheduled_delivery_holds_membership_through_channel_insert() {
             }
         });
         wait_for_membership_lock(&state, &tenant, &channel.to_string(), &removal).await;
-        removal
+        (removal,)
     })
     .await;
     assert_eq!(delivery.await.unwrap(), 1);

@@ -47,6 +47,9 @@ ingest authorization reads use another.
    executor and operator CLI** before applying the expansion. That release lists
    `scheduled_messages` in both `PENDING_SCOPED_TABLES` and
    `APPROVAL_FORWARD_TABLES` and is the minimum rollback version after expansion.
+   Build that release from current main so it also recognizes all tenant tables
+   already deployed, including the search tables; an older compatibility branch
+   snapshot is not a supported rollback binary.
 2. Apply migrations 0109 and 0110 or their matching desired-state table and indexes.
    Migration 0110 verifies an existing exact expiry index before accepting it.
    For an out-of-band build that needs to keep writers active, prebuild
