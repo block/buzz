@@ -332,7 +332,7 @@ proposal). Steps (schema 3):
 | Step | Fields |
 |---|---|
 | `mint` | `request` (NIP-98 id), `room`, `grant`, `decision` (the `decide` inputs) |
-| `refuse` | `room`, `decision` |
+| `refuse` | `room`, `decision`; only a table rejection (refusals before a full `decide` input, or by a later recheck, emit nothing) |
 | `pass` | `pass`, `rooms` (every non-foreign room `ListRooms` returned) |
 | `listing` | `scope` (pass or leave), `room`, `identities` (`null`: the call failed) |
 | `keep` | `pass`, `room`, `identity`, `decision`, `seat` (LiveKit's `ParticipantPermission`, every field) |
@@ -341,7 +341,7 @@ proposal). Steps (schema 3):
 | `remove` | `cause` (pass or leave), `room`, `identity`, `revoke_ts_s`; successful calls only |
 | `renew` | `request`, `room` (main), `identity`, `seats` (each `room`, `identity`, `decision`, `seat`, `deadline_s`) |
 | `update` | `request` (its renew), `room`, `identity`, `deadline_s`; every `UpdateParticipant`, traced before it is sent |
-| `webhook` | `event`, `identity`, `room` |
+| `webhook` | `event`, `identity?`, `room?`; an observation only, never cited by another step |
 
 Replay proves, strictly by the end of the trace:
 
@@ -362,8 +362,7 @@ Replay proves, strictly by the end of the trace:
   `update` must name a seat its renew recorded, with the decided deadline,
   at most once. It may land after that seat is denied (the model's late
   `ApplyRenew`); the removal stays owed. A renewal never applied is legal;
-- `revoke_ts_s` is seconds within 60 s of its step; a webhook names a minted
-  seat.
+- `revoke_ts_s` is seconds within 60 s of its step.
 
 It does not prove that any deny was necessary, nor what caused a mint (that
 a webhook never mints is the emitter's and the model's obligation), nor

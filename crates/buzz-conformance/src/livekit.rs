@@ -31,7 +31,7 @@
 //!   in its huddle, each judged as a `keep` is), and each `update` names a
 //!   seat it recorded, at the decided deadline, at most once, possibly after
 //!   that seat is denied;
-//! - a `webhook` names a minted seat, and `revoke_ts_s` is Unix seconds
+//! - `revoke_ts_s` is Unix seconds
 //!   within 60 s of its step.
 //!
 //! It does not prove that a deny was necessary, nor what caused a mint: that
@@ -264,14 +264,16 @@ pub enum HuddleAction {
         /// The `buzz.deadline` it sets.
         deadline_s: u64,
     },
-    /// A verified LiveKit webhook arrived.
+    /// A verified LiveKit webhook arrived. An observation only: it may name a
+    /// seat minted before this log, a foreign room, or no participant, and
+    /// no other step may cite it.
     Webhook {
         /// The LiveKit event name, e.g. `participant_joined`.
         event: String,
-        /// The participant's identity.
-        identity: String,
-        /// Its room.
-        room: String,
+        /// The participant's identity, if the event has one.
+        identity: Option<String>,
+        /// Its room, if the event has one, as LiveKit sent it.
+        room: Option<String>,
     },
 }
 
@@ -429,7 +431,6 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
             detail: "empty trace".into(),
         });
     }
-    let mut minted: HashSet<Seat> = HashSet::new();
     let mut requests: HashSet<Seat> = HashSet::new();
     let mut passes: HashSet<String> = HashSet::new();
     let mut leaves: HashMap<String, String> = HashMap::new();
@@ -500,8 +501,6 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
                 if table != Some(*grant) {
                     return Err(fail(format!("minted {grant:?}, table says {table:?}")));
                 }
-                let p = &decision.party;
-                minted.insert((ident(&p.key, &p.admission), room.clone()));
             }
             HuddleAction::Refuse { room, decision } => {
                 if let Some(g) = judge(room, decision)? {
@@ -683,14 +682,7 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
                     )));
                 }
             }
-            HuddleAction::Webhook { identity, room, .. } => {
-                canonical(room)?;
-                if !minted.contains(&(identity.clone(), room.clone())) {
-                    return Err(fail(format!(
-                        "webhook for {identity} in a room it was never minted"
-                    )));
-                }
-            }
+            HuddleAction::Webhook { .. } => {}
         }
     }
     let open = owed

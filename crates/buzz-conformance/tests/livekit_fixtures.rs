@@ -122,8 +122,8 @@ fn good() -> Vec<HuddleStep> {
             5,
             HuddleAction::Webhook {
                 event: "participant_joined".into(),
-                identity: id(&owner()),
-                room: side_room(),
+                identity: Some(id(&owner())),
+                room: Some(side_room()),
             },
         ),
         step(
@@ -422,15 +422,6 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
                 }
             }),
             Some(3),
-        ),
-        (
-            "livekit_bad_webhook_unminted",
-            edit(|t| {
-                if let HuddleAction::Webhook { identity, .. } = action(t, 4) {
-                    *identity = id(&other())
-                }
-            }),
-            Some(4),
         ),
         (
             "livekit_bad_refused_owner",
@@ -1165,4 +1156,25 @@ fn a_leave_may_remove_a_seat_a_concurrent_pass_kept() {
     ]);
     t.extend(good()[15..].iter().cloned());
     assert_eq!(check_log(PREFIX, &t), Ok(()));
+}
+
+#[test]
+fn a_webhook_is_an_observation_only() {
+    // Verified notifications may name a seat minted before this log, a
+    // foreign or malformed room, or no participant at all.
+    let notes = [
+        (Some(id(&other())), Some(main_room(C))),
+        (Some("junk".into()), Some("other:x".into())),
+        (None, Some(main_room(C))),
+        (None, None),
+    ];
+    for (identity, room) in notes {
+        let mut t = good();
+        t[4].action = HuddleAction::Webhook {
+            event: "room_finished".into(),
+            identity,
+            room,
+        };
+        assert_eq!(check_log(PREFIX, &t), Ok(()));
+    }
 }
