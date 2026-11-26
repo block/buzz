@@ -186,7 +186,7 @@ services:
       context: https://github.com/livekit/livekit.git#6fd3a33e0c4844f49e5c8ff748c0ac756e880799
     image: buzz-livekit:6fd3a33e
     profiles: ["huddles"]
-    command: ["--dev", "--config", "/etc/livekit.yaml"]
+    command: ["--config", "/etc/livekit.yaml"]
     ports:
       - "127.0.0.1:7880:7880"
       - "127.0.0.1:7881:7881"
