@@ -36,6 +36,10 @@ pub(crate) async fn handle(
     let event = receiver
         .receive(body, token)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    control
+        .lifecycle(&state, &event)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let Some(room) = event.room else {
         return Ok(StatusCode::NO_CONTENT);
     };

@@ -6,6 +6,7 @@ mod control;
 mod hooks;
 pub(crate) mod http;
 mod leave;
+mod lifecycle;
 mod liveness;
 mod presence;
 mod renew;
@@ -36,3 +37,6 @@ mod webhook_tests;
 
 #[cfg(test)]
 mod liveness_tests;
+
+#[cfg(test)]
+mod lifecycle_tests;

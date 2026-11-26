@@ -17,7 +17,7 @@ pub(super) fn sign(body: &str, secret: &str) -> String {
         .to_jwt()
         .unwrap()
 }
-async fn post(
+pub(super) async fn post(
     state: Arc<crate::state::AppState>,
     host: &str,
     body: &str,
@@ -55,6 +55,7 @@ pub(super) async fn router_webhook(
     );
     live.push(second_owner.clone());
     mock.rooms.lock().unwrap().insert(room.into(), live.clone());
+    super::lifecycle_tests::journey(state.clone(), mock, host, room, &live).await;
     let event = json!({"event":"participant_joined","room":{"name":room},"participant":{"identity":live[1].identity,"sid":"PA_current","attributes":{"buzz.owner":"untrusted"}}});
     let body = event.to_string();
     let token = sign(&body, "test-secret");

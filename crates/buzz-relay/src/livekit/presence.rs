@@ -224,3 +224,25 @@ async fn check(
         Err(ControlError::Denied)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deadline_boundary_is_exclusive() {
+        let mut info = ParticipantInfo {
+            identity: buzz_huddle_gate::identity(Key::from_bytes([1; 32]), 1),
+            attributes: std::collections::HashMap::from([
+                ("buzz.parent".into(), Uuid::from_u128(2).to_string()),
+                ("buzz.deadline".into(), "100".into()),
+            ]),
+            ..Default::default()
+        };
+        assert!(seat(&info, 3, 99).is_some());
+        assert!(seat(&info, 3, 100).is_none());
+        assert!(seat(&info, 3, 101).is_none());
+        info.attributes
+            .insert("buzz.deadline".into(), "0100".into());
+        assert!(seat(&info, 3, 99).is_none());
+    }
+}
