@@ -272,6 +272,16 @@ comes from `ListParticipants`. Join authority never comes from either.
 | `BUZZ_LIVEKIT_API_URL` | RoomService base URL, default derived from `BUZZ_LIVEKIT_URL`. |
 | `BUZZ_LIVEKIT_API_KEY`, `BUZZ_LIVEKIT_API_SECRET` | Shared with LiveKit; signs tokens, RoomService calls and webhooks. |
 | `BUZZ_LIVEKIT_ROOM_PREFIX` | Room name prefix, default `buzz`. Lets one LiveKit serve several relays. |
+| `BUZZ_LIVEKIT_LEASE_SECONDS` | Admission lease, default 120, allowed 1–120. Shorter values support integration tests. |
+| `BUZZ_LIVEKIT_SWEEP_SECONDS` | Scheduled sweep interval, default 30, allowed 1–30. Does not change the `now + 30` revocation cutoff. |
+
+The executable probes LiveKit before enabling huddle requests and starts the
+owned eviction task before opening listeners. A failed probe leaves huddles
+unavailable for that process; restart after correcting the LiveKit deployment.
+FI restoration recovers independently through its existing consumer, with
+admission denied while required authority is unavailable. The eviction task is
+cancelled and drained on shutdown, including listener failure. Sweep concurrency
+is bounded at eight; this is not evidence of the T1 timing bound under load.
 
 `docker-compose.yml` gains a `livekit` service at the pinned commit with
 `token_revocation.enabled: true` and `webhook` pointed at the relay.

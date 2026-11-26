@@ -4,6 +4,62 @@ use crate::state::AppState;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+/// Own the sweep for as long as the executable can accept huddle requests.
+pub struct Runtime {
+    shutdown: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Runtime {
+    /// Probe before exposing the control, and spawn eviction before returning
+    /// the shared state to any listener. FI restoration remains independent:
+    /// its unavailable state refuses admissions and invalidates old seats.
+    pub async fn start(mut state: AppState) -> (Arc<AppState>, Option<Self>) {
+        state.livekit = match state.config.livekit.clone() {
+            Some(config) => match Control::connect(config).await {
+                Ok(control) => Some(Arc::new(control)),
+                Err(_) => {
+                    tracing::warn!("LiveKit revocation probe failed; huddles unavailable");
+                    None
+                }
+            },
+            None => None,
+        };
+        let state = Arc::new(state);
+        let runtime = state.livekit.as_ref().map(|control| {
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(control.clone().run(state.clone(), shutdown.clone()));
+            Self {
+                shutdown,
+                task: Some(task),
+            }
+        });
+        (state, runtime)
+    }
+
+    /// Drain on both normal shutdown and listener failure. Bound the wait if a
+    /// dependency ignores cancellation; the Redis lease expires independently.
+    pub async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+                tracing::warn!("LiveKit sweep shutdown timed out");
+            }
+        }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
 const RENEW_LEASE: &str = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('EXPIRE',KEYS[1],ARGV[2]) else return 0 end";
 const RELEASE_LEASE: &str = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end";
 
@@ -131,6 +187,63 @@ async fn lease_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn startup_exposes_only_probed_control_with_running_eviction() {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let mut disabled = (*fixture).clone();
+        Arc::make_mut(&mut disabled.config).livekit = None;
+        let (disabled, runtime) = Runtime::start(disabled).await;
+        assert!(disabled.livekit.is_none());
+        assert!(runtime.is_none());
+
+        let mock = crate::livekit::test_support::Mock::start().await;
+        let mut config = mock.control.config.clone();
+        config.api_url = "http://127.0.0.1:0".into();
+        let mut unavailable = (*disabled).clone();
+        Arc::make_mut(&mut unavailable.config).livekit = Some(config);
+        let (unavailable, runtime) = Runtime::start(unavailable).await;
+        assert!(
+            unavailable.livekit.is_none(),
+            "failed probe must not expose mint"
+        );
+        assert!(runtime.is_none());
+
+        mock.rooms.lock().unwrap().insert(
+            "buzz-http-test:malformed".into(),
+            vec![livekit_protocol::ParticipantInfo {
+                identity: "invalid".into(),
+                ..Default::default()
+            }],
+        );
+        let mut enabled = (*disabled).clone();
+        Arc::make_mut(&mut enabled.config).livekit = Some(mock.control.config.clone());
+        let (enabled, runtime) = Runtime::start(enabled).await;
+        assert!(enabled.livekit.is_some());
+        let runtime = runtime.expect("mint-capable startup must own eviction");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if mock
+                    .removed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(room, who)| room == "buzz-http-test:malformed" && who == "invalid")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup must actually run eviction");
+        runtime.shutdown().await;
+        mock.server.abort();
+        let _ = mock.server.await;
+    }
+
     #[tokio::test]
     #[ignore = "requires Redis"]
     async fn lease_is_exclusive_and_only_its_holder_can_release() {

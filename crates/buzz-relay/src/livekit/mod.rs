@@ -4,6 +4,7 @@ pub(crate) mod admission;
 mod config;
 mod control;
 pub(crate) mod http;
+mod leave;
 mod presence;
 mod runtime;
 mod sweep;
@@ -11,6 +12,7 @@ mod transaction;
 
 pub use config::LiveKitConfig;
 pub use control::{Control, ControlError, GrantResponse};
+pub use runtime::Runtime;
 
 #[cfg(test)]
 mod parent_tests;

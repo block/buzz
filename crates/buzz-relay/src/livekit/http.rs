@@ -27,6 +27,7 @@ use uuid::Uuid;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Join { parent_channel_id: Option<Uuid> },
+    Leave { admission: String },
 }
 
 pub(crate) async fn handle(
@@ -44,8 +45,26 @@ pub(crate) async fn handle(
         auth::authorize_with_evidence(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
     let request: Request = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
     let control = state.livekit.as_ref().ok_or_else(Error::unavailable)?;
-    let Request::Join { parent_channel_id } = request;
     let actor = principal.actor.to_bytes();
+    let parent_channel_id = match request {
+        Request::Leave { admission } => {
+            let parsed = u128::from_str_radix(&admission, 16).map_err(|_| denied())?;
+            if format!("{parsed:032x}") != admission {
+                return Err(denied());
+            }
+            control
+                .leave(
+                    principal.tenant.community().as_uuid().as_u128(),
+                    huddle.as_u128(),
+                    Key::from_bytes(actor),
+                    parsed,
+                )
+                .await
+                .map_err(|_| Error::unavailable())?;
+            return auth::response(serde_json::json!({}));
+        }
+        Request::Join { parent_channel_id } => parent_channel_id,
+    };
     let owner = principal.token_owner.or_else(|| {
         relay_members::extract_nip_oa_owner(
             &actor,

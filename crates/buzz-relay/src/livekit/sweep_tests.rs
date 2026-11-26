@@ -310,6 +310,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     expected.push((main_name, agent_main.identity));
     expected.sort();
     assert_eq!(removals(&mock), expected);
+    // An agent's leave removes its exact main and every dependent side seat,
+    // including the owner's distinct identity, without removing owner main.
+    mock.control
+        .leave(
+            owner.community,
+            huddle.as_u128(),
+            agent.key,
+            agent.admission,
+        )
+        .await
+        .unwrap();
+    assert_eq!(removals(&mock), expected);
     mock.server.abort();
     let _ = mock.server.await;
 }

@@ -250,7 +250,57 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     assert_eq!(response["error"]["code"], json!("denied"));
     // A still-future protected lease cannot override the role removal.
     control.sweep(&state).await.unwrap();
-    assert_eq!(*removed.lock().unwrap(), vec![(room, participant.identity)]);
+    assert_eq!(
+        *removed.lock().unwrap(),
+        vec![(room.clone(), participant.identity.clone())]
+    );
+    removed.lock().unwrap().clear();
+    // Leave remains possible after a huddle role downgrade. Its target comes
+    // from the authenticated actor, never a submitted public key or room name.
+    let side = buzz_huddle_gate::room_name(
+        "buzz-http-test",
+        buzz_huddle_gate::Name::Side {
+            community: community.as_uuid().as_u128(),
+            huddle: channel.as_u128(),
+            agent: buzz_huddle_gate::Key::from_bytes(creator.public_key().to_bytes()),
+            admission: 7,
+        },
+    );
+    let foreign = buzz_huddle_gate::room_name(
+        "buzz-http-test",
+        buzz_huddle_gate::Name::Side {
+            community: uuid::Uuid::new_v4().as_u128(),
+            huddle: channel.as_u128(),
+            agent: buzz_huddle_gate::Key::from_bytes(creator.public_key().to_bytes()),
+            admission: 7,
+        },
+    );
+    rooms
+        .lock()
+        .unwrap()
+        .insert(side.clone(), vec![participant.clone()]);
+    rooms
+        .lock()
+        .unwrap()
+        .insert(foreign, vec![participant.clone()]);
+    let leave_body =
+        serde_json::to_vec(&json!({"op":"leave", "admission":grant["admission"]})).unwrap();
+    let signed = proof(&actor, &host, &path, &leave_body);
+    let (status, response) = request(state.clone(), &host, &path, &signed, &leave_body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response, json!({}));
+    let mut actual = std::mem::take(&mut *removed.lock().unwrap());
+    actual.sort();
+    let mut expected = vec![
+        (room, participant.identity.clone()),
+        (side, participant.identity),
+    ];
+    expected.sort();
+    assert_eq!(
+        actual, expected,
+        "leave must remove exact own seats only in this huddle/community"
+    );
+
     mock.server.abort();
     let _ = mock.server.await;
 }
