@@ -305,8 +305,23 @@ admission denied while required authority is unavailable. The eviction task is
 cancelled and drained on shutdown, including listener failure. Sweep concurrency
 is bounded at eight; this is not evidence of the T1 timing bound under load.
 
-`docker-compose.yml` gains a `livekit` service at the pinned commit with
-`token_revocation.enabled: true` and `webhook` pointed at the relay.
+For local development, `docker compose --profile huddles up -d --build livekit`
+builds the pinned commit using its upstream Dockerfile. The configuration in
+`deploy/livekit/dev.yaml` enables `token_revocation` and sends webhooks to the
+host relay on port 3000. Set the host relay environment to:
+
+```sh
+BUZZ_LIVEKIT_URL=ws://localhost:7880
+BUZZ_LIVEKIT_API_URL=http://localhost:7880
+BUZZ_LIVEKIT_API_KEY=devkey
+BUZZ_LIVEKIT_API_SECRET=buzz-local-livekit-secret-change-me
+```
+
+Start LiveKit before the relay so the startup probe succeeds. The service binds
+only loopback ports and advertises loopback media addresses; it is intended for
+clients on the same machine. These development credentials and addresses are
+not production configuration. If the relay uses a different port or only serves
+named community hosts, adjust the webhook URL to an address it accepts.
 
 ## Trace and conformance
 
