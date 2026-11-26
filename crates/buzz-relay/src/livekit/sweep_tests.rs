@@ -765,8 +765,6 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             "non-enforcing FI mode must not evict on a deny entry"
         );
     }
-    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-    mock.control.sweep(&state).await.unwrap();
     let mut all = baseline
         .iter()
         .flat_map(|(room, seats)| {
@@ -776,6 +774,15 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         })
         .collect::<Vec<_>>();
     all.sort();
+    // A shadow-mode community inside the rollout cohort enforces like Enforce.
+    let config = Arc::make_mut(&mut state.config);
+    config.nip_fi.enforce_percent = crate::nip_fi_config::rollout_bucket(*community.as_uuid()) + 1;
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(removals(&mock), all, "rollout cohort must enforce");
+    let config = Arc::make_mut(&mut state.config);
+    config.nip_fi.enforce_percent = 0;
+    config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    mock.control.sweep(&state).await.unwrap();
     assert_eq!(removals(&mock), all);
     // A redelivered issuance cutoff must remove old seats but preserve fresh ones.
     state.nip_fi_deny_map = Some(deny_map());

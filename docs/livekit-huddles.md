@@ -87,7 +87,9 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
   A mismatched owner (including any owner on a human seat) denies the seat.
   Any pod can run the same issuer-scoped deny check `nip_fi_http.rs` runs on
   requests. Owner membership fallback requires either `allow_nip_oa_auth` or
-  an enforcing FI mode with this verified owner field. Two-field proofs remain
+  an enforcing FI mode with this verified owner field. The mode is the
+  community's, as requests compute it: stored requirement, shadow rollout
+  cohort or global Enforce. Two-field proofs remain
   readable but do not establish FI delegation; stopping enforcement removes
   FI-based fallback. Renewal refreshes the caller's proof from its new assertion
   and copies each dependent holder's complete proof without reinterpreting it.
