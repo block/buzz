@@ -55,6 +55,9 @@ pub(super) async fn router_renewal(
             }],
         );
     }
+    // Renewal must not depend on a global room enumeration.
+    mock.fail_rooms
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let (barrier, arrived) = RenewalBarrier::arm();
     *mock.control.renewal_barrier.lock().unwrap() = Some(barrier.clone());
     let body = serde_json::to_vec(&json!({"op":"renew","admission":admission})).unwrap();
@@ -172,6 +175,30 @@ pub(super) async fn router_renewal(
     assert_eq!(mock.updates.lock().unwrap().len(), 2);
     mock.fail_updates.lock().unwrap().clear();
     mock.updates.lock().unwrap().clear();
+    // A successful empty listing is harmless; an unreadable side is not empty.
+    let side = mock.rooms.lock().unwrap().remove(&side_key.0).unwrap();
+    let signed = proof(agent, host, path, &body);
+    assert_eq!(
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(mock.updates.lock().unwrap().len(), 1);
+    mock.updates.lock().unwrap().clear();
+    mock.fail_lists.lock().unwrap().insert(side_key.0.clone());
+    let signed = proof(agent, host, path, &body);
+    assert_eq!(
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(mock.updates.lock().unwrap().is_empty());
+    mock.fail_lists.lock().unwrap().clear();
+    mock.rooms.lock().unwrap().insert(side_key.0.clone(), side);
+    mock.fail_rooms
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     mock.rooms.lock().unwrap().get_mut(&sent[0].room).unwrap()[1]
         .attributes
         .insert("buzz.deadline".into(), "1".into());

@@ -1,7 +1,7 @@
 //! Renewal decisions contain absolute values; sending never extends a lease.
 use super::{presence::Seat, sweep::main_seat, Control, ControlError};
 use crate::state::AppState;
-use buzz_huddle_gate::{identity, parse_room, room_name, Name, Parsed, Party};
+use buzz_huddle_gate::{identity, room_name, Name, Parsed, Party};
 use livekit_api::services::room::UpdateParticipantOptions;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -64,29 +64,23 @@ impl Control {
         let old_deadline = holder.deadline;
         let new_fi = attributes.get("buzz.fi").cloned().unwrap_or_default();
         let mut sides = Vec::new();
-        for room in self
-            .rooms
-            .list_rooms(vec![])
-            .await
-            .map_err(|_| ControlError::Unavailable)?
-        {
-            let parsed = parse_room(&self.config.prefix, &room.name);
-            let Parsed::Ours(Name::Side {
-                community: c,
-                huddle: h,
-                agent,
-                admission,
-            }) = &parsed
-            else {
-                continue;
+        for seat in mains.values().filter(|seat| {
+            seat.party.owner.is_some()
+                && (identity(seat.party.key, seat.party.admission) == own
+                    || seat.party.owner == Some(party.key))
+        }) {
+            let name = Name::Side {
+                community,
+                huddle: huddle.as_u128(),
+                agent: seat.party.key,
+                admission: seat.party.admission,
             };
-            if *c != community || *h != huddle.as_u128() {
-                continue;
-            }
-            let agent_id = identity(*agent, *admission);
+            let room = room_name(&self.config.prefix, name);
+            let parsed = Parsed::Ours(name);
+            let agent_id = identity(seat.party.key, seat.party.admission);
             let infos = self
                 .rooms
-                .list_participants(&room.name)
+                .list_participants(&room)
                 .await
                 .map_err(|_| ControlError::Unavailable)?;
             for info in infos {
@@ -109,7 +103,7 @@ impl Control {
                     agent.deadline
                 };
                 sides.push(Update {
-                    room: room.name.clone(),
+                    room: room.clone(),
                     identity: info.identity.clone(),
                     deadline: holder_deadline.min(agent_deadline),
                     fi: if info.identity == own {

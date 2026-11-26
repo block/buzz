@@ -14,6 +14,7 @@ pub(super) struct Mock {
     pub control: Arc<super::Control>,
     pub data: Arc<Mutex<Vec<livekit_protocol::SendDataRequest>>>,
     pub updates: Arc<Mutex<Vec<livekit_protocol::UpdateParticipantRequest>>>,
+    pub fail_rooms: Arc<std::sync::atomic::AtomicBool>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
@@ -48,6 +49,8 @@ impl Mock {
         let fail_updates = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let fail_lists = Arc::new(Mutex::new(HashSet::<String>::new()));
         let list_failures = fail_lists.clone();
+        let fail_rooms = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let room_failure = fail_rooms.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let removal_failures = fail_removals.clone();
         let data = Arc::new(Mutex::new(Vec::<livekit_protocol::SendDataRequest>::new()));
@@ -60,76 +63,137 @@ impl Mock {
         let removals = removed.clone();
         let server = tokio::spawn(async move {
             axum::serve(
-            listener,
-            Router::new()
-                .route(
-                    "/twirp/livekit.RoomService/ListRooms",
-                    post(move || {
-                        let rooms = listed
-                            .lock()
-                            .unwrap()
-                            .keys()
-                            .map(|name| livekit_protocol::Room {
-                                name: name.clone(),
-                                sid: format!("RM_{name}"),
-                                ..Default::default()
-                            })
-                            .collect();
-                        async move { livekit_protocol::ListRoomsResponse { rooms }.encode_to_vec() }
-                    }),
-                )
-                .route(
-                    "/twirp/livekit.RoomService/ListParticipants",
-                    post(move |body: axum::body::Bytes| {
-                        let req = livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
-                        let fail = list_failures.lock().unwrap().contains(&req.room);
-                        let participants = participants
-                            .lock()
-                            .unwrap()
-                            .get(&req.room)
-                            .cloned()
-                            .unwrap_or_default();
-                        async move {
-                            if fail { (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response() } else { livekit_protocol::ListParticipantsResponse { participants }.encode_to_vec().into_response() }
-                        }
-                    }),
-                )
-                .route("/twirp/livekit.RoomService/SendData", post(move |body: axum::body::Bytes| {
-                    let req = livekit_protocol::SendDataRequest::decode(body).unwrap();
-                    sent_data.lock().unwrap().push(req);
-                    async { Vec::<u8>::new() }
-                }))
-                .route("/twirp/livekit.RoomService/UpdateParticipant", post(move |body: axum::body::Bytes| {
-                    let req = livekit_protocol::UpdateParticipantRequest::decode(body).unwrap();
-                    written.lock().unwrap().push(req.clone());
-                    let response = if failures.lock().unwrap().contains(&(req.room.clone(),req.identity.clone())) {
-                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response()
-                    } else {
-                        let mut rooms = updated_rooms.lock().unwrap();
-                        let info = rooms.get_mut(&req.room).and_then(|infos| infos.iter_mut().find(|p|p.identity==req.identity));
-                        if let Some(info) = info {
-                            assert!(req.permission.is_none(), "renewal must not change permissions");
-                            for (key,value) in req.attributes {
-                                if value.is_empty() { info.attributes.remove(&key); } else { info.attributes.insert(key,value); }
+                listener,
+                Router::new()
+                    .route(
+                        "/twirp/livekit.RoomService/ListRooms",
+                        post(move || {
+                            let fail = room_failure.load(std::sync::atomic::Ordering::Relaxed);
+                            let rooms = listed
+                                .lock()
+                                .unwrap()
+                                .keys()
+                                .map(|name| livekit_protocol::Room {
+                                    name: name.clone(),
+                                    sid: format!("RM_{name}"),
+                                    ..Default::default()
+                                })
+                                .collect();
+                            async move {
+                                if fail {
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                                } else {
+                                    livekit_protocol::ListRoomsResponse { rooms }
+                                        .encode_to_vec()
+                                        .into_response()
+                                }
                             }
-                            info.encode_to_vec().into_response()
-                        } else { (axum::http::StatusCode::NOT_FOUND, r#"{"code":"not_found","msg":"absent"}"#).into_response() }
-                    };
-                    async { response }
-                }))
-                .route(
-                    "/twirp/livekit.RoomService/RemoveParticipant",
-                    post(move |body: axum::body::Bytes| {
-                        let req = livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
-                        let key = (req.room, req.identity);
-                        removals.lock().unwrap().push(key.clone());
-                        let fail = removal_failures.lock().unwrap().contains(&key);
-                        async move { if fail { (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response() } else { Vec::<u8>::new().into_response() } }
-                    }),
-                ),
-        )
-        .await
-        .unwrap();
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/ListParticipants",
+                        post(move |body: axum::body::Bytes| {
+                            let req =
+                                livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
+                            let fail = list_failures.lock().unwrap().contains(&req.room);
+                            let participants = participants
+                                .lock()
+                                .unwrap()
+                                .get(&req.room)
+                                .cloned()
+                                .unwrap_or_default();
+                            async move {
+                                if fail {
+                                    (
+                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        r#"{"code":"unavailable","msg":"injected"}"#,
+                                    )
+                                        .into_response()
+                                } else {
+                                    livekit_protocol::ListParticipantsResponse { participants }
+                                        .encode_to_vec()
+                                        .into_response()
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/SendData",
+                        post(move |body: axum::body::Bytes| {
+                            let req = livekit_protocol::SendDataRequest::decode(body).unwrap();
+                            sent_data.lock().unwrap().push(req);
+                            async { Vec::<u8>::new() }
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/UpdateParticipant",
+                        post(move |body: axum::body::Bytes| {
+                            let req =
+                                livekit_protocol::UpdateParticipantRequest::decode(body).unwrap();
+                            written.lock().unwrap().push(req.clone());
+                            let response = if failures
+                                .lock()
+                                .unwrap()
+                                .contains(&(req.room.clone(), req.identity.clone()))
+                            {
+                                (
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    r#"{"code":"unavailable","msg":"injected"}"#,
+                                )
+                                    .into_response()
+                            } else {
+                                let mut rooms = updated_rooms.lock().unwrap();
+                                let info = rooms.get_mut(&req.room).and_then(|infos| {
+                                    infos.iter_mut().find(|p| p.identity == req.identity)
+                                });
+                                if let Some(info) = info {
+                                    assert!(
+                                        req.permission.is_none(),
+                                        "renewal must not change permissions"
+                                    );
+                                    for (key, value) in req.attributes {
+                                        if value.is_empty() {
+                                            info.attributes.remove(&key);
+                                        } else {
+                                            info.attributes.insert(key, value);
+                                        }
+                                    }
+                                    info.encode_to_vec().into_response()
+                                } else {
+                                    (
+                                        axum::http::StatusCode::NOT_FOUND,
+                                        r#"{"code":"not_found","msg":"absent"}"#,
+                                    )
+                                        .into_response()
+                                }
+                            };
+                            async { response }
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/RemoveParticipant",
+                        post(move |body: axum::body::Bytes| {
+                            let req =
+                                livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
+                            let key = (req.room, req.identity);
+                            removals.lock().unwrap().push(key.clone());
+                            let fail = removal_failures.lock().unwrap().contains(&key);
+                            async move {
+                                if fail {
+                                    (
+                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        r#"{"code":"unavailable","msg":"injected"}"#,
+                                    )
+                                        .into_response()
+                                } else {
+                                    Vec::<u8>::new().into_response()
+                                }
+                            }
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
         });
         let control = Arc::new(
             super::Control::connect(super::LiveKitConfig {
@@ -155,6 +219,7 @@ impl Mock {
             fail_updates,
             fail_removals,
             fail_lists,
+            fail_rooms,
             server,
         }
     }

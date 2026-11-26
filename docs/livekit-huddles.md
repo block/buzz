@@ -120,6 +120,9 @@ is a separate RPC, and a partial failure only leaves a seat at its older,
 shorter deadline, which is safe; the response reports the admission's own
 deadline, not an atomic renewal of every seat. Clients renew at half the
 lease. A failed renew is not an eviction; the deadline is.
+Candidate side-room names come from validated agent admissions in the main
+room, without a global room listing. A successful empty participant listing
+has no seats to update; a failed listing makes the decision unavailable.
 
 An attribute change makes LiveKit refresh the token at once
 (`participant.go:859-890`, `roommanager.go:627-632`), and that update can
