@@ -26,7 +26,8 @@ jobs:
   tlc:
     name: TLC model check
     runs-on: ubuntu-latest
-    # About 35 minutes on 4 cores, most of it the two largest LiveKit checks.
+    # About 35 minutes on 4 cores and 57 on 2, most of it the two largest
+    # LiveKit checks.  Slower hosted cores may take half as long again.
     timeout-minutes: 90
     permissions:
       contents: read

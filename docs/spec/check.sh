@@ -223,7 +223,8 @@ check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 # two, puts every seat in its own admission's community, and ValidIn reads only
 # that community, so a second community cannot change whether a seat is swept.
 # Restarts are checked twice: liveness with one human, and safety with two, so
-# a non-owner human still meets a restart.
+# a non-owner human still meets a restart.  Separation under restart is argued,
+# not checked: one community cannot leak, and Restart only removes seats.
 ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
 RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
 HISTORY='s/History = FALSE/History = TRUE/'
