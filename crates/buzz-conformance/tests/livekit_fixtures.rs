@@ -693,13 +693,13 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             edit(|t| t.push(update(23, side_room()))),
             Some(22),
         ),
-        // A dependent failing `side_valid` (here, widened) cannot be recorded.
+        // A dependent whose live permissions exceed the table cannot be recorded.
         (
             "livekit_bad_renew_invalid_side",
             edit(|t| renewed(t)[1].seat.can_publish_data = true),
             Some(19),
         ),
-        // A dependent failing `main_seat` cannot be recorded.
+        // A dependent the table refuses on its inputs cannot be recorded.
         (
             "livekit_bad_renew_unauthorized",
             edit(|t| renewed(t)[1].decision.party.authorized = false),

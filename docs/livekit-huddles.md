@@ -357,8 +357,8 @@ Replay proves, strictly by the end of the trace:
 - mints and refusals agree with the table on their own inputs and name the
   room's agent; one request may mint several rooms, never one room twice;
 - a `renew` records only the caller's main seat and the caller's side seats
-  in its own huddle (as holder or agent), each judged as a `keep` is, so a
-  dependent failing `main_seat` or `side_valid` cannot be recorded. An
+  in its own huddle (as holder or agent), each judged as a `keep` is: the
+  table covers its recorded inputs and live permissions. An
   `update` must name a seat its renew recorded, with the decided deadline,
   at most once. It may land after that seat is denied (the model's late
   `ApplyRenew`); the removal stays owed. A renewal never applied is legal;
@@ -367,7 +367,9 @@ Replay proves, strictly by the end of the trace:
 
 It does not prove that any deny was necessary, nor what caused a mint (that
 a webhook never mints is the emitter's and the model's obligation), nor
-that a decided deadline is right. No step carries `buzz.fi`. A failed
+that a decided deadline is right, nor that `main_seat`/`side_valid`
+checks beyond the table (expiry, parent binding, presence) excluded a seat:
+the relay's renewal journey binds those rejections to the plan. No step carries `buzz.fi`. A failed
 removal emits nothing, so its obligation stays open until a later pass.
 Bad fixtures for each live beside the existing ones.
 
