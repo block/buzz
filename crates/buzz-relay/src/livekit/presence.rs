@@ -74,47 +74,62 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
         && !p.can_manage_agent_session
 }
 
-/// Check the original assertion's issuer and issuance cutoff for both keys.
+/// Validate protected FI evidence and return whether it proves owner fallback.
 /// The mint already capped the protected deadline by every authority expiry.
-fn fi_allowed(
+fn fi_owner_allowed(
     state: &AppState,
     info: &ParticipantInfo,
     seat: &Seat,
-    required: bool,
+    enforcing: bool,
 ) -> Result<bool, ControlError> {
-    let Some(raw) = info.attributes.get("buzz.fi") else {
-        return Ok(!required);
+    let Some(raw) = info.attributes.get("buzz.fi").filter(|raw| !raw.is_empty()) else {
+        return if enforcing {
+            Err(ControlError::Denied)
+        } else {
+            Ok(false)
+        };
     };
-    let Some((issuer, issued_raw)) = raw.rsplit_once(' ') else {
-        return Ok(false);
-    };
-    if issuer.is_empty() || issuer.chars().any(char::is_whitespace) {
-        return Ok(false);
+    let mut fields = raw.split(' ');
+    let issuer = fields.next().ok_or(ControlError::Denied)?;
+    let issued_raw = fields.next().ok_or(ControlError::Denied)?;
+    let owner_raw = fields.next();
+    if fields.next().is_some() || issuer.is_empty() || issuer.chars().any(char::is_whitespace) {
+        return Err(ControlError::Denied);
     }
-    let Some(issued_s) = issued_raw.parse::<i64>().ok() else {
-        return Ok(false);
-    };
+    if let Some(owner) = owner_raw {
+        if seat
+            .party
+            .owner
+            .is_none_or(|key| hex::encode(key.to_bytes()) != owner)
+        {
+            return Err(ControlError::Denied);
+        }
+    }
+    let issued_s = issued_raw
+        .parse::<i64>()
+        .map_err(|_| ControlError::Denied)?;
     if issued_s < 0 || issued_s.to_string() != issued_raw {
+        return Err(ControlError::Denied);
+    }
+    let issued = chrono::DateTime::from_timestamp(issued_s, 0).ok_or(ControlError::Denied)?;
+    if !enforcing {
         return Ok(false);
     }
-    let Some(issued) = chrono::DateTime::from_timestamp(issued_s, 0) else {
-        return Ok(false);
-    };
     let deny = state
         .nip_fi_deny_map
         .as_ref()
         .ok_or(ControlError::Unavailable)?;
-    let mut allowed = true;
     for key in std::iter::once(seat.party.key).chain(seat.party.owner) {
         let key =
             nostr::PublicKey::from_slice(&key.to_bytes()).map_err(|_| ControlError::Denied)?;
         match deny.deny_status(issuer, &key, issued, chrono::Utc::now()) {
             buzz_auth::DenyStatus::Allowed => {}
-            buzz_auth::DenyStatus::Denied => allowed = false,
-            buzz_auth::DenyStatus::Unavailable => return Err(ControlError::Denied),
+            buzz_auth::DenyStatus::Denied | buzz_auth::DenyStatus::Unavailable => {
+                return Err(ControlError::Denied)
+            }
         }
     }
-    Ok(allowed)
+    Ok(owner_raw.is_some())
 }
 
 pub(super) async fn authorized(
@@ -154,9 +169,10 @@ async fn check(
         return Err(ControlError::Denied);
     }
     let mode = crate::nip_fi_policy::effective(state.config.nip_fi.mode, policy.requires_nip_fi);
-    if mode.denies_unconditionally() || (mode.enforces() && !fi_allowed(state, info, seat, true)?) {
+    if mode.denies_unconditionally() {
         return Err(ControlError::Denied);
     }
+    let fi_owner = fi_owner_allowed(state, info, seat, mode.enforces())?;
     let actor = seat.party.key.to_bytes();
     let owner = seat.party.owner.map(Key::to_bytes);
     if let Some((_, Some(stored))) = state
@@ -170,7 +186,7 @@ async fn check(
         }
     }
     for key in std::iter::once(actor).chain(owner) {
-        let token_owner = if key == actor && state.config.allow_nip_oa_auth {
+        let token_owner = if key == actor && (state.config.allow_nip_oa_auth || fi_owner) {
             owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
         } else {
             None
