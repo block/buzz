@@ -47,6 +47,10 @@ pub struct Control {
     pub(super) rooms: RoomClient,
     pub(super) wake: tokio::sync::Notify,
     #[cfg(test)]
+    pub(super) unavailable_main: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(super) renewal_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pub(super) trace_steps: std::sync::Mutex<Vec<buzz_conformance::livekit::HuddleStep>>,
     #[cfg(test)]
     pub(super) renewal_barrier:
@@ -79,6 +83,10 @@ impl Control {
             config,
             rooms,
             wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            unavailable_main: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            renewal_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             trace_steps: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -249,7 +257,7 @@ fn mint(
         iss: &config.api_key,
         sub: &identity,
         nbf: now,
-        exp: deadline.min(now.saturating_add(600)),
+        exp: deadline,
         video: VideoGrants {
             room_join: true,
             room: room.clone(),

@@ -14,9 +14,10 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).require_relay_membership = false;
+    let host = format!("parent-{}.local", Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&format!("parent-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(&host)
         .await
         .unwrap()
         .id;
@@ -116,7 +117,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     mock.rooms
         .lock()
         .unwrap()
-        .insert(grant.room.clone(), vec![info]);
+        .insert(grant.room.clone(), vec![info.clone()]);
     mock.control.sweep(&state).await.unwrap();
     assert!(mock.removed.lock().unwrap().is_empty());
     super::liveness_tests::query_presence(
@@ -129,6 +130,127 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         &grant.room,
     )
     .await;
+    // Parent deletion must revoke already-seated ephemeral admissions.
+    let agent_keys = Keys::generate();
+    for scope in [parent, child] {
+        state
+            .db
+            .add_member(
+                community,
+                scope,
+                &agent_keys.public_key().to_bytes(),
+                buzz_db::channel::MemberRole::Member,
+                Some(&creator.public_key().to_bytes()),
+            )
+            .await
+            .unwrap();
+    }
+    let agent = Party {
+        key: Key::from_bytes(agent_keys.public_key().to_bytes()),
+        admission: 2,
+        owner: Some(party.key),
+        ..party
+    };
+    let side = Room::Side {
+        community: party.community,
+        huddle: child.as_u128(),
+        agent,
+    };
+    let mut agent_info = super::sweep_postgres_tests::participant(
+        &mock,
+        &agent,
+        &Room::Main {
+            community: party.community,
+            huddle: child.as_u128(),
+        },
+        parent,
+        vec![TrackSource::Microphone as i32],
+        false,
+        grant.deadline,
+    );
+    let mut side_info = super::sweep_postgres_tests::participant(
+        &mock,
+        &party,
+        &side,
+        parent,
+        vec![TrackSource::Microphone as i32],
+        false,
+        grant.deadline,
+    );
+    agent_info.attributes.remove("buzz.fi");
+    side_info.attributes.remove("buzz.fi");
+    let side_room = format!("{}:agent:{}", grant.room, agent_info.identity);
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(grant.room.clone(), vec![info.clone(), agent_info.clone()]);
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(side_room.clone(), vec![side_info.clone()]);
+    mock.control.sweep(&state).await.unwrap();
+    assert!(mock.removed.lock().unwrap().is_empty());
+    let snapshot = mock.rooms.lock().unwrap().clone();
+    let path = format!("/huddle/{child}");
+    let body =
+        serde_json::to_vec(&serde_json::json!({"op":"renew","admission":grant.admission})).unwrap();
+    let signed = super::postgres_tests::proof(&creator, &host, &path, &body);
+    assert_eq!(
+        super::postgres_tests::request_with_tag(
+            Arc::new(state.clone()),
+            &host,
+            &path,
+            &signed,
+            &body,
+            None
+        )
+        .await
+        .0,
+        axum::http::StatusCode::OK
+    );
+    state
+        .db
+        .soft_delete_channel(community, parent)
+        .await
+        .unwrap();
+    assert!(grant.deadline > chrono::Utc::now().timestamp() as u64);
+    let signed = super::postgres_tests::proof(&creator, &host, &path, &body);
+    let status = super::postgres_tests::request_with_tag(
+        Arc::new(state.clone()),
+        &host,
+        &path,
+        &signed,
+        &body,
+        None,
+    )
+    .await
+    .0;
+    mock.control.sweep(&state).await.unwrap();
+    let mut removed = std::mem::take(&mut *mock.removed.lock().unwrap());
+    removed.sort();
+    let mut expected = vec![
+        (grant.room.clone(), info.identity.clone()),
+        (grant.room.clone(), agent_info.identity),
+        (side_room.clone(), side_info.identity),
+    ];
+    expected.sort();
+    assert_eq!(
+        (status, removed),
+        (axum::http::StatusCode::FORBIDDEN, expected),
+        "deleted parent retained existing admissions"
+    );
+    sqlx::query("UPDATE channels SET deleted_at=NULL WHERE community_id=$1 AND id=$2")
+        .bind(community.as_uuid())
+        .bind(parent)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    *mock.rooms.lock().unwrap() = snapshot;
+    mock.rooms.lock().unwrap().remove(&side_room);
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(grant.room.clone(), vec![info]);
     sqlx::query("UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND id=$2")
         .bind(community.as_uuid())
         .bind(real_link)

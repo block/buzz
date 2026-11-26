@@ -170,7 +170,7 @@ async fn check(
         }
     }
     for key in std::iter::once(actor).chain(owner) {
-        let token_owner = if key == actor {
+        let token_owner = if key == actor && state.config.allow_nip_oa_auth {
             owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
         } else {
             None

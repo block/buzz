@@ -260,6 +260,12 @@ pub(super) async fn main_seat(
     huddle: u128,
     info: &ParticipantInfo,
 ) -> Result<Option<Seat>, ControlError> {
+    #[cfg(test)]
+    if state.livekit.as_ref().is_some_and(|control| {
+        control.unavailable_main.lock().unwrap().as_deref() == Some(&info.identity)
+    }) {
+        return Err(ControlError::Unavailable);
+    }
     let Some(mut seat) = presence::seat(info, community, chrono::Utc::now().timestamp() as u64)
     else {
         return Ok(None);

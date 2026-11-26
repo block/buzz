@@ -6,7 +6,7 @@ use nostr::Keys;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
-fn participant(
+pub(super) fn participant(
     mock: &Mock,
     party: &Party,
     room: &Room,
@@ -74,6 +74,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).require_relay_membership = true;
+    Arc::make_mut(&mut state.config).allow_nip_oa_auth = true;
     Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
     state.nip_fi_deny_map = Some(deny_map());
     let mock = Mock::configured(super::test_support::TestConfig {
@@ -81,9 +82,10 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         ..Default::default()
     })
     .await;
+    let host = format!("sweep-{}.local", Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&format!("sweep-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(&host)
         .await
         .unwrap()
         .id;
@@ -260,8 +262,88 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         );
     }
 
+    // A known owner main still bounds its side seat when the agent check is unavailable.
+    let mut unavailable_state = state.clone();
+    unavailable_state.livekit = Some(mock.control.clone());
+    *mock.control.unavailable_main.lock().unwrap() = Some(agent_main.identity.clone());
+    for conflict in [false, true] {
+        let mut rooms = baseline.clone();
+        if conflict {
+            rooms.get_mut(&side_name).unwrap()[0]
+                .attributes
+                .insert("buzz.deadline".into(), (deadline + 1).to_string());
+        }
+        *mock.rooms.lock().unwrap() = rooms;
+        assert!(mock.control.sweep(&unavailable_state).await.is_err());
+        assert_eq!(
+            removals(&mock),
+            if conflict {
+                vec![(side_name.clone(), owner_side.identity.clone())]
+            } else {
+                vec![]
+            },
+            "known holder binding must precede unavailable agent deferral"
+        );
+    }
+    *mock.control.unavailable_main.lock().unwrap() = None;
+
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &agent_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    // Mint using direct membership, with delegated membership explicitly disabled.
+    let mut direct = state.clone();
+    Arc::make_mut(&mut direct.config).allow_nip_oa_auth = false;
+    Arc::make_mut(&mut direct.config).nip_fi.mode = buzz_auth::NipFiMode::Off;
+    direct.livekit = Some(mock.control.clone());
+    let path = format!("/huddle/{huddle}");
+    let body = br#"{"op":"join"}"#;
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner_key, &agent_key.public_key(), "").unwrap();
+    let proof = super::postgres_tests::proof(&agent_key, &host, &path, body);
+    let (status, response) = super::postgres_tests::request_with_tag(
+        Arc::new(direct.clone()),
+        &host,
+        &path,
+        &proof,
+        body,
+        Some(&tag),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{response:?}");
+    let grant = &response["grant"];
+    let claims = jsonwebtoken::decode::<serde_json::Value>(
+        grant["token"].as_str().unwrap(),
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    let mut direct_main = agent_main.clone();
+    direct_main.identity = grant["identity"].as_str().unwrap().to_owned();
+    direct_main.attributes = serde_json::from_value(claims["attributes"].clone()).unwrap();
+    *mock.rooms.lock().unwrap() = HashMap::from([(main_name.clone(), vec![direct_main.clone()])]);
+    mock.control.sweep(&direct).await.unwrap();
+    assert!(removals(&mock).is_empty());
+    let _ = state
+        .db
+        .remove_relay_member(community, &agent_key.public_key().to_hex(), &owner_key)
+        .await
+        .unwrap();
+    mock.control.sweep(&direct).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), direct_main.identity)],
+        "disabled owner fallback retained a revoked direct member"
+    );
     let _ = state
         .db
         .add_relay_member(

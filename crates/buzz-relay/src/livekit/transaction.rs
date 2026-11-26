@@ -68,7 +68,13 @@ pub(super) async fn prepare(
             buzz_db::DbError::ChannelNotFound(_) => denied(),
             _ => Error::unavailable(),
         })?;
-        if archived.is_some() {
+        let live = buzz_db::channel_members::channel_write_settings_in_transaction(
+            membership.tx(),
+            *scope,
+        )
+        .await
+        .map_err(|_| Error::unavailable())?;
+        if archived.is_some() || live.is_none() {
             return Err(denied());
         }
     }
