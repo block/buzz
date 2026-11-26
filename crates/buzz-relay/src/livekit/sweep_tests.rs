@@ -196,6 +196,38 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             vec![owner_side.clone(), agent_side.clone()],
         ),
     ]);
+    // Retain the exact successful gate inputs for the trace emitter. Both
+    // side roles must preserve their own admission and the named agent.
+    let mut mains = HashMap::new();
+    for info in [&owner_main, &agent_main] {
+        let seat = super::sweep::main_seat(&state, owner.community, huddle.as_u128(), info)
+            .await
+            .unwrap()
+            .unwrap();
+        mains.insert((main_name.clone(), info.identity.clone()), seat);
+    }
+    let parsed = buzz_huddle_gate::parse_room("buzz-http-test", &side_name);
+    for (info, expected) in [(&owner_side, owner), (&agent_side, agent)] {
+        let (holder, checked_room) = mock
+            .control
+            .side_decision(&state, &parsed, info, &mains)
+            .await
+            .unwrap()
+            .unwrap();
+        let fields = |p: Party| (p.key, p.admission, p.community, p.owner, p.authorized);
+        assert_eq!(fields(holder), fields(expected));
+        let Room::Side {
+            community: checked_community,
+            huddle: checked_huddle,
+            agent: checked_agent,
+        } = checked_room
+        else {
+            panic!("side decision returned main room");
+        };
+        assert_eq!(checked_community, owner.community);
+        assert_eq!(checked_huddle, huddle.as_u128());
+        assert_eq!(fields(checked_agent), fields(agent));
+    }
     *mock.rooms.lock().unwrap() = baseline.clone();
     let main_room = main_name.clone();
     mock.fail_lists.lock().unwrap().insert(main_room.clone());
@@ -234,6 +266,59 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         removals(&mock).is_empty(),
         "all four permitted seats survive"
     );
+
+    // Exercise permission drift through the real RoomClient update RPC. The
+    // periodic worker must retire the widened side seat before lease expiry.
+    let widened = ParticipantPermission {
+        can_publish: true,
+        can_publish_sources: mic.clone(),
+        ..agent_side.permission.clone().unwrap()
+    };
+    mock.control
+        .rooms
+        .update_participant(
+            &side_name,
+            &agent_side.identity,
+            livekit_api::services::room::UpdateParticipantOptions {
+                permission: Some(widened.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.control
+            .rooms
+            .list_participants(&side_name)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.identity == agent_side.identity)
+            .unwrap()
+            .permission,
+        Some(widened)
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(
+        mock.control
+            .clone()
+            .run(Arc::new(state.clone()), stop.clone()),
+    );
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while mock.removed.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    stop.cancel();
+    runner.await.unwrap();
+    observed.expect("permission drift must be removed on the next tick");
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), agent_side.identity.clone())]
+    );
+    assert!((chrono::Utc::now().timestamp() as u64) < deadline);
+    *mock.rooms.lock().unwrap() = baseline.clone();
 
     // Another device of the owner cannot replace the missing exact main identity.
     let other_owner = Party {

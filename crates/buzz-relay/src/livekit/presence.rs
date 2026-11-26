@@ -46,13 +46,12 @@ pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64) -> Option<
     })
 }
 
+#[allow(deprecated)] // The pinned protocol still carries recorder/agent on the wire.
 pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, grant: Grant) -> bool {
     let Some(p) = permission else {
         return false;
     };
-    let mut sources = p.can_publish_sources.clone();
-    sources.sort_unstable();
-    let mut expected = match grant.publish {
+    let expected = match grant.publish {
         Sources::None => vec![],
         Sources::Mic => vec![TrackSource::Microphone as i32],
         Sources::MicCameraScreen => vec![
@@ -61,13 +60,16 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
             TrackSource::ScreenShare as i32,
         ],
     };
-    expected.sort_unstable();
-    p.can_publish == (grant.publish != Sources::None)
-        && p.can_subscribe == grant.subscribe
-        && sources == expected
+    (!p.can_publish || (!p.can_publish_sources.is_empty() && grant.publish != Sources::None))
+        && (!p.can_subscribe || grant.subscribe)
+        && p.can_publish_sources
+            .iter()
+            .all(|source| expected.contains(source))
         && !p.can_publish_data
         && !p.can_update_metadata
         && !p.hidden
+        && !p.recorder
+        && !p.agent
         && !p.can_subscribe_metrics
         && !p.can_manage_agent_session
 }
@@ -228,6 +230,80 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[allow(deprecated)]
+    fn wire_permissions_must_be_a_subset_without_extra_privileges() {
+        let grant = Grant {
+            publish: Sources::Mic,
+            subscribe: false,
+        };
+        let mic = ParticipantPermission {
+            can_publish: true,
+            can_publish_sources: vec![TrackSource::Microphone as i32],
+            ..Default::default()
+        };
+        assert!(permissions_match(Some(&mic), grant));
+        assert!(permissions_match(
+            Some(&ParticipantPermission::default()),
+            grant
+        ));
+        assert!(!permissions_match(None, grant));
+        let mut cases = Vec::new();
+        for sources in [vec![], vec![999], vec![TrackSource::Camera as i32]] {
+            cases.push(ParticipantPermission {
+                can_publish_sources: sources,
+                ..mic.clone()
+            });
+        }
+        cases.extend([
+            ParticipantPermission {
+                can_subscribe: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                can_publish_data: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                can_update_metadata: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                hidden: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                recorder: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                agent: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                can_subscribe_metrics: true,
+                ..mic.clone()
+            },
+            ParticipantPermission {
+                can_manage_agent_session: true,
+                ..mic.clone()
+            },
+        ]);
+        for wire in cases {
+            assert!(
+                !permissions_match(Some(&wire), grant),
+                "accepted wider wire: {wire:?}"
+            );
+        }
+        assert!(!permissions_match(
+            Some(&mic),
+            Grant {
+                publish: Sources::None,
+                subscribe: true
+            }
+        ));
+    }
+
     #[test]
     fn deadline_boundary_is_exclusive() {
         let mut info = ParticipantInfo {

@@ -156,6 +156,21 @@ impl Control {
         info: &ParticipantInfo,
         mains: &Mains,
     ) -> Result<bool, ControlError> {
+        Ok(self
+            .side_decision(state, parsed, info, mains)
+            .await?
+            .is_some())
+    }
+
+    // Return the exact parties passed to decide so tracing never reauthorizes
+    // against a newer snapshot or invents inputs for an early refusal.
+    pub(super) async fn side_decision(
+        &self,
+        state: &AppState,
+        parsed: &Parsed,
+        info: &ParticipantInfo,
+        mains: &Mains,
+    ) -> Result<Option<(buzz_huddle_gate::Party, Room)>, ControlError> {
         let Parsed::Ours(Name::Side {
             community,
             huddle,
@@ -163,7 +178,7 @@ impl Control {
             admission,
         }) = parsed
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let main = room_name(
             &self.config.prefix,
@@ -179,7 +194,7 @@ impl Control {
             agent,
             presence::seat(info, *community, chrono::Utc::now().timestamp() as u64),
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let now = chrono::Utc::now().timestamp() as u64;
         if holder.deadline <= now
@@ -188,19 +203,18 @@ impl Control {
             || seat.party.owner != holder.party.owner
             || seat.parent != holder.parent
         {
-            return Ok(false);
+            return Ok(None);
         }
         seat.party.authorized =
             presence::authorized(state, Uuid::from_u128(*huddle), info, &seat).await?;
-        Ok(decide(
-            &seat.party,
-            &Room::Side {
-                community: *community,
-                huddle: *huddle,
-                agent: agent.party,
-            },
-        )
-        .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant)))
+        let room = Room::Side {
+            community: *community,
+            huddle: *huddle,
+            agent: agent.party,
+        };
+        Ok(decide(&seat.party, &room)
+            .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
+            .then_some((seat.party, room)))
     }
 }
 

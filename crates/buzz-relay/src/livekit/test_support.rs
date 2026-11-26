@@ -147,10 +147,9 @@ impl Mock {
                                     infos.iter_mut().find(|p| p.identity == req.identity)
                                 });
                                 if let Some(info) = info {
-                                    assert!(
-                                        req.permission.is_none(),
-                                        "renewal must not change permissions"
-                                    );
+                                    if let Some(permission) = req.permission {
+                                        info.permission = Some(permission);
+                                    }
                                     for (key, value) in req.attributes {
                                         if value.is_empty() {
                                             info.attributes.remove(&key);
