@@ -815,22 +815,26 @@ async fn renew_extends_the_seat_in_place() {
 fn hold(room: &str, secs: u64) {
     let f = std::env::var("LKPROXY_FAIL").unwrap();
     let _ = std::fs::remove_file(format!("{f}.held"));
+    let _ = std::fs::remove_file(format!("{f}.hold.hit"));
     std::fs::write(format!("{f}.tmp"), format!("{room} {secs}")).unwrap();
     std::fs::rename(format!("{f}.tmp"), format!("{f}.hold")).unwrap();
 }
 
-/// Whether the proxy claimed the hold, clearing an unclaimed one.
+/// Whether the proxy served the hold in full, clearing an unclaimed one.
 fn release() -> bool {
     let f = std::env::var("LKPROXY_FAIL").unwrap();
     let _ = std::fs::remove_file(format!("{f}.hold"));
-    std::fs::remove_file(format!("{f}.held")).is_ok()
+    let _ = std::fs::remove_file(format!("{f}.held"));
+    std::fs::remove_file(format!("{f}.hold.hit")).is_ok()
 }
 
 /// Gate 8, delayed renewal. A renew held past the seat's deadline is refused
 /// (`old_deadline <= now`) and the seat goes at that deadline, not before and
 /// within a tick; a renew held while the owner removes the member keeps the
-/// seat no longer than a tick. Control: `HOLD = 0` applies the renew in time,
-/// and the first arm fails on "seat outlived its deadline".
+/// seat no longer than a tick. Controls: `HOLD = 0` applies the renew in time,
+/// and the first arm fails on "seat outlived its deadline"; without the 9001
+/// the held renew succeeds, and the second fails on "renew applied across the
+/// revoke".
 #[tokio::test]
 #[ignore = "requires a LiveKit-wired relay behind lkproxy, the pinned livekit-server"]
 async fn a_renew_held_past_its_deadline_or_a_revoke_keeps_no_seat() {
@@ -864,7 +868,7 @@ async fn a_renew_held_past_its_deadline_or_a_revoke_keeps_no_seat() {
     moderate(&owner, 9000, &ch, &member).await;
     let grant = join("127.0.0.1", &member, &ch).await.expect("member joins");
     let seat = Seat::hold(grant["token"].as_str().unwrap(), 120).await;
-    hold(room, 2);
+    hold(room, 4);
     let renew = json!({"op": "renew", "admission": grant["admission"]});
     let revoke = async {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
