@@ -338,7 +338,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     assert_eq!(claims["video"]["canPublish"], false);
     assert_eq!(claims["video"]["canSubscribe"], true);
     super::webhook_tests::router_webhook(state.clone(), &mock, &host, &room, &mains).await;
-    super::renewal_tests::router_renewal(
+    super::renewal_postgres_tests::router_renewal(
         state.clone(),
         &mock,
         (&host, &path),

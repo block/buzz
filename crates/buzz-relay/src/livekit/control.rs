@@ -154,7 +154,27 @@ impl Control {
 pub(super) fn service_error(error: &livekit_api::services::ServiceError) -> &str {
     use livekit_api::services::{ServerError, ServiceError};
     match error {
-        ServiceError::Twirp(ServerError::Twirp(error)) => &error.code,
+        ServiceError::Twirp(ServerError::Twirp(error)) => match error.code.as_str() {
+            "canceled"
+            | "unknown"
+            | "invalid_argument"
+            | "malformed"
+            | "deadline_exceeded"
+            | "not_found"
+            | "bad_route"
+            | "already_exists"
+            | "permission_denied"
+            | "unauthenticated"
+            | "resource_exhausted"
+            | "failed_precondition"
+            | "aborted"
+            | "out_of_range"
+            | "unimplemented"
+            | "internal"
+            | "unavailable"
+            | "data_loss" => &error.code,
+            _ => "other",
+        },
         ServiceError::Twirp(ServerError::Request(error)) if error.is_timeout() => "timeout",
         ServiceError::Twirp(ServerError::Request(error)) if error.is_decode() => "response_decode",
         ServiceError::Twirp(ServerError::Request(_)) => "transport",

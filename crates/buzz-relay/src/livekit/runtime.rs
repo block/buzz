@@ -192,7 +192,7 @@ async fn lease_action(
 }
 
 #[cfg(test)]
-mod tests {
+mod postgres_tests {
     use super::*;
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
@@ -365,7 +365,11 @@ mod tests {
         );
         mock.server.abort();
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
     #[tokio::test]
     #[ignore = "requires Redis"]
     async fn lease_is_exclusive_and_only_its_holder_can_release() {

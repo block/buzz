@@ -611,6 +611,12 @@ jobs:
             --archive-file target/ci/backend-integration-tests.tar.zst \
             -E 'package(buzz-relay) and test(/^api::nip_fi::route_integration_tests::external_infra_redis::/)' \
             --run-ignored ignored-only
+      - name: LiveKit sweep lease regression
+        run: |
+          cargo nextest run \
+            --archive-file target/ci/backend-integration-tests.tar.zst \
+            -E 'package(buzz-relay) and test(/^livekit::runtime::tests::/)' \
+            --run-ignored ignored-only
       - name: Mesh ready-registry index regressions
         env:
           BUZZ_TEST_REDIS_URL: redis://localhost:6379

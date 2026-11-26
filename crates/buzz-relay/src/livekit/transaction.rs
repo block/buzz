@@ -32,7 +32,10 @@ pub(super) async fn prepare(
         .db
         .get_channel_for_event_write(tenant.community(), huddle)
         .await
-        .map_err(|_| Error::unavailable())?;
+        .map_err(|error| match error {
+            buzz_db::DbError::ChannelNotFound(_) => denied(),
+            _ => Error::unavailable(),
+        })?;
     if (channel.ttl_seconds.is_some() && parent == huddle)
         || (channel.ttl_seconds.is_none() && parent != huddle)
     {

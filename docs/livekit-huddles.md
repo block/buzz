@@ -251,19 +251,27 @@ That eviction is the guarantee, with these bounds:
 
 Under T1 and T2 a refreshed token can only be fresh for a participant the
 sweep would keep. Established media keeps flowing until the removal lands,
-so huddle authority ends within one sweep tick, not instantly.
+so huddle authority ends within one sweep tick, not instantly. T1 is an
+operational target under healthy dependencies, not a bound under arbitrary
+load or outages. The compose run with a 5 s tick admitted 200 concurrent joins
+in rooms of 10 and in a single room (`LK_ROOM=1000`); measured T1 maxima were
+472 ms and 83 ms respectively. Those are eviction latencies, not whole-pass
+sweep durations.
 
 ### The sweep
 
 The sweep runs `valid` on LiveKit participants and removes the invalid ones.
 It runs:
 
-- for one participant, on a verified `participant_joined` webhook;
-- for one pubkey's identities, on a ban, NIP-FI disconnect, owner revoke or
-  membership or role change (the existing disconnect hooks);
-- for every `<prefix>:` room, on a jittered 30 s tick (`ListRooms`,
-  `ListParticipants`). With Redis configured, one pod at a time holds the
-  tick, through a short `SET NX EX` lease. Either way the tick is idempotent.
+- on a verified `participant_joined` webhook;
+- on a ban, NIP-FI disconnect, owner revoke or membership or role change
+  (the existing disconnect hooks);
+- on a jittered 30 s tick.
+
+Every trigger runs a full pass over every `<prefix>:` room (`ListRooms`,
+`ListParticipants`), with eight concurrent operations. Total work scales with
+all rooms on the deployment. With Redis configured, one pod at a time holds
+the periodic tick through a short `SET NX EX` lease; each pass is idempotent.
 
 The webhook endpoint is `POST /livekit/webhook`, authenticated by LiveKit’s
 body-hash JWT in `Authorization`, using the configured API key and secret.
@@ -425,10 +433,10 @@ Seeded design errors and the property each must break:
 
 | Model action | Code |
 |---|---|
-| `MintMain`, `MintSide` | `livekit::grant` (`join`, `side_rooms` ops) → `buzz_huddle_gate::decide` → token |
-| `Valid` | `buzz_huddle_gate::decide` via `livekit::sweep::valid` |
-| `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
-| `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
+| `MintMain`, `MintSide` | `livekit::http` (`join`, `side_rooms` ops) → `Control::mint` → `buzz_huddle_gate::decide` → token |
+| `Valid` | `livekit::sweep::{main_seat, side_decision}` and `presence::authorized`, then `buzz_huddle_gate::decide` |
+| `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options`; a side seat’s own expiry or known attribute mismatch is checked before deferring on an unreadable main |
+| `LoseAuthority` | existing ban, membership, role, archive, channel deletion and NIP-FI paths; a definitive missing channel denies authority |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
 | `DecideRenew(i)`, `ApplyRenew(i)`, `AbandonRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_decision` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh; or the plan dropped when the recheck, commit or old-deadline check refuses it |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |

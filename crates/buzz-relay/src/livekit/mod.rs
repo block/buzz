@@ -21,16 +21,19 @@ pub use control::{Control, ControlError, GrantResponse};
 pub use runtime::Runtime;
 
 #[cfg(test)]
-mod parent_tests;
+#[path = "parent_tests.rs"]
+mod parent_postgres_tests;
 #[cfg(test)]
 mod postgres_tests;
 #[cfg(test)]
-mod sweep_tests;
+#[path = "sweep_tests.rs"]
+mod sweep_postgres_tests;
 #[cfg(test)]
 mod test_support;
 
 #[cfg(test)]
-mod renewal_tests;
+#[path = "renewal_tests.rs"]
+mod renewal_postgres_tests;
 
 #[cfg(test)]
 mod webhook_tests;
@@ -44,4 +47,5 @@ mod lifecycle_tests;
 mod trace;
 
 #[cfg(test)]
-mod authorization_tests;
+#[path = "authorization_tests.rs"]
+mod authorization_postgres_tests;

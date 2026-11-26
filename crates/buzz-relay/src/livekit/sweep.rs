@@ -138,9 +138,23 @@ impl Control {
                             huddle: *huddle,
                         },
                     );
-                    if unlisted.contains(&main)
-                        || unavailable.contains(&(main.clone(), info.identity.clone()))
-                        || unavailable.contains(&(main, identity(*agent, *admission)))
+                    // Unknown dependencies cannot override invalidity already
+                    // proved by this seat or a successfully checked holder.
+                    let locally_valid =
+                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64)
+                            .is_some_and(|seat| {
+                                mains
+                                    .get(&(main.clone(), info.identity.clone()))
+                                    .is_none_or(|holder| {
+                                        seat.deadline <= holder.deadline
+                                            && seat.party.owner == holder.party.owner
+                                            && seat.parent == holder.parent
+                                    })
+                            });
+                    if locally_valid
+                        && (unlisted.contains(&main)
+                            || unavailable.contains(&(main.clone(), info.identity.clone()))
+                            || unavailable.contains(&(main, identity(*agent, *admission))))
                     {
                         // A failed listing is unknown; a room absent from ListRooms is not.
                         // Unknown/deleted communities still fail closed.

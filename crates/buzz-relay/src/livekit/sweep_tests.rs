@@ -414,6 +414,30 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         "DenyProtected must retire otherwise valid protected seats"
     );
     Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    // Deletion is definitive authority loss, even with live protected leases.
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE id = $1")
+        .bind(huddle)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let deletion_result = mock.control.sweep(&state).await;
+    let deleted_removals = removals(&mock);
+    sqlx::query("UPDATE channels SET deleted_at = NULL WHERE id = $1")
+        .bind(huddle)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let mut deleted_expected = baseline
+        .iter()
+        .flat_map(|(room, seats)| {
+            seats
+                .iter()
+                .map(|seat| (room.clone(), seat.identity.clone()))
+        })
+        .collect::<Vec<_>>();
+    deleted_expected.sort();
+    assert!((chrono::Utc::now().timestamp() as u64) < deadline);
     mock.control.trace_steps.lock().unwrap().clear();
     *mock.rooms.lock().unwrap() = baseline.clone();
     let main_room = main_name.clone();
@@ -435,6 +459,23 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             .count(),
         2
     );
+    // An unreadable main cannot extend a side's own protected deadline.
+    let mut expired_side = agent_side.clone();
+    expired_side
+        .attributes
+        .insert("buzz.deadline".into(), "1".into());
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(side_name.clone(), vec![owner_side.clone(), expired_side]);
+    assert!(mock.control.sweep(&state).await.is_err());
+    let expired_removals = removals(&mock);
+    assert_eq!(
+        (deletion_result.is_ok(), deleted_removals, expired_removals),
+        (true, deleted_expected, vec![(side_name.clone(), agent_side.identity.clone())]),
+        "deleted huddle must remove all live seats; unreadable main must remove expired side and keep valid side"
+    );
+    *mock.rooms.lock().unwrap() = baseline.clone();
     mock.fail_lists.lock().unwrap().clear();
     mock.rooms.lock().unwrap().remove(&main_name);
     mock.control.sweep(&state).await.unwrap();
