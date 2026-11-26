@@ -335,8 +335,8 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
     assert!(event.contains("pub async fn huddle_started_link_exists_for_event_write("));
     let ingest = include_str!("../../buzz-relay/src/handlers/ingest.rs");
     assert!(ingest.contains(".huddle_started_link_exists_for_event_write("));
-    let audio = include_str!("../../buzz-relay/src/audio/handler.rs");
-    assert!(audio.contains(".huddle_started_link_exists("));
+    let admission = include_str!("../../buzz-relay/src/livekit/admission.rs");
+    assert!(admission.contains(".huddle_started_link_exists("));
 
     let workflow_sink = include_str!("../../buzz-relay/src/workflow_sink.rs");
     assert!(workflow_sink.contains(".get_members_for_event_write("));
@@ -386,7 +386,7 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
     assert!(restriction_state.contains("WriterOperation::Authorization"));
     // The single aggregate row is read on the attributed writer connection,
     // never directly on the pool.
-    assert!(restriction_state.contains("fetch_one(&mut *connection)"));
+    assert!(restriction_state.contains("fetch_one(connection)"));
     assert!(!restriction_state.contains("(pool)"));
 
     let community_store = include_str!("../src/store/community.rs");
