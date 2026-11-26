@@ -68,6 +68,22 @@ pub(super) async fn query_presence(
         denied.iter().all(|f| f[0] != "EVENT"),
         "unauthorized reader saw liveness"
     );
+    let mut disabled = state.clone();
+    disabled.livekit = None;
+    Arc::make_mut(&mut disabled.config).livekit = None;
+    assert_eq!(
+        query(&disabled, community, parent, child, creator).await,
+        vec![json!(["EOSE", "liveness"])],
+        "unconfigured LiveKit is empty presence"
+    );
+    Arc::make_mut(&mut disabled.config).livekit = Some(mock.control.config.clone());
+    let unready = query(&disabled, community, parent, child, creator).await;
+    assert!(
+        unready
+            .iter()
+            .any(|f| f[0] == "CLOSED" && f[2] == "error: liveness unavailable"),
+        "configured but unready LiveKit must be unavailable: {unready:?}"
+    );
     mock.fail_lists.lock().unwrap().insert(room.into());
     let failed = query(state, community, parent, child, creator).await;
     assert!(

@@ -1700,6 +1700,8 @@ async fn handle_huddle_liveness_req(
                     return;
                 }
             }
+        } else if state.config.livekit.is_none() {
+            continue;
         } else {
             super::close::close_if_owner(
                 sub_id,
