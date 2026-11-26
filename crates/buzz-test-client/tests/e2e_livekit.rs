@@ -1484,3 +1484,86 @@ async fn a_seat_registered_after_its_leave_retires_at_its_deadline() {
         gone - deadline
     );
 }
+
+/// p50 / p99 / max of `xs`.
+/// Joins in flight at once, under the relay's default pool of 50: past it a
+/// join holding its transaction waits for a second pooled connection.
+const LK_JOINS: usize = 40;
+
+fn spread(mut xs: Vec<i64>) -> (i64, i64, i64) {
+    xs.sort_unstable();
+    let at = |q: usize| xs[(xs.len() - 1) * q / 100];
+    (at(50), at(99), xs[xs.len() - 1])
+}
+
+/// T1 and T2 under load (269c471e), both under 30 s. `LK_LOAD` seats (default
+/// 200) in rooms of `LK_ROOM` (default 10) join [`LK_JOINS`] at a time, hold
+/// their signal connections together and never renew.
+/// - T1, the revocation check to registration: an upper bound, the signal
+///   connect's start (before LiveKit's check) to its JoinResponse.
+/// - T2, a participant becoming invalid to its removal: `buzz.deadline` to
+///   the seat's Leave, with every seat lapsing in the same few sweeps.
+/// No seat may go before its deadline.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn t1_and_t2_stay_under_30_seconds_under_load() {
+    let n: usize = std::env::var("LK_LOAD").map_or(200, |v| v.parse().unwrap());
+    let per: usize = std::env::var("LK_ROOM").map_or(10, |v| v.parse().unwrap());
+    let rooms = futures_util::future::join_all((0..n.div_ceil(per)).map(|_| async {
+        let owner = Keys::generate();
+        let ch = channel_with("127.0.0.1", &owner, "open").await;
+        (owner, ch)
+    }))
+    .await;
+    use futures_util::StreamExt;
+    let grants: Vec<Value> = futures_util::stream::iter((0..n).map(|i| {
+        let ch = rooms[i / per].1.clone();
+        let keys = if i % per == 0 {
+            rooms[i / per].0.clone()
+        } else {
+            Keys::generate()
+        };
+        async move {
+            join("127.0.0.1", &keys, &ch)
+                .await
+                .expect("join under load")
+        }
+    }))
+    .buffered(LK_JOINS)
+    .collect()
+    .await;
+    let seats = futures_util::future::join_all(grants.iter().map(|g| async move {
+        let start = std::time::Instant::now();
+        let seat = Seat::hold(g["token"].as_str().unwrap(), 120).await;
+        (start.elapsed().as_millis() as i64, seat)
+    }))
+    .await;
+    let mut t1 = Vec::new();
+    let removals = seats.into_iter().zip(&grants).map(|((ms, seat), g)| {
+        t1.push(ms);
+        let deadline = g["deadline"].as_i64().unwrap();
+        // Past `deadline + 25` LiveKit's own join timeout could explain a removal.
+        async move { (deadline, seat.gone(deadline + 25).await) }
+    });
+    let mut t2 = Vec::new();
+    for (deadline, gone) in futures_util::future::join_all(removals).await {
+        let gone = gone.expect("seat never removed");
+        assert!(
+            gone >= deadline,
+            "seat removed {} s before its deadline",
+            deadline - gone
+        );
+        assert!(
+            gone <= deadline + 25,
+            "seat outlived its deadline by {} s",
+            gone - deadline
+        );
+        t2.push(gone - deadline);
+    }
+    let ((a, b, c), (d, e, f)) = (spread(t1), spread(t2));
+    eprintln!(
+        "{n} seats: T1 p50 {a} ms, p99 {b} ms, max {c} ms; T2 p50 {d} s, p99 {e} s, max {f} s"
+    );
+    assert!(c < 30_000, "T1 max {c} ms");
+    assert!(f < 30, "T2 max {f} s");
+}
