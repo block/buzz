@@ -242,7 +242,8 @@ pub enum HuddleAction {
         revoke_ts_s: u64,
     },
     /// An authenticated renewal, as decided: the frozen set of seats it may
-    /// refresh. It may be applied late, or never.
+    /// refresh. It may be applied late, or never. Stamped when the plan
+    /// completes, so `at_s` is not the decision time.
     Renew {
         /// The NIP-98 event id of the renew request.
         request: String,
@@ -662,8 +663,14 @@ pub fn check_log(prefix: &str, trace: &[HuddleStep]) -> Result<(), HuddleError> 
                     }
                     decided.insert((r.room.clone(), r.identity.clone()), r.deadline_s);
                 }
-                if !decided.contains_key(&(room.clone(), identity.clone())) {
+                // The caller's lease bounds every side seat, each
+                // `min(holder, agent)` with the caller one of the two. No timing
+                // check: the step is stamped when the plan completes.
+                let Some(&lease) = decided.get(&(room.clone(), identity.clone())) else {
                     return Err(fail("renewal without the caller's main seat".into()));
+                };
+                if decided.values().any(|&d| d > lease) {
+                    return Err(fail("renewed a side seat past the caller's lease".into()));
                 }
                 renewals.insert(request.clone(), decided);
             }

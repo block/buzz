@@ -759,6 +759,11 @@ fn cases() -> Vec<(&'static str, Vec<HuddleStep>, Option<usize>)> {
             Some(19),
         ),
         (
+            "livekit_bad_renew_side_past_lease",
+            edit(|t| renewed(t)[1].deadline_s = T + 141),
+            Some(19),
+        ),
+        (
             "livekit_bad_renew_unrequested",
             edit(|t| {
                 if let HuddleAction::Renew { request, .. } = action(t, 19) {
@@ -1100,6 +1105,14 @@ fn a_decided_renewal_may_land_after_its_seat_is_denied() {
         },
     ));
     assert_eq!(check_log(PREFIX, &t), Ok(()));
+    // A side seat bounded by a dependency that has already lapsed is still
+    // recordable: its deadline is decided, and the sweep tombstones it.
+    let mut lapsed_side = good();
+    renewed(&mut lapsed_side)[1].deadline_s = T + 10;
+    if let HuddleAction::Update { deadline_s, .. } = &mut lapsed_side[21].action {
+        *deadline_s = T + 10;
+    }
+    assert_eq!(check_log(PREFIX, &lapsed_side), Ok(()));
     // A decided renewal need never be applied: the lease just lapses.
     let mut unapplied = good();
     unapplied.truncate(20);

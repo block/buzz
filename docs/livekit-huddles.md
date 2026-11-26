@@ -359,12 +359,14 @@ Replay proves, strictly by the end of the trace:
   `unavailable` is not removed by that pass;
 - mints and refusals agree with the table on their own inputs and name the
   room's agent; one request may mint several rooms, never one room twice;
-- a `renew` records only the caller's main seat and the caller's side seats
-  in its own huddle (as holder or agent), each judged as a `keep` is: the
+- a `renew` (the model's `DecideRenew`; `update` is `ApplyRenew`) records
+  only the caller's main seat and the caller's side seats in its own huddle (as holder or agent), each judged as a `keep` is: the
   table covers its recorded inputs and live permissions. An
   `update` must name a seat its renew recorded, with the decided deadline,
   at most once. It may land after that seat is denied (the model's late
-  `ApplyRenew`); the removal stays owed. A renewal never applied is legal;
+  `ApplyRenew`); the removal stays owed. The caller's main deadline bounds
+  every side deadline; `at_s` is plan completion, so no deadline is checked
+  against it. A renewal never applied is legal;
 - `revoke_ts_s` is seconds within 60 s of its step.
 
 It does not prove that any deny was necessary, nor what caused a mint (that
