@@ -1,5 +1,5 @@
 # RoomService proxy :7890 -> :7880 for e2e_livekit. While $LKPROXY_FAIL holds a
-# room name, ListParticipants for that room answers 503 (a failed listing).
+# room name, ListParticipants for that room answers a Twirp 503 unavailable.
 import http.server, urllib.request, json, os, time
 FAIL = os.environ["LKPROXY_FAIL"]
 def room_of(body):
@@ -33,7 +33,9 @@ class H(http.server.BaseHTTPRequestHandler):
             if room and room_of(body) == room:
                 if body[:1] == b"\n":  # protobuf: the relay, not the test's JSON control
                     open(FAIL + ".hit", "w").close()
-                self.send_response(503); self.end_headers(); return
+                err = b'{"code":"unavailable","msg":"lkproxy injected"}'  # a Twirp error, as LiveKit sends
+                self.send_response(503); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err))); self.end_headers(); self.wfile.write(err); return
         req = urllib.request.Request("http://127.0.0.1:7880" + self.path, data=body, method="POST",
             headers={k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")})
         try:
