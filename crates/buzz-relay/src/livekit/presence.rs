@@ -168,7 +168,10 @@ async fn check(
     if policy.community_id != *community.as_uuid() {
         return Err(ControlError::Denied);
     }
-    let mode = crate::nip_fi_policy::effective(state.config.nip_fi.mode, policy.requires_nip_fi);
+    let mode = state
+        .config
+        .nip_fi
+        .effective_mode(policy.community_id, policy.requires_nip_fi);
     if mode.denies_unconditionally() {
         return Err(ControlError::Denied);
     }
