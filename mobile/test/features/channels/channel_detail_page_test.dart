@@ -12569,7 +12569,7 @@ void main() {
     );
 
     testWidgets(
-      'keeps an admitted iOS Huddle active across pause and resume until detach',
+      'keeps an admitted mobile Huddle active across pause and resume until detach',
       (tester) async {
         final media = _HuddleTestAudio();
         final transport = _HuddleTestRoom();
@@ -12620,12 +12620,14 @@ void main() {
 
         lifecycle.setLifecycle(AppLifecycleState.detached);
         await tester.pump();
-        await media.stopStarted.future;
-        await tester.pump();
+        expect(media.stopStarted.isCompleted, isTrue);
         expect(container.read(huddleSessionProvider).isInSession, isFalse);
         expect(media.active, isFalse);
       },
-      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      variant: TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
     );
 
     testWidgets(
