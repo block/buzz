@@ -136,14 +136,16 @@ pub(crate) async fn handle(
         for bound in assertion.authority_deadlines() {
             deadline = deadline.min(bound.timestamp());
         }
-        attributes.insert(
-            "buzz.fi".into(),
-            format!(
-                "{} {}",
-                assertion.identity().issuer(),
-                assertion.issued_at().timestamp()
-            ),
+        let mut fi = format!(
+            "{} {}",
+            assertion.identity().issuer(),
+            assertion.issued_at().timestamp()
         );
+        if let Some(owner) = assertion.owner() {
+            fi.push(' ');
+            fi.push_str(&owner.to_hex());
+        }
+        attributes.insert("buzz.fi".into(), fi);
     }
     if deadline <= now.timestamp() {
         return Err(denied());

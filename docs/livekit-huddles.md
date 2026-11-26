@@ -67,19 +67,30 @@ and only its owner able to publish in the side room, an agent hears exactly its
 owner (Tyler's owner-only listening rule, enforced by LiveKit, not the client).
 
 Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
-`exp` = `min(deadline, now + 10 min)`, and attributes the client cannot change:
+`exp` = `deadline`, and attributes the client cannot change:
 
 - `buzz.deadline`: Unix seconds, now + 120 s at mint. The admission ends here
   unless renewed. A side seat's deadline is the earlier of its two
   admissions' (the agent's and the seat holder's), so a side seat never
   outlives either one.
-- `buzz.owner`: agent seats only, the owner pubkey from the verified NIP-OA tag.
+- `buzz.owner`: agent seats only, the owner pubkey from verified FI delegation
+  or the verified NIP-OA tag; this also binds side-room seats.
 - `buzz.parent`: the lifecycle parent validated at admission (the huddle's
   own UUID for a permanent channel). It is only a lookup hint: the sweep
   rechecks the creator-signed parent link and both scopes' current authority.
-- `buzz.fi`: when NIP-FI is on, `<issuer> <iat>` of the verified assertion
-  (and, for an agent, of its owner's), so any pod's sweep can run the same
-  issuer-scoped deny check `nip_fi_http.rs` runs on requests.
+- `buzz.fi`: when NIP-FI is on, `<issuer> <iat> [<owner hex>]` of the verified
+  assertion. Mint appends the third field only for `assertion.owner()`, never
+  merely for a NIP-OA tag. The sweep accepts exactly two or three fields
+  separated by single spaces: a nonempty issuer without whitespace, canonical
+  nonnegative issuance seconds,
+  and, when present, canonical lowercase owner hex equal to `buzz.owner`.
+  A mismatched owner (including any owner on a human seat) denies the seat.
+  Any pod can run the same issuer-scoped deny check `nip_fi_http.rs` runs on
+  requests. Owner membership fallback requires either `allow_nip_oa_auth` or
+  an enforcing FI mode with this verified owner field. Two-field proofs remain
+  readable but do not establish FI delegation; stopping enforcement removes
+  FI-based fallback. Renewal refreshes the caller's proof from its new assertion
+  and copies each dependent holder's complete proof without reinterpreting it.
 
 ## Wire
 
@@ -175,7 +186,7 @@ request:
   admission a side seat depends on;
 - no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
   restores);
-- for an agent, the NIP-OA owner link, and the owner's own authority.
+- for an agent, the FI or NIP-OA owner link, and the owner's own authority.
 
 The sweep takes the community and huddle from the room name alone, never from
 the request or webhook that triggered it. A room with another prefix is not
@@ -434,7 +445,7 @@ Seeded design errors and the property each must break:
 | Model action | Code |
 |---|---|
 | `MintMain`, `MintSide` | `livekit::http` (`join`, `side_rooms` ops) → `Control::mint` → `buzz_huddle_gate::decide` → token |
-| `Valid` | `livekit::sweep::{main_seat, side_decision}` and `presence::authorized`, then `buzz_huddle_gate::decide` |
+| `Valid` | `livekit::sweep::{main_seat, side_decision}` and `presence::authorized` (including FI owner provenance and current enforcement policy), then `buzz_huddle_gate::decide` |
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options`; a side seat’s own expiry or known attribute mismatch is checked before deferring on an unreadable main |
 | `LoseAuthority` | existing ban, membership, role, archive, channel deletion and NIP-FI paths; a definitive missing huddle or parent channel denies authority |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |

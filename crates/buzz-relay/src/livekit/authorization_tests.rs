@@ -307,23 +307,41 @@ impl Fixture {
         parent: Uuid,
         key: Keys,
     ) -> (StatusCode, Value) {
+        Self::fi_request(
+            state,
+            host,
+            channel,
+            key,
+            json!({"op":"join","parent_channel_id":parent}),
+            None,
+        )
+        .await
+    }
+    async fn fi_request(
+        state: Arc<crate::state::AppState>,
+        host: String,
+        channel: Uuid,
+        key: Keys,
+        body: Value,
+        tag: Option<&str>,
+    ) -> (StatusCode, Value) {
         use axum::{
             body::{to_bytes, Body},
             http::Request,
         };
         use tower::ServiceExt;
         let path = format!("/huddle/{channel}");
-        let body = serde_json::to_vec(&json!({"op":"join","parent_channel_id":parent})).unwrap();
+        let body = serde_json::to_vec(&body).unwrap();
         let signed = proof(&key, &host, &path, &body);
+        let mut request = Request::post(path)
+            .header("host", host)
+            .header("authorization", signed)
+            .header(buzz_auth::CLIENT_ATTACHED_HEADER, "Bearer a.b.c");
+        if let Some(tag) = tag {
+            request = request.header("x-auth-tag", tag);
+        }
         let response = crate::router::build_router(state)
-            .oneshot(
-                Request::post(path)
-                    .header("host", host)
-                    .header("authorization", signed)
-                    .header(buzz_auth::CLIENT_ATTACHED_HEADER, "Bearer a.b.c")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
+            .oneshot(request.body(Body::from(body)).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -359,6 +377,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
     ] {
         let mut f = Fixture::new().await;
         let owner = Keys::generate();
+        Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).allow_nip_oa_auth = false;
         f.role(f.parent, &f.actor, Some("member")).await;
         f.role(f.child, &f.actor, Some("member")).await;
         for channel in [f.parent, f.child] {
@@ -511,9 +530,87 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .rooms
                 .lock()
                 .unwrap()
-                .insert(room.clone(), vec![participant]);
+                .insert(room.clone(), vec![participant.clone()]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert!(
+                f.mock.removed.lock().unwrap().is_empty(),
+                "FI-delegated seat must survive with NIP-OA off"
+            );
+            // Renewal must refresh the complete FI evidence from the new assertion.
+            let (status, renewed) = Fixture::fi_request(
+                f.state.clone(),
+                f.host.clone(),
+                f.child,
+                f.actor.clone(),
+                json!({"op":"renew", "admission": response["grant"]["admission"]}),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{renewed}");
+            assert_eq!(
+                f.mock.updates.lock().unwrap()[0].attributes["buzz.fi"],
+                participant.attributes["buzz.fi"]
+            );
             f.mock.control.sweep(&f.state).await.unwrap();
             assert!(f.mock.removed.lock().unwrap().is_empty());
+            let fi = participant.attributes["buzz.fi"].clone();
+            let fields: Vec<_> = fi.split_whitespace().collect();
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[2], owner.public_key().to_hex());
+            // Equal-length wrong owner, noncanonical owner, extra field, old two-field
+            // proof, and noncanonical time must not preserve delegated membership.
+            for bad in [
+                format!(
+                    "{} {} {}",
+                    fields[0],
+                    fields[1],
+                    f.creator.public_key().to_hex()
+                ),
+                format!("{} {} {}", fields[0], fields[1], fields[2].to_uppercase()),
+                format!("{fi} extra"),
+                format!(" {fi}"),
+                format!("{fi} "),
+                fi.replacen(' ', "  ", 1),
+                fi.replacen(' ', "\t", 1),
+                format!("{} {}", fields[0], fields[1]),
+                format!("{} 0{} {}", fields[0], fields[1], fields[2]),
+            ] {
+                let mut invalid = participant.clone();
+                invalid.attributes.insert("buzz.fi".into(), bad.clone());
+                f.mock
+                    .rooms
+                    .lock()
+                    .unwrap()
+                    .insert(room.clone(), vec![invalid]);
+                f.mock.control.sweep(&f.state).await.unwrap();
+                assert_eq!(
+                    std::mem::take(&mut *f.mock.removed.lock().unwrap()),
+                    vec![(room.clone(), identity.clone())],
+                    "invalid FI proof: {bad}"
+                );
+            }
+            Arc::make_mut(&mut Arc::make_mut(&mut f.state).config)
+                .nip_fi
+                .mode = buzz_auth::NipFiMode::Off;
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![participant.clone()]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert_eq!(
+                std::mem::take(&mut *f.mock.removed.lock().unwrap()),
+                vec![(room.clone(), identity.clone())],
+                "FI fallback must end when enforcement ends"
+            );
+            Arc::make_mut(&mut Arc::make_mut(&mut f.state).config)
+                .nip_fi
+                .mode = buzz_auth::NipFiMode::Enforce;
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![participant.clone()]);
             let _ = f
                 .state
                 .db
@@ -553,6 +650,69 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .mode = buzz_auth::NipFiMode::Off;
             assert_eq!(
                 f.join(f.child, Some(f.parent), &f.actor, None).await.0,
+                StatusCode::FORBIDDEN
+            );
+            // Self-assertion plus a side-binding tag is not FI delegation.
+            f.fi(buzz_auth::VerifiedAssertion::for_test(
+                Some(f.actor.public_key()),
+                vec![chrono::Utc::now() + chrono::Duration::minutes(5)],
+            ));
+            let tag =
+                buzz_sdk::nip_oa::compute_auth_tag(&owner, &f.actor.public_key(), "").unwrap();
+            let body = json!({"op":"join", "parent_channel_id":f.parent});
+            let (status, response) = Fixture::fi_request(
+                f.state.clone(),
+                f.host.clone(),
+                f.child,
+                f.actor.clone(),
+                body.clone(),
+                Some(&tag),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let claims = jsonwebtoken::decode::<Value>(
+                response["grant"]["token"].as_str().unwrap(),
+                &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::Validation::default(),
+            )
+            .unwrap()
+            .claims;
+            let mut direct = participant.clone();
+            direct.identity = response["grant"]["identity"].as_str().unwrap().into();
+            direct.attributes = serde_json::from_value(claims["attributes"].clone()).unwrap();
+            assert_eq!(direct.attributes["buzz.fi"].split_whitespace().count(), 2);
+            assert_eq!(direct.attributes["buzz.owner"], owner.public_key().to_hex());
+            let room = response["grant"]["room"].as_str().unwrap().to_owned();
+            f.mock.removed.lock().unwrap().clear();
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![direct.clone()]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert!(f.mock.removed.lock().unwrap().is_empty());
+            let _ = f
+                .state
+                .db
+                .remove_relay_member(f.community, &f.actor.public_key().to_hex(), &f.creator)
+                .await
+                .unwrap();
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert_eq!(
+                *f.mock.removed.lock().unwrap(),
+                vec![(room, direct.identity)]
+            );
+            assert_eq!(
+                Fixture::fi_request(
+                    f.state.clone(),
+                    f.host.clone(),
+                    f.child,
+                    f.actor.clone(),
+                    body,
+                    Some(&tag)
+                )
+                .await
+                .0,
                 StatusCode::FORBIDDEN
             );
         } else {
@@ -687,6 +847,45 @@ async fn http_fi_refusal_and_expiry_cannot_commit_membership_or_mint() {
         );
         if case == "allowed" {
             assert!(response["grant"]["deadline"].as_i64().unwrap() <= deadline.timestamp());
+            let claims = jsonwebtoken::decode::<Value>(
+                response["grant"]["token"].as_str().unwrap(),
+                &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::Validation::default(),
+            )
+            .unwrap()
+            .claims;
+            let room = response["grant"]["room"].as_str().unwrap().to_owned();
+            let mut human = livekit_protocol::ParticipantInfo {
+                identity: response["grant"]["identity"].as_str().unwrap().into(),
+                attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+                permission: Some(livekit_protocol::ParticipantPermission::default()),
+                ..Default::default()
+            };
+            assert!(!human.attributes.contains_key("buzz.owner"));
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![human.clone()]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert!(f.mock.removed.lock().unwrap().is_empty());
+            let fi = format!(
+                "{} {}",
+                human.attributes["buzz.fi"],
+                f.creator.public_key().to_hex()
+            );
+            human.attributes.insert("buzz.fi".into(), fi);
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![human.clone()]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            assert_eq!(
+                *f.mock.removed.lock().unwrap(),
+                vec![(room, human.identity)],
+                "human FI proof cannot carry an owner"
+            );
         }
     }
 }
