@@ -1376,14 +1376,15 @@ async fn a_join_in_flight_across_leave_lives_until_its_deadline() {
         let grant = join("127.0.0.1", &owner, &ch).await.unwrap();
         let token = grant["token"].as_str().unwrap().to_owned();
         let leave = json!({"op": "leave", "admission": grant["admission"]});
-        // Spread the leave across the join's connect, ±25 ms.
-        let skew = std::time::Duration::from_millis((i * 50 / TRIALS) as u64);
+        // Spread the joins ±250 ms around the leave, wider than a leave POST
+        // takes under full-file load, so some joins land after the tombstone.
+        let skew = std::time::Duration::from_millis((i * 500 / TRIALS) as u64);
         let seat = async {
             tokio::time::sleep(skew).await;
             Seat::open(&token, 120, true).await
         };
         let left = async {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             let t = now();
             huddle("127.0.0.1", &owner, &ch, leave).await.unwrap();
             t
