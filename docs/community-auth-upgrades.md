@@ -129,7 +129,7 @@ After disable it stops requesting required-policy closes; a concurrent sweep may
 request one last non-FI close from its earlier snapshot. That client reconnects
 under optional policy. FI-admitted sockets retain their finite lifetime and then
 reconnect under current policy. Disable does not reopen or force-logout sessions.
-Re-enable repeats the optional-lease drain; non-FI root/audio sockets close through
+Re-enable repeats the optional-lease drain; non-FI root sockets close through
 existing revalidation. Valid FI-admitted sockets retain existing rules.
 
 ## Mistaken acceptance and containment

@@ -27,8 +27,6 @@ pub(crate) mod nip_fi_upgrade;
 
 /// REST API route handlers.
 pub mod api;
-/// WebSocket audio relay for huddle voice channels.
-pub mod audio;
 /// Operator-tunable concurrency caps, re-read from feature flags at runtime.
 pub mod concurrency_limits;
 /// Relay configuration from environment variables.
@@ -50,6 +48,7 @@ pub mod handlers;
 pub mod invite_token;
 /// Fixed-schema evidence for the relay's earliest startup steps.
 pub mod lifecycle;
+pub mod livekit;
 /// Fences cache refills against invalidation.
 mod load_fence;
 mod membership_cache;

@@ -216,7 +216,6 @@ async fn protected_routes_cannot_bypass_required_rows() {
         let app = crate::router::build_router(state);
         for path in [
             "/",
-            "/huddle/00000000-0000-4000-8000-000000000001/audio",
             "/query",
             "/count",
             "/events",
@@ -232,7 +231,7 @@ async fn protected_routes_cannot_bypass_required_rows() {
             } else if path == "/upload" {
                 req = req.method("PUT");
             }
-            if path == "/" || path.contains("/audio") {
+            if path == "/" {
                 req = req
                     .header("Upgrade", "websocket")
                     .header("Connection", "Upgrade")
@@ -272,7 +271,6 @@ async fn off_routes_ignore_stored_policy_and_unavailable_fi_dependencies() {
     let app = crate::router::build_router(Arc::new(state));
     for (method, path) in [
         ("GET", "/"),
-        ("GET", "/huddle/00000000-0000-4000-8000-000000000001/audio"),
         ("POST", "/query"),
         ("POST", "/count"),
         ("POST", "/events"),
@@ -286,7 +284,7 @@ async fn off_routes_ignore_stored_policy_and_unavailable_fi_dependencies() {
                 .method(method)
                 .uri(path)
                 .header(header::HOST, "required.example");
-            if path == "/" || path.contains("/audio") {
+            if path == "/" {
                 req = req
                     .header("Upgrade", "websocket")
                     .header("Connection", "Upgrade")

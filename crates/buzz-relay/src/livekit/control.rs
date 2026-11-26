@@ -1,0 +1,428 @@
+//! The RoomService and token-signing boundary. No media SDK is linked here.
+
+use std::{collections::HashMap, time::Duration};
+
+use buzz_huddle_gate::{
+    decide, identity, parse_room, room_name, Name, Parsed, Party, Room, Sources,
+};
+use livekit_api::{
+    access_token::VideoGrants,
+    services::room::{RemoveParticipantOptions, RoomClient},
+};
+use serde::Serialize;
+
+use super::LiveKitConfig;
+
+/// Failures never include a credential or a token.
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    /// Authority or an elapsed deadline refused a mint.
+    #[error("huddle access denied")]
+    Denied,
+    /// Signing or RoomService failed.
+    #[error("huddle service unavailable")]
+    Unavailable,
+}
+
+/// A private HTTP grant. Deliberately has no Debug implementation.
+#[derive(Serialize)]
+pub struct GrantResponse {
+    /// Client-facing LiveKit URL.
+    pub url: String,
+    /// Bearer token, never persisted or logged.
+    pub token: String,
+    /// Exact room bound into the token.
+    pub room: String,
+    /// Opaque main admission.
+    pub admission: String,
+    /// Canonical pubkey/admission identity.
+    pub identity: String,
+    /// Absolute Buzz lease deadline, in Unix seconds.
+    pub deadline: u64,
+}
+
+/// A configured control client, usable only after its revocation probe passes.
+pub struct Control {
+    pub(super) config: LiveKitConfig,
+    pub(super) rooms: RoomClient,
+    pub(super) wake: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) trace_steps: std::sync::Mutex<Vec<buzz_conformance::livekit::HuddleStep>>,
+    #[cfg(test)]
+    pub(super) renewal_barrier:
+        std::sync::Mutex<Option<std::sync::Arc<super::renew::RenewalBarrier>>>,
+}
+
+impl Control {
+    pub(crate) fn lease(&self) -> Duration {
+        self.config.lease
+    }
+
+    /// Probe the server before returning a mint-capable client.
+    pub async fn connect(config: LiveKitConfig) -> Result<Self, ControlError> {
+        let rooms = RoomClient::with_api_key(&config.api_url, &config.api_key, &config.api_secret)
+            .with_failover(false)
+            .with_request_timeout(Duration::from_secs(5));
+        // Random, deliberately noncanonical room: no real admission can use it.
+        let probe = format!("{}:probe:{}", config.prefix, uuid::Uuid::new_v4());
+        rooms
+            .remove_participant_with_options(
+                &probe,
+                "probe",
+                RemoveParticipantOptions {
+                    revoke_token_ts: now_seconds()?,
+                },
+            )
+            .await
+            .map_err(|_| ControlError::Unavailable)?;
+        Ok(Self {
+            config,
+            rooms,
+            wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            trace_steps: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            renewal_barrier: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
+    pub async fn remove(
+        &self,
+        cause: &buzz_conformance::livekit::Cause,
+        room: &str,
+        identity: &str,
+    ) -> Result<(), ControlError> {
+        if matches!(parse_room(&self.config.prefix, room), Parsed::Foreign) {
+            return Err(ControlError::Denied);
+        }
+        let cutoff = now_seconds()?
+            .checked_add(30)
+            .ok_or(ControlError::Unavailable)?;
+        self.rooms
+            .remove_participant_with_options(
+                room,
+                identity,
+                RemoveParticipantOptions {
+                    revoke_token_ts: cutoff,
+                },
+            )
+            .await
+            .map_err(|_| ControlError::Unavailable)?;
+        self.trace_remove(cause, room, identity, cutoff as u64);
+        Ok(())
+    }
+
+    /// Mint from the verified gate inputs and protected, relay-derived attributes.
+    /// Callers must finish DB/FI admission before setting `party.authorized`.
+    pub fn mint(
+        &self,
+        request: &[u8; 32],
+        party: &Party,
+        room: &Room,
+        deadline: u64,
+        attributes: HashMap<String, String>,
+    ) -> Result<GrantResponse, ControlError> {
+        let (response, grant) = mint(
+            &self.config,
+            party,
+            room,
+            deadline,
+            attributes,
+            now_seconds()? as u64,
+        )
+        .inspect_err(|error| {
+            // A deadline refusal is not a rejection by the grant table.
+            if matches!(error, ControlError::Denied) && decide(party, room).is_none() {
+                self.trace_refuse(party, room);
+            }
+        })?;
+        self.trace_mint(request, party, room, &response.room, grant);
+        Ok(response)
+    }
+}
+
+fn now_seconds() -> Result<i64, ControlError> {
+    let now = chrono::Utc::now().timestamp();
+    if now <= 0 {
+        return Err(ControlError::Unavailable);
+    }
+    Ok(now)
+}
+
+#[derive(Serialize)]
+struct Claims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    nbf: u64,
+    exp: u64,
+    video: VideoGrants,
+    attributes: HashMap<String, String>,
+}
+
+fn mint(
+    config: &LiveKitConfig,
+    party: &Party,
+    room: &Room,
+    deadline: u64,
+    mut attributes: HashMap<String, String>,
+    now: u64,
+) -> Result<(GrantResponse, buzz_huddle_gate::Grant), ControlError> {
+    let grant = decide(party, room).ok_or(ControlError::Denied)?;
+    if deadline <= now || deadline > now.saturating_add(config.lease.as_secs()) {
+        return Err(ControlError::Denied);
+    }
+    let name = match room {
+        Room::Main { community, huddle } => Name::Main {
+            community: *community,
+            huddle: *huddle,
+        },
+        Room::Side {
+            community,
+            huddle,
+            agent,
+        } => Name::Side {
+            community: *community,
+            huddle: *huddle,
+            agent: agent.key,
+            admission: agent.admission,
+        },
+    };
+    let room = room_name(&config.prefix, name);
+    let identity = identity(party.key, party.admission);
+    attributes.insert("buzz.deadline".into(), deadline.to_string());
+    attributes.remove("buzz.owner");
+    if let Some(owner) = party.owner {
+        attributes.insert("buzz.owner".into(), hex::encode(owner.to_bytes()));
+    }
+    let sources = match grant.publish {
+        Sources::None => vec![],
+        Sources::Mic => vec!["microphone".into()],
+        Sources::MicCameraScreen => {
+            vec!["microphone".into(), "camera".into(), "screen_share".into()]
+        }
+    };
+    let claims = Claims {
+        iss: &config.api_key,
+        sub: &identity,
+        nbf: now,
+        exp: deadline.min(now.saturating_add(600)),
+        video: VideoGrants {
+            room_join: true,
+            room: room.clone(),
+            can_publish: Some(grant.publish != Sources::None),
+            can_subscribe: Some(grant.subscribe),
+            can_publish_data: Some(false),
+            can_update_own_metadata: Some(false),
+            can_publish_sources: sources,
+            ..Default::default()
+        },
+        attributes,
+    };
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(config.api_secret.as_bytes()),
+    )
+    .map_err(|_| ControlError::Unavailable)?;
+    Ok((
+        GrantResponse {
+            url: config.url.clone(),
+            token,
+            room,
+            admission: format!("{:032x}", party.admission),
+            identity,
+            deadline,
+        },
+        grant,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_huddle_gate::Key;
+
+    #[tokio::test]
+    async fn startup_refuses_disabled_revocation_and_remove_uses_seconds_plus_thirty() {
+        use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+        use prost::Message;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let flag = enabled.clone();
+        let router = Router::new().route(
+            "/twirp/livekit.RoomService/RemoveParticipant",
+            post(move |body: Bytes| {
+                let tx = tx.clone();
+                let flag = flag.clone();
+                async move {
+                    let request = livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
+                    tx.send(request).await.unwrap();
+                    if flag.load(Ordering::SeqCst) {
+                        (StatusCode::OK, Vec::new())
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            br#"{"code":"not_found","msg":"participant does not exist"}"#.to_vec(),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = LiveKitConfig {
+            url: format!("ws://{address}"),
+            api_url: format!("http://{address}"),
+            prefix: "buzz-test".into(),
+            api_key: "example".into(),
+            api_secret: "example-secret".into(),
+            lease: Duration::from_secs(20),
+            sweep_tick: Duration::from_secs(5),
+        };
+        let before_probe = now_seconds().unwrap();
+        assert!(matches!(
+            Control::connect(config.clone()).await,
+            Err(ControlError::Unavailable)
+        ));
+        let probe = rx.recv().await.unwrap();
+        assert!(probe.room.starts_with("buzz-test:probe:"));
+        assert_eq!(probe.identity, "probe");
+        assert!((before_probe..=now_seconds().unwrap()).contains(&probe.revoke_token_ts));
+        enabled.store(true, Ordering::SeqCst);
+        let control = Control::connect(config).await.unwrap();
+        rx.recv().await.unwrap();
+        assert!(matches!(
+            control
+                .remove(
+                    &buzz_conformance::livekit::Cause::Pass("test".into()),
+                    "other:room",
+                    "holder"
+                )
+                .await,
+            Err(ControlError::Denied)
+        ));
+        assert!(rx.try_recv().is_err());
+        let before = now_seconds().unwrap();
+        control
+            .remove(
+                &buzz_conformance::livekit::Cause::Pass("test".into()),
+                "buzz-test:room",
+                "holder",
+            )
+            .await
+            .unwrap();
+        let remove = rx.recv().await.unwrap();
+        assert_eq!(remove.room, "buzz-test:room");
+        assert_eq!(remove.identity, "holder");
+        assert!((before + 30..=now_seconds().unwrap() + 30).contains(&remove.revoke_token_ts));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn signed_tokens_preserve_all_four_seats_and_reject_denied_or_expired() {
+        let config = LiveKitConfig {
+            url: "wss://media.example.org/".into(),
+            api_url: "https://media.example.org/".into(),
+            prefix: "buzz".into(),
+            api_key: "example-key".into(),
+            api_secret: "example-secret".into(),
+            lease: Duration::from_secs(120),
+            sweep_tick: Duration::from_secs(30),
+        };
+        let human = Party {
+            key: Key::from_bytes([1; 32]),
+            admission: 1,
+            community: 1,
+            owner: None,
+            authorized: true,
+        };
+        let agent = Party {
+            key: Key::from_bytes([2; 32]),
+            admission: 2,
+            community: 1,
+            owner: Some(human.key),
+            authorized: true,
+        };
+        let main = Room::Main {
+            community: 1,
+            huddle: 2,
+        };
+        let side = Room::Side {
+            community: 1,
+            huddle: 2,
+            agent,
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        for (party, room, publish, subscribe, sources) in [
+            (
+                &human,
+                &main,
+                true,
+                true,
+                vec!["microphone", "camera", "screen_share"],
+            ),
+            (&agent, &main, true, false, vec!["microphone"]),
+            (&human, &side, true, false, vec!["microphone"]),
+            (&agent, &side, false, true, vec![]),
+        ] {
+            let response = mint(&config, party, room, now + 120, HashMap::new(), now)
+                .unwrap()
+                .0;
+            let claims = jsonwebtoken::decode::<serde_json::Value>(
+                &response.token,
+                &jsonwebtoken::DecodingKey::from_secret(config.api_secret.as_bytes()),
+                &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+            )
+            .unwrap()
+            .claims;
+            assert_eq!(claims["sub"], response.identity);
+            assert_eq!(claims["exp"], now + 120);
+            assert_eq!(claims["nbf"], now);
+            let video = &claims["video"];
+            assert_eq!(video["room"], response.room);
+            assert_eq!(video["roomJoin"], true);
+            assert_eq!(video["canPublish"], publish);
+            assert_eq!(video["canSubscribe"], subscribe);
+            assert_eq!(video["canPublishData"], false);
+            assert_eq!(video["canUpdateOwnMetadata"], false);
+            assert_eq!(
+                video
+                    .get("canPublishSources")
+                    .cloned()
+                    .unwrap_or(serde_json::json!([])),
+                serde_json::json!(sources)
+            );
+            assert!(video.get("roomAdmin").is_none());
+        }
+        for party in [
+            Party {
+                authorized: false,
+                ..human
+            },
+            Party {
+                community: 3,
+                ..human
+            },
+        ] {
+            assert!(matches!(
+                mint(&config, &party, &main, now + 120, HashMap::new(), now),
+                Err(ControlError::Denied)
+            ));
+        }
+        assert!(matches!(
+            mint(&config, &human, &main, now, HashMap::new(), now),
+            Err(ControlError::Denied)
+        ));
+        assert!(matches!(
+            mint(&config, &human, &main, now + 121, HashMap::new(), now),
+            Err(ControlError::Denied)
+        ));
+    }
+}

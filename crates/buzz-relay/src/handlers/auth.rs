@@ -137,11 +137,6 @@ pub(crate) struct BanVerdict {
 }
 
 impl BanVerdict {
-    pub(crate) const CLEAR: Self = Self {
-        outcome: BanOutcome::Clear,
-        source: BanSource::Own,
-    };
-
     /// Shadow's `owner` reason when an owner's row decided the refusal.
     pub(crate) fn owner_reason(self) -> Option<&'static str> {
         match (self.source, self.outcome) {
@@ -2040,7 +2035,14 @@ mod tests {
             verdict(BanOutcome::Banned, BanSource::Own).owner_reason(),
             None
         );
-        assert_eq!(BanVerdict::CLEAR.owner_reason(), None);
+        assert_eq!(
+            BanVerdict {
+                outcome: BanOutcome::Clear,
+                source: BanSource::Own
+            }
+            .owner_reason(),
+            None
+        );
     }
 
     const HOUR: chrono::Duration = chrono::Duration::hours(1);
@@ -4020,10 +4022,6 @@ mod tests {
             ));
             let pubkey_bytes = key.public_key().to_bytes().to_vec();
             let closed = state.conn_manager.disconnect_nip_fi(
-                ISSUER_A,
-                &pubkey_bytes,
-                buzz_auth::DenyScope::WholeKey,
-            ) + state.community_connections.disconnect_nip_fi(
                 ISSUER_A,
                 &pubkey_bytes,
                 buzz_auth::DenyScope::WholeKey,

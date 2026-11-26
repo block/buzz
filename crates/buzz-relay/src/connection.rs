@@ -986,22 +986,6 @@ fn closed_by_peer(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
-/// Writes a WebSocket exit path's frames before a writer task owns the socket.
-///
-/// Every write shares one `WS_TERMINAL_FLUSH_TIMEOUT` deadline and the first
-/// failed or timed-out write ends the drain, so a never-ready sink cannot hold
-/// the exit, or the cleanup that follows it, open. [FI-TRACE-TERMINAL-BOUNDED]
-pub(crate) async fn send_exit_frames_bounded<S>(
-    sink: &mut S,
-    frames: impl IntoIterator<Item = WsMessage>,
-) where
-    S: Sink<WsMessage> + Unpin,
-    S::Error: std::error::Error + 'static,
-{
-    let deadline = tokio::time::Instant::now() + WS_TERMINAL_FLUSH_TIMEOUT;
-    send_frames_by(sink, frames, deadline).await;
-}
-
 /// Writes `frames` in order until one fails or `deadline` passes. Returns
 /// whether every frame was written.
 async fn send_frames_by<S>(

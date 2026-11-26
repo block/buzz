@@ -1,0 +1,17 @@
+# Local development only. Match these credentials in the relay environment.
+port: 7880
+bind_addresses:
+  - 0.0.0.0
+rtc:
+  node_ip: 127.0.0.1
+  use_external_ip: false
+  tcp_port: 7881
+  udp_port: 7882
+keys:
+  devkey: buzz-local-livekit-secret-change-me
+token_revocation:
+  enabled: true
+webhook:
+  api_key: devkey
+  urls:
+    - http://host.docker.internal:3000/livekit/webhook

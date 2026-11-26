@@ -250,15 +250,12 @@ impl SessionDirectory {
         let ttl_ms = ttl_ms(self.lease_ttl)?;
         let mut conn = self.pool.clone();
         let mutation = async {
-            let reply = eval(ACQUIRE_SCRIPT, &keys)
+            eval(ACQUIRE_SCRIPT, &keys)
                 .arg(owner_runtime_id.to_hex())
                 .arg(profile.as_wire_str())
                 .arg(ttl_ms)
                 .query_async::<(String, String, String)>(&mut conn)
-                .await;
-            #[cfg(test)]
-            crate::nip_fi_test_hooks::after_directory_cas(community_id).await;
-            reply
+                .await
         };
         let (reply, verified) = match &serving_write {
             Some(guard) => guard
@@ -278,8 +275,6 @@ impl SessionDirectory {
             }
             return Err(DirectoryError::CommunityWriteFenced(error.to_string()));
         }
-        #[cfg(test)]
-        crate::nip_fi_test_hooks::after_directory_acquire(community_id).await;
         if let Some(guard) = serving_write {
             // The Redis write already landed under a verified fence, so failing
             // to delete the bookkeeping row must not drop the lease handle: the

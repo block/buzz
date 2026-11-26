@@ -3509,13 +3509,9 @@ mod postgres_tests {
             community_control.clone(),
         );
         let banned = [7u8; 32];
-        let banned_control = CommunityConnectionControl::new(CancellationToken::new());
-        banned_control.bind_pubkey(banned);
+        let (banned_control, _banned_guard) =
+            crate::test_support::root_connection(&state, community, banned, None);
         let banned_reason = banned_control.disconnect_reason();
-        let _banned_guard =
-            state
-                .community_connections
-                .register(Uuid::new_v4(), community, banned_control.clone());
 
         let archived = state
             .db
@@ -3558,7 +3554,7 @@ mod postgres_tests {
         .expect("a pubkey disconnect must not wait behind a locked community disconnect");
         assert_eq!(
             *banned_reason.borrow(),
-            Some(CommunityDisconnectReason::AccessRevoked)
+            Some(CommunityDisconnectReason::Removed)
         );
         assert!(
             !community_control.cancellation_token().is_cancelled(),

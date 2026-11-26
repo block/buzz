@@ -8528,21 +8528,16 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn revoke_live_access_closes_owned_agent_sockets() {
-        use crate::state::CommunityConnectionControl;
-        use tokio_util::sync::CancellationToken;
-
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "revoke").await;
         let bystander = nostr::Keys::generate();
         let bound = |keys: &nostr::Keys| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            let guard = state.community_connections.register(
-                Uuid::new_v4(),
+            crate::test_support::root_connection(
+                &state,
                 tenant.community(),
-                control.clone(),
-            );
-            (control, guard)
+                keys.public_key().to_bytes(),
+                None,
+            )
         };
         let (owner_socket, _g1) = bound(&owner);
         let (agent_socket, _g2) = bound(&agent);
@@ -8573,7 +8568,6 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn owner_revoke_closes_recorded_agent_sockets_without_a_lookup() {
-        use crate::state::CommunityConnectionControl;
         use sqlx::postgres::PgConnectOptions;
         use tokio_util::sync::CancellationToken;
 
@@ -8616,21 +8610,16 @@ mod postgres_tests {
             nostr::Keys::generate(),
             nostr::Keys::generate(),
         );
-        let bound = |keys: &nostr::Keys, owner: Option<&nostr::Keys>| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            if let Some(owner) = owner {
-                control.bind_owner(owner.public_key().to_bytes());
-            }
-            let guard =
-                state
-                    .community_connections
-                    .register(Uuid::new_v4(), community, control.clone());
-            (control, guard)
+        let bound = |keys: &nostr::Keys| {
+            crate::test_support::root_connection(
+                &state,
+                community,
+                keys.public_key().to_bytes(),
+                None,
+            )
         };
-        let (owner_socket, _g1) = bound(&owner, None);
-        let (agent_audio, _g2) = bound(&agent, Some(&owner));
-        let (bystander_socket, _g3) = bound(&bystander, None);
+        let (owner_socket, _g1) = bound(&owner);
+        let (bystander_socket, _g3) = bound(&bystander);
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(4);
         let (terminal, _terminal_rx) = tokio::sync::mpsc::channel(1);
@@ -8684,10 +8673,6 @@ mod postgres_tests {
             "the failed agent lookup is still reported"
         );
         assert!(owner_socket.cancellation_token().is_cancelled());
-        assert!(
-            agent_audio.cancellation_token().is_cancelled(),
-            "the agent's audio socket closes by its recorded owner"
-        );
         assert!(
             agent_root.is_cancelled(),
             "the agent's root socket closes by its recorded owner"

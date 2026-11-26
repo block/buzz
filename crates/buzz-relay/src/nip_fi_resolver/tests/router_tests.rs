@@ -1,5 +1,5 @@
 //! Database-resolver admission through the real router (plan criteria 1, 2,
-//! 3, 4, 5, 6f, 7e, 8). Root and audio upgrades and the protected-HTTP guard all
+//! 3, 4, 5, 6f, 7e, 8). Root upgrades and the protected-HTTP guard both
 //! run against a resolver over an in-memory store that counts lookups; the
 //! assertion verifier is the production one with a seeded key snapshot.
 //! The relay database is unreachable, so a request that clears NIP-FI ends
@@ -215,14 +215,10 @@ async fn pod_on(
     }
 }
 
-/// The three NIP-FI admission sites: root upgrade, audio upgrade, protected
+/// The two NIP-FI admission sites: root upgrade and protected
 /// HTTP (the router guard).
-fn sites() -> [String; 3] {
-    [
-        "/".to_owned(),
-        format!("/huddle/{}/audio", uuid::Uuid::new_v4()),
-        "/workflows/wf/runs".to_owned(),
-    ]
+fn sites() -> [String; 2] {
+    ["/".to_owned(), "/workflows/wf/runs".to_owned()]
 }
 
 impl Pod {
@@ -350,7 +346,7 @@ async fn each_admission_resolves_its_host_exactly_once() {
 async fn one_label_suffix_host_with_no_rows_is_unavailable_at_every_site() {
     let (store, clock) = setup();
     let p = pod(&store, &clock, NipFiMode::Enforce).await;
-    assert_eq!(p.every_site(ISS, "nobody").await, vec![unavailable(); 3]);
+    assert_eq!(p.every_site(ISS, "nobody").await, vec![unavailable(); 2]);
 }
 
 // ── Criterion 2: an issuer the community does not list never reaches keys ───
@@ -364,8 +360,8 @@ async fn unlisted_issuer_is_rejected_before_its_key_source() {
     // Issuer B has no key snapshot. Where B is listed, verification reaches
     // that key source and is unavailable; where it is not, the allowlist
     // rejects the same kind of token first, so the missing keys never show.
-    assert_eq!(p.every_site(ISS_B, "lists-b").await, vec![unavailable(); 3]);
-    assert_eq!(p.every_site(ISS_B, "only-a").await, vec![rejected(); 3]);
+    assert_eq!(p.every_site(ISS_B, "lists-b").await, vec![unavailable(); 2]);
+    assert_eq!(p.every_site(ISS_B, "only-a").await, vec![rejected(); 2]);
     assert!(cleared_nip_fi(&p.every_site(ISS, "only-a").await));
 }
 
@@ -380,7 +376,7 @@ async fn removing_the_issuer_denies_a_previously_valid_token() {
 
     store.bind("shared", &[ISS_B]);
     p.resolver.refresh().await.expect("refresh");
-    assert_eq!(p.every_site(ISS, "shared").await, vec![rejected(); 3]);
+    assert_eq!(p.every_site(ISS, "shared").await, vec![rejected(); 2]);
 }
 
 // ── Criterion 4: full admission per request; failed miss stores nothing ─────
@@ -410,8 +406,12 @@ async fn closed_pool_miss_is_unavailable_everywhere_and_caches_nothing() {
     let p = pod(&store, &clock, NipFiMode::Enforce).await;
     store.bind("late", &[ISS]);
     store.lookup_fails.store(true, Ordering::SeqCst);
-    assert_eq!(p.every_site(ISS, "late").await, vec![unavailable(); 3]);
-    assert_eq!(store.lookups_for(&host("late")), 3, "no negative entry");
+    assert_eq!(p.every_site(ISS, "late").await, vec![unavailable(); 2]);
+    assert_eq!(
+        store.lookups_for(&host("late")),
+        sites().len(),
+        "no negative entry"
+    );
     assert!(!p.resolver.negatively_cached(&host("late")));
 
     store.lookup_fails.store(false, Ordering::SeqCst);
@@ -431,18 +431,18 @@ async fn only_confirmed_unmapped_hosts_are_marked_as_expected_denials() {
 
     assert_eq!(
         p.marked_at_every_site(&host("nobody")).await,
-        vec![marked_503; 3]
+        vec![marked_503; 2]
     );
     assert_eq!(
         p.marked_at_every_site("not-a-community.example").await,
-        vec![marked_503; 3]
+        vec![marked_503; 2]
     );
 
     store.bind("late", &[ISS]);
     store.lookup_fails.store(true, Ordering::SeqCst);
     assert_eq!(
         p.marked_at_every_site(&host("late")).await,
-        vec![unmarked_503; 3]
+        vec![unmarked_503; 2]
     );
 }
 
@@ -593,24 +593,6 @@ async fn key_disconnected_before_its_community_exists_is_denied_there() {
     assert!(cleared_nip_fi(&[p
         .send("/", &h, Some(&mint_for(ISS, &h, &control)))
         .await]));
-
-    // Audio resolves H at upgrade and denies after NIP-42, at its deny-set
-    // check, on an assertion verified against H's resolved binding.
-    let audio = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
-    let (binding, _) = p.resolver.resolve(&h).await.expect("H resolves");
-    let verifier = p.state.nip_fi_verifier.as_deref().expect("verifier");
-    for (keys, refused) in [(&k_keys, true), (&control_keys, false)] {
-        let token = mint_for(ISS, &h, &keys.public_key());
-        assert!(cleared_nip_fi(&[p.send(&audio, &h, Some(&token)).await]));
-        let assertion = verifier.verify_assertion(&token, &binding).expect("valid");
-        let outcome = crate::audio::handler::test_support::deny_set_refuses(
-            Arc::clone(&p.state),
-            assertion,
-            keys,
-        )
-        .await;
-        assert_eq!(outcome, refused, "audio deny-set check");
-    }
 
     let http_admit = |key: nostr::PublicKey| {
         let state = Arc::clone(&p.state);
@@ -793,7 +775,7 @@ mod postgres_tests {
     }
 
     impl TenantPod {
-        /// Each admission site's outcome for one fresh key: root and audio
+        /// Each admission site's outcome for one fresh key: root
         /// upgrades, then the workflow-runs handler with a matching proof.
         /// With `crossing = Some((start, at))` every request resolves at
         /// `start`; socket binding or the HTTP handler's real verification moves
@@ -813,7 +795,6 @@ mod postgres_tests {
             let workflow = format!("/workflows/{}/runs", uuid::Uuid::new_v4());
             let requests = [
                 ("/".to_owned(), None),
-                (format!("/huddle/{}/audio", uuid::Uuid::new_v4()), None),
                 (
                     workflow.clone(),
                     Some(nip98(&keys, &format!("{scheme}://{raw_host}{workflow}"))),
@@ -854,15 +835,14 @@ mod postgres_tests {
 
     /// Every site cleared NIP-FI and its handler went on past tenant
     /// binding: a oneshot request cannot upgrade, so root falls back to its
-    /// NIP-11 document and audio refuses the upgrade, and the workflow handler
+    /// NIP-11 document, and the workflow handler
     /// passed admission to its rate limiter, whose Redis is unreachable.
     fn reached_handlers(outcomes: &[(StatusCode, Vec<u8>)]) -> bool {
         let body = |o: &(StatusCode, Vec<u8>)| String::from_utf8_lossy(&o.1).into_owned();
         match outcomes {
-            [root, audio, http] => {
+            [root, http] => {
                 root.0 == StatusCode::OK
                     && body(root).contains("\"federated_identity\"")
-                    && audio.0 == StatusCode::UPGRADE_REQUIRED
                     && http.0 == StatusCode::SERVICE_UNAVAILABLE
                     && body(http).contains("shared admission unavailable")
             }
@@ -883,7 +863,11 @@ mod postgres_tests {
 
         let outcomes = p.every_site(None).await;
         assert!(reached_handlers(&outcomes), "{outcomes:?}");
-        assert_eq!(store.lookups_for(&raw_host), 3, "one lookup per admission");
+        assert_eq!(
+            store.lookups_for(&raw_host),
+            sites().len(),
+            "one lookup per admission"
+        );
     }
 
     #[tokio::test]
@@ -899,7 +883,7 @@ mod postgres_tests {
 
         // Startup loaded at 0 s: fresh at resolution, stale at admission.
         let crossing = (secs(119.9), secs(120.1));
-        assert_eq!(p.every_site(Some(crossing)).await, vec![unavailable(); 3]);
+        assert_eq!(p.every_site(Some(crossing)).await, vec![unavailable(); 2]);
     }
 
     /// Each `buzz_nip_fi_shadow_total` increment recorded while `run` ran, as
@@ -952,11 +936,7 @@ mod postgres_tests {
         assert!(reached_handlers(&outcomes), "{outcomes:?}");
         assert_eq!(
             records,
-            [
-                "audio/deadline/unavailable",
-                "http/deadline/unavailable",
-                "ws/deadline/unavailable"
-            ]
+            ["http/deadline/unavailable", "ws/deadline/unavailable"]
         );
     }
 

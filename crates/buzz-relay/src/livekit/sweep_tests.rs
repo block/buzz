@@ -1,0 +1,776 @@
+//! Real Buzz authority behind an injectable RoomService presence snapshot.
+use super::test_support::Mock;
+use buzz_huddle_gate::{Key, Party, Room};
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use nostr::Keys;
+use std::{collections::HashMap, sync::Arc};
+use uuid::Uuid;
+
+fn participant(
+    mock: &Mock,
+    party: &Party,
+    room: &Room,
+    parent: Uuid,
+    sources: Vec<i32>,
+    subscribe: bool,
+    deadline: u64,
+) -> ParticipantInfo {
+    let now = chrono::Utc::now().timestamp();
+    let grant = mock
+        .control
+        .mint(
+            &[1; 32],
+            party,
+            room,
+            deadline,
+            HashMap::from([
+                ("buzz.parent".into(), parent.to_string()),
+                ("buzz.fi".into(), format!("issuer-a {now}")),
+            ]),
+        )
+        .unwrap();
+    let claims = jsonwebtoken::decode::<serde_json::Value>(
+        &grant.token,
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    ParticipantInfo {
+        identity: grant.identity,
+        attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+        permission: Some(ParticipantPermission {
+            can_publish: !sources.is_empty(),
+            can_subscribe: subscribe,
+            can_publish_sources: sources,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+fn deny_map() -> Arc<buzz_auth::NipFiDenyMap> {
+    Arc::new(buzz_auth::NipFiDenyMap::new(
+        32,
+        ["issuer-a", "issuer-b"]
+            .into_iter()
+            .map(|issuer| buzz_auth::IssuerCapacity {
+                issuer: issuer.into(),
+                capacity: 16,
+            })
+            .collect(),
+    ))
+}
+fn removals(mock: &Mock) -> Vec<(String, String)> {
+    let mut result = std::mem::take(&mut *mock.removed.lock().unwrap());
+    result.sort();
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = true;
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    state.nip_fi_deny_map = Some(deny_map());
+    let mock = Mock::configured(super::test_support::TestConfig {
+        lease: std::time::Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await;
+    let community = state
+        .db
+        .ensure_configured_community(&format!("sweep-{}.local", Uuid::new_v4()))
+        .await
+        .unwrap()
+        .id;
+    let owner_key = Keys::generate();
+    let agent_key = Keys::generate();
+    state
+        .db
+        .ensure_user(community, &owner_key.public_key().to_bytes())
+        .await
+        .unwrap();
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &owner_key.public_key().to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .ensure_user(community, &agent_key.public_key().to_bytes())
+        .await
+        .unwrap();
+    assert!(state
+        .db
+        .set_agent_owner(
+            community,
+            &agent_key.public_key().to_bytes(),
+            &owner_key.public_key().to_bytes()
+        )
+        .await
+        .unwrap());
+    let huddle = state
+        .db
+        .create_channel(
+            community,
+            "sweep",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &owner_key.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .add_member(
+            community,
+            huddle,
+            &agent_key.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(&owner_key.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let deadline = (chrono::Utc::now().timestamp() + 120) as u64;
+    let owner = Party {
+        key: Key::from_bytes(owner_key.public_key().to_bytes()),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+    };
+    let agent = Party {
+        key: Key::from_bytes(agent_key.public_key().to_bytes()),
+        admission: 2,
+        owner: Some(owner.key),
+        ..owner
+    };
+    let main = Room::Main {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+    };
+    let side = Room::Side {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+        agent,
+    };
+    let main_name = format!("buzz-http-test:{}:{huddle}", community.as_uuid());
+    let side_name = format!(
+        "{main_name}:agent:{}",
+        buzz_huddle_gate::identity(agent.key, agent.admission)
+    );
+    let mic = vec![TrackSource::Microphone as i32];
+    let human_sources = vec![
+        TrackSource::Microphone as i32,
+        TrackSource::Camera as i32,
+        TrackSource::ScreenShare as i32,
+    ];
+    let owner_main = participant(
+        &mock,
+        &owner,
+        &main,
+        huddle,
+        human_sources.clone(),
+        true,
+        deadline,
+    );
+    let agent_main = participant(&mock, &agent, &main, huddle, mic.clone(), false, deadline);
+    let owner_side = participant(&mock, &owner, &side, huddle, mic.clone(), false, deadline);
+    let agent_side = participant(&mock, &agent, &side, huddle, vec![], true, deadline);
+    let baseline = HashMap::from([
+        (
+            main_name.clone(),
+            vec![owner_main.clone(), agent_main.clone()],
+        ),
+        (
+            side_name.clone(),
+            vec![owner_side.clone(), agent_side.clone()],
+        ),
+    ]);
+    // Retain the exact successful gate inputs for the trace emitter. Both
+    // side roles must preserve their own admission and the named agent.
+    let mut mains = HashMap::new();
+    for info in [&owner_main, &agent_main] {
+        let seat = super::sweep::main_seat(&state, owner.community, huddle.as_u128(), info)
+            .await
+            .unwrap()
+            .unwrap();
+        mains.insert((main_name.clone(), info.identity.clone()), seat);
+    }
+    let parsed = buzz_huddle_gate::parse_room("buzz-http-test", &side_name);
+    for (info, expected) in [(&owner_side, owner), (&agent_side, agent)] {
+        let (holder, checked_room) = mock
+            .control
+            .side_decision(&state, &parsed, info, &mains)
+            .await
+            .unwrap()
+            .unwrap();
+        let fields = |p: Party| (p.key, p.admission, p.community, p.owner, p.authorized);
+        assert_eq!(fields(holder), fields(expected));
+        let Room::Side {
+            community: checked_community,
+            huddle: checked_huddle,
+            agent: checked_agent,
+        } = checked_room
+        else {
+            panic!("side decision returned main room");
+        };
+        assert_eq!(checked_community, owner.community);
+        assert_eq!(checked_huddle, huddle.as_u128());
+        assert_eq!(fields(checked_agent), fields(agent));
+    }
+    // A side snapshot must agree with the frozen main decision even when its
+    // own current authority remains valid. Exercise each binding independently.
+    let holder_key = (main_name.clone(), owner_side.identity.clone());
+    for mismatch in ["deadline", "owner", "parent"] {
+        let holder = mains.get_mut(&holder_key).unwrap();
+        match mismatch {
+            "deadline" => holder.deadline = deadline - 1,
+            "owner" => holder.party.owner = Some(agent.key),
+            "parent" => holder.parent = Uuid::new_v4(),
+            _ => unreachable!(),
+        }
+        assert!(
+            mock.control
+                .side_decision(&state, &parsed, &owner_side, &mains)
+                .await
+                .unwrap()
+                .is_none(),
+            "accepted side/main {mismatch} mismatch"
+        );
+        mains.insert(
+            holder_key.clone(),
+            super::sweep::main_seat(&state, owner.community, huddle.as_u128(), &owner_main)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    // Keep the agent directly admitted so owner loss cannot be masked by the
+    // actor's delegated membership fallback. Channel roles and FI stay valid.
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &agent_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    let only_agent = HashMap::from([(main_name.clone(), vec![agent_main.clone()])]);
+    for banned in [&owner_key, &agent_key] {
+        *mock.rooms.lock().unwrap() = only_agent.clone();
+        mock.control.sweep(&state).await.unwrap();
+        assert!(removals(&mock).is_empty());
+        state
+            .db
+            .ban_community_member(
+                community,
+                &banned.public_key().to_bytes(),
+                &owner_key.public_key().to_bytes(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        mock.control.sweep(&state).await.unwrap();
+        assert_eq!(
+            removals(&mock),
+            vec![(main_name.clone(), agent_main.identity.clone())],
+            "banned actor or owner must revoke the agent main"
+        );
+        state
+            .db
+            .unban_community_member(
+                community,
+                &banned.public_key().to_bytes(),
+                &owner_key.public_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    let _ = state
+        .db
+        .remove_relay_member(community, &owner_key.public_key().to_hex(), &owner_key)
+        .await
+        .unwrap();
+    // Removal cascades to agents. Re-admit this agent independently while its
+    // owner remains absent, isolating the owner's own membership check.
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &agent_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    assert!(state
+        .db
+        .is_relay_member_writer(community, &agent_key.public_key().to_hex())
+        .await
+        .unwrap());
+    assert!(!state
+        .db
+        .is_relay_member_writer(community, &owner_key.public_key().to_hex())
+        .await
+        .unwrap());
+    *mock.rooms.lock().unwrap() = only_agent.clone();
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "direct agent membership must not hide owner membership loss"
+    );
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &owner_key.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "restored authority must preserve the seat"
+    );
+
+    // A known agent cannot discard its immutable owner and become a human.
+    let mut unowned = agent_main.clone();
+    unowned.attributes.remove("buzz.owner");
+    unowned.permission = owner_main.permission.clone();
+    *mock.rooms.lock().unwrap() = HashMap::from([(main_name.clone(), vec![unowned])]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())]
+    );
+
+    // A different, fully authorized owner cannot replace the stored owner.
+    let other_owner = Keys::generate();
+    let other_bytes = other_owner.public_key().to_bytes();
+    state.db.ensure_user(community, &other_bytes).await.unwrap();
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &other_owner.public_key().to_hex(),
+            "member",
+            None,
+            &owner_key,
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .add_member(
+            community,
+            huddle,
+            &other_bytes,
+            buzz_db::channel::MemberRole::Member,
+            Some(&owner_key.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let mut wrong_owner = agent_main.clone();
+    wrong_owner
+        .attributes
+        .insert("buzz.owner".into(), other_owner.public_key().to_hex());
+    *mock.rooms.lock().unwrap() = HashMap::from([(main_name.clone(), vec![wrong_owner])]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "present owner must match the stored policy owner"
+    );
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::DenyProtected;
+    *mock.rooms.lock().unwrap() = only_agent;
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(main_name.clone(), agent_main.identity.clone())],
+        "DenyProtected must retire otherwise valid protected seats"
+    );
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    mock.control.trace_steps.lock().unwrap().clear();
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    let main_room = main_name.clone();
+    mock.fail_lists.lock().unwrap().insert(main_room.clone());
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert!(
+        removals(&mock).is_empty(),
+        "failed main listing must preserve dependent seats"
+    );
+    let outage_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &outage_steps).unwrap();
+    assert_eq!(
+        outage_steps
+            .iter()
+            .filter(|s| matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Unavailable { .. }
+            ))
+            .count(),
+        2
+    );
+    mock.fail_lists.lock().unwrap().clear();
+    mock.rooms.lock().unwrap().remove(&main_name);
+    mock.control.sweep(&state).await.unwrap();
+    let mut absent_expected = vec![
+        (side_name.clone(), owner_side.identity.clone()),
+        (side_name.clone(), agent_side.identity.clone()),
+    ];
+    absent_expected.sort();
+    assert_eq!(
+        removals(&mock),
+        absent_expected,
+        "an absent main must evict both sides"
+    );
+    let denied_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &denied_steps).unwrap();
+    let without_removals: Vec<_> = denied_steps
+        .into_iter()
+        .filter(|s| {
+            !matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Remove { .. }
+            )
+        })
+        .collect();
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &without_removals).is_err());
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    let mut outage = state.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
+        .unwrap();
+    pool.close().await;
+    outage.db = buzz_db::Db::from_pool(pool);
+    assert!(mock.control.sweep(&outage).await.is_err());
+    assert!(
+        removals(&mock).is_empty(),
+        "DB outage must preserve all seats"
+    );
+    let unavailable_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &unavailable_steps).unwrap();
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "all four permitted seats survive"
+    );
+
+    let kept_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &kept_steps).unwrap();
+    assert_eq!(
+        kept_steps
+            .iter()
+            .filter(|s| matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Keep { .. }
+            ))
+            .count(),
+        4
+    );
+    let mut missing_seat = kept_steps.clone();
+    let index = missing_seat
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Keep { .. }
+            )
+        })
+        .unwrap();
+    missing_seat.remove(index);
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &missing_seat).is_err());
+    let mut missing_room = kept_steps;
+    let index = missing_room
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                buzz_conformance::livekit::HuddleAction::Listing { .. }
+            )
+        })
+        .unwrap();
+    missing_room.remove(index);
+    assert!(buzz_conformance::livekit::check_log("buzz-http-test", &missing_room).is_err());
+
+    // Exercise permission drift through the real RoomClient update RPC. The
+    // periodic worker must retire the widened side seat before lease expiry.
+    let widened = ParticipantPermission {
+        can_publish: true,
+        can_publish_sources: mic.clone(),
+        ..agent_side.permission.clone().unwrap()
+    };
+    mock.control
+        .rooms
+        .update_participant(
+            &side_name,
+            &agent_side.identity,
+            livekit_api::services::room::UpdateParticipantOptions {
+                permission: Some(widened.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.control
+            .rooms
+            .list_participants(&side_name)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.identity == agent_side.identity)
+            .unwrap()
+            .permission,
+        Some(widened)
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(
+        mock.control
+            .clone()
+            .run(Arc::new(state.clone()), stop.clone()),
+    );
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while mock.removed.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    stop.cancel();
+    runner.await.unwrap();
+    observed.expect("permission drift must be removed on the next tick");
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), agent_side.identity.clone())]
+    );
+    assert!((chrono::Utc::now().timestamp() as u64) < deadline);
+    let drift_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &drift_steps).unwrap();
+    *mock.rooms.lock().unwrap() = baseline.clone();
+
+    // Another device of the owner cannot replace the missing exact main identity.
+    let other_owner = Party {
+        admission: 3,
+        ..owner
+    };
+    let other_main = participant(
+        &mock,
+        &other_owner,
+        &main,
+        huddle,
+        human_sources,
+        true,
+        deadline,
+    );
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![other_main, agent_main.clone()]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), owner_side.identity.clone())]
+    );
+    // Nor can another admission of the same agent satisfy the side room name.
+    let other_agent = Party {
+        admission: 4,
+        ..agent
+    };
+    let other_main = participant(&mock, &other_agent, &main, huddle, mic, false, deadline);
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![owner_main.clone(), other_main]);
+    mock.control.sweep(&state).await.unwrap();
+    let mut both_side = vec![
+        (side_name.clone(), owner_side.identity.clone()),
+        (side_name.clone(), agent_side.identity.clone()),
+    ];
+    both_side.sort();
+    assert_eq!(removals(&mock), both_side);
+
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    let now = chrono::Utc::now();
+    let deny = state.nip_fi_deny_map.as_ref().unwrap();
+    deny.merge_cross_pod_deny(
+        "issuer-b",
+        &owner_key.public_key(),
+        now + chrono::Duration::seconds(60),
+        || now,
+    );
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "another issuer cannot revoke these seats"
+    );
+    // Owner denial applies to the agent's main seat as well as the owner.
+    deny.merge_cross_pod_deny(
+        "issuer-a",
+        &owner_key.public_key(),
+        now + chrono::Duration::seconds(60),
+        || now,
+    );
+    for mode in [buzz_auth::NipFiMode::Off, buzz_auth::NipFiMode::Shadow] {
+        Arc::make_mut(&mut state.config).nip_fi.mode = mode;
+        mock.control.sweep(&state).await.unwrap();
+        assert!(
+            removals(&mock).is_empty(),
+            "non-enforcing FI mode must not evict on a deny entry"
+        );
+    }
+    Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    mock.control.sweep(&state).await.unwrap();
+    let mut all = baseline
+        .iter()
+        .flat_map(|(room, seats)| {
+            seats
+                .iter()
+                .map(|seat| (room.clone(), seat.identity.clone()))
+        })
+        .collect::<Vec<_>>();
+    all.sort();
+    assert_eq!(removals(&mock), all);
+    // A redelivered issuance cutoff must remove old seats but preserve fresh ones.
+    state.nip_fi_deny_map = Some(deny_map());
+    let cutoff = chrono::Utc::now().timestamp() - 1;
+    let entry = buzz_auth::DenyEntry {
+        until: chrono::Utc::now() + chrono::Duration::seconds(60),
+        scope: buzz_auth::DenyScope::IssuedThrough(cutoff),
+    };
+    for _ in 0..2 {
+        state
+            .nip_fi_deny_map
+            .as_ref()
+            .unwrap()
+            .merge_cross_pod_deny("issuer-a", &owner_key.public_key(), entry, chrono::Utc::now);
+        for (issued, evicted) in [(cutoff, true), (cutoff + 1, false)] {
+            let mut seats = baseline.clone();
+            for room in seats.values_mut() {
+                for seat in room {
+                    seat.attributes
+                        .insert("buzz.fi".into(), format!("issuer-a {issued}"));
+                }
+            }
+            *mock.rooms.lock().unwrap() = seats;
+            mock.control.sweep(&state).await.unwrap();
+            assert_eq!(removals(&mock), if evicted { all.clone() } else { vec![] });
+        }
+    }
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    state.nip_fi_deny_map = Some(deny_map());
+    state.nip_fi_deny_map.as_ref().unwrap().begin_restore();
+    mock.fail_removals
+        .lock()
+        .unwrap()
+        .insert((main_name.clone(), owner_main.identity.clone()));
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert_eq!(
+        removals(&mock),
+        all,
+        "known FI denial must evict sides even if main removal fails"
+    );
+    mock.fail_removals.lock().unwrap().clear();
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(removals(&mock), all, "restore still fails closed");
+    // The real periodic runner reaches this same production eviction path and
+    // releases its coordination lease on graceful shutdown.
+    state.nip_fi_deny_map = Some(deny_map());
+    let mut expired = agent_main.clone();
+    expired
+        .attributes
+        .insert("buzz.deadline".into(), "1".into());
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![owner_main, expired]);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(mock.control.clone().run(Arc::new(state), stop.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while mock.removed.lock().unwrap().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(3), runner)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut expected = both_side;
+    expected.push((main_name, agent_main.identity));
+    expected.sort();
+    assert_eq!(removals(&mock), expected);
+    mock.control.trace_steps.lock().unwrap().clear();
+    // An agent's leave removes its exact main and every dependent side seat,
+    // including the owner's distinct identity, without removing owner main.
+    mock.control
+        .leave(
+            &[9; 32],
+            owner.community,
+            huddle.as_u128(),
+            agent.key,
+            agent.admission,
+        )
+        .await
+        .unwrap();
+    assert_eq!(removals(&mock), expected);
+    let leave_steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &leave_steps).unwrap();
+    // ListRooms outage still tombstones the main, even without a side manifest.
+    mock.fail_rooms
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(mock
+        .control
+        .leave(
+            &[10; 32],
+            owner.community,
+            huddle.as_u128(),
+            agent.key,
+            agent.admission
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        removals(&mock),
+        vec![(
+            expected
+                .iter()
+                .find(|(room, _)| !room.contains(":agent:"))
+                .unwrap()
+                .0
+                .clone(),
+            buzz_huddle_gate::identity(agent.key, agent.admission)
+        )]
+    );
+    let failed_listing = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &failed_listing).unwrap();
+    mock.fail_rooms
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    mock.server.abort();
+    let _ = mock.server.await;
+}

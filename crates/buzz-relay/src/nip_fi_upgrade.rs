@@ -409,29 +409,6 @@ mod tests {
             other => panic!("root denial frame must be WsMessage::Text; got {other:?}"),
         }
 
-        // Audio frame: JSON object with type/message fields.
-        let audio_frame = denial_frame(
-            NipFiWsRoute::Audio,
-            buzz_auth::DenialClass::AuthorizationDenied,
-        );
-        match audio_frame {
-            WsMessage::Text(t) => {
-                let v: serde_json::Value =
-                    serde_json::from_str(&t).expect("audio denial frame is valid JSON");
-                assert_eq!(
-                    v.get("type").and_then(|x| x.as_str()),
-                    Some("restricted"),
-                    "audio denial frame type must be 'restricted'"
-                );
-                assert_eq!(
-                    v.get("message").and_then(|x| x.as_str()),
-                    Some(expected_text),
-                    "audio denial frame message must equal AuthorizationDenied.nostr_text()"
-                );
-            }
-            other => panic!("audio denial frame must be WsMessage::Text; got {other:?}"),
-        }
-
         // HTTP-level oracle: AuthorizationDenied → 403 exact bytes.
         let resp_private = http_denial(DenialClass::AuthorizationDenied);
         assert_eq!(resp_private.status(), StatusCode::FORBIDDEN);
@@ -455,14 +432,14 @@ mod tests {
     // ── Router-level gate: enforce mode, both WS ingresses ────────────────────
     //
     // `check_nip_fi_at_upgrade` is the single pre-101 gate called by BOTH the
-    // root relay handler and the huddle audio handler (C1). Tests here drive it
+    // root relay handler. Tests here drive it
     // with the exact request shapes that must deny and admit, establishing the
     // per-function mutation boundary.
     //
     // Note: these unit tests call `check_nip_fi_at_upgrade` directly and do NOT
     // falsify that the gate is wired into the router. The built-router integration
     // tests in `router.rs` (`nip_fi_enforce_*`) exercise the full WS upgrade
-    // path through the real router for both `/` and `/huddle/{id}/audio` —
+    // path through the real router for `/` —
     // deleting either production gate call turns those tests red.
     //
     // Enforce + no verifier → 503 (dependency fail-closed; startup race)
@@ -880,12 +857,11 @@ mod tests {
     // the `ws` route moves the audio records.
     #[test]
     fn shadow_upgrade_would_deny_records_its_ingress_route() {
-        use crate::nip_fi_session::NipFiWsRoute::Audio;
         use crate::nip_fi_shadow_session::tests::shadow_records_by_route;
         let rejecting =
             ScriptedVerifier::new(Err(buzz_auth::VerifierError::InvalidSignatureOrClaims));
         let records = shadow_records_by_route(async {
-            for route in [ROOT, Audio] {
+            for route in [ROOT] {
                 for headers in [host_headers(), headers_with("Bearer a.b.c")] {
                     let verifier = Some(&rejecting as &dyn VerifyAssertion);
                     let outcome = check_nip_fi_at_upgrade(
@@ -902,12 +878,7 @@ mod tests {
                 }
             }
         });
-        let expected = [
-            "audio assertion/missing",
-            "audio assertion/rejected",
-            "ws assertion/missing",
-            "ws assertion/rejected",
-        ];
+        let expected = ["ws assertion/missing", "ws assertion/rejected"];
         assert_eq!(records, expected);
     }
 

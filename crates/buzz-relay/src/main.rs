@@ -760,7 +760,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             0.0
         },
     );
-    let state = Arc::new(app_state);
+    let (state, livekit_runtime) = buzz_relay::livekit::Runtime::start(app_state).await;
     // Concurrency caps follow their flags from the first request: apply them
     // once before serving, then keep re-reading them.
     let concurrency_gates = buzz_relay::concurrency_limits::relay_gates(&state);
@@ -941,11 +941,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     .await?
     {
         let runtime_id = handle.local_runtime_id;
-        // Register the per-profile inbound consumers (huddle datagram fan-in,
-        // HuddleControl accept loop, reliable-stream accept + optional
-        // BUZZ_MESH_DEMO_ECHO) before peers can route traffic here.
+        // Register reliable-stream consumers before peers route traffic here.
         handle.wire_consumers(
-            Arc::clone(&state.audio_rooms),
             state.config.mesh_demo_echo,
             Arc::clone(&state.shutting_down),
         );
@@ -1528,14 +1525,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    let serve_result = serve(
         router,
         health_router,
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
     )
-    .await?;
+    .await;
+    if let Some(runtime) = livekit_runtime {
+        runtime.shutdown().await;
+    }
     state.push_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
@@ -1568,7 +1568,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    serve_result
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).

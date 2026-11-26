@@ -48,7 +48,7 @@ async fn single_mode_admission_covers_hosts_paths_and_cached_tenants() {
             "/api/invites/claim",
             "/media/file",
             "/git/a/b/info/refs",
-            "/huddle/id/audio",
+            "/huddle/id",
             "/invite/token",
         ] {
             let response = app

@@ -180,6 +180,25 @@ services:
       com.buzz.env: "dev"
     restart: unless-stopped
 
+  # Opt-in local huddles. The commit includes token revocation; v1.13.11 does not.
+  livekit:
+    build:
+      context: https://github.com/livekit/livekit.git#6fd3a33e0c4844f49e5c8ff748c0ac756e880799
+    image: buzz-livekit:6fd3a33e
+    profiles: ["huddles"]
+    command: ["--config", "/etc/livekit.yaml"]
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "127.0.0.1:7881:7881"
+      - "127.0.0.1:7882:7882/udp"
+    volumes:
+      - ./deploy/livekit/dev.yaml:/etc/livekit.yaml:ro
+    networks:
+      - buzz-net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
   prometheus:
     image: prom/prometheus:latest
     container_name: buzz-prometheus

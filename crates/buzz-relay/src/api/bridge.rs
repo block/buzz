@@ -11652,7 +11652,6 @@ pub(crate) mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn late_owner_link_closes_ownerless_agent_sockets_on_owner_revoke() {
-        use crate::state::CommunityConnectionControl;
         use sqlx::postgres::PgConnectOptions;
         use tokio_util::sync::CancellationToken;
 
@@ -11733,16 +11732,9 @@ pub(crate) mod postgres_tests {
                 .conn_manager
                 .set_authenticated_pubkey(root_id, agent_bytes.to_vec());
             let bound = |community| {
-                let control = CommunityConnectionControl::new(CancellationToken::new());
-                control.bind_pubkey(agent_bytes);
-                let guard = state.community_connections.register(
-                    uuid::Uuid::new_v4(),
-                    community,
-                    control.clone(),
-                );
-                (control, guard)
+                crate::test_support::root_connection(&state, community, agent_bytes, None)
             };
-            let (audio, _g1) = bound(tenant.community());
+            let (second_root, _g1) = bound(tenant.community());
             let (elsewhere, _g2) = bound(other.community());
 
             // The real HTTP submit path records the owner from `x-auth-tag`.
@@ -11840,8 +11832,8 @@ pub(crate) mod postgres_tests {
                 "{action}: the agent's main socket closes"
             );
             assert!(
-                audio.cancellation_token().is_cancelled(),
-                "{action}: the agent's audio socket closes"
+                second_root.cancellation_token().is_cancelled(),
+                "{action}: the agent's second root socket closes"
             );
             assert!(
                 !elsewhere.cancellation_token().is_cancelled(),
