@@ -15,6 +15,10 @@
 //! cargo test -p buzz-test-client --test e2e_livekit -- --ignored --nocapture
 //! ```
 //!
+//! Relay-wired gates further down also need the relay (`RELAY_HTTP_PORT`,
+//! default 3311) with `BUZZ_LIVEKIT_*` on the same server and key, lease 20 s
+//! and sweep 5 s, and `GATES_BIN`, a Go SDK client that holds one real seat.
+//!
 //! Joins are checked through `/rtc/validate`, which runs the same auth
 //! middleware (signature, revocation) and room checks as `/rtc` without
 //! WebRTC.
@@ -254,4 +258,423 @@ async fn startup_probe_reports_revocation_on() {
     validate(&join_token(&r, "pk:adm", now() + 2))
         .await
         .expect("other identity admits");
+}
+
+// ── Relay-wired gates ────────────────────────────────────────────────────────
+//
+// These go through the relay's `POST /huddle/{channel}` mint, then judge the
+// minted token with LiveKit itself. The relay must run with LiveKit wired to
+// the same server and key (`BUZZ_LIVEKIT_*`), under `RELAY_HTTP_URL`
+// (default http://127.0.0.1:3311). Two loopback host names are two
+// communities (scripts/seed-local-community.sh), so the second host is the
+// cross-community control.
+
+use buzz_test_client::loadgen::identity::nip98_header;
+use nostr::{EventBuilder, Keys, Kind, Tag};
+
+fn relay_port() -> u16 {
+    std::env::var("RELAY_HTTP_PORT").map_or(3311, |p| p.parse().unwrap())
+}
+
+/// One client that reaches the relay under either loopback host name.
+fn relay_client() -> reqwest::Client {
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], relay_port()));
+    reqwest::Client::builder()
+        .resolve("localhost", at)
+        .build()
+        .unwrap()
+}
+
+fn base(host: &str) -> String {
+    format!("http://{host}:{}", relay_port())
+}
+
+/// An open stream channel in `host`'s community, created by `keys`.
+async fn channel(host: &str, keys: &Keys) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &id]).unwrap(),
+            Tag::parse(["name", &format!("lk-e2e-{id}")]).unwrap(),
+            Tag::parse(["channel_type", "stream"]).unwrap(),
+            Tag::parse(["visibility", "private"]).unwrap(),
+        ])
+        .sign_with_keys(keys)
+        .unwrap();
+    let res = relay_client()
+        .post(format!("{}/events", base(host)))
+        .header("X-Pubkey", keys.public_key().to_hex())
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&event).unwrap())
+        .send()
+        .await
+        .expect("relay unreachable");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["accepted"], true, "create channel: {body}");
+    id
+}
+
+/// The relay's answer to one huddle op: `Ok(body)` on 200, else the status.
+async fn huddle(host: &str, keys: &Keys, channel: &str, op: Value) -> Result<Value, u16> {
+    let url = format!("{}/huddle/{channel}", base(host));
+    let body = serde_json::to_vec(&op).unwrap();
+    let res = relay_client()
+        .post(&url)
+        .header("Authorization", nip98_header(keys, "POST", &url, &body))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("relay unreachable");
+    let status = res.status().as_u16();
+    if status == 200 {
+        Ok(res.json().await.unwrap())
+    } else {
+        Err(status)
+    }
+}
+
+async fn join(host: &str, keys: &Keys, channel: &str) -> Result<Value, u16> {
+    let body = huddle(host, keys, channel, json!({"op": "join"})).await?;
+    Ok(body["grant"].clone())
+}
+
+/// The minted token's claims, unverified: LiveKit is the verifier.
+fn claims(grant: &Value) -> Value {
+    let token = grant["token"].as_str().unwrap();
+    let payload = token.split('.').nth(1).unwrap();
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// A member's grant admits at LiveKit, carries exactly the contract's room,
+/// identity, lease and human sources; a non-member of the private channel is
+/// refused before any token exists.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
+async fn relay_mints_only_the_contract_grant_to_members() {
+    let owner = Keys::generate();
+    let ch = channel("127.0.0.1", &owner).await;
+    let stranger = Keys::generate();
+    assert_eq!(join("127.0.0.1", &stranger, &ch).await.err(), Some(403));
+
+    let before = now();
+    let grant = join("127.0.0.1", &owner, &ch).await.expect("member joins");
+    validate(grant["token"].as_str().unwrap()).await.unwrap();
+    let c = claims(&grant);
+    let identity = format!(
+        "{}:{}",
+        owner.public_key().to_hex(),
+        grant["admission"].as_str().unwrap()
+    );
+    assert_eq!(grant["identity"], identity.as_str());
+    assert_eq!(c["sub"], identity.as_str());
+    assert_eq!(c["video"]["room"], grant["room"]);
+    let room = grant["room"].as_str().unwrap();
+    assert!(
+        room.ends_with(&format!(":{ch}")) && !room.contains(":agent:"),
+        "{room}"
+    );
+    let deadline = grant["deadline"].as_i64().unwrap();
+    assert!(
+        deadline > before && deadline <= now() + 120,
+        "deadline {deadline}"
+    );
+    assert_eq!(
+        c["exp"].as_i64().unwrap(),
+        deadline.min(c["nbf"].as_i64().unwrap() + 600)
+    );
+    assert_eq!(c["attributes"]["buzz.deadline"], deadline.to_string());
+    assert_eq!(
+        c["video"]["canPublishSources"],
+        json!(["microphone", "camera", "screen_share"])
+    );
+    assert_eq!(c["video"]["canSubscribe"], true);
+}
+
+/// Community separation: the same channel id under another community's host
+/// is refused, and the control mints in its own community's room only.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
+async fn relay_refuses_a_channel_from_another_community() {
+    let owner = Keys::generate();
+    let ch = channel("127.0.0.1", &owner).await;
+    let home = join("127.0.0.1", &owner, &ch)
+        .await
+        .expect("control: home community");
+    assert_eq!(join("localhost", &owner, &ch).await.err(), Some(403));
+
+    // The same person in their own channel in the other community gets a
+    // room under that community, never the first one.
+    let other = channel("localhost", &owner).await;
+    let away = join("localhost", &owner, &other)
+        .await
+        .expect("other community");
+    let community = |g: &Value| {
+        g["room"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(community(&home), community(&away));
+}
+
+/// G8: every join is a new seat identity, so a revoked identity can never be
+/// re-entered by rejoining.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
+async fn rejoin_gets_a_new_identity() {
+    let owner = Keys::generate();
+    let ch = channel("127.0.0.1", &owner).await;
+    let a = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let b = join("127.0.0.1", &owner, &ch).await.unwrap();
+    assert_eq!(a["room"], b["room"], "control: same room");
+    assert_ne!(a["identity"], b["identity"]);
+    assert_ne!(a["admission"], b["admission"]);
+}
+
+/// Leave tombstones the exact admission even before it registers: its token
+/// is refused afterwards, while a sibling admission's token still admits.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
+async fn leave_revokes_exactly_that_admission() {
+    let owner = Keys::generate();
+    let ch = channel("127.0.0.1", &owner).await;
+    let gone = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let kept = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let token = gone["token"].as_str().unwrap();
+    validate(token).await.expect("control: admits before leave");
+
+    let admission = gone["admission"].as_str().unwrap();
+    // Someone else cannot leave on our behalf.
+    let other = Keys::generate();
+    huddle(
+        "127.0.0.1",
+        &other,
+        &ch,
+        json!({"op": "leave", "admission": admission}),
+    )
+    .await
+    .unwrap();
+    validate(token)
+        .await
+        .expect("another actor's leave touches nothing");
+
+    huddle(
+        "127.0.0.1",
+        &owner,
+        &ch,
+        json!({"op": "leave", "admission": admission}),
+    )
+    .await
+    .unwrap();
+    assert!(revoked(validate(token).await), "left token still admits");
+    validate(kept["token"].as_str().unwrap())
+        .await
+        .expect("sibling admission kept");
+}
+
+/// Renew needs a registered seat: a minted-but-absent admission cannot be
+/// extended, and a malformed admission is refused, not parsed loosely.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
+async fn renew_refuses_an_unregistered_or_malformed_admission() {
+    let owner = Keys::generate();
+    let ch = channel("127.0.0.1", &owner).await;
+    let grant = join("127.0.0.1", &owner, &ch).await.unwrap();
+    let admission = grant["admission"].as_str().unwrap();
+    assert_eq!(
+        huddle(
+            "127.0.0.1",
+            &owner,
+            &ch,
+            json!({"op": "renew", "admission": admission})
+        )
+        .await
+        .err(),
+        Some(403)
+    );
+    let upper = admission.to_uppercase();
+    assert_eq!(
+        huddle(
+            "127.0.0.1",
+            &owner,
+            &ch,
+            json!({"op": "renew", "admission": upper})
+        )
+        .await
+        .err(),
+        Some(403)
+    );
+}
+
+// ── Relay-wired seat lifecycle ───────────────────────────────────────────────
+//
+// A real WebRTC seat, held by the Go SDK rig (`GATES_BIN`, mode `hold`), so
+// the relay's sweep and renew act on a registered participant. Run the relay
+// with `BUZZ_LIVEKIT_LEASE_SECONDS=20 BUZZ_LIVEKIT_SWEEP_SECONDS=5`.
+
+const LEASE: i64 = 20;
+const TICK: i64 = 5;
+
+/// A seat held open by a real client until LiveKit drops it or `secs` pass.
+struct Seat {
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Seat {
+    async fn hold(token: &str, secs: u64) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let bin = std::env::var("GATES_BIN").expect("GATES_BIN: the Go seat rig");
+        let mut child = tokio::process::Command::new(bin)
+            .args(["hold", &secs.to_string()])
+            .env("TOKEN", token)
+            .env("LIVEKIT_URL", lk_url().replace("http", "ws"))
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let first = lines.next_line().await.unwrap().unwrap_or_default();
+        assert!(first.starts_with("JOINED"), "seat did not join: {first}");
+        Self { child, lines }
+    }
+
+    /// Unix second LiveKit dropped the seat, or `None` if the hold ran out.
+    async fn gone(mut self) -> Option<i64> {
+        let line = self.lines.next_line().await.unwrap().unwrap_or_default();
+        self.child.wait().await.unwrap();
+        line.strip_prefix("GONE ")
+            .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+    }
+}
+
+/// A participant as LiveKit lists it, or `None` if absent.
+async fn participant(room: &str, identity: &str) -> Option<Value> {
+    let admin = token(
+        json!({"roomAdmin": true, "room": room}),
+        "buzz-e2e",
+        now() - 5,
+    );
+    let res: Value = reqwest::Client::new()
+        .post(format!(
+            "{}/twirp/livekit.RoomService/ListParticipants",
+            lk_url()
+        ))
+        .bearer_auth(admin)
+        .json(&json!({"room": room}))
+        .send()
+        .await
+        .expect("livekit-server unreachable")
+        .json()
+        .await
+        .unwrap();
+    res["participants"]
+        .as_array()?
+        .iter()
+        .find(|p| p["identity"] == identity)
+        .cloned()
+}
+
+fn seat_deadline(p: &Value) -> i64 {
+    p["attributes"]["buzz.deadline"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn grant_and_seat(owner: &Keys) -> (String, Value, Seat) {
+    let ch = channel("127.0.0.1", owner).await;
+    let grant = join("127.0.0.1", owner, &ch).await.unwrap();
+    let seat = Seat::hold(grant["token"].as_str().unwrap(), 120).await;
+    (ch, grant, seat)
+}
+
+/// Without renewal the sweep removes the seat after its deadline, within one
+/// tick, and not before (the control: present until the deadline).
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+async fn unrenewed_seat_is_swept_after_its_deadline() {
+    let owner = Keys::generate();
+    let (_, grant, seat) = grant_and_seat(&owner).await;
+    let deadline = grant["deadline"].as_i64().unwrap();
+    let p = participant(
+        grant["room"].as_str().unwrap(),
+        grant["identity"].as_str().unwrap(),
+    )
+    .await
+    .expect("control: seat registered");
+    assert_eq!(seat_deadline(&p), deadline);
+    let gone = seat.gone().await.expect("seat was never removed");
+    assert!(
+        gone >= deadline,
+        "removed at {gone}, before deadline {deadline}"
+    );
+    assert!(
+        gone <= deadline + TICK + 1,
+        "removed at {gone}, deadline {deadline} + tick {TICK}"
+    );
+}
+
+/// Renewal extends `buzz.deadline` in place (same sid, no reconnect), and the
+/// renewed seat outlives its first deadline by more than a tick.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+async fn renew_extends_the_seat_in_place() {
+    let owner = Keys::generate();
+    let (ch, grant, seat) = grant_and_seat(&owner).await;
+    let (room, identity) = (
+        grant["room"].as_str().unwrap(),
+        grant["identity"].as_str().unwrap(),
+    );
+    let first = participant(room, identity)
+        .await
+        .expect("control: registered");
+    let d0 = seat_deadline(&first);
+    tokio::time::sleep(std::time::Duration::from_secs((LEASE / 2) as u64)).await;
+    let renew = json!({"op": "renew", "admission": grant["admission"]});
+    let decided = now();
+    let renewed = huddle("127.0.0.1", &owner, &ch, renew)
+        .await
+        .expect("renew");
+    let d1 = renewed["deadline"].as_i64().unwrap();
+    assert!(
+        d1 > d0 && (decided..=now()).contains(&(d1 - LEASE)),
+        "d0 {d0} d1 {d1}"
+    );
+    let after = participant(room, identity).await.expect("still seated");
+    assert_eq!(seat_deadline(&after), d1);
+    assert_eq!(after["sid"], first["sid"], "renew must not reconnect");
+    tokio::time::sleep(std::time::Duration::from_secs(
+        (d0 + TICK + 2 - now()).max(0) as u64,
+    ))
+    .await;
+    assert!(
+        participant(room, identity).await.is_some(),
+        "renewed seat swept at the old deadline"
+    );
+    let gone = seat.gone().await.expect("renewed seat never removed");
+    assert!((d1..=d1 + TICK + 1).contains(&gone), "gone {gone}, d1 {d1}");
+}
+
+/// Leave removes a live, registered seat at once, not at its deadline.
+#[tokio::test]
+#[ignore = "requires a LiveKit-wired relay, the pinned livekit-server and GATES_BIN"]
+async fn leave_removes_a_live_seat() {
+    let owner = Keys::generate();
+    let (ch, grant, seat) = grant_and_seat(&owner).await;
+    let leave = json!({"op": "leave", "admission": grant["admission"]});
+    let left = now();
+    huddle("127.0.0.1", &owner, &ch, leave).await.unwrap();
+    let gone = seat.gone().await.expect("seat not removed by leave");
+    assert!(gone <= left + 2, "left {left}, gone {gone}");
+    assert!(gone < grant["deadline"].as_i64().unwrap());
 }
