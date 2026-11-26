@@ -792,3 +792,33 @@ fn a_failed_removal_is_owed_again_by_the_next_pass() {
     }
     assert_eq!(check_log(PREFIX, &reused).unwrap_err().step, 3);
 }
+
+#[test]
+fn every_privilege_outside_the_table_is_uncovered() {
+    let grant = Grant {
+        publish: Sources::MicCameraScreen,
+        subscribe: true,
+    };
+    let base = wire(&[MIC, CAMERA, 3], true);
+    assert!(covers(grant, &base));
+    let flags: [fn(&mut Wire); 7] = [
+        |w| w.can_publish_data = true,
+        |w| w.hidden = true,
+        |w| w.recorder = true,
+        |w| w.can_update_metadata = true,
+        |w| w.agent = true,
+        |w| w.can_subscribe_metrics = true,
+        |w| w.can_manage_agent_session = true,
+    ];
+    for (i, set) in flags.into_iter().enumerate() {
+        let mut w = base.clone();
+        set(&mut w);
+        assert!(!covers(grant, &w), "flag {i}");
+    }
+    // Unknown and screen-share-audio sources are never in the table.
+    for source in [0, 4, 99] {
+        let mut w = base.clone();
+        w.can_publish_sources.push(source);
+        assert!(!covers(grant, &w), "source {source}");
+    }
+}
