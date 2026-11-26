@@ -1,0 +1,315 @@
+//! Real Buzz authority behind an injectable RoomService presence snapshot.
+use super::test_support::Mock;
+use buzz_huddle_gate::{Key, Party, Room};
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use nostr::Keys;
+use std::{collections::HashMap, sync::Arc};
+use uuid::Uuid;
+
+fn participant(
+    mock: &Mock,
+    party: &Party,
+    room: &Room,
+    parent: Uuid,
+    sources: Vec<i32>,
+    subscribe: bool,
+    deadline: u64,
+) -> ParticipantInfo {
+    let now = chrono::Utc::now().timestamp();
+    let grant = mock
+        .control
+        .mint(
+            party,
+            room,
+            deadline,
+            HashMap::from([
+                ("buzz.parent".into(), parent.to_string()),
+                ("buzz.fi".into(), format!("issuer-a {now}")),
+            ]),
+        )
+        .unwrap();
+    let claims = jsonwebtoken::decode::<serde_json::Value>(
+        &grant.token,
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    ParticipantInfo {
+        identity: grant.identity,
+        attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+        permission: Some(ParticipantPermission {
+            can_publish: !sources.is_empty(),
+            can_subscribe: subscribe,
+            can_publish_sources: sources,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+fn deny_map() -> Arc<buzz_auth::NipFiDenyMap> {
+    Arc::new(buzz_auth::NipFiDenyMap::new(
+        32,
+        ["issuer-a", "issuer-b"]
+            .into_iter()
+            .map(|issuer| buzz_auth::IssuerCapacity {
+                issuer: issuer.into(),
+                capacity: 16,
+            })
+            .collect(),
+    ))
+}
+fn removals(mock: &Mock) -> Vec<(String, String)> {
+    let mut result = std::mem::take(&mut *mock.removed.lock().unwrap());
+    result.sort();
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = true;
+    state.nip_fi_deny_map = Some(deny_map());
+    let mock = Mock::start().await;
+    let community = state
+        .db
+        .ensure_configured_community(&format!("sweep-{}.local", Uuid::new_v4()))
+        .await
+        .unwrap()
+        .id;
+    let owner_key = Keys::generate();
+    let agent_key = Keys::generate();
+    state
+        .db
+        .ensure_user(community, &owner_key.public_key().to_bytes())
+        .await
+        .unwrap();
+    let _ = state
+        .db
+        .add_relay_member(
+            community,
+            &owner_key.public_key().to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .ensure_user(community, &agent_key.public_key().to_bytes())
+        .await
+        .unwrap();
+    assert!(state
+        .db
+        .set_agent_owner(
+            community,
+            &agent_key.public_key().to_bytes(),
+            &owner_key.public_key().to_bytes()
+        )
+        .await
+        .unwrap());
+    let huddle = state
+        .db
+        .create_channel(
+            community,
+            "sweep",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &owner_key.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .add_member(
+            community,
+            huddle,
+            &agent_key.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(&owner_key.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let deadline = (chrono::Utc::now().timestamp() + 20) as u64;
+    let owner = Party {
+        key: Key::from_bytes(owner_key.public_key().to_bytes()),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+    };
+    let agent = Party {
+        key: Key::from_bytes(agent_key.public_key().to_bytes()),
+        admission: 2,
+        owner: Some(owner.key),
+        ..owner
+    };
+    let main = Room::Main {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+    };
+    let side = Room::Side {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+        agent,
+    };
+    let main_name = format!("buzz-http-test:{}:{huddle}", community.as_uuid());
+    let side_name = format!(
+        "{main_name}:agent:{}",
+        buzz_huddle_gate::identity(agent.key, agent.admission)
+    );
+    let mic = vec![TrackSource::Microphone as i32];
+    let human_sources = vec![
+        TrackSource::Microphone as i32,
+        TrackSource::Camera as i32,
+        TrackSource::ScreenShare as i32,
+    ];
+    let owner_main = participant(
+        &mock,
+        &owner,
+        &main,
+        huddle,
+        human_sources.clone(),
+        true,
+        deadline,
+    );
+    let agent_main = participant(&mock, &agent, &main, huddle, mic.clone(), false, deadline);
+    let owner_side = participant(&mock, &owner, &side, huddle, mic.clone(), false, deadline);
+    let agent_side = participant(&mock, &agent, &side, huddle, vec![], true, deadline);
+    let baseline = HashMap::from([
+        (
+            main_name.clone(),
+            vec![owner_main.clone(), agent_main.clone()],
+        ),
+        (
+            side_name.clone(),
+            vec![owner_side.clone(), agent_side.clone()],
+        ),
+    ]);
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "all four permitted seats survive"
+    );
+
+    // Another device of the owner cannot replace the missing exact main identity.
+    let other_owner = Party {
+        admission: 3,
+        ..owner
+    };
+    let other_main = participant(
+        &mock,
+        &other_owner,
+        &main,
+        huddle,
+        human_sources,
+        true,
+        deadline,
+    );
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![other_main, agent_main.clone()]);
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), owner_side.identity.clone())]
+    );
+    // Nor can another admission of the same agent satisfy the side room name.
+    let other_agent = Party {
+        admission: 4,
+        ..agent
+    };
+    let other_main = participant(&mock, &other_agent, &main, huddle, mic, false, deadline);
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![owner_main.clone(), other_main]);
+    mock.control.sweep(&state).await.unwrap();
+    let mut both_side = vec![
+        (side_name.clone(), owner_side.identity.clone()),
+        (side_name.clone(), agent_side.identity.clone()),
+    ];
+    both_side.sort();
+    assert_eq!(removals(&mock), both_side);
+
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    let now = chrono::Utc::now();
+    let deny = state.nip_fi_deny_map.as_ref().unwrap();
+    deny.merge_cross_pod_deny(
+        "issuer-b",
+        &owner_key.public_key(),
+        now + chrono::Duration::seconds(60),
+        || now,
+    );
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        removals(&mock).is_empty(),
+        "another issuer cannot revoke these seats"
+    );
+    // Owner denial applies to the agent's main seat as well as the owner.
+    deny.merge_cross_pod_deny(
+        "issuer-a",
+        &owner_key.public_key(),
+        now + chrono::Duration::seconds(60),
+        || now,
+    );
+    mock.control.sweep(&state).await.unwrap();
+    let mut all = baseline
+        .iter()
+        .flat_map(|(room, seats)| {
+            seats
+                .iter()
+                .map(|seat| (room.clone(), seat.identity.clone()))
+        })
+        .collect::<Vec<_>>();
+    all.sort();
+    assert_eq!(removals(&mock), all);
+    state.nip_fi_deny_map = Some(deny_map());
+    state.nip_fi_deny_map.as_ref().unwrap().begin_restore();
+    assert!(
+        mock.control.sweep(&state).await.is_err(),
+        "restore failure must propagate"
+    );
+    assert_eq!(removals(&mock), all, "restore still fails closed");
+    // The real periodic runner reaches this same production eviction path and
+    // releases its coordination lease on graceful shutdown.
+    state.nip_fi_deny_map = Some(deny_map());
+    let mut expired = agent_main.clone();
+    expired
+        .attributes
+        .insert("buzz.deadline".into(), "1".into());
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), vec![owner_main, expired]);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(mock.control.clone().run(Arc::new(state), stop.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while mock.removed.lock().unwrap().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(3), runner)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut expected = both_side;
+    expected.push((main_name, agent_main.identity));
+    expected.sort();
+    assert_eq!(removals(&mock), expected);
+    mock.server.abort();
+    let _ = mock.server.await;
+}

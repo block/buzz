@@ -5,12 +5,18 @@ use super::{
 };
 use crate::state::AppState;
 use buzz_huddle_gate::{decide, identity, parse_room, room_name, Name, Parsed, Room};
+use futures_util::{stream, StreamExt};
+use livekit_protocol::ParticipantInfo;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+// Bound outstanding RoomService/DB work, including during a mass reconnect.
+const CONCURRENCY: usize = 8;
+type Mains = HashMap<(String, String), Seat>;
+
 impl Control {
-    /// Inspect all owned rooms, evicting invalid seats. Foreign rooms are untouched.
-    /// A failed list or remove is reported even when other rooms can be swept.
+    /// Inspect owned rooms with bounded concurrency, evicting invalid seats.
+    /// Foreign rooms are untouched; failures propagate after other evictions.
     pub async fn sweep(&self, state: &AppState) -> Result<(), ControlError> {
         let rooms = self
             .rooms
@@ -19,130 +25,80 @@ impl Control {
             .map_err(|_| ControlError::Unavailable)?;
         let mut failed = false;
         let mut snapshots = Vec::new();
-        for room in rooms {
-            let parsed = parse_room(&self.config.prefix, &room.name);
-            if matches!(parsed, Parsed::Foreign) {
-                continue;
-            }
-            match self.rooms.list_participants(&room.name).await {
-                Ok(participants) => snapshots.push((room.name, parsed, participants)),
-                Err(_) => {
-                    failed = true;
-                }
+        let mut listing = stream::iter(
+            rooms
+                .into_iter()
+                .filter_map(|room| {
+                    let parsed = parse_room(&self.config.prefix, &room.name);
+                    (!matches!(parsed, Parsed::Foreign)).then_some((room.name, parsed))
+                })
+                .map(|(name, parsed)| async move {
+                    let result = self.rooms.list_participants(&name).await;
+                    (name, parsed, result)
+                }),
+        )
+        .buffer_unordered(CONCURRENCY);
+        while let Some((name, parsed, result)) = listing.next().await {
+            match result {
+                Ok(participants) => snapshots.push((name, parsed, participants)),
+                Err(_) => failed = true,
             }
         }
-        let mut mains: HashMap<(String, String), Seat> = HashMap::new();
-        // Validate exact main admissions before dependent seats. This map lasts
-        // one sweep only; it is not an authority cache or a retry ledger.
+        let mut mains = Mains::new();
+        // This map lasts one pass only, not an authority cache or retry ledger.
+        let mut main_work = Vec::new();
         for (name, parsed, participants) in &snapshots {
             if let Parsed::Ours(Name::Main { community, huddle }) = parsed {
                 for info in participants {
-                    let mut valid = None;
-                    if let Some(mut seat) =
-                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64)
-                    {
-                        seat.party.authorized = match presence::authorized(
-                            state,
-                            Uuid::from_u128(*huddle),
-                            info,
-                            &seat,
-                        )
-                        .await
-                        {
-                            Ok(allowed) => allowed,
-                            Err(_) => {
-                                failed = true;
-                                false
-                            }
-                        };
-                        if decide(
-                            &seat.party,
-                            &Room::Main {
-                                community: *community,
-                                huddle: *huddle,
-                            },
-                        )
-                        .is_some_and(|grant| {
-                            presence::permissions_match(info.permission.as_ref(), grant)
-                        }) {
-                            valid = Some(seat);
-                        }
-                    }
-                    if let Some(seat) = valid {
-                        mains.insert((name.clone(), info.identity.clone()), seat);
-                    } else if self.remove(name, &info.identity).await.is_err() {
-                        failed = true;
-                    }
+                    main_work.push((name, *community, *huddle, info));
                 }
             }
         }
-        for (name, parsed, participants) in &snapshots {
-            if matches!(parsed, Parsed::Ours(Name::Main { .. })) {
-                continue;
-            }
-            for info in participants {
-                let mut valid = false;
-                if let Parsed::Ours(Name::Side {
-                    community,
-                    huddle,
-                    agent,
-                    admission,
-                }) = parsed
-                {
-                    let main = room_name(
-                        &self.config.prefix,
-                        Name::Main {
-                            community: *community,
-                            huddle: *huddle,
-                        },
-                    );
-                    let holder = mains.get(&(main.clone(), info.identity.clone()));
-                    let agent = mains.get(&(main, identity(*agent, *admission)));
-                    if let (Some(holder), Some(agent), Some(mut seat)) = (
-                        holder,
-                        agent,
-                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64),
-                    ) {
-                        let now = chrono::Utc::now().timestamp() as u64;
-                        if holder.deadline > now
-                            && agent.deadline > now
-                            && seat.deadline <= holder.deadline.min(agent.deadline)
-                            && seat.party.owner == holder.party.owner
-                            && seat.parent == holder.parent
-                        {
-                            seat.party.authorized = match presence::authorized(
-                                state,
-                                Uuid::from_u128(*huddle),
-                                info,
-                                &seat,
-                            )
-                            .await
-                            {
-                                Ok(allowed) => allowed,
-                                Err(_) => {
-                                    failed = true;
-                                    false
-                                }
-                            };
-                            valid = decide(
-                                &seat.party,
-                                &Room::Side {
-                                    community: *community,
-                                    huddle: *huddle,
-                                    agent: agent.party,
-                                },
-                            )
-                            .is_some_and(|grant| {
-                                presence::permissions_match(info.permission.as_ref(), grant)
-                            });
-                        }
-                    }
+        let mut tasks = Vec::new();
+        for (name, community, huddle, info) in main_work {
+            tasks.push(async move {
+                let (seat, mut failed) = match main_seat(state, community, huddle, info).await {
+                    Ok(seat) => (seat, false),
+                    Err(_) => (None, true),
+                };
+                if seat.is_none() && self.remove(name, &info.identity).await.is_err() {
+                    failed = true;
                 }
-                // Malformed names inside our namespace also reach this removal.
+                (name.clone(), info.identity.clone(), seat, failed)
+            });
+        }
+        let mut checking = stream::iter(tasks).buffer_unordered(CONCURRENCY);
+        while let Some((room, identity, seat, error)) = checking.next().await {
+            failed |= error;
+            if let Some(seat) = seat {
+                mains.insert((room, identity), seat);
+            }
+        }
+        let mut side_work = Vec::new();
+        for (name, parsed, participants) in &snapshots {
+            if !matches!(parsed, Parsed::Ours(Name::Main { .. })) {
+                for info in participants {
+                    side_work.push((name, parsed, info));
+                }
+            }
+        }
+        let mut tasks = Vec::new();
+        for (name, parsed, info) in side_work {
+            let mains = &mains;
+            tasks.push(async move {
+                let (valid, mut failed) = match self.side_valid(state, parsed, info, mains).await {
+                    Ok(valid) => (valid, false),
+                    Err(_) => (false, true),
+                };
                 if !valid && self.remove(name, &info.identity).await.is_err() {
                     failed = true;
                 }
-            }
+                failed
+            });
+        }
+        let mut checking = stream::iter(tasks).buffer_unordered(CONCURRENCY);
+        while let Some(error) = checking.next().await {
+            failed |= error;
         }
         if failed {
             Err(ControlError::Unavailable)
@@ -150,4 +106,75 @@ impl Control {
             Ok(())
         }
     }
+
+    async fn side_valid(
+        &self,
+        state: &AppState,
+        parsed: &Parsed,
+        info: &ParticipantInfo,
+        mains: &Mains,
+    ) -> Result<bool, ControlError> {
+        let Parsed::Ours(Name::Side {
+            community,
+            huddle,
+            agent,
+            admission,
+        }) = parsed
+        else {
+            return Ok(false);
+        };
+        let main = room_name(
+            &self.config.prefix,
+            Name::Main {
+                community: *community,
+                huddle: *huddle,
+            },
+        );
+        let holder = mains.get(&(main.clone(), info.identity.clone()));
+        let agent = mains.get(&(main, identity(*agent, *admission)));
+        let (Some(holder), Some(agent), Some(mut seat)) = (
+            holder,
+            agent,
+            presence::seat(info, *community, chrono::Utc::now().timestamp() as u64),
+        ) else {
+            return Ok(false);
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        if holder.deadline <= now
+            || agent.deadline <= now
+            || seat.deadline > holder.deadline.min(agent.deadline)
+            || seat.party.owner != holder.party.owner
+            || seat.parent != holder.parent
+        {
+            return Ok(false);
+        }
+        seat.party.authorized =
+            presence::authorized(state, Uuid::from_u128(*huddle), info, &seat).await?;
+        Ok(decide(
+            &seat.party,
+            &Room::Side {
+                community: *community,
+                huddle: *huddle,
+                agent: agent.party,
+            },
+        )
+        .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant)))
+    }
+}
+
+async fn main_seat(
+    state: &AppState,
+    community: u128,
+    huddle: u128,
+    info: &ParticipantInfo,
+) -> Result<Option<Seat>, ControlError> {
+    let Some(mut seat) = presence::seat(info, community, chrono::Utc::now().timestamp() as u64)
+    else {
+        return Ok(None);
+    };
+    seat.party.authorized =
+        presence::authorized(state, Uuid::from_u128(huddle), info, &seat).await?;
+    Ok(decide(&seat.party, &Room::Main { community, huddle })
+        .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
+        .then_some(seat))
 }
