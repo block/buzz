@@ -873,6 +873,7 @@ async fn a_renew_held_past_its_deadline_or_a_revoke_keeps_no_seat() {
     };
     let (renewed, revoked) = tokio::join!(huddle("127.0.0.1", &member, &ch, renew), revoke);
     assert!(release(), "the relay never listed the held room");
+    assert_eq!(renewed.err(), Some(403), "renew applied across the revoke");
     let gone = seat
         .gone(revoked + TICK + 1)
         .await
@@ -882,7 +883,6 @@ async fn a_renew_held_past_its_deadline_or_a_revoke_keeps_no_seat() {
         "revoked at {revoked}, gone {gone}, deadline {}",
         grant["deadline"]
     );
-    assert_eq!(renewed.err(), Some(403), "renew applied across the revoke");
 }
 
 /// Leave removes a live, registered seat at once, not at its deadline.
