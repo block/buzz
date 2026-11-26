@@ -1,6 +1,6 @@
 //! Private, body-bound HTTP control requests. No credential enters relay history.
 use super::{
-    admission::{check_membership_for_admission, AdmissionRefusal},
+    admission::{check_membership_for_admission, AdmissionRefusal, MembershipAdmission},
     transaction::{self, denied},
     ControlError,
 };
@@ -83,6 +83,13 @@ pub(crate) async fn handle(
         .checked_add(control.lease().as_secs() as i64)
         .ok_or_else(Error::unavailable)?;
     let mut attributes = HashMap::new();
+    let parent = match &admission {
+        MembershipAdmission::Existing { parent_channel_id }
+        | MembershipAdmission::AutoAddRequired {
+            parent_channel_id, ..
+        } => parent_channel_id,
+    };
+    attributes.insert("buzz.parent".into(), parent.to_string());
     if let Some(assertion) = &evidence.assertion {
         for bound in assertion.authority_deadlines() {
             deadline = deadline.min(bound.timestamp());

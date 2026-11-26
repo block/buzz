@@ -1,0 +1,226 @@
+//! Protected presence is evidence of a prior mint, never current authority.
+use buzz_huddle_gate::{parse_identity, Grant, Key, Party, Sources};
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use uuid::Uuid;
+
+use super::{admission::MembershipAdmission, transaction, ControlError};
+use crate::{api::relay_members, state::AppState};
+
+pub(super) struct Seat {
+    pub party: Party,
+    pub deadline: u64,
+    pub parent: Uuid,
+}
+
+pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64) -> Option<Seat> {
+    let (key, admission) = parse_identity(&info.identity)?;
+    let deadline = info.attributes.get("buzz.deadline")?.parse::<u64>().ok()?;
+    if deadline <= now || info.attributes.get("buzz.deadline")? != &deadline.to_string() {
+        return None;
+    }
+    let parent_raw = info.attributes.get("buzz.parent")?;
+    let parent = Uuid::parse_str(parent_raw).ok()?;
+    if parent.to_string() != *parent_raw {
+        return None;
+    }
+    let owner = match info.attributes.get("buzz.owner") {
+        None => None,
+        Some(raw) => {
+            let bytes: [u8; 32] = hex::decode(raw).ok()?.try_into().ok()?;
+            if hex::encode(bytes) != *raw {
+                return None;
+            }
+            Some(Key::from_bytes(bytes))
+        }
+    };
+    Some(Seat {
+        party: Party {
+            key,
+            admission,
+            community,
+            owner,
+            authorized: false,
+        },
+        deadline,
+        parent,
+    })
+}
+
+pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, grant: Grant) -> bool {
+    let Some(p) = permission else {
+        return false;
+    };
+    let mut sources = p.can_publish_sources.clone();
+    sources.sort_unstable();
+    let mut expected = match grant.publish {
+        Sources::None => vec![],
+        Sources::Mic => vec![TrackSource::Microphone as i32],
+        Sources::MicCameraScreen => vec![
+            TrackSource::Microphone as i32,
+            TrackSource::Camera as i32,
+            TrackSource::ScreenShare as i32,
+        ],
+    };
+    expected.sort_unstable();
+    p.can_publish == (grant.publish != Sources::None)
+        && p.can_subscribe == grant.subscribe
+        && sources == expected
+        && !p.can_publish_data
+        && !p.can_update_metadata
+        && !p.hidden
+        && !p.can_subscribe_metrics
+        && !p.can_manage_agent_session
+}
+
+/// Check the original assertion's issuer and issuance cutoff for both keys.
+/// The mint already capped the protected deadline by every authority expiry.
+fn fi_allowed(
+    state: &AppState,
+    info: &ParticipantInfo,
+    seat: &Seat,
+    required: bool,
+) -> Result<bool, ControlError> {
+    let Some(raw) = info.attributes.get("buzz.fi") else {
+        return Ok(!required);
+    };
+    let Some((issuer, issued_raw)) = raw.rsplit_once(' ') else {
+        return Ok(false);
+    };
+    if issuer.is_empty() || issuer.chars().any(char::is_whitespace) {
+        return Ok(false);
+    }
+    let Some(issued_s) = issued_raw.parse::<i64>().ok() else {
+        return Ok(false);
+    };
+    if issued_s < 0 || issued_s.to_string() != issued_raw {
+        return Ok(false);
+    }
+    let Some(issued) = chrono::DateTime::from_timestamp(issued_s, 0) else {
+        return Ok(false);
+    };
+    let deny = state
+        .nip_fi_deny_map
+        .as_ref()
+        .ok_or(ControlError::Unavailable)?;
+    let mut allowed = true;
+    for key in std::iter::once(seat.party.key).chain(seat.party.owner) {
+        let key =
+            nostr::PublicKey::from_slice(&key.to_bytes()).map_err(|_| ControlError::Denied)?;
+        match deny.deny_status(issuer, &key, issued, chrono::Utc::now()) {
+            buzz_auth::DenyStatus::Allowed => {}
+            buzz_auth::DenyStatus::Denied => allowed = false,
+            buzz_auth::DenyStatus::Unavailable => return Err(ControlError::Unavailable),
+        }
+    }
+    Ok(allowed)
+}
+
+pub(super) async fn authorized(
+    state: &AppState,
+    huddle: Uuid,
+    info: &ParticipantInfo,
+    seat: &Seat,
+) -> Result<bool, ControlError> {
+    match check(state, huddle, info, seat).await {
+        Ok(()) => Ok(true),
+        Err(ControlError::Denied) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn check(
+    state: &AppState,
+    huddle: Uuid,
+    info: &ParticipantInfo,
+    seat: &Seat,
+) -> Result<(), ControlError> {
+    let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(seat.party.community));
+    // Resolve from the room's community, ignoring any triggering request scope.
+    let host = state
+        .db
+        .lookup_community_host(community)
+        .await
+        .map_err(|_| ControlError::Unavailable)?
+        .ok_or(ControlError::Denied)?;
+    let policy = state
+        .db
+        .community_auth_policy_lease_for_host(&host)
+        .await
+        .map_err(|_| ControlError::Unavailable)?
+        .ok_or(ControlError::Denied)?;
+    if policy.community_id != *community.as_uuid() {
+        return Err(ControlError::Denied);
+    }
+    let mode = crate::nip_fi_policy::effective(state.config.nip_fi.mode, policy.requires_nip_fi);
+    if mode == buzz_auth::NipFiMode::DenyProtected
+        || !fi_allowed(state, info, seat, mode == buzz_auth::NipFiMode::Enforce)?
+    {
+        return Err(ControlError::Denied);
+    }
+    let actor = seat.party.key.to_bytes();
+    let owner = seat.party.owner.map(Key::to_bytes);
+    if let Some((_, Some(stored))) = state
+        .db
+        .get_agent_channel_policy(community, &actor)
+        .await
+        .map_err(|_| ControlError::Unavailable)?
+    {
+        if owner.as_ref().is_none_or(|key| key.as_slice() != stored) {
+            return Err(ControlError::Denied);
+        }
+    }
+    for key in std::iter::once(actor).chain(owner) {
+        let token_owner = if key == actor {
+            owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
+        } else {
+            None
+        };
+        if matches!(
+            relay_members::check_relay_membership_authoritative(
+                state,
+                community,
+                &key,
+                None,
+                None,
+                token_owner
+            )
+            .await
+            .map_err(|_| ControlError::Unavailable)?,
+            relay_members::MembershipDecision::Denied
+        ) || state
+            .db
+            .moderation_restriction_state(community, &key)
+            .await
+            .map_err(|_| ControlError::Unavailable)?
+            .banned
+        {
+            return Err(ControlError::Denied);
+        }
+    }
+    let tenant = buzz_core::TenantContext::resolved(community, host);
+    // Existing means never auto-add: a sweep cannot restore removed membership.
+    let tx = transaction::prepare(
+        state,
+        &tenant,
+        huddle,
+        &actor,
+        owner.as_ref().map(|key| key.as_slice()),
+        &MembershipAdmission::Existing {
+            parent_channel_id: seat.parent,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::api::buzz_v1::auth::Error::Application {
+            status: axum::http::StatusCode::FORBIDDEN,
+            ..
+        } => ControlError::Denied,
+        _ => ControlError::Unavailable,
+    })?;
+    drop(tx);
+    if seat.deadline > chrono::Utc::now().timestamp() as u64 {
+        Ok(())
+    } else {
+        Err(ControlError::Denied)
+    }
+}

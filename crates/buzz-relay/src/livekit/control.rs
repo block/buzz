@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use buzz_huddle_gate::{decide, identity, room_name, Name, Party, Room, Sources};
+use buzz_huddle_gate::{
+    decide, identity, parse_room, room_name, Name, Parsed, Party, Room, Sources,
+};
 use livekit_api::{
     access_token::VideoGrants,
     services::room::{RemoveParticipantOptions, RoomClient},
@@ -41,8 +43,8 @@ pub struct GrantResponse {
 
 /// A configured control client, usable only after its revocation probe passes.
 pub struct Control {
-    config: LiveKitConfig,
-    rooms: RoomClient,
+    pub(super) config: LiveKitConfig,
+    pub(super) rooms: RoomClient,
 }
 
 impl Control {
@@ -72,7 +74,7 @@ impl Control {
 
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
     pub async fn remove(&self, room: &str, identity: &str) -> Result<(), ControlError> {
-        if !room.starts_with(&format!("{}:", self.config.prefix)) {
+        if matches!(parse_room(&self.config.prefix, room), Parsed::Foreign) {
             return Err(ControlError::Denied);
         }
         let cutoff = now_seconds()?

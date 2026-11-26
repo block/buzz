@@ -58,7 +58,8 @@ impl LiveKitConfig {
             }
         };
         let prefix = get("BUZZ_LIVEKIT_ROOM_PREFIX").unwrap_or_else(|| "buzz".into());
-        // The longest suffix is 178 ASCII bytes. LiveKit limits room names to 256.
+        // Longest side name: prefix + 2 UUIDs + separators + ":agent:" + key
+        // + ":" + admission = 78 + 2*36 + 2 + 7 + 64 + 1 + 32 = 256 bytes.
         // Restrict the namespace before any sweep: an invalid parser prefix would
         // classify every installation's rooms as malformed.
         if prefix.is_empty()

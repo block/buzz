@@ -28,6 +28,16 @@ pub(super) async fn prepare(
     let mut scopes = vec![huddle, parent];
     scopes.sort_unstable();
     scopes.dedup();
+    let channel = state
+        .db
+        .get_channel_for_event_write(tenant.community(), huddle)
+        .await
+        .map_err(|_| Error::unavailable())?;
+    if (channel.ttl_seconds.is_some() && parent == huddle)
+        || (channel.ttl_seconds.is_none() && parent != huddle)
+    {
+        return Err(denied());
+    }
     let mut tx = state
         .db
         .begin_event_write_transaction(tenant.community())
@@ -61,6 +71,18 @@ pub(super) async fn prepare(
     }
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_archive_recheck(tenant.community()).await;
+    if parent != huddle
+        && !buzz_db::event::huddle_started_link_exists_in_transaction(
+            membership.tx(),
+            parent,
+            huddle,
+            &channel.created_by,
+        )
+        .await
+        .map_err(|_| Error::unavailable())?
+    {
+        return Err(denied());
+    }
     if let MembershipAdmission::AutoAddRequired {
         channel_created_by, ..
     } = admission

@@ -6,9 +6,12 @@ use axum::{
     Router,
 };
 use base64::Engine;
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use nostr::{EventBuilder, Keys, Kind, Tag};
+use prost::Message;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::{collections::HashMap, sync::Mutex};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
@@ -70,13 +73,54 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let rooms = Arc::new(Mutex::new(HashMap::<String, Vec<ParticipantInfo>>::new()));
+    let removed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let listed = rooms.clone();
+    let participants = rooms.clone();
+    let removals = removed.clone();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            Router::new().route(
-                "/twirp/livekit.RoomService/RemoveParticipant",
-                post(|| async { Vec::<u8>::new() }),
-            ),
+            Router::new()
+                .route(
+                    "/twirp/livekit.RoomService/ListRooms",
+                    post(move || {
+                        let rooms = listed
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .map(|name| livekit_protocol::Room {
+                                name: name.clone(),
+                                ..Default::default()
+                            })
+                            .collect();
+                        async move { livekit_protocol::ListRoomsResponse { rooms }.encode_to_vec() }
+                    }),
+                )
+                .route(
+                    "/twirp/livekit.RoomService/ListParticipants",
+                    post(move |body: axum::body::Bytes| {
+                        let req = livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
+                        let participants = participants
+                            .lock()
+                            .unwrap()
+                            .get(&req.room)
+                            .cloned()
+                            .unwrap_or_default();
+                        async move {
+                            livekit_protocol::ListParticipantsResponse { participants }
+                                .encode_to_vec()
+                        }
+                    }),
+                )
+                .route(
+                    "/twirp/livekit.RoomService/RemoveParticipant",
+                    post(move |body: axum::body::Bytes| {
+                        let req = livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
+                        removals.lock().unwrap().push((req.room, req.identity));
+                        async { Vec::<u8>::new() }
+                    }),
+                ),
         )
         .await
         .unwrap();
@@ -172,6 +216,74 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         request(state.clone(), &host, &path, &signed, body).await.0,
         StatusCode::UNAUTHORIZED
     );
+    let room = grant["room"].as_str().unwrap().to_owned();
+    let participant = ParticipantInfo {
+        identity: grant["identity"].as_str().unwrap().to_owned(),
+        attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+        permission: Some(ParticipantPermission {
+            can_publish: true,
+            can_subscribe: true,
+            can_publish_sources: vec![
+                TrackSource::Microphone as i32,
+                TrackSource::Camera as i32,
+                TrackSource::ScreenShare as i32,
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    removed.lock().unwrap().clear(); // discard startup probe
+    rooms
+        .lock()
+        .unwrap()
+        .insert(room.clone(), vec![participant.clone()]);
+    let control = state.livekit.as_ref().unwrap();
+    control.sweep(&state).await.unwrap();
+    assert!(
+        removed.lock().unwrap().is_empty(),
+        "valid seat must survive"
+    );
+    // Wider permissions invalidate a seat even when its DB authority remains.
+    let mut widened = participant.clone();
+    widened.permission.as_mut().unwrap().can_publish_data = true;
+    rooms.lock().unwrap().insert(room.clone(), vec![widened]);
+    control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removed.lock().unwrap().pop(),
+        Some((room.clone(), participant.identity.clone()))
+    );
+    let mut expired = participant.clone();
+    expired
+        .attributes
+        .insert("buzz.deadline".into(), "1".into());
+    rooms.lock().unwrap().insert(room.clone(), vec![expired]);
+    control.sweep(&state).await.unwrap();
+    assert_eq!(
+        removed.lock().unwrap().pop(),
+        Some((room.clone(), participant.identity.clone()))
+    );
+    rooms
+        .lock()
+        .unwrap()
+        .insert(room.clone(), vec![participant.clone()]);
+    rooms
+        .lock()
+        .unwrap()
+        .insert("buzz-http-test:malformed".into(), vec![participant.clone()]);
+    rooms
+        .lock()
+        .unwrap()
+        .insert("foreign:malformed".into(), vec![participant.clone()]);
+    control.sweep(&state).await.unwrap();
+    assert_eq!(
+        *removed.lock().unwrap(),
+        vec![(
+            "buzz-http-test:malformed".into(),
+            participant.identity.clone()
+        )]
+    );
+    removed.lock().unwrap().clear();
+    rooms.lock().unwrap().remove("buzz-http-test:malformed");
     // Pause after precheck, downgrade the role, then resume the locked check.
     let (arrived, release) = crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(community);
     let signed = proof(&actor, &host, &path, body);
@@ -203,6 +315,9 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         .unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN, "{:?}", response.get("error"));
     assert_eq!(response["error"]["code"], json!("denied"));
+    // A still-future protected lease cannot override the role removal.
+    control.sweep(&state).await.unwrap();
+    assert_eq!(*removed.lock().unwrap(), vec![(room, participant.identity)]);
     server.abort();
     let _ = server.await;
 }

@@ -74,6 +74,9 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
   admissions' (the agent's and the seat holder's), so a side seat never
   outlives either one.
 - `buzz.owner`: agent seats only, the owner pubkey from the verified NIP-OA tag.
+- `buzz.parent`: the lifecycle parent validated at admission (the huddle's
+  own UUID for a permanent channel). It is only a lookup hint: the sweep
+  rechecks the creator-signed parent link and both scopes' current authority.
 - `buzz.fi`: when NIP-FI is on, `<issuer> <iat>` of the verified assertion
   (and, for an agent, of its owner's), so any pod's sweep can run the same
   issuer-scoped deny check `nip_fi_http.rs` runs on requests.
