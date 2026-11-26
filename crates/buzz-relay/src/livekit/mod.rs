@@ -40,3 +40,5 @@ mod liveness_tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+mod trace;

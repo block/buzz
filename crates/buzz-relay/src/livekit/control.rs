@@ -47,6 +47,8 @@ pub struct Control {
     pub(super) rooms: RoomClient,
     pub(super) wake: tokio::sync::Notify,
     #[cfg(test)]
+    pub(super) trace_steps: std::sync::Mutex<Vec<buzz_conformance::livekit::HuddleStep>>,
+    #[cfg(test)]
     pub(super) renewal_barrier:
         std::sync::Mutex<Option<std::sync::Arc<super::renew::RenewalBarrier>>>,
 }
@@ -78,6 +80,8 @@ impl Control {
             rooms,
             wake: tokio::sync::Notify::new(),
             #[cfg(test)]
+            trace_steps: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
             renewal_barrier: std::sync::Mutex::new(None),
         })
     }
@@ -99,26 +103,31 @@ impl Control {
                 },
             )
             .await
-            .map_err(|_| ControlError::Unavailable)
+            .map_err(|_| ControlError::Unavailable)?;
+        self.trace_remove(room, identity, cutoff as u64);
+        Ok(())
     }
 
     /// Mint from the verified gate inputs and protected, relay-derived attributes.
     /// Callers must finish DB/FI admission before setting `party.authorized`.
     pub fn mint(
         &self,
+        request: &[u8; 32],
         party: &Party,
         room: &Room,
         deadline: u64,
         attributes: HashMap<String, String>,
     ) -> Result<GrantResponse, ControlError> {
-        mint(
+        let (response, grant) = mint(
             &self.config,
             party,
             room,
             deadline,
             attributes,
             now_seconds()? as u64,
-        )
+        )?;
+        self.trace_mint(request, party, room, &response.room, grant);
+        Ok(response)
     }
 }
 
@@ -147,7 +156,7 @@ fn mint(
     deadline: u64,
     mut attributes: HashMap<String, String>,
     now: u64,
-) -> Result<GrantResponse, ControlError> {
+) -> Result<(GrantResponse, buzz_huddle_gate::Grant), ControlError> {
     let grant = decide(party, room).ok_or(ControlError::Denied)?;
     if deadline <= now || deadline > now.saturating_add(config.lease.as_secs()) {
         return Err(ControlError::Denied);
@@ -205,14 +214,17 @@ fn mint(
         &jsonwebtoken::EncodingKey::from_secret(config.api_secret.as_bytes()),
     )
     .map_err(|_| ControlError::Unavailable)?;
-    Ok(GrantResponse {
-        url: config.url.clone(),
-        token,
-        room,
-        admission: format!("{:032x}", party.admission),
-        identity,
-        deadline,
-    })
+    Ok((
+        GrantResponse {
+            url: config.url.clone(),
+            token,
+            room,
+            admission: format!("{:032x}", party.admission),
+            identity,
+            deadline,
+        },
+        grant,
+    ))
 }
 
 #[cfg(test)]
@@ -336,7 +348,9 @@ mod tests {
             (&human, &side, true, false, vec!["microphone"]),
             (&agent, &side, false, true, vec![]),
         ] {
-            let response = mint(&config, party, room, now + 120, HashMap::new(), now).unwrap();
+            let response = mint(&config, party, room, now + 120, HashMap::new(), now)
+                .unwrap()
+                .0;
             let claims = jsonwebtoken::decode::<serde_json::Value>(
                 &response.token,
                 &jsonwebtoken::DecodingKey::from_secret(config.api_secret.as_bytes()),

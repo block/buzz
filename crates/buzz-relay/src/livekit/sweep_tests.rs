@@ -19,6 +19,7 @@ fn participant(
     let grant = mock
         .control
         .mint(
+            &[1; 32],
             party,
             room,
             deadline,

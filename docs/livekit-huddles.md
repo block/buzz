@@ -306,8 +306,16 @@ is bounded at eight; this is not evidence of the T1 timing bound under load.
 
 ## Trace and conformance
 
-The relay emits one trace step per authority effect, at one seam (the
-`livekit` module's effect calls). The independent checker in
+Current emitter coverage is successful `mint` and successful canonical-room
+`remove`, at their control effect boundaries. Set `RUST_LOG=buzz::huddle_trace=debug`
+to emit serialized `HuddleStep` values in the `huddle_step` log field. Mints carry
+the verified NIP-98 request ID. Credentials, tokens and FI assertions are excluded.
+Tests compare emitted grants with the signed JWT and replay these steps through
+the independent checker. Refusal, sweep and webhook coverage remains pending;
+this partial stream does not establish complete runtime conformance.
+
+The complete trace contract requires one step per authority effect, at one seam
+(the `livekit` module's effect calls). The independent checker in
 `crates/buzz-conformance` replays a trace per huddle against the model. The
 trace scope is one huddle across many requests, because the races the model
 covers span requests (Dawn's proposal). Steps, each carrying the community

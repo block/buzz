@@ -139,6 +139,27 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let signed = proof(&actor, &host, &path, body);
     let (status, response) = request(state.clone(), &host, &path, &signed, body).await;
     assert_eq!(status, StatusCode::OK, "{:?}", response.get("error"));
+    let emitted = mock.control.trace_steps.lock().unwrap().clone();
+    assert_eq!(
+        emitted.len(),
+        1,
+        "successful HTTP join must emit exactly one mint"
+    );
+    let buzz_conformance::livekit::HuddleAction::Mint {
+        request: request_id,
+        ..
+    } = &emitted[0].action
+    else {
+        panic!("expected mint")
+    };
+    let event: nostr::Event = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(signed.strip_prefix("Nostr ").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(request_id, &event.id.to_hex());
+    buzz_conformance::livekit::check_huddle("buzz-http-test", &emitted).unwrap();
     let grant = &response["grant"];
     assert_eq!(
         grant["room"],
@@ -235,6 +256,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         };
         let grant = control
             .mint(
+                &[1; 32],
                 &party,
                 &buzz_huddle_gate::Room::Main {
                     community: party.community,

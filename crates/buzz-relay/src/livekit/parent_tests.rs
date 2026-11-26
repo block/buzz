@@ -81,6 +81,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     let grant = mock
         .control
         .mint(
+            &[1; 32],
             &party,
             &Room::Main {
                 community: party.community,

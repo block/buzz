@@ -246,7 +246,7 @@ pub(crate) async fn handle(
                 .min(agent.deadline);
             grants.push(
                 control
-                    .mint(&party, &room, bound, attributes.clone())
+                    .mint(&evidence.request, &party, &room, bound, attributes.clone())
                     .map_err(control_error)?,
             );
         }
@@ -259,7 +259,13 @@ pub(crate) async fn handle(
         huddle: huddle.as_u128(),
     };
     let grant = control
-        .mint(&party, &room, deadline as u64, attributes)
+        .mint(
+            &evidence.request,
+            &party,
+            &room,
+            deadline as u64,
+            attributes,
+        )
         .map_err(|error| match error {
             ControlError::Denied => denied(),
             ControlError::Unavailable => Error::unavailable(),
