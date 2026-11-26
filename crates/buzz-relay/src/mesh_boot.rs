@@ -12,10 +12,9 @@
 //! 3. starts the [`MeshRuntime`] loops (accept, reconcile/dial, gossip) and
 //!    runs one immediate reconcile pass so seed peers are dialed at boot,
 //! 4. spawns a drain watcher: when the relay's `shutting_down` flag flips,
-//!    membership gossips `draining=true`, locally-owned huddle leases are
-//!    generation-fenced drained, and the heartbeat clears the registry record.
+//!    membership gossips `draining=true` and the heartbeat clears the registry record.
 //!
-//! Consumers (huddle control plane, reliable-stream tunnels) reach the mesh
+//! Consumers (reliable-stream tunnels) reach the mesh
 //! exclusively through [`MeshHandle`] via `AppState::mesh()` — `None` means
 //! "behave exactly like a single-instance relay."
 
@@ -46,8 +45,8 @@ pub type DatagramHandler = Box<dyn Fn(RuntimeId, MeshDatagram) + Send + Sync>;
 /// The single [`InboundHandler`] slot owner: fans inbound mesh traffic out to
 /// per-profile consumers.
 ///
-/// The transport has exactly one inbound slot (`set_inbound`), but two lanes
-/// consume session streams (`HuddleControl`, `ReliableStream`) and one
+/// The transport has exactly one inbound slot (`set_inbound`), while `ReliableStream`
+/// consumes session streams and an optional consumer
 /// consumes datagrams (`RealtimeMedia`). This dispatcher is installed once by
 /// [`boot_mesh`]; consumers register their entrypoints afterwards via the
 /// `register_*` methods on [`MeshHandle`]'s dispatcher. Traffic arriving
@@ -60,20 +59,11 @@ pub struct MeshInboundDispatcher {
 
 #[derive(Default)]
 struct DispatcherSlots {
-    huddle_control: OnceLock<SessionStreamHandler>,
     reliable_stream: OnceLock<SessionStreamHandler>,
     datagrams: OnceLock<DatagramHandler>,
 }
 
 impl MeshInboundDispatcher {
-    /// Register the `HuddleControl` session-stream consumer (huddle join lane).
-    /// First registration wins; later calls are logged and ignored.
-    pub fn register_huddle_control(&self, handler: SessionStreamHandler) {
-        if self.slots.huddle_control.set(handler).is_err() {
-            tracing::warn!("mesh dispatcher: huddle_control handler already registered — ignored");
-        }
-    }
-
     /// Register the `ReliableStream` session-stream consumer (goose/berd lane).
     pub fn register_reliable_stream(&self, handler: SessionStreamHandler) {
         if self.slots.reliable_stream.set(handler).is_err() {
@@ -81,7 +71,7 @@ impl MeshInboundDispatcher {
         }
     }
 
-    /// Register the realtime-media datagram consumer (huddle audio fan-out).
+    /// Register a realtime-media datagram consumer.
     pub fn register_datagrams(&self, handler: DatagramHandler) {
         if self.slots.datagrams.set(handler).is_err() {
             tracing::warn!("mesh dispatcher: datagram handler already registered — ignored");
@@ -108,7 +98,7 @@ impl InboundHandler for MeshInboundDispatcher {
             return;
         };
         let slot = match profile {
-            Profile::HuddleControl => &self.slots.huddle_control,
+            Profile::HuddleControl => return,
             Profile::ReliableStream => &self.slots.reliable_stream,
             Profile::RealtimeMedia => {
                 // Datagram-only profile: a *stream* claiming it is a protocol
@@ -147,133 +137,11 @@ pub struct MeshHandle {
     /// dispatcher itself is already installed as the transport's single
     /// inbound slot by [`boot_mesh`].
     pub dispatcher: MeshInboundDispatcher,
-    /// The single local generation floor for huddle audio. Owned here and
-    /// shared so the datagram receive path ([`MeshAudioRouter`], constructed
-    /// with this same `Arc` by [`wire_mesh_consumers`]) and the non-owner
-    /// teardown path (`audio::handler`) consult and clear ONE floor — a
-    /// private floor per consumer would let a torn-down session keep
-    /// suppressing a rejoin. It is a *local stale-frame guard only*: Redis
-    /// fenced CAS remains the ownership arbiter; `forget` clears local
-    /// suppression after teardown and never authorizes ownership.
-    ///
-    /// [`MeshAudioRouter`]: crate::audio::mesh::MeshAudioRouter
-    pub audio_fence: Arc<crate::audio::mesh::GenerationFloor>,
     /// The running mesh (status snapshots, shutdown).
     runtime: MeshRuntime,
-    /// Per-room huddle owner-lease coordination. Shared with the WS-join owner
-    /// path (via `AppState::mesh()`) so the connection that wins the Redis CAS
-    /// installs one renewer per room, and with the `HuddleControlAcceptor` (via
-    /// [`Self::wire_consumers`]) so inbound control loops fan that renewer's
-    /// owner-loss signal. One registry per pod; single source of owner truth.
-    pub owners: Arc<crate::audio::join::HuddleOwnerRegistry>,
-
-    /// Test-only directory seam. When `Some`, `effective_directory` returns
-    /// this `Arc<dyn HuddleDirectory>` instead of `self.directory`, so handler
-    /// tests can inject a `FakeDir` without a live Redis connection.
-    ///
-    /// Production code never sets this field. Use `for_test_only` to build a
-    /// handle with an injected directory, and `effective_directory` where the
-    /// real handler reads the directory.
-    #[cfg(test)]
-    pub(crate) test_directory: Option<Arc<dyn crate::audio::join::HuddleDirectory>>,
 }
 
 impl MeshHandle {
-    /// The effective directory for `resolve_join_owner_ready`.
-    ///
-    /// In production, always `&self.directory`. In test builds, returns the
-    /// injected `test_directory` when present — this makes the B1 caller
-    /// witness possible without a live Redis connection.
-    pub(crate) fn effective_directory(&self) -> &dyn crate::audio::join::HuddleDirectory {
-        #[cfg(test)]
-        if let Some(d) = &self.test_directory {
-            return d.as_ref();
-        }
-        &self.directory
-    }
-
-    /// Construct a minimal `MeshHandle` for handler tests that need a live
-    /// mesh (e.g. to reach the B1 owner-release path) without a Redis
-    /// connection. The caller must call [`Self::with_test_directory`] afterwards
-    /// to inject a fake directory — construction is split so the caller can
-    /// use `self.local_runtime_id` to build the scripted directory.
-    ///
-    /// The returned handle installs no inbound consumers; background loops
-    /// bind on loopback and run idle (no peers are dialed).
-    #[cfg(test)]
-    pub(crate) async fn for_test_only(
-        owners: Arc<crate::audio::join::HuddleOwnerRegistry>,
-    ) -> Self {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-        use buzz_relay_mesh::gossip::GossipRecord;
-
-        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let endpoint = buzz_relay_mesh::endpoint::MeshEndpoint::bind(loopback)
-            .await
-            .expect("for_test_only: loopback endpoint");
-        let runtime_id = endpoint.runtime_id();
-        let record = GossipRecord::new(runtime_id, vec![], 1);
-        let membership = MeshMembership::new(record);
-        let runtime = MeshRuntime::start(endpoint, membership.clone(), None);
-        let membership_arc: Arc<dyn RelayMeshMembership> = Arc::new(membership);
-
-        struct NoopTransport;
-        impl RelayPeerTransport for NoopTransport {
-            fn send_datagram(
-                &self,
-                _to: RuntimeId,
-                _dgram: MeshDatagram,
-            ) -> Result<(), buzz_relay_mesh::MeshError> {
-                Ok(())
-            }
-            fn open_session_stream(
-                &self,
-                _to: RuntimeId,
-                _hello: StreamHello,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<MeshStream, buzz_relay_mesh::MeshError>>
-                        + Send
-                        + '_,
-                >,
-            > {
-                Box::pin(async { Err(buzz_relay_mesh::MeshError::Transport("noop".into())) })
-            }
-            fn set_inbound(&self, _handler: Box<dyn InboundHandler>) {}
-        }
-
-        let transport: Arc<dyn RelayPeerTransport> = Arc::new(NoopTransport);
-        let pool = buzz_pubsub::redis_connection("redis://127.0.0.1:1") // never dialed
-            .expect("for_test_only: lazy redis connection");
-
-        MeshHandle {
-            directory: SessionDirectory::new(pool),
-            transport,
-            membership: membership_arc,
-            local_runtime_id: runtime_id,
-            dispatcher: MeshInboundDispatcher::default(),
-            audio_fence: Arc::new(crate::audio::mesh::GenerationFloor::new()),
-            runtime,
-            owners,
-            test_directory: None,
-        }
-    }
-
-    /// Inject a scripted [`HuddleDirectory`] into this handle so that
-    /// [`Self::effective_directory`] returns it. Call after [`Self::for_test_only`]
-    /// once you have `self.local_runtime_id` to build the scripted directory.
-    ///
-    /// [`HuddleDirectory`]: crate::audio::join::HuddleDirectory
-    #[cfg(test)]
-    pub(crate) fn with_test_directory(
-        mut self,
-        directory: Arc<dyn crate::audio::join::HuddleDirectory>,
-    ) -> Self {
-        self.test_directory = Some(directory);
-        self
-    }
-
     /// Live `/_mesh` status snapshot.
     pub fn status(&self) -> MeshStatus {
         self.runtime.membership().status()
@@ -283,96 +151,27 @@ impl MeshHandle {
     ///
     /// Called once from `main.rs` right after [`boot_mesh`]; see
     /// [`wire_mesh_consumers`] for what gets wired.
-    pub fn wire_consumers(
-        &self,
-        rooms: Arc<crate::audio::AudioRoomManager>,
-        demo_echo: bool,
-        shutting_down: Arc<AtomicBool>,
-    ) {
+    pub fn wire_consumers(&self, demo_echo: bool, shutting_down: Arc<AtomicBool>) {
         wire_mesh_consumers(
             &self.dispatcher,
             self.directory.clone(),
             Arc::clone(&self.transport),
             self.local_runtime_id,
-            Arc::clone(&self.audio_fence),
-            rooms,
-            Arc::clone(&self.owners),
             demo_echo,
             shutting_down,
         )
     }
 }
 
-/// Wire the three inbound mesh lanes to their consumers.
-///
-/// - `RealtimeMedia` datagrams → [`MeshAudioRouter`] fan-in, constructed with
-///   the handle's shared `audio_fence` so the datagram hot path and huddle
-///   teardown (`GenerationFloor::forget`) enforce exactly one floor.
-/// - `HuddleControl` streams → [`HuddleControlAcceptor::accept_inbound`]
-///   (owner-side register/unregister control loop).
-/// - `ReliableStream` streams → [`ReliableStreamRouter::accept_inbound`], then
-///   either the `BUZZ_MESH_DEMO_ECHO` consumer (testbed evidence runs: echo
-///   every validated `Data` frame back) or accept/log/close (default — no
-///   product session consumer is wired yet).
-///
-/// Owner-side lease renewal is NOT spawned here: `spawn_observable_renewer`
-/// attaches on the *join* path's [`ReliableJoin::Owned`] arm (the pod that
-/// acquires the lease renews it), which lands with the first product session
-/// consumer. Inbound acceptance never owns a lease, so it never renews one.
-///
-/// Takes parts rather than `&MeshHandle` so tests can wire a dispatcher
-/// without standing up a live `MeshRuntime`.
-///
-/// [`MeshAudioRouter`]: crate::audio::mesh::MeshAudioRouter
-/// [`HuddleControlAcceptor::accept_inbound`]: crate::audio::join::HuddleControlAcceptor::accept_inbound
-/// [`ReliableJoin::Owned`]: crate::tunnel::reliable::ReliableJoin::Owned
-#[allow(clippy::too_many_arguments)] // boot-only parts bundle, one caller + tests
+/// Wire reliable-stream mesh consumers. Huddle media is owned by LiveKit.
 pub fn wire_mesh_consumers(
     dispatcher: &MeshInboundDispatcher,
     directory: SessionDirectory,
     transport: Arc<dyn RelayPeerTransport>,
     local_runtime_id: RuntimeId,
-    audio_fence: Arc<crate::audio::mesh::GenerationFloor>,
-    rooms: Arc<crate::audio::AudioRoomManager>,
-    owners: Arc<crate::audio::join::HuddleOwnerRegistry>,
     demo_echo: bool,
     shutting_down: Arc<AtomicBool>,
 ) {
-    // RealtimeMedia datagrams: huddle media fan-in over the shared fence.
-    // `on_media_datagram` is synchronous and non-blocking (fence check +
-    // local room delivery), so it runs inline on the accept task.
-    let audio_router = crate::audio::mesh::MeshAudioRouter::with_fence(
-        Arc::clone(&rooms),
-        local_runtime_id,
-        audio_fence,
-    );
-    dispatcher.register_datagrams(Box::new(move |_from, dgram| {
-        audio_router.on_media_datagram(&dgram);
-    }));
-
-    // HuddleControl streams: owner-side peer registration for cross-pod
-    // huddles. The acceptor validates structurally, then Redis-fences every
-    // stateful frame in its control loop.
-    let acceptor = Arc::new(crate::audio::join::HuddleControlAcceptor::new(
-        rooms,
-        Arc::clone(&transport),
-        Arc::new(directory.clone()),
-        local_runtime_id,
-        Arc::clone(&owners),
-    ));
-    dispatcher.register_huddle_control(Box::new(move |from, hello, stream| {
-        let acceptor = Arc::clone(&acceptor);
-        tokio::spawn(async move {
-            // The acceptor reads this room's owner-loss signal from the shared
-            // `HuddleOwnerRegistry` (installed by the local `LocalOwner` join
-            // arm). Inbound acceptance owns no lease of its own; it only fans a
-            // lease this pod owns into the control loop it serves.
-            if let Err(e) = acceptor.accept_inbound(from, hello, stream).await {
-                tracing::warn!(peer = %from, "huddle-control stream ended with error: {e}");
-            }
-        });
-    }));
-
     // ReliableStream streams: owner-side accept. Every session is fence-
     // validated on accept; what happens after depends on the wired consumer.
     let reliable = Arc::new(ReliableStreamRouter::new(
@@ -490,12 +289,7 @@ const PROTO_VERSION: u16 = buzz_relay_mesh::WIRE_VERSION as u16;
 /// Capabilities advertised by this build. All three tunnel profiles ship in
 /// the same binary, so the list is static.
 pub(crate) fn capabilities() -> Vec<String> {
-    vec![
-        "reliable-stream".to_string(),
-        "realtime-media".to_string(),
-        "huddle-control".to_string(),
-        crate::audio::join::HUDDLE_COMMIT_PHASE_CAPABILITY.to_string(),
-    ]
+    vec!["reliable-stream".to_string(), "realtime-media".to_string()]
 }
 
 /// Addresses peers should dial, in preference order:
@@ -600,28 +394,21 @@ pub async fn boot_mesh(
     );
 
     let runtime = MeshRuntime::start(endpoint, membership, Some(registry));
-    let owners = Arc::new(crate::audio::join::HuddleOwnerRegistry::new());
     // Dial seed peers now rather than waiting for the first reconcile tick.
     let step = StepTimer::start(StartupStep::MeshInitialReconcile);
     runtime.reconcile_now().await;
     step.finish();
 
     // Drain watcher: SIGTERM flips `shutting_down`; gossip `draining=true` so
-    // peers stop routing new sessions here, then actively drain locally-owned
-    // huddles so clients rejoin and Redis leases release inside the graceful window.
+    // peers stop routing new sessions here.
     {
         let runtime = runtime.clone();
-        let owners = Arc::clone(&owners);
         let flag = shutting_down;
         tokio::spawn(async move {
             loop {
                 if flag.load(Ordering::Relaxed) {
                     runtime.membership().begin_drain();
-                    let huddle_drained = owners.drain_all();
-                    tracing::info!(
-                        huddle_drained,
-                        "mesh drain started (draining=true gossiped)"
-                    );
+                    tracing::info!("mesh drain started (draining=true gossiped)");
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -633,7 +420,7 @@ pub async fn boot_mesh(
     let transport: Arc<dyn RelayPeerTransport> = Arc::new(runtime.clone());
 
     // Install the profile dispatcher as the transport's single inbound slot.
-    // Consumers (huddle control, reliable-stream) register their entrypoints
+    // Reliable-stream consumers register their entrypoints
     // on the handle's dispatcher after AppState wiring.
     let dispatcher = MeshInboundDispatcher::default();
     transport.set_inbound(Box::new(dispatcher.clone()));
@@ -644,11 +431,7 @@ pub async fn boot_mesh(
         membership: membership_arc,
         local_runtime_id: runtime_id,
         dispatcher,
-        audio_fence: Arc::new(crate::audio::mesh::GenerationFloor::new()),
         runtime,
-        owners,
-        #[cfg(test)]
-        test_directory: None,
     }))
 }
 
@@ -869,13 +652,8 @@ mod tests {
     #[test]
     fn dispatcher_routes_session_streams_by_profile() {
         let dispatcher = MeshInboundDispatcher::default();
-        let huddle_hits: Arc<Mutex<Vec<RuntimeId>>> = Arc::new(Mutex::new(vec![]));
         let reliable_hits: Arc<Mutex<Vec<RuntimeId>>> = Arc::new(Mutex::new(vec![]));
 
-        let h = Arc::clone(&huddle_hits);
-        dispatcher.register_huddle_control(Box::new(move |from, _hello, _stream| {
-            h.lock().unwrap().push(from);
-        }));
         let r = Arc::clone(&reliable_hits);
         dispatcher.register_reliable_stream(Box::new(move |from, _hello, _stream| {
             r.lock().unwrap().push(from);
@@ -898,7 +676,6 @@ mod tests {
             stub_stream(),
         );
 
-        assert_eq!(*huddle_hits.lock().unwrap(), vec![rid(1)]);
         assert_eq!(*reliable_hits.lock().unwrap(), vec![rid(2)]);
     }
 
@@ -944,74 +721,5 @@ mod tests {
             },
         );
         assert_eq!(*first.lock().unwrap(), 1);
-    }
-
-    /// The load-bearing wiring invariant: the datagram consumer registered by
-    /// `wire_mesh_consumers` enforces the SAME `GenerationFloor` that
-    /// `MeshHandle.audio_fence` exposes to huddle teardown. A datagram
-    /// arriving through the dispatcher must advance the shared floor so a
-    /// later `forget` on the handle's fence actually clears the hot path's
-    /// suppression state.
-    #[tokio::test]
-    async fn wired_datagram_consumer_shares_the_handle_fence() {
-        struct NoopTransport;
-        impl buzz_relay_mesh::RelayPeerTransport for NoopTransport {
-            fn send_datagram(&self, _to: RuntimeId, _dgram: MeshDatagram) -> Result<(), MeshError> {
-                Ok(())
-            }
-            fn open_session_stream(
-                &self,
-                _to: RuntimeId,
-                _hello: StreamHello,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<MeshStream, MeshError>> + Send + '_>,
-            > {
-                Box::pin(async { Err(MeshError::Transport("unused".into())) })
-            }
-            fn set_inbound(&self, _handler: Box<dyn InboundHandler>) {}
-        }
-
-        let dispatcher = MeshInboundDispatcher::default();
-        let fence = Arc::new(crate::audio::mesh::GenerationFloor::new());
-        let pool = buzz_pubsub::redis_connection("redis://127.0.0.1:1") // never dialed
-            .unwrap();
-        wire_mesh_consumers(
-            &dispatcher,
-            SessionDirectory::new(pool),
-            Arc::new(NoopTransport),
-            rid(9),
-            Arc::clone(&fence),
-            Arc::new(crate::audio::AudioRoomManager::new()),
-            Arc::new(crate::audio::join::HuddleOwnerRegistry::new()),
-            false,
-            Arc::new(AtomicBool::new(false)),
-        );
-
-        let session = uuid::Uuid::new_v4();
-        dispatcher.on_datagram(
-            rid(1),
-            MeshDatagram {
-                fenced: FencedHeader {
-                    session_id: session,
-                    generation: 7,
-                    owner_runtime_id: rid(9),
-                },
-                seq: 0,
-                payload: vec![0, 1, 2],
-            },
-        );
-
-        // The shared fence observed the datagram's generation: a stale check
-        // through the HANDLE's Arc is rejected, proving one floor, not two.
-        assert_eq!(
-            fence.check(session, 6),
-            crate::audio::mesh::FenceVerdict::RejectStale { known: 7 }
-        );
-        // And `forget` through the handle's Arc clears the hot path's floor.
-        fence.forget(session);
-        assert!(matches!(
-            fence.check(session, 1),
-            crate::audio::mesh::FenceVerdict::Accept { .. }
-        ));
     }
 }

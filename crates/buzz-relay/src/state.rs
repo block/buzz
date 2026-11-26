@@ -29,7 +29,6 @@ use buzz_search::SearchService;
 use buzz_workflow::WorkflowEngine;
 use chrono::{DateTime, Utc};
 
-use crate::audio::AudioRoomManager;
 use crate::config::Config;
 use crate::connection::{ConnectionSubscriptions, RestartClose};
 use crate::nip_fi_core::NipFiSession;
@@ -119,7 +118,7 @@ pub(crate) struct CommunityConnectionControl {
     /// under; matched by the registry's `disconnect_nip_fi` scan.  [FI-TRACE-DENY-SET]
     proven_identity: Arc<std::sync::RwLock<Option<ProvenIdentity>>>,
     /// Serializes NIP-FI denial writers across reason-win + terminal enqueue,
-    /// and holds the audio terminal-frame sender (root connections leave it `None`).
+    /// and holds the registered terminal-frame sender (root connections leave it `None`).
     terminal_frame_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<WsMessage>>>>,
     /// Pubkey proven by this socket's auth, set once auth succeeds. Sockets
     /// whose pubkey is tracked by [`ConnectionManager`] leave it unset.
@@ -222,12 +221,14 @@ impl CommunityConnectionControl {
     }
 
     /// Records the authenticated pubkey so pubkey-scoped disconnects reach this socket.
+    #[cfg(test)]
     pub(crate) fn bind_pubkey(&self, pubkey: [u8; 32]) {
         let _ = self.pubkey.set(pubkey);
     }
 
     /// Records the admitted agent's owner so revoking the owner reaches this
     /// socket without a database lookup.
+    #[cfg(test)]
     pub(crate) fn bind_owner(&self, owner: [u8; 32]) {
         let _ = self.owner.set(owner);
     }
@@ -251,19 +252,16 @@ impl CommunityConnectionControl {
 
     /// Records the NIP-42-proven pubkey and admitting NIP-FI session for this
     /// connection so the registry can close it via `disconnect_nip_fi`.
+    #[cfg(test)]
     pub(crate) fn set_proven_identity(&self, pubkey: Vec<u8>, nip_fi: Option<NipFiSession>) {
         if let Ok(mut slot) = self.proven_identity.write() {
             *slot = Some(ProvenIdentity { pubkey, nip_fi });
         }
     }
 
-    /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
-    /// enqueue the denial payload before cancelling.
-    ///
-    /// Called by `handle_active_audio_connection` immediately after the terminal
-    /// channel is created (before any `check_cancel!` or `send_loop`).  The
-    /// sender is optional — root relay connections leave this unset and rely on
-    /// the separate `ctrl_tx` path in `ConnectionManager::disconnect_nip_fi`.
+    /// Supplies a terminal sender for registry cancellation test fixtures.
+    /// Production root sockets send through `ConnectionManager` instead.
+    #[cfg(test)]
     pub(crate) fn set_terminal_frame_sender(&self, tx: mpsc::Sender<WsMessage>) {
         let mut slot = self
             .terminal_frame_tx
@@ -354,12 +352,10 @@ impl CommunityConnectionControl {
         self.cancel.cancel();
     }
 
-    /// Audio-route denial transition, used by the registry scan and the audio
-    /// handler's own denials: the shared transition on the sender registered
-    /// by `set_terminal_frame_sender`, then cancels.
+    /// Registry denial transition: publishes the reason and cancels.
     pub(crate) fn disconnect_nip_fi(&self) {
         self.publish_authorization_denied(
-            crate::nip_fi_session::NipFiWsRoute::Audio,
+            crate::nip_fi_session::NipFiWsRoute::Root,
             None,
             crate::nip_fi_shadow::EnforceSession::revoke,
         );
@@ -405,7 +401,7 @@ impl CommunityConnectionControl {
             .is_ok_and(|id| id.as_ref().is_some_and(|id| id.nip_fi.is_some()));
         if nip_fi {
             self.publish_authorization_denied(
-                crate::nip_fi_session::NipFiWsRoute::Audio,
+                crate::nip_fi_session::NipFiWsRoute::Root,
                 None,
                 |_| {},
             );
@@ -1498,7 +1494,7 @@ pub struct AppState {
     pub artifact_syncs: Arc<crate::handlers::artifact_sync::ArtifactSyncs>,
     /// Registry of active WebSocket connections.
     pub conn_manager: Arc<ConnectionManager>,
-    /// Lifecycle cancellation for every long-lived socket, including huddle audio.
+    /// Lifecycle cancellation for every long-lived socket.
     pub community_connections: Arc<CommunityConnectionRegistry>,
     /// Stops only the periodic lifecycle revalidator during graceful shutdown.
     pub community_revalidator_cancel: CancellationToken,
@@ -1527,13 +1523,6 @@ pub struct AppState {
     pub workflow_engine: Arc<WorkflowEngine>,
     /// Relay signing keypair — used to sign system messages (kind 40099).
     pub relay_keypair: nostr::Keys,
-    /// Process-local generation advertised for non-mesh huddle liveness.
-    ///
-    /// A fresh value on every relay start lets desktop clients retire persisted
-    /// admissions when an in-memory audio room is recreated at the same roster
-    /// revision after a restart. Mesh rooms use their Redis-fenced generation.
-    pub huddle_liveness_generation: Uuid,
-
     /// Recently-published event IDs for local-echo deduplication, keyed by
     /// `(community_id, event_id)`. Events fanned out in-process are added here;
     /// the Redis subscriber consumer skips them to avoid double delivery.
@@ -1586,8 +1575,6 @@ pub struct AppState {
     /// Object storage remains authoritative; this only avoids repeated reads
     /// and index generation for content-addressed packs.
     pub git_pack_cache: Arc<crate::api::git::pack_cache::GitPackCache>,
-    /// Audio relay room manager — tracks active huddle audio rooms.
-    pub audio_rooms: Arc<AudioRoomManager>,
     /// Set to `true` on SIGTERM — readiness probe returns 503.
     pub shutting_down: Arc<AtomicBool>,
     /// Cached shared-dependency evaluation behind the diagnostic `/_status`
@@ -1886,7 +1873,6 @@ impl AppState {
             media_upload_semaphore: Arc::new(Semaphore::new(media_max_concurrent_uploads)),
             workflow_engine,
             relay_keypair,
-            huddle_liveness_generation: Uuid::new_v4(),
 
             local_event_ids: Arc::new(
                 moka::sync::Cache::builder()
@@ -1935,7 +1921,6 @@ impl AppState {
             )),
             git_store,
             git_pack_cache,
-            audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),
@@ -2363,7 +2348,7 @@ impl AppState {
     }
 
     /// Close everything `pubkey` has open in `community` on this pod: root
-    /// sockets (with a final `OK false` carrying `reason`) and audio sockets.
+    /// sockets (with a final `OK false` carrying `reason`) and registered sockets.
     ///
     /// With `unowned_only`, only `pubkey`'s sockets admitted without an owner.
     ///
@@ -3388,7 +3373,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nip_fi_disconnect_audio_is_issuer_scoped() {
+    fn nip_fi_disconnect_registered_is_issuer_scoped() {
         let registry = CommunityConnectionRegistry::new();
         let community = CommunityId::from_uuid(Uuid::from_u128(0xce));
         let key = vec![0x42u8; 32];
@@ -3417,31 +3402,34 @@ pub(crate) mod tests {
             1
         );
 
-        assert!(cancel_a.is_cancelled(), "A audio session must be closed");
+        assert!(
+            cancel_a.is_cancelled(),
+            "A registered session must be closed"
+        );
         assert!(
             frames_a.try_recv().is_ok(),
-            "A audio session must receive the denial frame"
+            "A registered session must receive the denial frame"
         );
         assert!(
             !cancel_b.is_cancelled(),
-            "B audio session must survive an A deny"
+            "B registered session must survive an A deny"
         );
         assert!(
             frames_b.try_recv().is_err(),
-            "B audio session must not get a frame"
+            "B registered session must not get a frame"
         );
         assert!(
             !cancel_none.is_cancelled(),
-            "no-assertion audio session must survive"
+            "no-assertion registered session must survive"
         );
         assert!(
             frames_none.try_recv().is_err(),
-            "no-assertion audio session must not get a frame"
+            "no-assertion registered session must not get a frame"
         );
     }
 
     #[test]
-    fn nip_fi_disconnect_closes_proven_audio_socket_and_sends_policy_close_reason() {
+    fn nip_fi_disconnect_closes_proven_registered_socket_and_sends_policy_close_reason() {
         let registry = CommunityConnectionRegistry::new();
         let community = CommunityId::from_uuid(Uuid::from_u128(0xca));
         let target_pubkey = vec![0x42u8; 32];
@@ -3463,7 +3451,7 @@ pub(crate) mod tests {
             ),
             1
         );
-        assert!(cancel.is_cancelled(), "audio socket must be cancelled");
+        assert!(cancel.is_cancelled(), "registered socket must be cancelled");
         assert_eq!(
             *reason_rx.borrow(),
             Some(CommunityDisconnectReason::AuthorizationDenied),
@@ -3472,10 +3460,10 @@ pub(crate) mod tests {
     }
 
     /// A disconnect of an owner reaches its agents' sockets on both the root
-    /// manager and the audio registry, and leaves the owner's other issuer and
+    /// manager and the registered registry, and leaves the owner's other issuer and
     /// ownerless sockets of the same key alone.
     #[test]
-    fn nip_fi_owner_disconnect_closes_owned_agent_sockets_on_root_and_audio() {
+    fn nip_fi_owner_disconnect_closes_owned_agent_sockets_on_root_and_registered() {
         let (agent, owner) = (vec![0x51u8; 32], [0x52u8; 32]);
         let community = CommunityId::from_uuid(Uuid::from_u128(0xcb));
         let owned = Some(NipFiSession::new("test-issuer", Some(owner)));
@@ -3505,10 +3493,10 @@ pub(crate) mod tests {
         let root_ownerless = root_conn(Some(NipFiSession::new("test-issuer", None)));
 
         let registry = CommunityConnectionRegistry::new();
-        let audio_cancel = CancellationToken::new();
-        let audio = CommunityConnectionControl::new(audio_cancel.clone());
-        audio.set_proven_identity(agent.clone(), owned);
-        let _guard = registry.register(Uuid::new_v4(), community, audio);
+        let registered_cancel = CancellationToken::new();
+        let registered = CommunityConnectionControl::new(registered_cancel.clone());
+        registered.set_proven_identity(agent.clone(), owned);
+        let _guard = registry.register(Uuid::new_v4(), community, registered);
 
         assert_eq!(
             mgr.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
@@ -3518,14 +3506,14 @@ pub(crate) mod tests {
             registry.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
             1
         );
-        assert!(root_owned.is_cancelled() && audio_cancel.is_cancelled());
+        assert!(root_owned.is_cancelled() && registered_cancel.is_cancelled());
         assert!(!root_other_issuer.is_cancelled());
         assert!(!root_ownerless.is_cancelled());
     }
 
     #[test]
-    fn nip_fi_disconnect_closes_target_audio_only_and_preserves_collocated_peer() {
-        // Two audio sockets in the same community: only the target's is closed.
+    fn nip_fi_disconnect_closes_target_registered_only_and_preserves_collocated_peer() {
+        // Two registered sockets in the same community: only the target's is closed.
         let registry = CommunityConnectionRegistry::new();
         let community = CommunityId::from_uuid(Uuid::from_u128(0xcd));
         let target_pubkey = vec![0x42u8; 32];
@@ -3554,7 +3542,7 @@ pub(crate) mod tests {
         );
         assert!(
             target_cancel.is_cancelled(),
-            "target audio socket must be cancelled"
+            "target registered socket must be cancelled"
         );
         assert!(
             !peer_cancel.is_cancelled(),
@@ -3563,7 +3551,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nip_fi_disconnect_does_not_close_different_pubkey_audio_socket() {
+    fn nip_fi_disconnect_does_not_close_different_pubkey_registered_socket() {
         // A socket whose proven pubkey is different from the target must not
         // be closed — the scan must be key-exact.
         let registry = CommunityConnectionRegistry::new();
@@ -3591,7 +3579,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nip_fi_disconnect_does_not_close_unproven_audio_socket() {
+    fn nip_fi_disconnect_does_not_close_unproven_registered_socket() {
         // A socket that registered but has not yet completed NIP-42 auth (no
         // proven pubkey) must not be touched by a targeted disconnect.
         let registry = CommunityConnectionRegistry::new();
@@ -3656,7 +3644,7 @@ pub(crate) mod tests {
             Cancel,
             NipFi,
         }
-        for nip_fi in ["root_scan", "audio_scan", "deadline"] {
+        for nip_fi in ["root_scan", "registered_scan", "deadline"] {
             let end = if nip_fi == "deadline" {
                 "ws end/expired"
             } else {
@@ -3682,7 +3670,7 @@ pub(crate) mod tests {
                         control.nip_fi_enforce().expect("attached").admit(key);
                         let fi = || match nip_fi {
                             "root_scan" => control.manager_disconnect_nip_fi(&terminal_tx),
-                            "audio_scan" => control.disconnect_nip_fi(),
+                            "registered_scan" => control.disconnect_nip_fi(),
                             _ => control.expire_authorization(
                                 &terminal_tx,
                                 crate::nip_fi_session::NipFiWsRoute::Root,
@@ -5276,28 +5264,29 @@ pub(crate) mod tests {
         let community_a = CommunityId::from_uuid(Uuid::from_u128(0xa));
         let community_b = CommunityId::from_uuid(Uuid::from_u128(0xb));
         let ordinary_a = CancellationToken::new();
-        let audio_a = CancellationToken::new();
+        let registered_a = CancellationToken::new();
         let ordinary_b = CancellationToken::new();
         let ordinary_a_control = CommunityConnectionControl::new(ordinary_a.clone());
-        let audio_a_control = CommunityConnectionControl::new(audio_a.clone());
+        let registered_a_control = CommunityConnectionControl::new(registered_a.clone());
         let ordinary_b_control = CommunityConnectionControl::new(ordinary_b.clone());
         let ordinary_a_reason = ordinary_a_control.disconnect_reason();
-        let audio_a_reason = audio_a_control.disconnect_reason();
+        let registered_a_reason = registered_a_control.disconnect_reason();
         let ordinary_b_reason = ordinary_b_control.disconnect_reason();
         let _ordinary_a_guard = registry.register(Uuid::new_v4(), community_a, ordinary_a_control);
-        let _audio_a_guard = registry.register(Uuid::new_v4(), community_a, audio_a_control);
+        let _registered_a_guard =
+            registry.register(Uuid::new_v4(), community_a, registered_a_control);
         let _ordinary_b_guard = registry.register(Uuid::new_v4(), community_b, ordinary_b_control);
 
         assert_eq!(registry.disconnect_archived_community(community_a), 2);
         assert!(ordinary_a.is_cancelled());
-        assert!(audio_a.is_cancelled());
+        assert!(registered_a.is_cancelled());
         assert!(!ordinary_b.is_cancelled());
         assert_eq!(
             *ordinary_a_reason.borrow(),
             Some(CommunityDisconnectReason::CommunityArchived)
         );
         assert_eq!(
-            *audio_a_reason.borrow(),
+            *registered_a_reason.borrow(),
             Some(CommunityDisconnectReason::CommunityArchived)
         );
         assert_eq!(*ordinary_b_reason.borrow(), None);

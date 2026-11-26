@@ -424,7 +424,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     removed.lock().unwrap().clear();
     rooms.lock().unwrap().remove("buzz-http-test:malformed");
     // Pause after precheck, downgrade the role, then resume the locked check.
-    let (arrived, release) = crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(community);
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(community);
     let signed = proof(&actor, &host, &path, body);
     let joining_state = state.clone();
     let joining_host = host.clone();

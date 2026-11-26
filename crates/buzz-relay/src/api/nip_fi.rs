@@ -1666,33 +1666,12 @@ mod route_integration_tests {
         );
     }
 
-    // ── Test: Item 5 — dual-transport registration witness ──────────────────────────────────────
-    //
-    // Proves that the production audio post-auth registration helper
-    // (`audio_post_auth_register`) is the seam used to register audio connections
-    // in the fan-out, and that apply_nip_fi_disconnect drives both connection
-    // registries (ordinary WS via conn_manager and audio via community_connections).
-    //
-    // Four sub-claims verified:
-    //  1. targeted ordinary WS is cancelled (conn_manager path)
-    //  2. targeted audio is cancelled with AuthorizationDenied (community_connections path,
-    //     registered via the production audio_post_auth_register helper)
-    //  3. unrelated ordinary WS and audio peers remain open
-    //  4. capacity-failure variant: the delivered target still closes both transports
-    //     despite no map entry
-    //
-    // Mandatory reds:
-    //  - no-op audio_post_auth_register leaves targeted audio open
-    //  - removing community_connections from the fan-out leaves audio open
-    //  - removing conn_manager from the fan-out leaves ordinary WS open
-    //  - broad/non-key-exact matching would close unrelated peers (asserted absent)
-    //  - skipping close on CapacityExceeded leaves targeted sessions open (capacity variant)
-
+    // Disconnect fan-out reaches both registry fixture types, preserves
+    // unrelated identities, and still closes the target when the deny map is full.
     #[tokio::test]
-    async fn dual_transport_registration_witness() {
+    async fn dual_registry_disconnect_witness() {
         use super::apply_nip_fi_disconnect;
         use super::NipFiDisconnectApplyResult;
-        use crate::audio::handler::audio_post_auth_register;
         use crate::state::CommunityConnectionControl;
         use buzz_auth::CrossPodMergeResult;
         use tokio::sync::mpsc;
@@ -1781,35 +1760,33 @@ mod route_integration_tests {
         let now = chrono::Utc::now();
         let until_unix = (now + chrono::Duration::seconds(300)).timestamp();
 
-        // Register targeted ordinary WS and audio controls.
+        // Register targeted ordinary WS and registered controls.
         let (_target_ws_id, cancel_target_ws) = register_ws(&state, target.to_bytes().to_vec());
 
-        // Register targeted audio via the production helper.
+        // Register a lifecycle-control fixture directly.
         // Guards must live until after the assertions — declared here, not in a sub-block.
-        let audio_registry = &state.community_connections;
-        let cancel_audio_target = CancellationToken::new();
-        let _audio_target_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_audio_target.clone());
-            audio_post_auth_register(
-                &ctrl,
+        let registered_registry = &state.community_connections;
+        let cancel_registered_target = CancellationToken::new();
+        let _registered_target_guard = {
+            let ctrl = CommunityConnectionControl::new(cancel_registered_target.clone());
+            ctrl.set_proven_identity(
                 target.to_bytes().to_vec(),
                 Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
             );
-            audio_registry.register(Uuid::new_v4(), community, ctrl)
+            registered_registry.register(Uuid::new_v4(), community, ctrl)
         };
 
-        // Register unrelated ordinary WS and audio controls.
+        // Register unrelated ordinary WS and registered controls.
         let (_unrelated_ws_id, cancel_unrelated_ws) =
             register_ws(&state, unrelated.to_bytes().to_vec());
-        let cancel_audio_unrelated = CancellationToken::new();
-        let _audio_unrelated_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_audio_unrelated.clone());
-            audio_post_auth_register(
-                &ctrl,
+        let cancel_registered_unrelated = CancellationToken::new();
+        let _registered_unrelated_guard = {
+            let ctrl = CommunityConnectionControl::new(cancel_registered_unrelated.clone());
+            ctrl.set_proven_identity(
                 unrelated.to_bytes().to_vec(),
                 Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
             );
-            audio_registry.register(Uuid::new_v4(), community, ctrl)
+            registered_registry.register(Uuid::new_v4(), community, ctrl)
         };
 
         // Drive apply_nip_fi_disconnect for the target (Merged case).
@@ -1832,20 +1809,20 @@ mod route_integration_tests {
             cancel_target_ws.is_cancelled(),
             "targeted ordinary WS must be cancelled by disconnect fan-out"
         );
-        // Claim 2: targeted audio is cancelled (registered via audio_post_auth_register).
+        // The matching lifecycle-control fixture is cancelled.
         assert!(
-            cancel_audio_target.is_cancelled(),
-            "targeted audio connection must be cancelled via community_connections fan-out"
+            cancel_registered_target.is_cancelled(),
+            "targeted registered connection must be cancelled via community_connections fan-out"
         );
         // Claim 3a: unrelated ordinary WS remains open.
         assert!(
             !cancel_unrelated_ws.is_cancelled(),
             "unrelated ordinary WS must remain open"
         );
-        // Claim 3b: unrelated audio remains open.
+        // Claim 3b: unrelated registered remains open.
         assert!(
-            !cancel_audio_unrelated.is_cancelled(),
-            "unrelated audio connection must remain open"
+            !cancel_registered_unrelated.is_cancelled(),
+            "unrelated registered connection must remain open"
         );
 
         // ── Capacity-failure variant ──────────────────────────────────────────────
@@ -1853,17 +1830,16 @@ mod route_integration_tests {
         // (capacity exceeded). Assert target2's sessions still close despite no map entry.
         let target2 = nostr::Keys::generate().public_key();
 
-        // Register target2 ordinary WS and audio.
+        // Register target2 ordinary WS and registered.
         let (_t2_ws_id, cancel_t2_ws) = register_ws(&state, target2.to_bytes().to_vec());
-        let cancel_t2_audio = CancellationToken::new();
-        let _t2_audio_guard = {
-            let ctrl = CommunityConnectionControl::new(cancel_t2_audio.clone());
-            audio_post_auth_register(
-                &ctrl,
+        let cancel_t2_registered = CancellationToken::new();
+        let _t2_registered_guard = {
+            let ctrl = CommunityConnectionControl::new(cancel_t2_registered.clone());
+            ctrl.set_proven_identity(
                 target2.to_bytes().to_vec(),
                 Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
             );
-            audio_registry.register(Uuid::new_v4(), community, ctrl)
+            registered_registry.register(Uuid::new_v4(), community, ctrl)
         };
 
         // The map is now at capacity (target is in it from the Merged above, plus we need
@@ -1903,10 +1879,10 @@ mod route_integration_tests {
             cancel_t2_ws.is_cancelled(),
             "target2 ordinary WS must close even on CapacityExceeded"
         );
-        // Claim 4b: targeted audio still closes despite CapacityExceeded.
+        // Claim 4b: targeted registered still closes despite CapacityExceeded.
         assert!(
-            cancel_t2_audio.is_cancelled(),
-            "target2 audio must close even on CapacityExceeded"
+            cancel_t2_registered.is_cancelled(),
+            "target2 registered must close even on CapacityExceeded"
         );
     }
 
@@ -2388,12 +2364,12 @@ mod route_integration_tests {
 
     const OTHER_ISS: &str = "https://idp-b.test.example.com";
 
-    /// Live root + audio sessions for one (issuer, key), with the tokens the
-    /// close path cancels.  The guard keeps the audio socket registered.
+    /// Live root + registered sessions for one (issuer, key), with the tokens the
+    /// close path cancels.  The guard keeps the registered socket registered.
     struct IssuerSessions {
         root: tokio_util::sync::CancellationToken,
-        audio: tokio_util::sync::CancellationToken,
-        _audio_guard: crate::state::CommunityConnectionGuard,
+        registered: tokio_util::sync::CancellationToken,
+        _registered_guard: crate::state::CommunityConnectionGuard,
     }
 
     impl IssuerSessions {
@@ -2434,29 +2410,31 @@ mod route_integration_tests {
                     issuer, None, issued_at,
                 )),
             );
-            let audio = CancellationToken::new();
-            let ctrl = CommunityConnectionControl::new(audio.clone());
-            crate::audio::handler::audio_post_auth_register(
-                &ctrl,
+            let registered = CancellationToken::new();
+            let ctrl = CommunityConnectionControl::new(registered.clone());
+            ctrl.set_proven_identity(
                 key.to_bytes().to_vec(),
                 Some(crate::nip_fi_core::NipFiSession::issued_at(
                     issuer, None, issued_at,
                 )),
             );
-            let _audio_guard =
+            let _registered_guard =
                 state
                     .community_connections
                     .register(uuid::Uuid::new_v4(), community, ctrl);
             Self {
                 root,
-                audio,
-                _audio_guard,
+                registered,
+                _registered_guard,
             }
         }
 
         fn assert_closed(&self, who: &str) {
             assert!(self.root.is_cancelled(), "{who}: root session must close");
-            assert!(self.audio.is_cancelled(), "{who}: audio session must close");
+            assert!(
+                self.registered.is_cancelled(),
+                "{who}: registered session must close"
+            );
         }
 
         fn assert_open(&self, who: &str) {
@@ -2465,8 +2443,8 @@ mod route_integration_tests {
                 "{who}: root session must survive"
             );
             assert!(
-                !self.audio.is_cancelled(),
-                "{who}: audio session must survive"
+                !self.registered.is_cancelled(),
+                "{who}: registered session must survive"
             );
         }
     }
@@ -6736,38 +6714,9 @@ return 'claimed'
             }
         }
 
-        /// The audio deny-set check after a real NIP-42 session.
-        async fn audio(pod: &Pod, keys: &nostr::Keys, host: &str, token: &str) -> Outcome {
-            let binding = pod
-                .state
-                .config
-                .nip_fi
-                .communities
-                .resolve(host)
-                .expect("served");
-            let assertion = pod
-                .state
-                .nip_fi_verifier
-                .as_deref()
-                .expect("verifier")
-                .verify_assertion(token, binding)
-                .expect("the retained assertion is still valid");
-            if crate::audio::handler::test_support::deny_set_refuses(
-                Arc::clone(&pod.state),
-                assertion,
-                keys,
-            )
-            .await
-            {
-                Denied
-            } else {
-                Admitted
-            }
-        }
-
         /// Asserts every retained assertion of K (expected `key`) and the
         /// control key (always admitted), on both pods and in both
-        /// communities, at root, audio and HTTP.
+        /// communities, at root, registered and HTTP.
         async fn check(pods: &[Pod; 2], [k, control]: [&Retained; 2], key: Outcome, phase: &str) {
             for (n, pod) in pods.iter().enumerate() {
                 for (who, retained, expected) in [("K", k, key), ("control", control, Admitted)] {
@@ -6776,11 +6725,10 @@ return 'claimed'
                         assert_eq!(
                             [
                                 root(pod, keys, host, token).await,
-                                audio(pod, keys, host, token).await,
                                 http(pod, keys, host, token).await,
                             ],
-                            [expected; 3],
-                            "{phase}: {who} at {host} on P{} [root, audio, HTTP]",
+                            [expected; 2],
+                            "{phase}: {who} at {host} on P{} [root, HTTP]",
                             n + 1
                         );
                     }
@@ -6828,7 +6776,7 @@ return 'claimed'
         // key each hold one assertion per community (two exact host bindings
         // in PostgreSQL and config), minted before the revocation and replayed
         // as the same bytes in every phase, on both pods, through a real root
-        // NIP-42 session, the audio deny-set check and a signed NIP-98 request
+        // NIP-42 session, the registered deny-set check and a signed NIP-98 request
         // to a real handler. A disconnect sent to one pod denies K on both. A
         // root session K upgraded before the disconnect is refused at NIP-42
         // by the post-registration deny-set check. Restarting both pods

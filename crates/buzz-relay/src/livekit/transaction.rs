@@ -69,8 +69,6 @@ pub(super) async fn prepare(
             return Err(denied());
         }
     }
-    #[cfg(test)]
-    crate::nip_fi_test_hooks::before_archive_recheck(tenant.community()).await;
     if parent != huddle
         && !buzz_db::event::huddle_started_link_exists_in_transaction(
             membership.tx(),

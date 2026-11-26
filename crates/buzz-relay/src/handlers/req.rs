@@ -1700,38 +1700,17 @@ async fn handle_huddle_liveness_req(
                     return;
                 }
             }
-        } else if let Some(mesh) = state.mesh() {
-            match mesh
-                .directory
-                .lookup(conn.tenant.community(), session_id)
-                .await
-            {
-                Ok(Some(lease)) if lease.profile == buzz_relay_mesh::Profile::HuddleControl => {
-                    lease.generation.to_string()
-                }
-                Ok(_) => continue,
-                Err(error) => {
-                    warn!(session_id = %session_id, "Huddle liveness lease lookup failed: {error}");
-                    super::close::close_if_owner(
-                        sub_id,
-                        owner,
-                        Some("error: liveness unavailable"),
-                        conn,
-                        state,
-                    )
-                    .await;
-                    access.error("liveness_unavailable");
-                    return;
-                }
-            }
-        } else if state
-            .audio_rooms
-            .get(conn.tenant.community(), session_id)
-            .is_some_and(|room| !room.is_empty())
-        {
-            state.huddle_liveness_generation.to_string()
         } else {
-            continue;
+            super::close::close_if_owner(
+                sub_id,
+                owner,
+                Some("error: liveness unavailable"),
+                conn,
+                state,
+            )
+            .await;
+            access.error("liveness_unavailable");
+            return;
         };
 
         let session = session_id.to_string();

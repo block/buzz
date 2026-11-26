@@ -205,7 +205,7 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
             .await
             .unwrap();
         let (arrived, release) =
-            crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(f.community);
+            crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f.community);
         let path = format!("/huddle/{}", f.child);
         let body = serde_json::to_vec(&json!({"op":"join","parent_channel_id":f.parent})).unwrap();
         let signed = proof(&f.actor, &f.host, &path, &body);
@@ -439,7 +439,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
         .with_owner_for_test(owner.public_key()));
         let (status, response) = if case == "late-owner-removal" {
             let (arrived, release) =
-                crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(f.community);
+                crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f.community);
             let joining = tokio::spawn(Fixture::fi_join(
                 f.state.clone(),
                 f.host.clone(),
@@ -621,9 +621,9 @@ async fn http_fi_refusal_and_expiry_cannot_commit_membership_or_mint() {
         }
         let (status, response) = if case.starts_with("late-") || case == "commit-expiry" {
             let (arrived, release) = if case == "commit-expiry" {
-                crate::nip_fi_test_hooks::audio_participant_commit_hook::arm(f.community)
+                crate::nip_fi_test_hooks::huddle_participant_commit_hook::arm(f.community)
             } else {
-                crate::nip_fi_test_hooks::audio_membership_lock_hook::arm(f.community)
+                crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f.community)
             };
             let joining = tokio::spawn(Fixture::fi_join(
                 f.state.clone(),

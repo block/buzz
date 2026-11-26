@@ -113,7 +113,7 @@ mod postgres_tests {
             "/api/invites/claim",
             "/upload",
             "/git/owner/repo/info/refs",
-            "/huddle/id/audio",
+            "/huddle/id",
             "/invite/token",
         ] {
             let response = app

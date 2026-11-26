@@ -29,15 +29,6 @@ pub(crate) enum AdmissionRefusal {
     Dependency(buzz_db::DbError),
 }
 
-impl AdmissionRefusal {
-    pub(crate) fn denial_class(&self) -> buzz_auth::DenialClass {
-        match self {
-            Self::Denied(_) => buzz_auth::DenialClass::AuthorizationDenied,
-            Self::Dependency(_) => buzz_auth::DenialClass::AuthorizationUnavailable,
-        }
-    }
-}
-
 impl std::fmt::Display for AdmissionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -63,13 +54,6 @@ pub(crate) async fn check_membership_for_admission(
     pubkey_bytes: &[u8],
     parent_channel_id: Option<Uuid>,
 ) -> Result<MembershipAdmission, AdmissionRefusal> {
-    // Test hook: fires at the entry of the membership check so a test can arm
-    // expiry between NIP-42 pairing and the first DB read. Proves that a
-    // cancellation before membership check produces zero DB side effects.
-    // No-op in production. [nip_fi_test_hooks::audio_membership_check_hook]
-    #[cfg(test)]
-    crate::nip_fi_test_hooks::before_membership_check(tenant.community()).await;
-
     // Load channel first — reject archived channels before any membership check.
     let channel = state
         .db

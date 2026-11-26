@@ -30,7 +30,6 @@ mod postgres_tests {
         path: &str,
         key: &nostr::Keys,
         assertion: Option<&str>,
-        audio: bool,
     ) -> Client {
         let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
         request.headers_mut().insert("host", host.parse().unwrap());
@@ -45,21 +44,13 @@ mod postgres_tests {
             panic!("challenge")
         };
         let challenge: serde_json::Value = serde_json::from_str(&challenge).unwrap();
-        let challenge = if audio {
-            challenge["challenge"].as_str().unwrap()
-        } else {
-            challenge[1].as_str().unwrap()
-        };
+        let challenge = challenge[1].as_str().unwrap();
         let event = nostr::EventBuilder::new(nostr::Kind::Authentication, "")
             .tag(nostr::Tag::parse(["relay", &format!("ws://{host}")]).unwrap())
             .tag(nostr::Tag::parse(["challenge", challenge]).unwrap())
             .sign_with_keys(key)
             .unwrap();
-        let auth = if audio {
-            serde_json::json!({"type":"auth","event":event,"parent_channel_id":null,"protocol_version":1})
-        } else {
-            serde_json::json!(["AUTH", event])
-        };
+        let auth = serde_json::json!(["AUTH", event]);
         client
             .send(Message::Text(auth.to_string().into()))
             .await
@@ -69,10 +60,7 @@ mod postgres_tests {
                 panic!("admission closed")
             };
             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if audio && value["type"] == "joined" {
-                break;
-            }
-            if !audio && value[0] == "OK" {
+            if value[0] == "OK" {
                 assert_eq!(value[2], true, "{value}");
                 break;
             }
@@ -106,13 +94,7 @@ mod postgres_tests {
     }
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
-    async fn sweep_closes_idle_root_audio_and_late_registrations_after_read_recovery() {
-        for late_audio in [false, true] {
-            sweep_journey(late_audio).await;
-        }
-    }
-
-    async fn sweep_journey(late_audio: bool) {
+    async fn sweep_closes_idle_root_and_late_registrations_after_read_recovery() {
         use crate::nip_fi_core::test_support::{
             assertion_verifier, sign_assertion, TEST_COMMUNITY_URI, TEST_ISSUER,
         };
@@ -168,42 +150,18 @@ mod postgres_tests {
             .ensure_user(row.id, &key.public_key().to_bytes())
             .await
             .unwrap();
-        let channel = uuid::Uuid::new_v4();
-        state
-            .db
-            .create_channel_with_id(
-                row.id,
-                channel,
-                "dark-audio",
-                buzz_db::channel::ChannelType::Stream,
-                buzz_db::channel::ChannelVisibility::Open,
-                None,
-                &key.public_key().to_bytes(),
-                None,
-            )
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'member') ON CONFLICT DO NOTHING")
-            .bind(row.id.as_uuid()).bind(channel).bind(key.public_key().to_bytes().to_vec()).execute(state.db.pool()).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = build_router(state.clone())
             .into_make_service_with_connect_info::<std::net::SocketAddr>();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = format!("/huddle/{channel}/audio");
-        let mut root = authenticated_socket(addr, &host, "/", &key, None, false).await;
-        let mut audio = authenticated_socket(addr, &host, &path, &key, None, true).await;
-        let mut free = authenticated_socket(addr, &free_host, "/", &key, None, false).await;
+        let mut root = authenticated_socket(addr, &host, "/", &key, None).await;
+        let mut free = authenticated_socket(addr, &free_host, "/", &key, None).await;
 
         // A callback already admitted under optional policy registers only after
-        // the sweep. Exercise both transport types in the same journey.
+        // the sweep.
         let (arrived, release) = crate::nip_fi_test_hooks::community_registration_hook::arm(row.id);
-        let mut late_request = format!(
-            "ws://{addr}{}",
-            if late_audio { path.as_str() } else { "/" }
-        )
-        .into_client_request()
-        .unwrap();
+        let mut late_request = format!("ws://{addr}/").into_client_request().unwrap();
         late_request
             .headers_mut()
             .insert("host", host.parse().unwrap());
@@ -256,34 +214,7 @@ mod postgres_tests {
         lock.rollback().await.unwrap();
 
         let token = sign_assertion("nip-fi+jwt", &key.public_key().to_hex(), None);
-        let mut compliant = authenticated_socket(addr, &host, "/", &key, Some(&token), false).await;
-        // Keep compliant audio on a different channel so room cleanup is independent.
-        let next_channel = uuid::Uuid::new_v4();
-        state
-            .db
-            .create_channel_with_id(
-                row.id,
-                next_channel,
-                "fi-audio",
-                buzz_db::channel::ChannelType::Stream,
-                buzz_db::channel::ChannelVisibility::Open,
-                None,
-                &key.public_key().to_bytes(),
-                None,
-            )
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'member') ON CONFLICT DO NOTHING")
-            .bind(row.id.as_uuid()).bind(next_channel).bind(key.public_key().to_bytes().to_vec()).execute(state.db.pool()).await.unwrap();
-        let mut compliant_audio = authenticated_socket(
-            addr,
-            &host,
-            &format!("/huddle/{next_channel}/audio"),
-            &key,
-            Some(&token),
-            true,
-        )
-        .await;
+        let mut compliant = authenticated_socket(addr, &host, "/", &key, Some(&token)).await;
         // Explicit Off and repair mode retain lifecycle-only sweep behavior.
         for mode in [
             buzz_auth::NipFiMode::Off,
@@ -293,10 +224,8 @@ mod postgres_tests {
             Arc::make_mut(&mut bypass.config).nip_fi.mode = mode;
             assert_eq!(bypass.revalidate_live_communities().await, 0);
         }
-        assert_eq!(state.revalidate_live_communities().await, 2);
-        for client in [&mut root, &mut audio] {
-            policy_close(client).await;
-        }
+        assert_eq!(state.revalidate_live_communities().await, 1);
+        policy_close(&mut root).await;
         release.notify_one();
         assert!(matches!(
             frame(&mut late, "late root registers").await,
@@ -306,7 +235,7 @@ mod postgres_tests {
         policy_close(&mut late).await;
 
         assert_eq!(state.revalidate_live_communities().await, 0);
-        for client in [&mut compliant, &mut compliant_audio, &mut free] {
+        for client in [&mut compliant, &mut free] {
             ping_round_trip(client).await;
         }
         // Global Enforce also closes an optional community's legacy socket.
@@ -314,9 +243,7 @@ mod postgres_tests {
         Arc::make_mut(&mut enforce.config).nip_fi.mode = buzz_auth::NipFiMode::Enforce;
         assert_eq!(enforce.revalidate_live_communities().await, 1);
         policy_close(&mut free).await;
-        for client in [&mut compliant, &mut compliant_audio] {
-            ping_round_trip(client).await;
-        }
+        ping_round_trip(&mut compliant).await;
         let status = state
             .db
             .community_auth_policy_status(record.acceptance.operation_id, &request.operator_pubkey)
@@ -328,7 +255,7 @@ mod postgres_tests {
             status.acceptance.pending_reasons,
             vec!["connection_closure_unverified"]
         );
-        drop((compliant, compliant_audio, free));
+        drop((compliant, free));
         server.abort();
         let _ = server.await;
     }
