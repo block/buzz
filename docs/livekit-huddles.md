@@ -111,8 +111,12 @@ is a new request with a new proof, never a replay of the old one.
 `renew` re-runs `decide` against the current request's proof. On success it
 sets `buzz.deadline` (and `buzz.fi`) with `UpdateParticipant`, attributes
 only (no permission change, so no revocation side effect,
-`roomservice.go:345`), on every seat that depends on the admission: its own
-main and side seats, and, for an agent, every owner seat in its side room.
+`roomservice.go:345`), on its validated main and eligible dependent seats:
+its own side seats and, for an agent, owner seats in its side room. Each
+included dependent must pass `main_seat` and `side_valid` during that decision.
+The plan freezes this set; application does not rediscover or add dependents.
+A seat invalidated after the decision can receive that already-decided update,
+but a new decision cannot include it while it remains invalid.
 Each seat's deadline is the minimum over its exact dependencies' current
 deadlines, capped by `VerifiedAssertion::authority_deadlines()`. An admission
 whose deadline has passed is not renewable; the client joins again. Each seat
@@ -393,7 +397,7 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options` |
 | `LoseAuthority` | existing ban, membership, role, archive and NIP-FI paths |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
-| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` on every dependent seat, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
+| `DecideRenew(i)`, `ApplyRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_valid` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SweepStep` fairness | the webhook, hook and tick triggers above |

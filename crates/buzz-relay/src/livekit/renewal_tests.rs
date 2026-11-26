@@ -142,6 +142,50 @@ pub(super) async fn router_renewal(
         "dependent seat must use holder-main proof, not trigger or stale side proof"
     );
     assert_eq!(sent[0].attributes["buzz.fi"], "");
+    // The agent may renew itself while a dependent has lost authority. Neither
+    // a bad side permission nor a rejected holder main may enter the plan.
+    for invalid_main in [false, true] {
+        let room = if invalid_main {
+            &sent[0].room
+        } else {
+            &sent[1].room
+        };
+        let original = {
+            let mut rooms = mock.rooms.lock().unwrap();
+            let info = rooms
+                .get_mut(room)
+                .unwrap()
+                .iter_mut()
+                .find(|info| info.identity == mains[0].identity)
+                .unwrap();
+            let original = info.permission.clone();
+            info.permission.as_mut().unwrap().can_publish_data = true;
+            original
+        };
+        let signed = proof(agent, host, path, &body);
+        let (status, response) =
+            request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag)).await;
+        assert_eq!(status, StatusCode::OK, "{response:?}");
+        let updates = std::mem::take(&mut *mock.updates.lock().unwrap());
+        assert_eq!(
+            updates.len(),
+            1,
+            "invalid dependent must not be refreshed (invalid_main={invalid_main})"
+        );
+        assert_eq!(
+            (&updates[0].room, &updates[0].identity),
+            (&sent[0].room, &sent[0].identity)
+        );
+        mock.rooms
+            .lock()
+            .unwrap()
+            .get_mut(room)
+            .unwrap()
+            .iter_mut()
+            .find(|info| info.identity == mains[0].identity)
+            .unwrap()
+            .permission = original;
+    }
     let main_key = (sent[0].room.clone(), sent[0].identity.clone());
     mock.fail_updates.lock().unwrap().insert(main_key);
     let signed = proof(agent, host, path, &body);
