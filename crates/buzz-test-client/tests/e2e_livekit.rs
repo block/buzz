@@ -891,6 +891,24 @@ async fn side_seat_survives_an_unreadable_main_room() {
 /// owner's side seat with that agent: (side grant, side seat, main room,
 /// main seats to keep alive).
 async fn owner_agent_side_seat() -> (Value, Seat, String, (Seat, Seat)) {
+    let h = owner_agent_side().await;
+    (h.side, h.seat, h.main, h.mains)
+}
+
+/// [`owner_agent_side_seat`] with the parties, so a gate can renew as either.
+struct SideHuddle {
+    owner: Keys,
+    agent: Keys,
+    ch: String,
+    mine: Value,
+    theirs: Value,
+    side: Value,
+    seat: Seat,
+    main: String,
+    mains: (Seat, Seat),
+}
+
+async fn owner_agent_side() -> SideHuddle {
     let (owner, agent) = (Keys::generate(), Keys::generate());
     let ch = channel_with("127.0.0.1", &owner, "open").await;
     let mine = join("127.0.0.1", &owner, &ch).await.unwrap();
@@ -941,12 +959,17 @@ async fn owner_agent_side_seat() -> (Value, Seat, String, (Seat, Seat)) {
         "control: side seat registered"
     );
 
-    (
-        side.clone(),
+    SideHuddle {
+        main: mine["room"].as_str().unwrap().to_owned(),
+        side: side.clone(),
         seat,
-        mine["room"].as_str().unwrap().to_owned(),
-        (_m, _a),
-    )
+        mains: (_m, _a),
+        owner,
+        agent,
+        ch,
+        mine,
+        theirs,
+    }
 }
 
 /// The seat rig's own control. LiveKit removes a participant that never goes
@@ -1232,4 +1255,90 @@ async fn side_seat_widened_on_the_wire_is_removed() {
             deadline - gone
         );
     }
+}
+
+/// Gate 4: owner and agent renew at staggered times; every renewal by either
+/// side extends the owner's side seat in place to exactly min(owner, agent)
+/// main deadlines. When the owner stops renewing, the side seat is gone by
+/// that min + one tick, and not before it.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn staggered_renewal_carries_the_side_seat_on_the_earlier_deadline() {
+    let h = owner_agent_side().await;
+    let (room, id) = (
+        h.side["room"].as_str().unwrap(),
+        h.side["identity"].as_str().unwrap(),
+    );
+    let sid = participant(room, id).await.unwrap()["sid"].clone();
+    let mut owner_d = h.mine["deadline"].as_i64().unwrap();
+    let mut agent_d = h.theirs["deadline"].as_i64().unwrap();
+    let ch = h.ch.clone();
+    let renew = |who: &'static str| {
+        let (keys, owner, admission) = if who == "owner" {
+            (h.owner.clone(), None, h.mine["admission"].clone())
+        } else {
+            (
+                h.agent.clone(),
+                Some(h.owner.clone()),
+                h.theirs["admission"].clone(),
+            )
+        };
+        let ch = ch.clone();
+        async move {
+            huddle_as(
+                "127.0.0.1",
+                &keys,
+                owner.as_ref(),
+                &ch,
+                json!({"op": "renew", "admission": admission}),
+            )
+            .await
+            .unwrap_or_else(|c| panic!("{who} renew: {c}"))["deadline"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let pause = |s: u64| tokio::time::sleep(std::time::Duration::from_secs(s));
+    // agent, then owner, then agent: the owner's renew and the agent's renew
+    // must each move the side seat, since each one raises the earlier side.
+    let mut side_d = seat_deadline(&participant(room, id).await.unwrap());
+    for (n, who) in ["agent", "owner", "agent"].into_iter().enumerate() {
+        pause(4).await;
+        let d = renew(who).await;
+        if who == "owner" {
+            owner_d = d
+        } else {
+            agent_d = d
+        }
+        let p = participant(room, id)
+            .await
+            .expect("side seat lost while both renew");
+        assert_eq!(
+            seat_deadline(&p),
+            owner_d.min(agent_d),
+            "after {who} renew: side deadline is not min(owner {owner_d}, agent {agent_d})"
+        );
+        assert_eq!(p["sid"], sid, "renewal reconnected the side seat");
+        if n > 0 {
+            assert!(
+                seat_deadline(&p) > side_d,
+                "{who} renew did not extend the side seat"
+            );
+        }
+        side_d = seat_deadline(&p);
+    }
+    // The owner stopped renewing after its renew; the agent's later renew
+    // pushed agent_d past it, so the side seat now rides on owner_d alone.
+    let bound = owner_d.min(agent_d);
+    assert!(agent_d > owner_d && bound > h.side["deadline"].as_i64().unwrap());
+    let gone = h.seat.gone(bound + TICK + 1).await.expect("side seat kept");
+    assert!(
+        (bound..=bound + TICK + 1).contains(&gone),
+        "side seat gone at {gone}, owner deadline {owner_d}, agent {agent_d}"
+    );
+    eprintln!(
+        "side seat gone {} s after the owner's deadline",
+        gone - bound
+    );
+    drop(h.mains);
 }
