@@ -1126,3 +1126,43 @@ fn a_decided_renewal_may_land_after_its_seat_is_denied() {
     reused.insert(20, step(20, renew()));
     assert_eq!(check_log(PREFIX, &reused).unwrap_err().step, 20);
 }
+
+#[test]
+fn a_leave_may_remove_a_seat_a_concurrent_pass_kept() {
+    // Leaving does not revoke authority, so a pass racing the leave keeps the
+    // seat; the leave's removal is still owed and legal after that keep.
+    let mut t: Vec<HuddleStep> = good()[..15].to_vec();
+    let main = main_room(C);
+    t.extend([
+        step(
+            15,
+            HuddleAction::Pass {
+                pass: "pass-2".into(),
+                rooms: vec![main.clone()],
+            },
+        ),
+        step(
+            15,
+            HuddleAction::Listing {
+                scope: Cause::Pass("pass-2".into()),
+                room: main.clone(),
+                identities: Some(vec![id(&agent())]),
+            },
+        ),
+        step(
+            15,
+            HuddleAction::Keep {
+                pass: "pass-2".into(),
+                room: main.clone(),
+                identity: id(&agent()),
+                decision: Decision {
+                    party: agent(),
+                    agent: None,
+                },
+                seat: wire(&[MIC], false),
+            },
+        ),
+    ]);
+    t.extend(good()[15..].iter().cloned());
+    assert_eq!(check_log(PREFIX, &t), Ok(()));
+}
