@@ -29,6 +29,7 @@ enum Request {
     Join { parent_channel_id: Option<Uuid> },
     Leave { admission: String },
     SideRooms { admission: String },
+    Renew { admission: String },
 }
 
 pub(crate) async fn handle(
@@ -47,6 +48,7 @@ pub(crate) async fn handle(
     let request: Request = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
     let control = state.livekit.as_ref().ok_or_else(Error::unavailable)?;
     let actor = principal.actor.to_bytes();
+    let renewing = matches!(request, Request::Renew { .. });
     let (parent_channel_id, side_id) = match request {
         Request::Leave { admission } => {
             let parsed = parse_admission(&admission)?;
@@ -62,7 +64,9 @@ pub(crate) async fn handle(
             return auth::response(serde_json::json!({}));
         }
         Request::Join { parent_channel_id } => (parent_channel_id, None),
-        Request::SideRooms { admission } => (None, Some(parse_admission(&admission)?)),
+        Request::SideRooms { admission } | Request::Renew { admission } => {
+            (None, Some(parse_admission(&admission)?))
+        }
     };
     let owner = principal.token_owner.or_else(|| {
         relay_members::extract_nip_oa_owner(
@@ -148,6 +152,30 @@ pub(crate) async fn handle(
         tokio_util::sync::CancellationToken::new(),
     );
     let owner_bytes = owner.map(|owner| owner.to_bytes());
+    let party = Party {
+        key: Key::from_bytes(actor),
+        admission: side_id.unwrap_or_else(|| Uuid::new_v4().as_u128()),
+        community: principal.tenant.community().as_uuid().as_u128(),
+        owner: owner_bytes.map(Key::from_bytes),
+        authorized: true,
+    };
+    let renewal = if renewing {
+        Some(
+            control
+                .plan_renewal(
+                    &state,
+                    huddle,
+                    party,
+                    now.timestamp() as u64,
+                    deadline as u64,
+                    &attributes,
+                )
+                .await
+                .map_err(control_error)?,
+        )
+    } else {
+        None
+    };
     let tx = transaction::prepare(
         &state,
         &principal.tenant,
@@ -197,13 +225,14 @@ pub(crate) async fn handle(
     tx.commit().await.map_err(|_| Error::unavailable())?;
     // A slow commit cannot release an already-expired bearer credential.
     recheck_fi(&state, &evidence)?;
-    let party = Party {
-        key: Key::from_bytes(actor),
-        admission: side_id.unwrap_or_else(|| Uuid::new_v4().as_u128()),
-        community: principal.tenant.community().as_uuid().as_u128(),
-        owner: owner_bytes.map(Key::from_bytes),
-        authorized: true,
-    };
+    if let Some(plan) = renewal {
+        // Only a decision made before expiry may be applied late.
+        if plan.old_deadline <= Utc::now().timestamp() as u64 {
+            return Err(denied());
+        }
+        let deadline = control.apply_renewal(plan).await.map_err(control_error)?;
+        return auth::response(serde_json::json!({"deadline":deadline}));
+    }
     if let Some(side) = side {
         let mut grants = Vec::new();
         for agent in side.agents {

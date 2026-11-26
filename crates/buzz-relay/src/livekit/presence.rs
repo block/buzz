@@ -109,7 +109,7 @@ fn fi_allowed(
         match deny.deny_status(issuer, &key, issued, chrono::Utc::now()) {
             buzz_auth::DenyStatus::Allowed => {}
             buzz_auth::DenyStatus::Denied => allowed = false,
-            buzz_auth::DenyStatus::Unavailable => return Err(ControlError::Unavailable),
+            buzz_auth::DenyStatus::Unavailable => return Err(ControlError::Denied),
         }
     }
     Ok(allowed)

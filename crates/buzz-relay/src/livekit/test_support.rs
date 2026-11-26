@@ -1,9 +1,9 @@
 //! RoomService test boundary shared by HTTP and sweep integration tests.
-use axum::{routing::post, Router};
+use axum::{response::IntoResponse, routing::post, Router};
 use livekit_protocol::ParticipantInfo;
 use prost::Message;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -12,14 +12,46 @@ pub(super) struct Mock {
     pub rooms: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
     pub removed: Arc<Mutex<Vec<(String, String)>>>,
     pub control: Arc<super::Control>,
+    pub updates: Arc<Mutex<Vec<livekit_protocol::UpdateParticipantRequest>>>,
+    pub fail_lists: Arc<Mutex<HashSet<String>>>,
+    pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
+    pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
     pub server: tokio::task::JoinHandle<()>,
+}
+pub(super) struct TestConfig {
+    pub lease: Duration,
+    pub tick: Duration,
+    pub barrier: Option<Arc<super::renew::RenewalBarrier>>,
+}
+impl Default for TestConfig {
+    fn default() -> Self {
+        Self {
+            lease: Duration::from_secs(20),
+            tick: Duration::from_secs(5),
+            barrier: None,
+        }
+    }
 }
 impl Mock {
     pub async fn start() -> Self {
+        Self::configured(TestConfig::default()).await
+    }
+    pub async fn configured(config: TestConfig) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let rooms = Arc::new(Mutex::new(HashMap::<String, Vec<ParticipantInfo>>::new()));
         let removed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let updates = Arc::new(Mutex::new(
+            Vec::<livekit_protocol::UpdateParticipantRequest>::new(),
+        ));
+        let fail_updates = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
+        let fail_lists = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let list_failures = fail_lists.clone();
+        let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
+        let removal_failures = fail_removals.clone();
+        let written = updates.clone();
+        let failures = fail_updates.clone();
+        let updated_rooms = rooms.clone();
         let listed = rooms.clone();
         let participants = rooms.clone();
         let removals = removed.clone();
@@ -46,6 +78,7 @@ impl Mock {
                     "/twirp/livekit.RoomService/ListParticipants",
                     post(move |body: axum::body::Bytes| {
                         let req = livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
+                        let fail = list_failures.lock().unwrap().contains(&req.room);
                         let participants = participants
                             .lock()
                             .unwrap()
@@ -53,17 +86,36 @@ impl Mock {
                             .cloned()
                             .unwrap_or_default();
                         async move {
-                            livekit_protocol::ListParticipantsResponse { participants }
-                                .encode_to_vec()
+                            if fail { (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response() } else { livekit_protocol::ListParticipantsResponse { participants }.encode_to_vec().into_response() }
                         }
                     }),
                 )
+                .route("/twirp/livekit.RoomService/UpdateParticipant", post(move |body: axum::body::Bytes| {
+                    let req = livekit_protocol::UpdateParticipantRequest::decode(body).unwrap();
+                    written.lock().unwrap().push(req.clone());
+                    let response = if failures.lock().unwrap().contains(&(req.room.clone(),req.identity.clone())) {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response()
+                    } else {
+                        let mut rooms = updated_rooms.lock().unwrap();
+                        let info = rooms.get_mut(&req.room).and_then(|infos| infos.iter_mut().find(|p|p.identity==req.identity));
+                        if let Some(info) = info {
+                            assert!(req.permission.is_none(), "renewal must not change permissions");
+                            for (key,value) in req.attributes {
+                                if value.is_empty() { info.attributes.remove(&key); } else { info.attributes.insert(key,value); }
+                            }
+                            info.encode_to_vec().into_response()
+                        } else { (axum::http::StatusCode::NOT_FOUND, r#"{"code":"not_found","msg":"absent"}"#).into_response() }
+                    };
+                    async { response }
+                }))
                 .route(
                     "/twirp/livekit.RoomService/RemoveParticipant",
                     post(move |body: axum::body::Bytes| {
                         let req = livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
-                        removals.lock().unwrap().push((req.room, req.identity));
-                        async { Vec::<u8>::new() }
+                        let key = (req.room, req.identity);
+                        removals.lock().unwrap().push(key.clone());
+                        let fail = removal_failures.lock().unwrap().contains(&key);
+                        async move { if fail { (axum::http::StatusCode::SERVICE_UNAVAILABLE, r#"{"code":"unavailable","msg":"injected"}"#).into_response() } else { Vec::<u8>::new().into_response() } }
                     }),
                 ),
         )
@@ -77,17 +129,22 @@ impl Mock {
                 prefix: "buzz-http-test".into(),
                 api_key: "test".into(),
                 api_secret: "test-secret".into(),
-                lease: Duration::from_secs(20),
-                sweep_tick: Duration::from_secs(5),
+                lease: config.lease,
+                sweep_tick: config.tick,
             })
             .await
             .unwrap(),
         );
+        *control.renewal_barrier.lock().unwrap() = config.barrier;
         removed.lock().unwrap().clear();
         Self {
             rooms,
             removed,
             control,
+            updates,
+            fail_updates,
+            fail_removals,
+            fail_lists,
             server,
         }
     }

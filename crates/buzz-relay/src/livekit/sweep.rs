@@ -7,7 +7,7 @@ use crate::state::AppState;
 use buzz_huddle_gate::{decide, identity, parse_room, room_name, Name, Parsed, Room};
 use futures_util::{stream, StreamExt};
 use livekit_protocol::ParticipantInfo;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 // Bound outstanding RoomService/DB work, including during a mass reconnect.
@@ -44,6 +44,8 @@ impl Control {
                 Err(_) => failed = true,
             }
         }
+        let listed: HashSet<_> = snapshots.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut unavailable = HashSet::new();
         let mut mains = Mains::new();
         // This map lasts one pass only, not an authority cache or retry ledger.
         let mut main_work = Vec::new();
@@ -59,17 +61,23 @@ impl Control {
             tasks.push(async move {
                 let (seat, mut failed) = match main_seat(state, community, huddle, info).await {
                     Ok(seat) => (seat, false),
-                    Err(_) => (None, true),
+                    Err(ControlError::Unavailable) => {
+                        return (name.clone(), info.identity.clone(), None, true, true)
+                    }
+                    Err(ControlError::Denied) => (None, false),
                 };
                 if seat.is_none() && self.remove(name, &info.identity).await.is_err() {
                     failed = true;
                 }
-                (name.clone(), info.identity.clone(), seat, failed)
+                (name.clone(), info.identity.clone(), seat, failed, false)
             });
         }
         let mut checking = stream::iter(tasks).buffer_unordered(CONCURRENCY);
-        while let Some((room, identity, seat, error)) = checking.next().await {
+        while let Some((room, identity, seat, error, unreadable)) = checking.next().await {
             failed |= error;
+            if unreadable {
+                unavailable.insert((room.clone(), identity.clone()));
+            }
             if let Some(seat) = seat {
                 mains.insert((room, identity), seat);
             }
@@ -85,10 +93,41 @@ impl Control {
         let mut tasks = Vec::new();
         for (name, parsed, info) in side_work {
             let mains = &mains;
+            let listed = &listed;
+            let unavailable = &unavailable;
             tasks.push(async move {
+                if let Parsed::Ours(Name::Side {
+                    community,
+                    huddle,
+                    agent,
+                    admission,
+                }) = parsed
+                {
+                    let main = room_name(
+                        &self.config.prefix,
+                        Name::Main {
+                            community: *community,
+                            huddle: *huddle,
+                        },
+                    );
+                    if !listed.contains(&main)
+                        || unavailable.contains(&(main.clone(), info.identity.clone()))
+                        || unavailable.contains(&(main, identity(*agent, *admission)))
+                    {
+                        // An absent snapshot is not evidence of absent authority.
+                        // Unknown/deleted communities still fail closed.
+                        let community =
+                            buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
+                        match state.db.lookup_community_host(community).await {
+                            Ok(None) => {}
+                            _ => return true,
+                        }
+                    }
+                }
                 let (valid, mut failed) = match self.side_valid(state, parsed, info, mains).await {
                     Ok(valid) => (valid, false),
-                    Err(_) => (false, true),
+                    Err(ControlError::Unavailable) => return true,
+                    Err(ControlError::Denied) => (false, false),
                 };
                 if !valid && self.remove(name, &info.identity).await.is_err() {
                     failed = true;
@@ -107,7 +146,7 @@ impl Control {
         }
     }
 
-    async fn side_valid(
+    pub(super) async fn side_valid(
         &self,
         state: &AppState,
         parsed: &Parsed,

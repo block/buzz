@@ -1,0 +1,232 @@
+//! Renewal and independent sweep retry through the external service boundary.
+use super::{
+    postgres_tests::{proof, request_with_tag},
+    renew::RenewalBarrier,
+    test_support::Mock,
+};
+use axum::http::StatusCode;
+use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use nostr::Keys;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+pub(super) async fn router_renewal(
+    state: Arc<crate::state::AppState>,
+    mock: &Mock,
+    endpoint: (&str, &str),
+    keys: (&Keys, &Keys),
+    mains: &[ParticipantInfo],
+    grants: &[Value],
+    admission: &str,
+) {
+    let mut state = (*state).clone();
+    state.nip_fi_deny_map = Some(Arc::new(buzz_auth::NipFiDenyMap::new(
+        32,
+        ["issuer-a", "issuer-b"]
+            .into_iter()
+            .map(|issuer| buzz_auth::IssuerCapacity {
+                issuer: issuer.into(),
+                capacity: 16,
+            })
+            .collect(),
+    )));
+    let state = Arc::new(state);
+    let (host, path) = endpoint;
+    let (owner, agent) = keys;
+    for grant in grants {
+        let claims = jsonwebtoken::decode::<Value>(
+            grant["token"].as_str().unwrap(),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::Validation::default(),
+        )
+        .unwrap()
+        .claims;
+        mock.rooms.lock().unwrap().insert(
+            grant["room"].as_str().unwrap().into(),
+            vec![ParticipantInfo {
+                identity: mains[0].identity.clone(),
+                attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+                permission: Some(ParticipantPermission {
+                    can_publish: true,
+                    can_publish_sources: vec![TrackSource::Microphone as i32],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+        );
+    }
+    let (barrier, arrived) = RenewalBarrier::arm();
+    *mock.control.renewal_barrier.lock().unwrap() = Some(barrier.clone());
+    let body = serde_json::to_vec(&json!({"op":"renew","admission":admission})).unwrap();
+    let signed = proof(owner, host, path, &body);
+    let request_state = state.clone();
+    let request_host = host.to_string();
+    let request_path = path.to_string();
+    let renewing = tokio::spawn(async move {
+        request_with_tag(
+            request_state,
+            &request_host,
+            &request_path,
+            &signed,
+            &body,
+            None,
+        )
+        .await
+    });
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.updates.len(),
+        3,
+        "owner renewal must include both side seats"
+    );
+    assert_eq!(snapshot.updates[0].2, snapshot.decided_at + 20);
+    for (_, _, deadline) in &snapshot.updates[1..] {
+        assert_eq!(
+            *deadline,
+            mains[1].attributes["buzz.deadline"].parse::<u64>().unwrap()
+        );
+    }
+    assert!(mock.updates.lock().unwrap().is_empty());
+    // Hold longer than the five-second tick so send-time stamping violates the bound.
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    barrier.release.notify_one();
+    let (status, response) = renewing.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    assert_eq!(response["deadline"], snapshot.decided_at + 20);
+    let sent = std::mem::take(&mut *mock.updates.lock().unwrap());
+    for (update, expected) in sent.iter().zip(&snapshot.updates) {
+        assert_eq!((&update.room, &update.identity), (&expected.0, &expected.1));
+        assert_eq!(update.attributes["buzz.deadline"], expected.2.to_string());
+        assert!(update.permission.is_none());
+    }
+    assert_eq!(sent.len(), 3);
+    let holder_proof = format!("issuer-a {}", snapshot.decided_at);
+    {
+        let mut rooms = mock.rooms.lock().unwrap();
+        rooms.get_mut(&sent[0].room).unwrap()[0]
+            .attributes
+            .insert("buzz.fi".into(), holder_proof.clone());
+        for grant in grants {
+            rooms.get_mut(grant["room"].as_str().unwrap()).unwrap()[0]
+                .attributes
+                .insert(
+                    "buzz.fi".into(),
+                    format!("issuer-b {}", snapshot.decided_at),
+                );
+        }
+    }
+    // Renewing the agent extends its owner's dependent seat without touching
+    // the owner's main admission or the agent's other device admission.
+    let body = serde_json::to_vec(&json!({"op":"renew","admission":format!("{:032x}",7)})).unwrap();
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap();
+    let signed = proof(agent, host, path, &body);
+    let (status, response) =
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag)).await;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    let sent = std::mem::take(&mut *mock.updates.lock().unwrap());
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].identity, mains[1].identity);
+    assert_eq!(sent[1].identity, mains[0].identity);
+    assert_eq!(
+        sent[1].attributes["buzz.deadline"],
+        snapshot.updates[0].2.to_string()
+    );
+    assert_eq!(
+        sent[1].attributes["buzz.fi"], holder_proof,
+        "dependent seat must use holder-main proof, not trigger or stale side proof"
+    );
+    assert_eq!(sent[0].attributes["buzz.fi"], "");
+    let main_key = (sent[0].room.clone(), sent[0].identity.clone());
+    mock.fail_updates.lock().unwrap().insert(main_key);
+    let signed = proof(agent, host, path, &body);
+    assert_eq!(
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        mock.updates.lock().unwrap().len(),
+        1,
+        "main failure must stop fanout"
+    );
+    mock.fail_updates.lock().unwrap().clear();
+    mock.updates.lock().unwrap().clear();
+    let side_key = (sent[1].room.clone(), sent[1].identity.clone());
+    let previous = mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.deadline"].clone();
+    mock.fail_updates.lock().unwrap().insert(side_key.clone());
+    let signed = proof(agent, host, path, &body);
+    assert_eq!(
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.deadline"],
+        previous
+    );
+    assert_eq!(mock.updates.lock().unwrap().len(), 2);
+    mock.fail_updates.lock().unwrap().clear();
+    mock.updates.lock().unwrap().clear();
+    mock.rooms.lock().unwrap().get_mut(&sent[0].room).unwrap()[1]
+        .attributes
+        .insert("buzz.deadline".into(), "1".into());
+    let signed = proof(agent, host, path, &body);
+    assert_eq!(
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        mock.updates.lock().unwrap().is_empty(),
+        "expired admissions cannot decide renew"
+    );
+    // Restore the surrounding journey's original presence snapshot.
+    let mut rooms = mock.rooms.lock().unwrap();
+    for grant in grants {
+        rooms.remove(grant["room"].as_str().unwrap());
+    }
+    rooms.insert(sent[0].room.clone(), mains.to_vec());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn failed_seat_is_retried_without_starving_other_seats() {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mock = Mock::start().await;
+    let room = "buzz-http-test:malformed".to_string();
+    let seats: Vec<_> = (0..17)
+        .map(|i| ParticipantInfo {
+            identity: format!("invalid-{i}"),
+            ..Default::default()
+        })
+        .collect();
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(room.clone(), seats.clone());
+    let failed = (room.clone(), seats[0].identity.clone());
+    mock.fail_removals.lock().unwrap().insert(failed.clone());
+    assert!(mock.control.sweep(&state).await.is_err());
+    let attempted = std::mem::take(&mut *mock.removed.lock().unwrap());
+    assert_eq!(attempted.len(), 17, "failure must not stop later batches");
+    for seat in &seats {
+        assert!(attempted.contains(&(room.clone(), seat.identity.clone())));
+    }
+    // Successful removals disappear; the failed participant remains listed.
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(room, vec![seats[0].clone()]);
+    mock.fail_removals.lock().unwrap().clear();
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(*mock.removed.lock().unwrap(), vec![failed]);
+    mock.server.abort();
+}

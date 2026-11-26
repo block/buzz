@@ -195,6 +195,25 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         ),
     ]);
     *mock.rooms.lock().unwrap() = baseline.clone();
+    let main_room = main_name.clone();
+    mock.fail_lists.lock().unwrap().insert(main_room.clone());
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert!(
+        removals(&mock).is_empty(),
+        "failed main listing must preserve dependent seats"
+    );
+    mock.fail_lists.lock().unwrap().clear();
+    let mut outage = state.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
+        .unwrap();
+    pool.close().await;
+    outage.db = buzz_db::Db::from_pool(pool);
+    assert!(mock.control.sweep(&outage).await.is_err());
+    assert!(
+        removals(&mock).is_empty(),
+        "DB outage must preserve all seats"
+    );
     mock.control.sweep(&state).await.unwrap();
     assert!(
         removals(&mock).is_empty(),
@@ -276,10 +295,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     assert_eq!(removals(&mock), all);
     state.nip_fi_deny_map = Some(deny_map());
     state.nip_fi_deny_map.as_ref().unwrap().begin_restore();
-    assert!(
-        mock.control.sweep(&state).await.is_err(),
-        "restore failure must propagate"
+    mock.fail_removals
+        .lock()
+        .unwrap()
+        .insert((main_name.clone(), owner_main.identity.clone()));
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert_eq!(
+        removals(&mock),
+        all,
+        "known FI denial must evict sides even if main removal fails"
     );
+    mock.fail_removals.lock().unwrap().clear();
+    mock.control.sweep(&state).await.unwrap();
     assert_eq!(removals(&mock), all, "restore still fails closed");
     // The real periodic runner reaches this same production eviction path and
     // releases its coordination lease on graceful shutdown.

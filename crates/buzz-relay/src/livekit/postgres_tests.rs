@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-fn proof(keys: &Keys, host: &str, path: &str, body: &[u8]) -> String {
+pub(super) fn proof(keys: &Keys, host: &str, path: &str, body: &[u8]) -> String {
     let tags = vec![
         Tag::parse(["u", &format!("https://{host}{path}")]).unwrap(),
         Tag::parse(["method", "POST"]).unwrap(),
@@ -38,7 +38,7 @@ async fn request(
     request_with_tag(state, host, path, proof, body, None).await
 }
 
-async fn request_with_tag(
+pub(super) async fn request_with_tag(
     state: Arc<crate::state::AppState>,
     host: &str,
     path: &str,
@@ -315,6 +315,16 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     .claims;
     assert_eq!(claims["video"]["canPublish"], false);
     assert_eq!(claims["video"]["canSubscribe"], true);
+    super::renewal_tests::router_renewal(
+        state.clone(),
+        &mock,
+        (&host, &path),
+        (&actor, &agent),
+        &mains,
+        side_grants,
+        grant["admission"].as_str().unwrap(),
+    )
+    .await;
     // Current DB authority still wins over the protected future deadline.
     state
         .db

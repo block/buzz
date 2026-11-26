@@ -6,6 +6,7 @@ mod control;
 pub(crate) mod http;
 mod leave;
 mod presence;
+mod renew;
 mod runtime;
 mod side;
 mod sweep;
@@ -23,3 +24,6 @@ mod postgres_tests;
 mod sweep_tests;
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod renewal_tests;

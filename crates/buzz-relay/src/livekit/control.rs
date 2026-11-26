@@ -45,6 +45,9 @@ pub struct GrantResponse {
 pub struct Control {
     pub(super) config: LiveKitConfig,
     pub(super) rooms: RoomClient,
+    #[cfg(test)]
+    pub(super) renewal_barrier:
+        std::sync::Mutex<Option<std::sync::Arc<super::renew::RenewalBarrier>>>,
 }
 
 impl Control {
@@ -69,7 +72,12 @@ impl Control {
             )
             .await
             .map_err(|_| ControlError::Unavailable)?;
-        Ok(Self { config, rooms })
+        Ok(Self {
+            config,
+            rooms,
+            #[cfg(test)]
+            renewal_barrier: std::sync::Mutex::new(None),
+        })
     }
 
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
