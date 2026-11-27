@@ -21,7 +21,7 @@ BEGIN
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)',
             candidate.schemaname, candidate.tablename) INTO populated;
         IF populated THEN
-            RAISE EXCEPTION 'Cannot initialize ingress gateway: non-empty pre-launch database (table %). Provision a fresh dedicated database. No migrations have run.', candidate.tablename;
+            RAISE EXCEPTION 'Cannot initialize webhook gateway: non-empty pre-launch database (table %). Provision a fresh dedicated database. No migrations have run.', candidate.tablename;
         END IF;
     END LOOP;
 END

@@ -40,7 +40,7 @@ impl SubscriptionStore for PostgresStore {
         // The integration row lock serializes every subscription write of one
         // integration, so the live count below cannot race past the cap.
         let integration_exists =
-            sqlx::query("SELECT 1 FROM ingress_gateway_integrations WHERE id = $1 FOR UPDATE")
+            sqlx::query("SELECT 1 FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE")
                 .bind(write.integration_id)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -50,7 +50,7 @@ impl SubscriptionStore for PostgresStore {
             return Ok(WriteOutcome::NotFound);
         }
         let current = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM ingress_gateway_subscriptions
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
              WHERE id = $1 FOR UPDATE"
         )))
         .bind(write.id)
@@ -59,7 +59,7 @@ impl SubscriptionStore for PostgresStore {
         .map(subscription_from_row)
         .transpose()?;
         let live: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ingress_gateway_subscriptions
+            "SELECT count(*) FROM webhook_gateway_subscriptions
              WHERE integration_id = $1 AND deleted_at IS NULL",
         )
         .bind(write.integration_id)
@@ -77,7 +77,7 @@ impl SubscriptionStore for PostgresStore {
         // not serialized by the integration lock; the guarded upsert refuses
         // to move the row instead.
         let written = sqlx::query(
-            "INSERT INTO ingress_gateway_subscriptions
+            "INSERT INTO webhook_gateway_subscriptions
                  (id, integration_id, channel_id, filter, message_template, revision, deleted_at,
                   created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -89,7 +89,7 @@ impl SubscriptionStore for PostgresStore {
                  deleted_at = EXCLUDED.deleted_at,
                  created_at = EXCLUDED.created_at,
                  updated_at = EXCLUDED.updated_at
-             WHERE ingress_gateway_subscriptions.integration_id = EXCLUDED.integration_id",
+             WHERE webhook_gateway_subscriptions.integration_id = EXCLUDED.integration_id",
         )
         .bind(next.id)
         .bind(next.integration_id)
@@ -109,7 +109,7 @@ impl SubscriptionStore for PostgresStore {
         }
         if matches!(write.change, SubscriptionChange::Delete) {
             sqlx::query(
-                "UPDATE ingress_gateway_messages
+                "UPDATE webhook_gateway_messages
                  SET state = 'failed', completed_at = $2, next_attempt_at = NULL,
                      last_error = 'subscription deleted'
                  WHERE subscription_id = $1 AND state = 'queued'",
@@ -129,7 +129,7 @@ impl SubscriptionStore for PostgresStore {
         id: Uuid,
     ) -> Result<Option<Subscription>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM ingress_gateway_subscriptions
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
              WHERE id = $1 AND integration_id = $2"
         )))
         .bind(id)
@@ -145,7 +145,7 @@ impl SubscriptionStore for PostgresStore {
         integration_id: Uuid,
     ) -> Result<Vec<Subscription>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM ingress_gateway_subscriptions
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
              WHERE integration_id = $1 AND deleted_at IS NULL
              ORDER BY created_at, id"
         )))
@@ -173,12 +173,12 @@ impl SubscriptionStore for PostgresStore {
             } => {
                 // A share lock on the integration row holds off subscription
                 // writes, which take it for update, until this commits.
-                sqlx::query("SELECT 1 FROM ingress_gateway_integrations WHERE id = $1 FOR SHARE")
+                sqlx::query("SELECT 1 FROM webhook_gateway_integrations WHERE id = $1 FOR SHARE")
                     .bind(integration_id)
                     .execute(&mut *tx)
                     .await?;
                 let live: Vec<(Uuid, i64)> = sqlx::query_as(
-                    "SELECT id, revision FROM ingress_gateway_subscriptions
+                    "SELECT id, revision FROM webhook_gateway_subscriptions
                      WHERE integration_id = $1 AND deleted_at IS NULL
 ",
                 )
@@ -192,7 +192,7 @@ impl SubscriptionStore for PostgresStore {
                 live.sort();
                 if live != evaluated {
                     let due = sqlx::query(
-                        "UPDATE ingress_gateway_deliveries SET next_attempt_at = $4
+                        "UPDATE webhook_gateway_deliveries SET next_attempt_at = $4
                          WHERE integration_id = $1 AND delivery_id = $2
                            AND state = 'queued' AND attempts = $3",
                     )
@@ -217,7 +217,7 @@ impl SubscriptionStore for PostgresStore {
             }
         };
         let received_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "UPDATE ingress_gateway_deliveries
+            "UPDATE webhook_gateway_deliveries
              SET state = $3, completed_at = $4, next_attempt_at = NULL, last_error = $5,
                  body = CASE WHEN $3 = 'accepted' THEN ''::bytea ELSE body END
              WHERE integration_id = $1 AND delivery_id = $2
@@ -240,7 +240,7 @@ impl SubscriptionStore for PostgresStore {
             let (state, content, error) = initial_message_state(message);
             let queued = state == DeliveryState::Queued;
             sqlx::query(
-                "INSERT INTO ingress_gateway_messages
+                "INSERT INTO webhook_gateway_messages
                      (integration_id, delivery_id, subscription_id, channel_id, content, state,
                       next_attempt_at, last_error, received_at, completed_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -273,13 +273,13 @@ impl SubscriptionStore for PostgresStore {
         sqlx::query(
             "WITH due AS (
                  SELECT integration_id, delivery_id, subscription_id
-                 FROM ingress_gateway_messages
+                 FROM webhook_gateway_messages
                  WHERE state = 'queued' AND next_attempt_at <= $1
                  ORDER BY next_attempt_at
                  LIMIT $3
                  FOR UPDATE SKIP LOCKED
              ), claimed AS (
-                 UPDATE ingress_gateway_messages m
+                 UPDATE webhook_gateway_messages m
                  SET attempts = m.attempts + 1, next_attempt_at = $2,
                      signed_at = COALESCE(m.signed_at, $1)
                  FROM due
@@ -291,7 +291,7 @@ impl SubscriptionStore for PostgresStore {
              )
              SELECT c.*, i.community_host
              FROM claimed c
-             JOIN ingress_gateway_integrations i ON i.id = c.integration_id",
+             JOIN webhook_gateway_integrations i ON i.id = c.integration_id",
         )
         .bind(now)
         .bind(now + lease)
@@ -348,7 +348,7 @@ impl SubscriptionStore for PostgresStore {
         };
         let terminal = state != DeliveryState::Queued;
         sqlx::query(
-            "UPDATE ingress_gateway_messages
+            "UPDATE webhook_gateway_messages
              SET state = $5,
                  event_id = CASE WHEN $10 THEN NULL ELSE COALESCE($6, event_id) END,
                  signed_at = CASE WHEN $10 THEN NULL ELSE signed_at END,
@@ -409,7 +409,7 @@ mod postgres_tests {
         key: &MessageKey,
     ) -> (String, Option<String>, Option<String>, String) {
         sqlx::query_as(
-            "SELECT state, event_id, last_error, content FROM ingress_gateway_messages
+            "SELECT state, event_id, last_error, content FROM webhook_gateway_messages
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3",
         )
         .bind(key.integration_id)
@@ -548,7 +548,7 @@ mod postgres_tests {
             ("queued", "github: pull_request.opened")
         );
         let unmatched: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ingress_gateway_messages WHERE subscription_id = $1",
+            "SELECT count(*) FROM webhook_gateway_messages WHERE subscription_id = $1",
         )
         .bind(closed)
         .fetch_one(store.pool())
@@ -556,7 +556,7 @@ mod postgres_tests {
         .unwrap();
         assert_eq!(unmatched, 0, "the filter kept the closed subscription out");
         let (delivery_state, body_len): (String, i32) = sqlx::query_as(
-            "SELECT state, octet_length(body) FROM ingress_gateway_deliveries
+            "SELECT state, octet_length(body) FROM webhook_gateway_deliveries
              WHERE integration_id = $1 AND delivery_id = 'd-1'",
         )
         .bind(integration_id)
@@ -644,7 +644,7 @@ mod postgres_tests {
             );
         }
         let stored: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ingress_gateway_messages WHERE delivery_id = 'd-3'",
+            "SELECT count(*) FROM webhook_gateway_messages WHERE delivery_id = 'd-3'",
         )
         .fetch_one(store.pool())
         .await
@@ -698,7 +698,7 @@ mod postgres_tests {
             "tombstone reaped"
         );
         let left: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ingress_gateway_messages WHERE integration_id = $1",
+            "SELECT count(*) FROM webhook_gateway_messages WHERE integration_id = $1",
         )
         .bind(integration_id)
         .fetch_one(store.pool())

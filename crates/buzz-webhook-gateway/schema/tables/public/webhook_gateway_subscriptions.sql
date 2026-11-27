@@ -1,4 +1,4 @@
-CREATE TABLE ingress_gateway_subscriptions (
+CREATE TABLE webhook_gateway_subscriptions (
     id UUID PRIMARY KEY,
     integration_id UUID NOT NULL,
     channel_id UUID NOT NULL,
@@ -9,5 +9,5 @@ CREATE TABLE ingress_gateway_subscriptions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX ingress_gateway_subscriptions_live ON ingress_gateway_subscriptions (integration_id) WHERE deleted_at IS NULL;
-CREATE INDEX ingress_gateway_subscriptions_tombstones ON ingress_gateway_subscriptions (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE INDEX webhook_gateway_subscriptions_live ON webhook_gateway_subscriptions (integration_id) WHERE deleted_at IS NULL;
+CREATE INDEX webhook_gateway_subscriptions_tombstones ON webhook_gateway_subscriptions (deleted_at) WHERE deleted_at IS NOT NULL;

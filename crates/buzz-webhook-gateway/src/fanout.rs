@@ -144,7 +144,7 @@ impl Fanout {
             tasks.spawn(async move {
                 if let Err(error) = fan_out(&*store, delivery, retry_max_age, now_fn).await {
                     record_forwarder_failure();
-                    tracing::warn!(%error, "ingress gateway fan-out could not reach the store");
+                    tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
                 }
             });
         }
@@ -160,7 +160,7 @@ impl Fanout {
                 Ok(_) => {}
                 Err(error) => {
                     record_forwarder_failure();
-                    tracing::warn!(%error, "ingress gateway fan-out poll failed");
+                    tracing::warn!(%error, "webhook gateway fan-out poll failed");
                     tokio::time::sleep(IDLE_POLL).await;
                 }
             }
@@ -192,7 +192,7 @@ async fn fan_out(
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
-            tracing::warn!(%error, "ingress gateway fan-out deferred");
+            tracing::warn!(%error, "webhook gateway fan-out deferred");
             return Ok(());
         }
     };

@@ -21,7 +21,7 @@ pub const MESSAGE_TAG: &str = "webhook";
 /// duplicate. Hashing keeps the provider's delivery id out of the channel.
 pub fn message_tag(message: &ClaimedMessage) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"buzz-ingress-gateway/message\0");
+    hash.update(b"buzz-webhook-gateway/message\0");
     hash.update(message.key.integration_id.as_bytes());
     hash.update(message.key.subscription_id.as_bytes());
     hash.update(message.key.delivery_id.as_bytes());
