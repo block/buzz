@@ -2,7 +2,7 @@
 -- fans each delivery out to the subscriptions of its integration and sends
 -- one kind-9 message per match to the community relay. A deleted
 -- subscription is a tombstone so a stale write cannot resurrect it.
-CREATE TABLE ingress_gateway_subscriptions (
+CREATE TABLE webhook_gateway_subscriptions (
     id UUID PRIMARY KEY,
     integration_id UUID NOT NULL,
     channel_id UUID NOT NULL,
@@ -13,10 +13,10 @@ CREATE TABLE ingress_gateway_subscriptions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX ingress_gateway_subscriptions_live ON ingress_gateway_subscriptions (integration_id) WHERE deleted_at IS NULL;
-CREATE INDEX ingress_gateway_subscriptions_tombstones ON ingress_gateway_subscriptions (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE INDEX webhook_gateway_subscriptions_live ON webhook_gateway_subscriptions (integration_id) WHERE deleted_at IS NULL;
+CREATE INDEX webhook_gateway_subscriptions_tombstones ON webhook_gateway_subscriptions (deleted_at) WHERE deleted_at IS NOT NULL;
 
-CREATE TABLE ingress_gateway_messages (
+CREATE TABLE webhook_gateway_messages (
     integration_id UUID NOT NULL,
     delivery_id TEXT NOT NULL CHECK (length(delivery_id) BETWEEN 1 AND 256),
     subscription_id UUID NOT NULL,
@@ -32,6 +32,6 @@ CREATE TABLE ingress_gateway_messages (
     signed_at TIMESTAMPTZ,
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );
-CREATE INDEX ingress_gateway_messages_due ON ingress_gateway_messages (next_attempt_at) WHERE state = 'queued';
-CREATE INDEX ingress_gateway_messages_subscription ON ingress_gateway_messages (subscription_id) WHERE state = 'queued';
-CREATE INDEX ingress_gateway_messages_retention ON ingress_gateway_messages (completed_at) WHERE state <> 'queued';
+CREATE INDEX webhook_gateway_messages_due ON webhook_gateway_messages (next_attempt_at) WHERE state = 'queued';
+CREATE INDEX webhook_gateway_messages_subscription ON webhook_gateway_messages (subscription_id) WHERE state = 'queued';
+CREATE INDEX webhook_gateway_messages_retention ON webhook_gateway_messages (completed_at) WHERE state <> 'queued';

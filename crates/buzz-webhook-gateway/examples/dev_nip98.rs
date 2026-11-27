@@ -1,15 +1,15 @@
 //! Development helper for running the gateway locally.
 //!
 //! ```text
-//! cargo run -q -p buzz-ingress-gateway --example dev_nip98 -- keygen
-//! cargo run -q -p buzz-ingress-gateway --example dev_nip98 -- sign <secret-key> <METHOD> <url> [body-file]
+//! cargo run -q -p buzz-webhook-gateway --example dev_nip98 -- keygen
+//! cargo run -q -p buzz-webhook-gateway --example dev_nip98 -- sign <secret-key> <METHOD> <url> [body-file]
 //! ```
 //!
 //! `keygen` prints a new secret key and its public key, both hex. `sign`
 //! prints an `Authorization` header value: a NIP-98 event for the method and
 //! URL, with a `payload` tag hashing the body file when one is given. The
 //! management API accepts it when the key's public key is listed in
-//! `BUZZ_INGRESS_RELAY_PUBKEYS`.
+//! `BUZZ_WEBHOOK_RELAY_PUBKEYS`.
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
 use nostr::nips::nip98::{HttpData, HttpMethod};
 use nostr::{Keys, Url};

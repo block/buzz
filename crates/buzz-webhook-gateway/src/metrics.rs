@@ -1,4 +1,4 @@
-//! Bounded-cardinality Prometheus metrics for the ingress gateway.
+//! Bounded-cardinality Prometheus metrics for the webhook gateway.
 //!
 //! Every label value is a compile-time `&'static str` from a closed set. No
 //! integration id, delivery id, community host, or other request-scoped value
@@ -14,7 +14,7 @@ use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, Promet
 pub fn install() -> Result<PrometheusHandle, BuildError> {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
-            Matcher::Full("ingress_gateway_forward_seconds".to_owned()),
+            Matcher::Full("webhook_gateway_forward_seconds".to_owned()),
             &FORWARD_LATENCY_BUCKETS_S,
         )?
         .install_recorder()
@@ -39,9 +39,9 @@ pub fn record_forward(result: ForwardResult, seconds: Option<f64>) {
         ForwardResult::Failed => "failed",
         ForwardResult::Retry => "retry",
     };
-    metrics::counter!("ingress_gateway_forward_total", "outcome" => label).increment(1);
+    metrics::counter!("webhook_gateway_forward_total", "outcome" => label).increment(1);
     if let Some(seconds) = seconds {
-        metrics::histogram!("ingress_gateway_forward_seconds").record(seconds);
+        metrics::histogram!("webhook_gateway_forward_seconds").record(seconds);
     }
 }
 
@@ -58,18 +58,18 @@ pub enum FanoutResult {
 pub fn record_fanout(result: FanoutResult) {
     let label = match result {
         FanoutResult::Fanned(messages) => {
-            metrics::counter!("ingress_gateway_fanout_messages_total").increment(messages);
+            metrics::counter!("webhook_gateway_fanout_messages_total").increment(messages);
             "fanned"
         }
         FanoutResult::Failed => "failed",
         FanoutResult::Retry => "retry",
     };
-    metrics::counter!("ingress_gateway_fanout_total", "outcome" => label).increment(1);
+    metrics::counter!("webhook_gateway_fanout_total", "outcome" => label).increment(1);
 }
 
 /// Record a forwarder or fan-out poll that could not reach the store.
 pub fn record_forwarder_failure() {
-    metrics::counter!("ingress_gateway_forwarder_failures_total").increment(1);
+    metrics::counter!("webhook_gateway_forwarder_failures_total").increment(1);
 }
 
 /// Why a readiness probe reported not-ready.
@@ -87,7 +87,7 @@ pub fn record_readiness_failure(cause: ReadinessFailure) {
         ReadinessFailure::NotAccepting => "not_accepting",
         ReadinessFailure::Store => "store",
     };
-    metrics::counter!("ingress_gateway_readiness_failures_total", "cause" => label).increment(1);
+    metrics::counter!("webhook_gateway_readiness_failures_total", "cause" => label).increment(1);
 }
 
 /// How an intake request ended. Every label is a compile-time constant.
@@ -117,12 +117,12 @@ pub fn record_intake(outcome: IntakeOutcome) {
         IntakeOutcome::RateLimited => "rate_limited",
         IntakeOutcome::Unavailable => "unavailable",
     };
-    metrics::counter!("ingress_gateway_intake_total", "outcome" => label).increment(1);
+    metrics::counter!("webhook_gateway_intake_total", "outcome" => label).increment(1);
 }
 
 /// Record a retention-reaper sweep failure.
 pub fn record_reaper_failure() {
-    metrics::counter!("ingress_gateway_reaper_failures_total").increment(1);
+    metrics::counter!("webhook_gateway_reaper_failures_total").increment(1);
 }
 
 #[cfg(test)]
@@ -147,14 +147,14 @@ mod tests {
         record_fanout(FanoutResult::Retry);
         let rendered = handle.render();
         for needle in [
-            "ingress_gateway_readiness_failures_total",
-            "ingress_gateway_reaper_failures_total",
-            "ingress_gateway_intake_total",
-            "ingress_gateway_forward_total",
-            "ingress_gateway_forward_seconds",
-            "ingress_gateway_forwarder_failures_total",
-            "ingress_gateway_fanout_total",
-            "ingress_gateway_fanout_messages_total",
+            "webhook_gateway_readiness_failures_total",
+            "webhook_gateway_reaper_failures_total",
+            "webhook_gateway_intake_total",
+            "webhook_gateway_forward_total",
+            "webhook_gateway_forward_seconds",
+            "webhook_gateway_forwarder_failures_total",
+            "webhook_gateway_fanout_total",
+            "webhook_gateway_fanout_messages_total",
             "outcome=\"fanned\"",
             "outcome=\"accepted\"",
             "outcome=\"retry\"",

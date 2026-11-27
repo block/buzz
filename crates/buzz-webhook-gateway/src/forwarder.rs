@@ -103,7 +103,7 @@ impl Forwarder {
                     .await
                 {
                     record_forwarder_failure();
-                    tracing::warn!(%error, "ingress gateway could not record send outcome");
+                    tracing::warn!(%error, "webhook gateway could not record send outcome");
                 }
             });
         }
@@ -119,7 +119,7 @@ impl Forwarder {
                 Ok(_) => {}
                 Err(error) => {
                     record_forwarder_failure();
-                    tracing::warn!(%error, "ingress gateway forwarder poll failed");
+                    tracing::warn!(%error, "webhook gateway forwarder poll failed");
                     tokio::time::sleep(IDLE_POLL).await;
                 }
             }

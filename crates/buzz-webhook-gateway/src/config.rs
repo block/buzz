@@ -1,4 +1,4 @@
-//! Process configuration, read from `BUZZ_INGRESS_*` environment variables.
+//! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::{Keys, PublicKey};
 use std::{collections::HashMap, net::SocketAddr};
@@ -69,36 +69,36 @@ impl Config {
 
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, ConfigError> {
         let listen_addr = env
-            .get("BUZZ_INGRESS_LISTEN_ADDR")
+            .get("BUZZ_WEBHOOK_LISTEN_ADDR")
             .map(String::as_str)
             .unwrap_or("0.0.0.0:8080")
             .parse()
-            .map_err(|_| ConfigError::Invalid("BUZZ_INGRESS_LISTEN_ADDR"))?;
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_LISTEN_ADDR"))?;
         let private_addr = env
-            .get("BUZZ_INGRESS_PRIVATE_ADDR")
+            .get("BUZZ_WEBHOOK_PRIVATE_ADDR")
             .map(String::as_str)
             .unwrap_or("0.0.0.0:8081")
             .parse()
-            .map_err(|_| ConfigError::Invalid("BUZZ_INGRESS_PRIVATE_ADDR"))?;
-        let signing_keys = Keys::parse(req(env, "BUZZ_INGRESS_SIGNING_KEY")?)
-            .map_err(|_| ConfigError::Invalid("BUZZ_INGRESS_SIGNING_KEY"))?;
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PRIVATE_ADDR"))?;
+        let signing_keys = Keys::parse(req(env, "BUZZ_WEBHOOK_SIGNING_KEY")?)
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SIGNING_KEY"))?;
         let secret_keyring = parse_keyring(
-            req(env, "BUZZ_INGRESS_SECRET_KEYRING")?,
-            "BUZZ_INGRESS_SECRET_KEYRING",
+            req(env, "BUZZ_WEBHOOK_SECRET_KEYRING")?,
+            "BUZZ_WEBHOOK_SECRET_KEYRING",
         )?;
-        let relay_pubkeys = req(env, "BUZZ_INGRESS_RELAY_PUBKEYS")?
+        let relay_pubkeys = req(env, "BUZZ_WEBHOOK_RELAY_PUBKEYS")?
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                PublicKey::parse(s).map_err(|_| ConfigError::Invalid("BUZZ_INGRESS_RELAY_PUBKEYS"))
+                PublicKey::parse(s).map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PUBKEYS"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if relay_pubkeys.is_empty() {
-            return Err(ConfigError::Invalid("BUZZ_INGRESS_RELAY_PUBKEYS"));
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PUBKEYS"));
         }
-        let relay_scheme = scheme(env, "BUZZ_INGRESS_RELAY_SCHEME")?;
-        let public_scheme = scheme(env, "BUZZ_INGRESS_PUBLIC_SCHEME")?;
+        let relay_scheme = scheme(env, "BUZZ_WEBHOOK_RELAY_SCHEME")?;
+        let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
         Ok(Self {
             listen_addr,
             private_addr,
@@ -108,30 +108,30 @@ impl Config {
             relay_pubkeys,
             relay_scheme,
             public_scheme,
-            max_body_bytes: bounded_positive(env, "BUZZ_INGRESS_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
+            max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
             timestamp_tolerance_seconds: bounded_positive(
                 env,
-                "BUZZ_INGRESS_TIMESTAMP_TOLERANCE_SECS",
+                "BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS",
                 300,
                 3_600,
             )?,
             forward_concurrency: bounded_positive(
                 env,
-                "BUZZ_INGRESS_FORWARD_CONCURRENCY",
+                "BUZZ_WEBHOOK_FORWARD_CONCURRENCY",
                 16,
                 1_024,
             )? as usize,
             retry_max_age_seconds: bounded_positive(
                 env,
-                "BUZZ_INGRESS_RETRY_MAX_AGE_SECS",
+                "BUZZ_WEBHOOK_RETRY_MAX_AGE_SECS",
                 86_400,
                 7 * 86_400,
             )?,
-            retention_days: bounded_positive(env, "BUZZ_INGRESS_RETENTION_DAYS", 14, 365)?,
+            retention_days: bounded_positive(env, "BUZZ_WEBHOOK_RETENTION_DAYS", 14, 365)?,
             rate_limit_per_minute: bounded_positive(
                 env,
-                "BUZZ_INGRESS_RATE_LIMIT_PER_MIN",
+                "BUZZ_WEBHOOK_RATE_LIMIT_PER_MIN",
                 600,
                 1_000_000,
             )? as u32,
@@ -217,15 +217,15 @@ mod tests {
                 "postgres://localhost/ingress".to_owned(),
             ),
             (
-                "BUZZ_INGRESS_SIGNING_KEY".to_owned(),
+                "BUZZ_WEBHOOK_SIGNING_KEY".to_owned(),
                 SIGNING_KEY.to_owned(),
             ),
             (
-                "BUZZ_INGRESS_SECRET_KEYRING".to_owned(),
+                "BUZZ_WEBHOOK_SECRET_KEYRING".to_owned(),
                 format!("k1:{key}"),
             ),
             (
-                "BUZZ_INGRESS_RELAY_PUBKEYS".to_owned(),
+                "BUZZ_WEBHOOK_RELAY_PUBKEYS".to_owned(),
                 RELAY_PUBKEY.to_owned(),
             ),
         ])
@@ -252,9 +252,9 @@ mod tests {
     fn required_variables_are_enforced() {
         for key in [
             "DATABASE_URL",
-            "BUZZ_INGRESS_SIGNING_KEY",
-            "BUZZ_INGRESS_SECRET_KEYRING",
-            "BUZZ_INGRESS_RELAY_PUBKEYS",
+            "BUZZ_WEBHOOK_SIGNING_KEY",
+            "BUZZ_WEBHOOK_SECRET_KEYRING",
+            "BUZZ_WEBHOOK_RELAY_PUBKEYS",
         ] {
             let mut env = base();
             env.remove(key);
@@ -268,14 +268,14 @@ mod tests {
     #[test]
     fn invalid_values_are_rejected() {
         let cases = [
-            ("BUZZ_INGRESS_LISTEN_ADDR", "not-an-addr"),
-            ("BUZZ_INGRESS_SIGNING_KEY", "zz"),
-            ("BUZZ_INGRESS_SECRET_KEYRING", "k1:short"),
-            ("BUZZ_INGRESS_RELAY_PUBKEYS", "nothex"),
-            ("BUZZ_INGRESS_RELAY_SCHEME", "ftp"),
-            ("BUZZ_INGRESS_MAX_BODY_BYTES", "0"),
-            ("BUZZ_INGRESS_RETENTION_DAYS", "9999"),
-            ("BUZZ_INGRESS_FORWARD_CONCURRENCY", "-1"),
+            ("BUZZ_WEBHOOK_LISTEN_ADDR", "not-an-addr"),
+            ("BUZZ_WEBHOOK_SIGNING_KEY", "zz"),
+            ("BUZZ_WEBHOOK_SECRET_KEYRING", "k1:short"),
+            ("BUZZ_WEBHOOK_RELAY_PUBKEYS", "nothex"),
+            ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
+            ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
+            ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
+            ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),
         ];
         for (key, value) in cases {
             let mut env = base();
