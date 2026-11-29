@@ -143,10 +143,15 @@ without a message expression, it is `<provider>: <type>`.
 
 An integration also stores `delivery_mode` (`channel_subscriptions`, the
 default, or `caller_selects_channel`, which requires `channel_expr`),
-`message_data_expr`, `group_key_expr` and `group_key_action`. For deliveries
-with the same group key in the same channel, `reply_in_thread` (the default)
-selects a reply in the original thread and `update_message` selects an edit
-to the original message. For example, a PagerDuty integration can set
+`message_data_expr`, `group_key_expr` and `group_key_action`. The group action
+controls what happens when another delivery has the same key in the same channel.
+
+- `reply_in_thread` (default) posts a reply in the original thread.
+- `update_message` edits the original message.
+- `update_message_and_reply_in_thread` edits the original message and then
+  posts the same rendered text as a reply in its thread.
+
+For example, a PagerDuty integration can set
 `group_key_expr` to `payload.event.data.id` to group an incident's lifecycle.
 The first successful delivery starts the thread. Subsequent deliveries with
 that key target its original message. Each integration and channel has its
@@ -156,7 +161,9 @@ default). Omitting `group_key_expr` posts each match as a new message.
 The worker currently routes via subscriptions and renders `message_expr`.
 Routing by `channel_expr` and rendering `message_data_expr` are still pending.
 When upgrading, drain workers that predate grouping before enabling grouped
-delivery. Those workers send queued messages as top-level posts.
+delivery. Those workers send queued messages as top-level posts. Upgrade all
+gateway instances before selecting `update_message_and_reply_in_thread` so
+every worker can read the new action.
 
 ### 7. Send a webhook
 

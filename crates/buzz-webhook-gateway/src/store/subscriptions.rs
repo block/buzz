@@ -259,10 +259,20 @@ pub struct ClaimedMessage {
     pub received_at: DateTime<Utc>,
     pub attempts: i32,
     /// The `created_at` every attempt signs with, set by the first claim and
-    /// kept until [`ForwardOutcome::Restamp`] clears it.
+    /// kept until [`ForwardOutcome::Restamp`] or a new reply clears it.
     pub signed_at: DateTime<Utc>,
     /// The event an earlier attempt sent, if one reported back.
     pub event_id: Option<String>,
+}
+
+impl ClaimedMessage {
+    /// Whether accepting this event must queue a reply before settling the row.
+    pub(crate) fn needs_thread_reply(&self) -> bool {
+        matches!(
+            self.target,
+            Some((super::GroupKeyAction::UpdateMessageAndReplyInThread, _))
+        )
+    }
 }
 
 /// Subscription configuration and the message outbox it feeds.
