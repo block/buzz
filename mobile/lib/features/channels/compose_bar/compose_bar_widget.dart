@@ -95,7 +95,7 @@ class ComposeBar extends HookConsumerWidget {
     final isSending = useState(false);
     final showFormatting = useState(false);
     final attachments = useState<List<_PendingAttachment>>([]);
-    final sendOwned = _useOwnedAttachmentCleanup(attachments);
+    _useOwnedAttachmentCleanup(attachments);
     final uploadError = useState<String?>(null);
     final uploadingCount = useState(0);
     final uploadProgress = useState(0.0);
@@ -595,7 +595,6 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
-      final uploadService = ref.read(mediaUploadServiceProvider);
       final _NonMemberMentionScan scan;
       try {
         scan = draftMembers != null
@@ -625,7 +624,9 @@ class ComposeBar extends HookConsumerWidget {
 
       // Mentioning anyone outside the channel, person or agent, prompts
       // "Invite" / "Do nothing" (portable mention rules, section 7). A DM
-      // asks only about agents and sends people as references.
+      // asks only about agents and sends people as references. Its Invite
+      // adds them while the prompt stays open, so the draft can't change and
+      // the conversation can't close until the relay answers.
       final asked = scan.asked;
       outgoing.demote([
         for (final candidate in scan.outside)
@@ -638,6 +639,10 @@ class ComposeBar extends HookConsumerWidget {
           names: [for (final candidate in asked) candidate.label],
           canInvite: scan.canAddMembers,
           isDm: scan.isDm,
+          invite: scan.isDm && scan.canAddMembers
+              ? () => outgoing.inviteToDm(channelActions, scan.channelId, asked)
+              : null,
+          messenger: messenger,
         );
         if (choice == null) return; // Dismissed — keep the draft, send nothing.
         outgoing.resolveOutsideChoice(choice, asked);
@@ -645,35 +650,26 @@ class ComposeBar extends HookConsumerWidget {
 
       final queuedAttachments = List<_PendingAttachment>.of(attachments.value);
 
+      // An add that was refused doesn't block the message: it is reported and
+      // the un-added mentions are demoted to reference tags so the send lands.
+      Future<void> addMentionedNonMembers() =>
+          outgoing.addNonMembers(channelActions, scan, messenger);
+
       // Another submission may have finished the same asynchronous checks.
       if (!context.mounted || isSending.value) return;
       isSending.value = true;
-      sendOwned.value = queuedAttachments;
       try {
-        Future<void> add() =>
-            outgoing.addNonMembers(channelActions, scan, messenger);
-        final addsFirst = scan.isDm || queuedAttachments.isEmpty;
-        if (addsFirst &&
-            !await _addBeforeSend(
-              context: context,
-              draftRevision: draftRevision,
-              submittedDraftRevision: submittedDraftRevision,
-              add: add,
-              outgoing: outgoing,
-              owned: queuedAttachments,
-              messenger: messenger,
-            )) {
-          return;
-        }
         if (queuedAttachments.isEmpty) {
+          if (!context.mounted) return;
           await _sendTextOnlyDraft(
-            isOpen: () => context.mounted,
+            context: context,
             controller: controller,
             draftRevision: draftRevision,
             submittedDraftRevision: submittedDraftRevision,
             cleanupStoredDraft: cleanupStoredDraft,
             focusNode: focusNode,
             clearComposer: clearComposer,
+            addMentionedNonMembers: addMentionedNonMembers,
             payload: _ComposeDraftPayload.fromDraft(
               text: text,
               attachments: const [],
@@ -687,19 +683,18 @@ class ComposeBar extends HookConsumerWidget {
         }
 
         final draftText = controller.value;
+        final draftAttachments = List<_PendingAttachment>.of(attachments.value);
         final draftMentions = controller.bindings;
         final draftMentionsInvalid = controller.mentionsInvalid;
-        final cancellation = UploadCancellationToken();
-        if (!context.mounted) cleanupStoredDraft(); // Leaving still sends.
-        if (context.mounted) {
-          clearComposer();
-          uploadingCount.value += 1;
-          uploadProgress.value = 0;
-          isSending.value = false;
-          activeUploadCancellation.value = cancellation;
-        }
+        clearComposer();
         final clearedDraftRevision = draftRevision.value;
+        uploadingCount.value += 1;
+        uploadProgress.value = 0;
+        isSending.value = false;
         final queueGeneration = uploadGeneration.value;
+        final cancellation = UploadCancellationToken();
+        final uploadService = ref.read(mediaUploadServiceProvider);
+        activeUploadCancellation.value = cancellation;
         final delivery = sendWithOrigin;
         unawaited(() async {
           var retainedForRetry = false;
@@ -730,17 +725,18 @@ class ComposeBar extends HookConsumerWidget {
               customEmoji: customEmoji,
             );
             if (queueGeneration != uploadGeneration.value) return;
-            if (!addsFirst) await add();
+            await addMentionedNonMembers();
             if (queueGeneration != uploadGeneration.value) return;
             await outgoing.send(delivery, payload);
           } catch (error) {
             if (cancellation.isCancelled) return;
-            final failure = outgoing.afterJoin(_formatUploadError(error));
-            _showSendFailure(context.mounted, uploadError, messenger, failure);
+            if (context.mounted) {
+              uploadError.value = outgoing.afterJoin(_formatUploadError(error));
+            }
             if (context.mounted &&
                 queueGeneration == uploadGeneration.value &&
                 draftRevision.value == clearedDraftRevision) {
-              attachments.value = queuedAttachments;
+              attachments.value = draftAttachments;
               retainedForRetry = true;
               controller.replaceDraft(
                 draftText,
@@ -762,7 +758,6 @@ class ComposeBar extends HookConsumerWidget {
           }
         }());
       } finally {
-        sendOwned.value = const [];
         if (context.mounted && isSending.value) isSending.value = false;
       }
     }

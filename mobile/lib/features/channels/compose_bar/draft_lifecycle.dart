@@ -1,13 +1,14 @@
 part of '../compose_bar.dart';
 
 Future<void> _sendTextOnlyDraft({
-  required bool Function() isOpen,
+  required BuildContext context,
   required _MarkdownEditingController controller,
   required ObjectRef<int> draftRevision,
   required int submittedDraftRevision,
   required VoidCallback cleanupStoredDraft,
   required FocusNode focusNode,
   required VoidCallback clearComposer,
+  required Future<void> Function() addMentionedNonMembers,
   required _ComposeDraftPayload payload,
   required _OutgoingMentions outgoing,
   required ComposeBarOnSend onSend,
@@ -21,7 +22,7 @@ Future<void> _sendTextOnlyDraft({
   void restoreClearedDraft() {
     final text = clearedDraftText;
     final mentions = clearedDraftMentions;
-    if (!isOpen() ||
+    if (!context.mounted ||
         text == null ||
         mentions == null ||
         clearedDraftRevision == null ||
@@ -37,8 +38,20 @@ Future<void> _sendTextOnlyDraft({
   }
 
   try {
+    await addMentionedNonMembers();
+    // A draft that changed while adding ran is not the draft the user sent.
+    // Keep it and send nothing.
+    if (context.mounted && draftRevision.value != submittedDraftRevision) {
+      messenger?.showFeedbackSnackBar(
+        SnackBar(
+          content: Text(outgoing.afterJoin('Not sent. Message changed.')),
+        ),
+        kind: ToastKind.error,
+      );
+      return;
+    }
     void clearSubmittedDraft() {
-      if (!isOpen() || draftRevision.value != submittedDraftRevision) {
+      if (!context.mounted || draftRevision.value != submittedDraftRevision) {
         return;
       }
       clearedDraftText = controller.value;
@@ -66,65 +79,6 @@ Future<void> _sendTextOnlyDraft({
     restoreClearedDraft();
     messenger?.showFeedbackSnackBar(
       SnackBar(content: Text(outgoing.afterJoin(_sendFailureMessage(error)))),
-      kind: ToastKind.error,
-    );
-  }
-}
-
-/// Runs a send's mention adds ([add]) before its draft clears or anything
-/// uploads, and returns whether the send goes on. When an add fails, or the
-/// open draft changed meanwhile, it says why and the draft stays as it is.
-/// Leaving the conversation does not stop a send the user accepted; [owned]
-/// are the queued files the composer leaves to it.
-Future<bool> _addBeforeSend({
-  required BuildContext context,
-  required ObjectRef<int> draftRevision,
-  required int submittedDraftRevision,
-  required Future<void> Function() add,
-  required _OutgoingMentions outgoing,
-  required List<_PendingAttachment> owned,
-  required ScaffoldMessengerState? messenger,
-}) async {
-  bool stop(String? message) {
-    if (message != null) {
-      messenger?.showFeedbackSnackBar(
-        SnackBar(content: Text(message)),
-        kind: ToastKind.error,
-      );
-    }
-    // Files the closed composer left to this send go with it.
-    if (!context.mounted) unawaited(_deleteOwnedAttachments(owned));
-    return false;
-  }
-
-  try {
-    await add();
-  } on ActiveCommunityChangedError {
-    _reportSendCancelledByCommunitySwitch(messenger);
-    return stop(null);
-  } catch (error) {
-    return stop(_sendFailureMessage(error));
-  }
-  // A draft that changed while adding ran is not the draft the user sent.
-  if (context.mounted && draftRevision.value != submittedDraftRevision) {
-    return stop(outgoing.afterJoin('Not sent. Message changed.'));
-  }
-  return true;
-}
-
-/// Shows a send's [failure] in the composer while it [isOpen], or, once it
-/// has closed, through the [messenger] captured when the send began.
-void _showSendFailure(
-  bool isOpen,
-  ValueNotifier<String?> uploadError,
-  ScaffoldMessengerState? messenger,
-  String failure,
-) {
-  if (isOpen) {
-    uploadError.value = failure;
-  } else {
-    messenger?.showFeedbackSnackBar(
-      SnackBar(content: Text(failure)),
       kind: ToastKind.error,
     );
   }

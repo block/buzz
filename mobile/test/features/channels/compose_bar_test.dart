@@ -7474,13 +7474,21 @@ void main() {
         expect(reads, 1);
       });
 
-      testWidgets('leaving during Invite still sends the voice note', (
-        tester,
-      ) async {
+      /// Records a voice note, mentions the outside agent, sends, and taps
+      /// Invite on the prompt that asks about it.
+      Future<File> recordThenInvite(
+        WidgetTester tester, {
+        required _DmAgentAdds actions,
+        void Function(List<List<String>> mediaTags)? onSend,
+      }) async {
         final recording = File(
           '${Directory.systemTemp.createTempSync('invite').path}/note.m4a',
         )..writeAsBytesSync(const [1, 2, 3]);
-        addTearDown(() => recording.parent.deleteSync(recursive: true));
+        addTearDown(() {
+          if (recording.parent.existsSync()) {
+            recording.parent.deleteSync(recursive: true);
+          }
+        });
         // Real file work below also wakes the connectivity stream.
         const connectivity = MethodChannel(
           'dev.fluttercommunity.plus/connectivity_status',
@@ -7490,10 +7498,6 @@ void main() {
         addTearDown(
           () => messenger.setMockMethodCallHandler(connectivity, null),
         );
-        final relayAnswer = Completer<void>();
-        final actions = _DmAgentAdds(gate: relayAnswer.future);
-        final navigator = GlobalKey<NavigatorState>();
-        final delivered = Completer<List<List<String>>>();
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _FakeVoiceNoteUploadService(),
@@ -7512,15 +7516,8 @@ void main() {
                 relayUrl,
               ).overrideWith((ref) async => addsAgents),
             ],
-            wrapPage: (page) => Navigator(
-              key: navigator,
-              onGenerateInitialRoutes: (_, _) => [
-                MaterialPageRoute<void>(builder: (_) => const Scaffold()),
-                MaterialPageRoute<void>(builder: (_) => page),
-              ],
-            ),
             onSend: (_, _, {mediaTags = const <List<String>>[]}) async =>
-                delivered.complete(mediaTags),
+                onSend?.call(mediaTags),
           ),
         );
         await _expandComposer(tester);
@@ -7535,27 +7532,100 @@ void main() {
         await tester.tap(find.widgetWithText(TextButton, 'Invite'));
         await tester.pump();
         expect(actions.calls, hasLength(1));
+        return recording;
+      }
 
-        // Leave the conversation before the relay answers.
-        navigator.currentState!.pop();
+      testWidgets('nothing closes the prompt while the invite runs', (
+        tester,
+      ) async {
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        await recordThenInvite(tester, actions: actions);
+        expect(find.text('Inviting…'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
-        expect(find.byType(ComposeBar), findsNothing);
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        await tester.tapAt(const Offset(4, 4));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        await tester.tap(find.text('Inviting…'), warnIfMissed: false);
+        await tester.tap(find.text('Do nothing'), warnIfMissed: false);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        expect(find.byType(ComposeBar), findsOneWidget);
+        expect(actions.calls, hasLength(1));
         relayAnswer.complete();
-        // The accepted send uploads the recording, goes out, then deletes
-        // its file.
+        await tester.pumpAndSettle();
+      });
+
+      testWidgets('an invite with no answer keeps the draft and its files', (
+        tester,
+      ) async {
+        var sends = 0;
+        final actions = _DmAgentAdds(gate: Completer<void>().future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+
+        await tester.pump(const Duration(seconds: 15));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(
+          find.text('Not sent. The invite didn’t go through. Try again.'),
+          findsOneWidget,
+        );
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('hello @Helper Bot ', findRichText: true),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('a refused invite keeps the recording', (tester) async {
+        var sends = 0;
+        final actions = _DmAgentAdds(refusal: Exception(dmAgentsOnlyMessage));
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text(dmAgentsOnlyMessage), findsOneWidget);
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('an accepted invite sends the queued voice note', (
+        tester,
+      ) async {
+        final delivered = Completer<List<List<String>>>();
+        await recordThenInvite(
+          tester,
+          actions: _DmAgentAdds(),
+          onSend: delivered.complete,
+        );
         await _pumpUntilUpload(tester, () => delivered.isCompleted);
         await tester.pumpAndSettle();
+
         expect(
           (await delivered.future).single,
           contains('url https://relay.example/media/voice-note.mp4'),
         );
-        await tester.runAsync(() async {
-          while (recording.existsSync()) {
-            await Future<void>.delayed(const Duration(milliseconds: 5));
-          }
-        });
         expect(find.byType(SnackBar), findsNothing);
-        expect(tester.takeException(), isNull);
       });
 
       testWidgets('joins this DM in place when invited', (tester) async {

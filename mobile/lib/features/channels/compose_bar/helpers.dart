@@ -571,60 +571,6 @@ String _sendFailureMessage(Object error) => switch (error) {
   _ => 'Not sent: ${_composeSendErrorMessage(error)}',
 };
 
-/// Ask whether to invite mentioned identities who aren't members, or send
-/// without inviting them. Mirrors desktop's `NonMemberMentionDialog`.
-/// [canInvite] false (a private channel the sender doesn't own/administer, or
-/// a DM nobody can join) drops the Invite action: the relay rejects that add,
-/// so offering it would only produce an error. In a DM [names] are agents,
-/// which can read its earlier messages once they join.
-Future<_NonMemberMentionChoice?> _promptNonMemberMention(
-  BuildContext context, {
-  required List<String> names,
-  required bool canInvite,
-  bool isDm = false,
-}) {
-  final one = names.length == 1;
-  final verb = one ? 'is' : 'are';
-  final place = isDm ? 'DM' : 'channel';
-  final outcome = switch ((canInvite, isDm)) {
-    (true, true) =>
-      one
-          ? 'Invite it to the DM, where it can read earlier messages, or send '
-                'without inviting it.'
-          : 'Invite them to the DM, where they can read earlier messages, or '
-                'send without inviting them.',
-    (true, false) =>
-      'Invite them to the channel, or send without inviting them.',
-    (false, true) =>
-      'You can’t add agents to this DM. You can still send without inviting '
-          'them.',
-    (false, false) =>
-      '$privateChannelAddDeniedMessage You can still send without inviting '
-          'them.',
-  };
-  return showBuzzDialog<_NonMemberMentionChoice>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text('Mention ${isDm ? 'agents' : 'people'} outside this $place?'),
-      content: Text('${names.join(', ')} $verb not in this $place. $outcome'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(
-            dialogContext,
-          ).pop(_NonMemberMentionChoice.sendWithoutInviting),
-          child: Text(canInvite ? 'Do nothing' : 'Send anyway'),
-        ),
-        if (canInvite)
-          TextButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(_NonMemberMentionChoice.invite),
-            child: const Text('Invite'),
-          ),
-      ],
-    ),
-  );
-}
-
 /// Send a typing indicator over the WebSocket (fire-and-forget).
 ///
 /// Desktop sends these as `["EVENT", signedEvent]` over the WebSocket — not
@@ -1000,25 +946,30 @@ class _OutgoingMentions {
     }
   }
 
-  /// Adds the scanned non-members. In a channel, whatever didn't land is
-  /// demoted and reported; in a DM, a refusal throws and the send stops.
+  /// Adds [agents] to the DM [channelId] in place, from the mention prompt
+  /// while it stays open. A refusal throws.
+  Future<void> inviteToDm(
+    ChannelActions channelActions,
+    String channelId,
+    List<MentionCandidate> agents,
+  ) async {
+    final pubkeys = [for (final agent in agents) agent.pubkey.toLowerCase()];
+    await _addMentionedAgentsToDm(
+      channelActions,
+      channelId: channelId,
+      agentPubkeys: pubkeys,
+    );
+    joined = pubkeys;
+  }
+
+  /// Adds the scanned non-members of a channel; whatever didn't land is
+  /// demoted and reported. A DM's agents were added by [inviteToDm].
   Future<void> addNonMembers(
     ChannelActions channelActions,
     _NonMemberMentionScan scan,
     ScaffoldMessengerState? messenger,
   ) async {
-    if (scan.isDm) {
-      final agents = [
-        for (final candidate in _invited) candidate.pubkey.toLowerCase(),
-      ];
-      await _addMentionedAgentsToDm(
-        channelActions,
-        channelId: scan.channelId,
-        agentPubkeys: agents,
-      );
-      joined = agents;
-      return;
-    }
+    if (scan.isDm) return;
     final outcome = await _addMentionedNonMembers(
       channelActions,
       channelId: scan.channelId,

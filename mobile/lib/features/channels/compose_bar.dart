@@ -80,6 +80,7 @@ import 'voice_note_recording.dart';
 import 'package:buzz/shared/crypto/event_signing.dart';
 
 part 'compose_bar/helpers.dart';
+part 'compose_bar/mention_invite_prompt.dart';
 part 'compose_bar/composer_mentions.dart';
 part 'compose_bar/mention_chip_qualifiers.dart';
 part 'compose_bar/agent_mention_prefill.dart';
