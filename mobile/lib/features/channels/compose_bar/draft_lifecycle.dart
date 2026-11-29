@@ -42,13 +42,7 @@ Future<void> _sendTextOnlyDraft({
     // A draft that changed while adding ran is not the draft the user sent.
     // Keep it and send nothing.
     if (context.mounted && draftRevision.value != submittedDraftRevision) {
-      messenger?.showFeedbackSnackBar(
-        SnackBar(
-          content: Text(outgoing.afterJoin('Not sent. Message changed.')),
-        ),
-        kind: ToastKind.error,
-      );
-      return;
+      return _reportDraftChanged(messenger, outgoing);
     }
     void clearSubmittedDraft() {
       if (!context.mounted || draftRevision.value != submittedDraftRevision) {

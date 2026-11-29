@@ -624,9 +624,7 @@ class ComposeBar extends HookConsumerWidget {
 
       // Mentioning anyone outside the channel, person or agent, prompts
       // "Invite" / "Do nothing" (portable mention rules, section 7). A DM
-      // asks only about agents and sends people as references. Its Invite
-      // adds them while the prompt stays open, so the draft can't change and
-      // the conversation can't close until the relay answers.
+      // asks only about agents, adding them while the prompt stays open.
       final asked = scan.asked;
       outgoing.demote([
         for (final candidate in scan.outside)
@@ -640,11 +638,16 @@ class ComposeBar extends HookConsumerWidget {
           canInvite: scan.canAddMembers,
           isDm: scan.isDm,
           invite: scan.isDm && scan.canAddMembers
-              ? () => outgoing.inviteToDm(channelActions, scan.channelId, asked)
+              ? (mayPublish) =>
+                    outgoing.inviteToDm(channelActions, scan, mayPublish)
               : null,
           messenger: messenger,
         );
         if (choice == null) return; // Dismissed — keep the draft, send nothing.
+        // A draft changed while the prompt was open isn't sent.
+        if (draftRevision.value != submittedDraftRevision) {
+          return _reportDraftChanged(messenger, outgoing);
+        }
         outgoing.resolveOutsideChoice(choice, asked);
       }
 

@@ -567,7 +567,7 @@ String _sendFailureMessage(Object error) => switch (error) {
   RelayAckLostError() => 'Not confirmed. Connection lost.',
   TimeoutException() => "Not sent. The relay didn't respond.",
   StateError(:final message) => 'Not sent: $message',
-  _DmAddRefused(:final message) => message,
+  _DmAddRefused(:final message) => 'Not sent. $message',
   _ => 'Not sent: ${_composeSendErrorMessage(error)}',
 };
 
@@ -709,19 +709,34 @@ Future<void> _addMentionedAgentsToDm(
   ChannelActions channelActions, {
   required String channelId,
   required List<String> agentPubkeys,
+  Future<bool> Function()? mayPublish,
 }) async {
   if (agentPubkeys.isEmpty) return;
   try {
     await channelActions.addAgentsToDm(
       channelId: channelId,
       pubkeys: agentPubkeys,
+      mayPublish: mayPublish,
     );
   } on StateError {
     rethrow;
+  } on RelayAckTimeoutError {
+    throw const _DmAddRefused('The invite is unconfirmed.');
+  } on RelayAckLostError {
+    throw const _DmAddRefused('The invite is unconfirmed.');
   } catch (error) {
     throw _DmAddRefused(relayErrorText(error));
   }
 }
+
+/// Reports that the draft changed after it was sent, so nothing was sent.
+void _reportDraftChanged(
+  ScaffoldMessengerState? messenger,
+  _OutgoingMentions outgoing,
+) => messenger?.showFeedbackSnackBar(
+  SnackBar(content: Text(outgoing.afterJoin('Not sent. Message changed.'))),
+  kind: ToastKind.error,
+);
 
 /// Mentioned identities that aren't in the channel yet, plus whether the sender
 /// is allowed to add them at all.
@@ -946,18 +961,22 @@ class _OutgoingMentions {
     }
   }
 
-  /// Adds [agents] to the DM [channelId] in place, from the mention prompt
-  /// while it stays open. A refusal throws.
+  /// Adds the agents the DM [scan] asked about to it in place, from the
+  /// mention prompt while it stays open. A refusal throws. [mayPublish] stops
+  /// an add the prompt no longer waits for.
   Future<void> inviteToDm(
     ChannelActions channelActions,
-    String channelId,
-    List<MentionCandidate> agents,
+    _NonMemberMentionScan scan,
+    Future<bool> Function() mayPublish,
   ) async {
-    final pubkeys = [for (final agent in agents) agent.pubkey.toLowerCase()];
+    final pubkeys = [
+      for (final agent in scan.asked) agent.pubkey.toLowerCase(),
+    ];
     await _addMentionedAgentsToDm(
       channelActions,
-      channelId: channelId,
+      channelId: scan.channelId,
       agentPubkeys: pubkeys,
+      mayPublish: mayPublish,
     );
     joined = pubkeys;
   }

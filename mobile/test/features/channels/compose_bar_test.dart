@@ -616,17 +616,26 @@ class _DmAgentAdds extends Fake implements ChannelActions {
 
   final Object? refusal;
 
-  /// When set, the add answers only once this completes.
+  /// When set, the add goes out only once this completes, as the relay
+  /// session's rate limit holds it.
   final Future<void>? gate;
   final calls = <({String channelId, List<String> pubkeys})>[];
+
+  /// Adds that went out: still wanted once [gate] opened.
+  var published = 0;
 
   @override
   Future<void> addAgentsToDm({
     required String channelId,
     required List<String> pubkeys,
+    Future<bool> Function()? mayPublish,
   }) async {
     calls.add((channelId: channelId, pubkeys: pubkeys));
     await gate;
+    if (mayPublish != null && !await mayPublish()) {
+      throw StateError('Event no longer wanted');
+    }
+    published++;
     if (refusal case final refusal?) throw refusal;
   }
 }
@@ -7564,7 +7573,8 @@ void main() {
         tester,
       ) async {
         var sends = 0;
-        final actions = _DmAgentAdds(gate: Completer<void>().future);
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
         final recording = await recordThenInvite(
           tester,
           actions: actions,
@@ -7588,6 +7598,92 @@ void main() {
           find.text('hello @Helper Bot ', findRichText: true),
           findsOneWidget,
         );
+
+        // The add the prompt gave up on never leaves once the relay frees it.
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(actions.published, 0);
+      });
+
+      testWidgets('a page opened over the prompt during the invite stays', (
+        tester,
+      ) async {
+        var sends = 0;
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        // A notification tap opens a page above the prompt mid-add.
+        unawaited(
+          Navigator.of(
+            tester.element(find.text('Mention agents outside this DM?')),
+            rootNavigator: true,
+          ).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const Scaffold(body: Text('Other page')),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Other page'), findsOneWidget);
+        expect(
+          find.text('Mention agents outside this DM?', skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.text('Added to the DM. Not sent.'), findsOneWidget);
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+      });
+
+      testWidgets('a draft changed during the invite is kept, not sent', (
+        tester,
+      ) async {
+        var sends = 0;
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        // A share appends to the stored draft while the prompt is open.
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        );
+        final stored = container.read(composeDraftsProvider).single;
+        container
+            .read(composeDraftsProvider.notifier)
+            .save(
+              key: stored.key,
+              channelId: stored.channelId,
+              text: '${stored.text}and more',
+              mentions: stored.mentions,
+            );
+        await tester.pump();
+
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Added to the DM. Not sent. Message changed.'),
+          findsOneWidget,
+        );
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+        // The collapsed composer holds the newer draft.
+        expect(
+          find.textContaining('and more', findRichText: true),
+          findsOneWidget,
+        );
       });
 
       testWidgets('a refused invite keeps the recording', (tester) async {
@@ -7600,7 +7696,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text(dmAgentsOnlyMessage), findsOneWidget);
+        expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
         expect(sends, 0);
         expect(recording.existsSync(), isTrue);
         expect(
@@ -7655,7 +7751,7 @@ void main() {
         );
 
         expect(actions.calls, hasLength(1));
-        expect(find.text(dmAgentsOnlyMessage), findsOneWidget);
+        expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
         expect(sent.recipients, isNull);
         // The collapsed composer still holds the draft, mention and all.
         expect(
@@ -7663,6 +7759,28 @@ void main() {
           findsOneWidget,
         );
       });
+
+      for (final lost in [
+        RelayAckTimeoutError('no ack'),
+        RelayAckLostError(),
+      ]) {
+        testWidgets('an unanswered add is unconfirmed: ${lost.runtimeType}', (
+          tester,
+        ) async {
+          final sent = await send(
+            tester,
+            actions: _DmAgentAdds(refusal: lost),
+            members: [me()],
+            answer: 'Invite',
+          );
+
+          expect(
+            find.text('Not sent. The invite is unconfirmed.'),
+            findsOneWidget,
+          );
+          expect(sent.recipients, isNull);
+        });
+      }
 
       testWidgets(
         'a refused add keeps the attachment, uploading nothing first',
@@ -7689,7 +7807,7 @@ void main() {
           );
 
           expect(actions.calls, hasLength(1));
-          expect(find.text(dmAgentsOnlyMessage), findsOneWidget);
+          expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
           expect(sent.recipients, isNull);
           expect(uploads, 0);
           expect(find.byTooltip('Remove attachment'), findsOneWidget);

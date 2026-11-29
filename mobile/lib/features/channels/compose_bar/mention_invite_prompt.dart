@@ -14,12 +14,14 @@ const _inviteTimeout = Duration(seconds: 15);
 /// close it, so the draft stays as it was sent until the relay answers. A
 /// refusal, or no answer within [_inviteTimeout], closes the prompt with no
 /// choice and says why through [messenger]: the draft stays, sending nothing.
+/// [invite] asks its `mayPublish` right before the add goes out; it answers
+/// false once the prompt has stopped waiting, so a late add never leaves.
 Future<_NonMemberMentionChoice?> _promptNonMemberMention(
   BuildContext context, {
   required List<String> names,
   required bool canInvite,
   bool isDm = false,
-  Future<void> Function()? invite,
+  Future<void> Function(Future<bool> Function() mayPublish)? invite,
   ScaffoldMessengerState? messenger,
 }) {
   final one = names.length == 1;
@@ -53,7 +55,7 @@ Future<_NonMemberMentionChoice?> _promptNonMemberMention(
   );
 }
 
-class _NonMemberMentionPrompt extends StatefulWidget {
+class _NonMemberMentionPrompt extends HookWidget {
   const _NonMemberMentionPrompt({
     required this.title,
     required this.message,
@@ -65,70 +67,102 @@ class _NonMemberMentionPrompt extends StatefulWidget {
   final String title;
   final String message;
   final bool canInvite;
-  final Future<void> Function()? invite;
+  final Future<void> Function(Future<bool> Function() mayPublish)? invite;
   final ScaffoldMessengerState? messenger;
 
   @override
-  State<_NonMemberMentionPrompt> createState() =>
-      _NonMemberMentionPromptState();
-}
+  Widget build(BuildContext context) {
+    final inviting = useState(false);
+    // Whether this prompt still waits for its add; once false, an add still
+    // queued (for example behind the rate limit) is never sent.
+    final wanted = useRef(true);
+    useEffect(
+      () =>
+          () => wanted.value = false,
+      const [],
+    );
 
-class _NonMemberMentionPromptState extends State<_NonMemberMentionPrompt> {
-  var _inviting = false;
+    void report(String text) => messenger?.showFeedbackSnackBar(
+      SnackBar(content: Text(text)),
+      kind: ToastKind.error,
+    );
 
-  void _close([_NonMemberMentionChoice? choice]) =>
-      Navigator.of(context).pop(choice);
-
-  Future<void> _invite() async {
-    final invite = widget.invite;
-    if (invite == null) return _close(_NonMemberMentionChoice.invite);
-    if (_inviting) return;
-    setState(() => _inviting = true);
-    String? failure;
-    try {
-      await invite().timeout(_inviteTimeout);
-    } on ActiveCommunityChangedError {
-      _reportSendCancelledByCommunitySwitch(widget.messenger);
-      failure = '';
-    } on TimeoutException {
-      failure = 'Not sent. The invite didn’t finish in time. Try again.';
-    } catch (error) {
-      failure = _sendFailureMessage(error);
+    // Closes this prompt's own route. Covered by another page (a
+    // notification, a share), it is removed with no choice instead, so
+    // nothing sends behind that page and the draft stays.
+    bool close([_NonMemberMentionChoice? choice]) {
+      if (!context.mounted) return false;
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return false;
+      final navigator = Navigator.of(context);
+      if (route.isCurrent) {
+        navigator.pop(choice);
+        return true;
+      }
+      navigator.removeRoute(route);
+      return false;
     }
-    if (!mounted) return;
-    // Nothing else closes the prompt while the invite runs.
-    _inviting = false;
-    if (failure == null) return _close(_NonMemberMentionChoice.invite);
-    if (failure.isNotEmpty) {
-      widget.messenger?.showFeedbackSnackBar(
-        SnackBar(content: Text(failure)),
-        kind: ToastKind.error,
-      );
-    }
-    _close();
-  }
 
-  @override
-  Widget build(BuildContext context) => PopScope(
-    // Back, the barrier and the back gesture can't close it mid-invite: the
-    // add may already have landed, and the draft it was sent for must stay.
-    canPop: !_inviting,
-    child: AlertDialog(
-      title: Text(widget.title),
-      content: Text(widget.message),
-      actions: [
-        TextButton(
-          onPressed: _inviting
-              ? null
-              : () => _close(_NonMemberMentionChoice.sendWithoutInviting),
-          child: Text(widget.canInvite ? 'Do nothing' : 'Send anyway'),
-        ),
-        if (widget.canInvite)
+    Future<void> runInvite(
+      Future<void> Function(Future<bool> Function()) invite,
+    ) async {
+      if (inviting.value) return;
+      inviting.value = true;
+      String? failure;
+      try {
+        await invite(() async => wanted.value).timeout(_inviteTimeout);
+      } on ActiveCommunityChangedError {
+        _reportSendCancelledByCommunitySwitch(messenger);
+        failure = '';
+      } on TimeoutException {
+        failure = 'Not sent. The invite didn’t finish in time. Try again.';
+      } catch (error) {
+        failure = _sendFailureMessage(error);
+      } finally {
+        wanted.value = false;
+      }
+      if (!context.mounted) return;
+      inviting.value = false;
+      if (failure == null) {
+        if (!close(_NonMemberMentionChoice.invite)) {
+          report('Added to the DM. Not sent.');
+        }
+        return;
+      }
+      if (failure.isNotEmpty) report(failure);
+      close();
+    }
+
+    final busy = inviting.value;
+    return PopScope(
+      // Back, the barrier and the back gesture can't close it mid-invite: the
+      // add may already have landed, and the draft it was sent for must stay.
+      canPop: !busy,
+      child: AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
           TextButton(
-            onPressed: _inviting ? null : () => unawaited(_invite()),
-            child: Text(_inviting ? 'Inviting…' : 'Invite'),
+            onPressed: busy
+                ? null
+                : () => close(_NonMemberMentionChoice.sendWithoutInviting),
+            child: Text(canInvite ? 'Do nothing' : 'Send anyway'),
           ),
-      ],
-    ),
-  );
+          if (canInvite)
+            TextButton(
+              onPressed: busy
+                  ? null
+                  : switch (invite) {
+                      final invite? => () => unawaited(runInvite(invite)),
+                      null => () => close(_NonMemberMentionChoice.invite),
+                    },
+              child: Semantics(
+                liveRegion: true,
+                child: Text(busy ? 'Inviting…' : 'Invite'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

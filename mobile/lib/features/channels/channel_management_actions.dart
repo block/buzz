@@ -321,15 +321,20 @@ class ChannelActions {
   /// changes nothing: [DmHistory.agents]. Once this returns they are members;
   /// a send can count them with `withConfirmedDmMembers`. Only this DM's
   /// details are reloaded; the channel list catches up in the background, so
-  /// the send can follow at once.
+  /// the send can follow at once. [mayPublish] is asked right before the add
+  /// goes out; a false answer throws [StateError] and sends nothing. A
+  /// [RelayAckTimeoutError] or [RelayAckLostError] means the add went out
+  /// but its outcome is unknown.
   Future<void> addAgentsToDm({
     required String channelId,
     required List<String> pubkeys,
+    Future<bool> Function()? mayPublish,
   }) async {
     final id = await _addToDm(
       channelId: channelId,
       pubkeys: pubkeys,
       history: DmHistory.agents,
+      mayPublish: mayPublish,
     );
     // The relay never moves this add; anything else is not this DM.
     if (id != channelId) throw Exception(dmAgentsOnlyMessage);
@@ -342,6 +347,7 @@ class ChannelActions {
     required String channelId,
     required List<String> pubkeys,
     required DmHistory history,
+    Future<bool> Function()? mayPublish,
   }) async {
     _ensureCommunityValid();
     Future<NostrEvent> submit(DmHistory history) => _signedEventRelay.submit(
@@ -360,6 +366,7 @@ class ChannelActions {
             },
           ],
       ],
+      mayPublish: mayPublish,
     );
     NostrEvent result;
     try {
@@ -377,6 +384,11 @@ class ChannelActions {
     } on StateError {
       rethrow;
     } catch (error) {
+      // An agents add that went out unanswered is unconfirmed, not refused.
+      if (history == DmHistory.agents &&
+          (error is RelayAckTimeoutError || error is RelayAckLostError)) {
+        rethrow;
+      }
       final reason = relayErrorText(error);
       // A relay from before "ask" refuses it by name; it needs the choice too.
       if (history == DmHistory.ask &&
