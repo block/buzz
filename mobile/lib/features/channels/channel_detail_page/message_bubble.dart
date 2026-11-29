@@ -367,7 +367,7 @@ class _MessageBubble extends HookConsumerWidget {
                                             ),
                                         scaleEmojiOnly: true,
                                         mediaCarouselTrailingOverflow:
-                                            Grid.gutter,
+                                            messageTimelineGutter,
                                         onMediaReply:
                                             allMessages == null ||
                                                 !startsThreads

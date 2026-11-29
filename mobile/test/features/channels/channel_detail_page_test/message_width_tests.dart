@@ -2,13 +2,17 @@ part of '../channel_detail_page_test.dart';
 
 void messageWidthTests() {
   for (final thread in [false, true]) {
-    for (final width in [390.0, 600.0]) {
+    for (final width in [320.0, 390.0, 600.0]) {
       for (final scale in [1.0, 2.0]) {
         testWidgets('text bubble width thread=$thread width=$width scale=$scale', (
           tester,
         ) async {
           tester.view.physicalSize = Size(width, 1500);
           tester.view.devicePixelRatio = 1;
+          final safeLeft = width == 320 ? 30.0 : 0.0;
+          tester.view.padding = FakeViewPadding(left: safeLeft);
+          final leftInset = safeLeft == 0 ? 12.0 : safeLeft;
+          const rightInset = 12.0;
           addTearDown(tester.view.reset);
           final events = [
             _textMsg(
@@ -82,7 +86,11 @@ void messageWidthTests() {
                 closeTo(rect.bottom, 0.01),
               );
             }
-            expect(rect.width, closeTo(width * 2 / 3, 1));
+            final maxWidth = width * 3 / 4;
+            final rowWidth = width - leftInset - rightInset;
+            final isOwn = id == threadIdR1;
+            final availableWidth = isOwn ? rowWidth : rowWidth - 48;
+            expect(rect.width, closeTo(maxWidth.clamp(0, availableWidth), 1));
             final paragraph = tester.widget<RichText>(
               find
                   .descendant(of: bubble, matching: find.byType(RichText))
@@ -90,8 +98,10 @@ void messageWidthTests() {
             );
             expect(paragraph.textAlign, TextAlign.start);
             expect(paragraph.textDirection, TextDirection.ltr);
-            if (id == threadIdR1) {
-              expect(rect.right, closeTo(tester.getRect(row).right, 0.01));
+            if (isOwn) {
+              expect(rect.right, closeTo(width - rightInset, 0.01));
+            } else {
+              expect(rect.left, closeTo(leftInset + 48, 0.01));
             }
           }
           expect(tester.takeException(), isNull);

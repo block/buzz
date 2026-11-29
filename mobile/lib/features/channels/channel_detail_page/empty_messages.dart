@@ -40,15 +40,14 @@ Widget _welcomeMessages(
   required double composerBottomInset,
   required List<Widget> children,
 }) => SingleChildScrollView(
-  padding: EdgeInsets.fromLTRB(
-    Grid.gutter,
-    _conversationHeaderHeight(
+  padding: conversationSideInsets(context, messageTimelineGutter).copyWith(
+    top:
+        _conversationHeaderHeight(
           context,
           titleContentHeight: appBarTitleContentHeight,
         ) +
         Grid.md,
-    Grid.gutter,
-    composerBottomInset + Grid.md,
+    bottom: composerBottomInset + Grid.md,
   ),
   child: Column(children: children),
 );

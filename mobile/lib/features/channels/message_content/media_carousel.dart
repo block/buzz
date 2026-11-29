@@ -170,9 +170,12 @@ class _MessageImageCarousel extends HookConsumerWidget {
             final leadingExtent = leadingOverflow;
             final isLeftToRight =
                 Directionality.of(context) == TextDirection.ltr;
+            final lastPagePadding = trailingOverflow > 0
+                ? trailingOverflow
+                : Grid.gutter;
             final itemTrailingPaddings = [
               for (var index = 0; index < items.length; index++)
-                index == items.length - 1 ? Grid.gutter : Grid.half,
+                index == items.length - 1 ? lastPagePadding : Grid.half,
             ];
             final previewDecodeWidths = [
               for (var index = 0; index < items.length; index++)
@@ -225,7 +228,7 @@ class _MessageImageCarousel extends HookConsumerWidget {
                         width: carouselWidth,
                         gutter: nativeGutter,
                         gap: Grid.half,
-                        trailingPadding: Grid.gutter,
+                        trailingPadding: lastPagePadding,
                         radius:
                             (MessageAttachmentCorners.of(context) ??
                                     BorderRadius.circular(Radii.md))

@@ -2673,10 +2673,7 @@ Photos
           final last = find.byKey(
             ValueKey('message-media-carousel-item:${urls[2]}'),
           );
-          expect(
-            tester.getRect(carousel).right - tester.getRect(last).right,
-            closeTo(Grid.gutter, 0.01),
-          );
+          expect(tester.getRect(last).right, closeTo(390 - 16, 0.01));
           expect(await pixel(20), photoColor);
           controller.jumpToPage(0);
           await tester.pumpAndSettle();

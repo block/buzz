@@ -175,7 +175,7 @@ class _ComposeBarLayout extends HookWidget {
                     formattingOpen: false,
                     onTap: onAttachmentTap,
                   ),
-                  const SizedBox(width: Grid.xxs),
+                  const SizedBox(width: Grid.half),
                 ],
                 Expanded(
                   child: Semantics(
@@ -194,7 +194,7 @@ class _ComposeBarLayout extends HookWidget {
                           horizontal: keyboardToolbar || hasDraft
                               ? Grid.half
                               : 0,
-                        ),
+                        ).copyWith(right: keyboardToolbar ? 0 : null),
                         child: Align(
                           alignment: Alignment.centerLeft,
                           child: hasDraft
@@ -220,7 +220,7 @@ class _ComposeBarLayout extends HookWidget {
                     enabled: !readOnly,
                   ),
                 ] else ...[
-                  const SizedBox(width: Grid.xxs),
+                  const SizedBox(width: Grid.half),
                   _SendButton(
                     isDisabled: !canSend || hasPendingUploads,
                     isSending: isSending,
@@ -473,7 +473,7 @@ class _ComposeBarLayout extends HookWidget {
         contentPadding: EdgeInsets.symmetric(
           horizontal: Grid.half,
           vertical: keyboardToolbar && controller.text.isEmpty ? 0 : Grid.half,
-        ),
+        ).copyWith(right: keyboardToolbar ? 0 : null),
         isDense: true,
       ),
     );

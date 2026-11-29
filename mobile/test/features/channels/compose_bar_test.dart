@@ -7697,7 +7697,7 @@ void main() {
       );
       expect(
         recordingOuterGutter.padding,
-        const EdgeInsets.symmetric(horizontal: 16),
+        const EdgeInsets.symmetric(horizontal: 20),
       );
       final recordingPosition = tester.widget<Transform>(
         find.byKey(const ValueKey('composer-position-transition')),

@@ -1,5 +1,8 @@
 part of '../compose_bar.dart';
 
+const _iosComposerControlSize = 40.0;
+const _iosComposerTapTargetSize = 44.0;
+
 /// Separate attachment and send circles flank the iOS text capsule.
 class _IosComposerControls extends StatelessWidget {
   const _IosComposerControls({
@@ -27,24 +30,25 @@ class _IosComposerControls extends StatelessWidget {
       children: [
         _AttachmentTrigger(
           key: const ValueKey('ios-composer-plus'),
-          size: 40,
+          size: _iosComposerControlSize,
+          hitTargetSize: _iosComposerTapTargetSize,
           enabled: enabled,
           surface: attachmentSurface,
           formattingOpen: false,
           onTap: onAttachments,
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: Grid.quarter),
         Expanded(child: child),
         ...[
-          const SizedBox(width: 8),
+          const SizedBox(width: Grid.quarter),
           IosGlassNavigationButton(
             icon: showSend
                 ? IosGlassNavigationIcon.send
                 : IosGlassNavigationIcon.microphone,
             semanticLabel: showSend ? 'Send' : 'Dictate',
-            width: 40,
-            height: 40,
-            controlSize: 40,
+            width: _iosComposerTapTargetSize,
+            height: _iosComposerTapTargetSize,
+            controlSize: _iosComposerControlSize,
             iconSize: showSend ? 18 : 20,
             isBusy: isSending,
             backgroundColor: showSend ? context.colors.primary : null,

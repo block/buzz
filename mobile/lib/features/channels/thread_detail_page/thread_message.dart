@@ -355,7 +355,7 @@ class _ThreadMessage extends HookConsumerWidget {
                                             ),
                                         scaleEmojiOnly: true,
                                         mediaCarouselTrailingOverflow:
-                                            Grid.gutter,
+                                            messageTimelineGutter,
                                         onMediaReply: onMediaReply,
                                         nativePhotoActions: nativeImageActions(
                                           context: context,

@@ -47,7 +47,7 @@ class _ComposerDockFrame extends HookWidget {
           Grid.xxs -
           compactVerticalOffset,
     );
-    final recordingGutterDelta = visibleBottomGutter - Grid.twelve;
+    final recordingGutterDelta = visibleBottomGutter - composerHorizontalGutter;
     final appView = View.of(context);
     final restingBackdropHeight = mobileTabFooterBackdropHeight(context);
     // The fade gives up one point per point of keyboard travel until it
@@ -88,11 +88,10 @@ class _ComposerDockFrame extends HookWidget {
           ),
         ),
         Padding(
-          padding: EdgeInsets.only(
-            left: composerHorizontalGutter,
-            right: composerHorizontalGutter,
-            bottom: MediaQuery.viewPaddingOf(context).bottom + Grid.xxs,
-          ),
+          padding: conversationSideInsets(context, composerHorizontalGutter)
+              .copyWith(
+                bottom: MediaQuery.viewPaddingOf(context).bottom + Grid.xxs,
+              ),
           child: Align(
             alignment: Alignment.bottomCenter,
             child: AnimatedBuilder(
@@ -188,11 +187,15 @@ class _ComposerOverlayPortal extends StatelessWidget {
             final expandedSurfaceCoversComposer =
                 surface == _AttachmentSurface.camera ||
                 surface == _AttachmentSurface.photos;
+            final sideInsets = conversationSideInsets(
+              context,
+              composerHorizontalGutter,
+            );
             final surfaceLeft = expandedSurfaceCoversComposer
-                ? Grid.twelve
+                ? sideInsets.left
                 : composerOrigin.dx;
             final surfaceWidth = expandedSurfaceCoversComposer
-                ? layoutInfo.overlaySize.width - (Grid.twelve * 2)
+                ? layoutInfo.overlaySize.width - sideInsets.horizontal
                 : layoutInfo.childSize.width;
             final overlayAnchorY =
                 composerOrigin.dy +

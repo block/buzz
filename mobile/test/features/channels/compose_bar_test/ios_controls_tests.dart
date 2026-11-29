@@ -1038,8 +1038,9 @@ void iosControlsTests() {
     expect(tester.getSize(find.text(hint)).height, lessThan(30));
     final plus = find.byKey(const ValueKey('ios-composer-plus'));
     final composer = find.byKey(const ValueKey('composer-surface'));
-    expect(tester.getSize(plus).height, tester.getSize(composer).height);
-    expect(tester.getTopLeft(composer).dx - tester.getTopRight(plus).dx, 8);
+    expect(tester.getSize(plus), const Size.square(44));
+    expect(tester.getSize(find.byTooltip('Dictate')), const Size.square(44));
+    expect(tester.getTopLeft(composer).dx - tester.getTopRight(plus).dx, 2);
     expect(find.byTooltip('Send'), findsNothing);
     expect(find.byTooltip('Emoji'), findsOneWidget);
     expect(find.byTooltip('Dictate'), findsOneWidget);
@@ -1054,6 +1055,7 @@ void iosControlsTests() {
     expect(fieldBounds.top - bubbleBounds.top, closeTo(10, 0.5));
     expect(bubbleBounds.bottom - fieldBounds.bottom, closeTo(10, 0.5));
     expect(find.byTooltip('Send'), findsOneWidget);
+    expect(tester.getSize(find.byTooltip('Send')), const Size.square(44));
     expect(find.byTooltip('Emoji'), findsOneWidget);
     expect(find.byTooltip('Dictate'), findsNothing);
     await tester.enterText(find.byType(TextField), '');
@@ -1175,11 +1177,11 @@ void iosControlsTests() {
     for (final width in [800.0, 500.0]) {
       paneWidth.value = width;
       await tester.pumpAndSettle();
-      expect(tester.getRect(plus).left, 1200 - width + 12);
+      expect(tester.getRect(plus).left, 1200 - width + 8);
       await _tapComposerControl(tester, 'Attachments');
       await tester.pumpAndSettle();
       expect(glass, findsOneWidget);
-      expect(tester.getRect(plus).right, lessThanOrEqualTo(1188));
+      expect(tester.getRect(plus).right, lessThanOrEqualTo(1192));
       await tester.tap(find.byType(TextField));
       await tester.pumpAndSettle();
     }

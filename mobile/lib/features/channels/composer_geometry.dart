@@ -1,6 +1,6 @@
 import '../../shared/theme/grid.dart';
 
-const composerHorizontalGutter = Grid.twelve;
+const composerHorizontalGutter = Grid.xxs;
 const collapsedComposerWidthFactor = 0.85;
 
 /// Width of the resting composer surface within its full-width dock.

@@ -192,6 +192,7 @@ class _ThreadMessageList extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
+    final sideInsets = conversationSideInsets(context, messageTimelineGutter);
     final liveMessages = savedOnlyIds.isEmpty
         ? allMessages
         : allMessages
@@ -247,9 +248,7 @@ class _ThreadMessageList extends HookWidget {
                       // desktop's thread panel. The old reversed list bottom-anchored
                       // the content, which jammed the head against the composer
                       // whenever a thread had only a handful of replies.
-                      padding: EdgeInsets.only(
-                        left: Grid.gutter,
-                        right: Grid.gutter,
+                      padding: sideInsets.copyWith(
                         top: frostedAppBarHeight(context),
                         bottom: Grid.xs + bottomInset,
                       ),
@@ -413,8 +412,8 @@ class _ThreadMessageList extends HookWidget {
                 // Keep one live head in a stable subtree. Only its paint position
                 // follows the list, so media and reaction ownership never transfer.
                 Positioned(
-                  left: Grid.gutter,
-                  right: Grid.gutter,
+                  left: sideInsets.left,
+                  right: sideInsets.right,
                   top: frostedAppBarHeight(context),
                   child: CompositedTransformTarget(
                     link: loadingHeadLink,
@@ -422,8 +421,8 @@ class _ThreadMessageList extends HookWidget {
                   ),
                 ),
                 Positioned(
-                  left: Grid.gutter,
-                  right: Grid.gutter,
+                  left: sideInsets.left,
+                  right: sideInsets.right,
                   top: 0,
                   child: CompositedTransformFollower(
                     link: visible ? headLink : loadingHeadLink,

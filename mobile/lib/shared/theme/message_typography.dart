@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'grid.dart';
@@ -5,6 +7,18 @@ import 'text_theme.dart';
 
 const _fontFamily = 'Inter';
 const _messageLetterSpacing = -0.45;
+
+/// Side gutter shared by channel and thread timelines.
+const messageTimelineGutter = Grid.twelve;
+
+/// Insets a conversation past display cutouts when they exceed its gutter.
+EdgeInsets conversationSideInsets(BuildContext context, double gutter) {
+  final safeArea = MediaQuery.paddingOf(context);
+  return EdgeInsets.only(
+    left: math.max(gutter, safeArea.left),
+    right: math.max(gutter, safeArea.right),
+  );
+}
 
 /// Avatar size for full channel and thread messages.
 const messageAvatarSize = 36.0;
@@ -23,7 +37,7 @@ const messageBubbleHorizontalInset = 14.0;
 const messageBubbleVerticalInset = 10.0;
 
 /// Maximum text-bubble width relative to the screen, including padding.
-const messageTextMaxWidthFraction = 2 / 3;
+const messageTextMaxWidthFraction = 3 / 4;
 
 /// Shared by drafts and sent messages so their line spacing matches.
 const messageBodyTextStyle = TextStyle(

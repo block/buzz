@@ -505,12 +505,14 @@ class _AttachmentTrigger extends StatelessWidget {
   final _AttachmentSurface surface;
   final bool formattingOpen;
   final double size;
+  final double? hitTargetSize;
   final bool enabled;
   final ValueChanged<BuildContext> onTap;
 
   const _AttachmentTrigger({
     super.key,
     this.size = 36,
+    this.hitTargetSize,
     this.enabled = true,
     required this.surface,
     required this.formattingOpen,
@@ -537,8 +539,8 @@ class _AttachmentTrigger extends StatelessWidget {
           _AttachmentSurface.camera ||
           _AttachmentSurface.photos => 'Back to attachment options',
         },
-        width: size,
-        height: size,
+        width: hitTargetSize ?? size,
+        height: hitTargetSize ?? size,
         controlSize: size,
         iconSize: 20,
         foregroundColor: context.colors.onSurfaceVariant,

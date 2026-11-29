@@ -163,15 +163,14 @@ class _MessageTimelineSkeleton extends StatelessWidget {
       scrollCacheExtent: const ScrollCacheExtent.pixels(0),
       reverse: true,
       physics: const NeverScrollableScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(
-        Grid.gutter,
-        _conversationHeaderHeight(
+      padding: conversationSideInsets(context, messageTimelineGutter).copyWith(
+        top:
+            _conversationHeaderHeight(
               context,
               titleContentHeight: appBarTitleContentHeight,
             ) +
             Grid.xs,
-        Grid.gutter,
-        Grid.xs,
+        bottom: Grid.xs,
       ),
       itemBuilder: (_, index) => Padding(
         padding: const EdgeInsets.only(bottom: Grid.xs),

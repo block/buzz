@@ -210,7 +210,7 @@ void carouselPreviewTests() {
               key: ValueKey(own),
               ownMessage: own,
               bubble: false,
-              mediaCarouselTrailingOverflow: Grid.gutter,
+              mediaCarouselTrailingOverflow: Grid.twelve,
               content:
                   '![one](https://example.com/mirror-one.png)\n![two](https://example.com/mirror-two.png)',
             ),
@@ -229,6 +229,7 @@ void carouselPreviewTests() {
             .width,
       );
       expect(configs.last['rtl'], own);
+      expect(configs.last['trailingPadding'], Grid.twelve);
     }
     expect(widths[0], widths[1]);
     expect(counts[0].left, closeTo(800 - counts[1].right, 0.1));

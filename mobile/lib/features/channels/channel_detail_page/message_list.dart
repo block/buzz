@@ -61,6 +61,7 @@ class _MessageList extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final sideInsets = conversationSideInsets(context, messageTimelineGutter);
     final handoff = useAgentReplyHandoffs(channelId, inlineTyping, allMessages);
     final displayedTyping = handoff.typing;
     final workingAgents = {
@@ -828,12 +829,7 @@ class _MessageList extends HookConsumerWidget {
       return Align(
         alignment: Alignment.bottomCenter,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            Grid.gutter,
-            0,
-            Grid.gutter,
-            composerBottomInset,
-          ),
+          padding: sideInsets.copyWith(bottom: composerBottomInset),
           child: _aboveHiddenHistory(
             hiddenHistory,
             TypingMotionPreview.enabled
@@ -928,9 +924,7 @@ class _MessageList extends HookConsumerWidget {
               itemScrollController: itemScrollController,
               itemPositionsListener: itemPositionsListener,
               reverse: true,
-              padding: EdgeInsets.only(
-                left: Grid.gutter,
-                right: Grid.gutter,
+              padding: sideInsets.copyWith(
                 top: _conversationHeaderHeight(
                   context,
                   titleContentHeight: appBarTitleContentHeight,
