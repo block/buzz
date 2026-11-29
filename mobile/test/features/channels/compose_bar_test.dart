@@ -7575,7 +7575,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Mention agents outside this DM?'), findsNothing);
         expect(
-          find.text('Not sent. The invite didn’t go through. Try again.'),
+          find.text('Not sent. The invite didn’t finish in time. Try again.'),
           findsOneWidget,
         );
         expect(sends, 0);

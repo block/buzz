@@ -91,7 +91,7 @@ class _NonMemberMentionPromptState extends State<_NonMemberMentionPrompt> {
       _reportSendCancelledByCommunitySwitch(widget.messenger);
       failure = '';
     } on TimeoutException {
-      failure = 'Not sent. The invite didn’t go through. Try again.';
+      failure = 'Not sent. The invite didn’t finish in time. Try again.';
     } catch (error) {
       failure = _sendFailureMessage(error);
     }
