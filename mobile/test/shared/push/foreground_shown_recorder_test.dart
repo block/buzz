@@ -1,12 +1,14 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
+import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:nostr/nostr.dart' as nostr;
 
 import '../../helpers/push_wake_fixture.dart';
@@ -33,10 +35,12 @@ void main() {
   ForegroundShownRecorder recorder({
     Future<ShownMessageStore> Function()? openStore,
     DiagnosticReporter reporter = const NoopDiagnosticReporter(),
+    bool Function()? isForeground,
   }) => ForegroundShownRecorder(
     communityId: relay.communityId,
     myPubkey: relay.me.pubkey,
     subscriptions: relay.community.pushSubscriptionState.authoritative,
+    isForeground: isForeground ?? () => true,
     openStore: openStore ?? () async => fixture.openStore(),
     reporter: reporter,
   );
@@ -57,6 +61,8 @@ void main() {
 
     final direct = relay.message(dm, friend, 'hello');
     final mention = relay.message(room, friend, 'look', mention: relay.me);
+    // A wake claims a message with no text too, then skips it.
+    final textless = relay.message(dm, friend, '`` ``');
     final skipped = [
       relay.message(dm, relay.me, 'from my laptop'),
       relay.message(muted, friend, 'muted'),
@@ -68,7 +74,6 @@ void main() {
         extraMentions: List.generate(20, (_) => nostr.Keys.generate().public),
       ),
       relay.message(room, bystander, 'unrelated'),
-      relay.message(dm, friend, '`` ``'),
       // A mention with no channel.
       NostrEvent.fromJson({
         ...direct.toJson(),
@@ -78,13 +83,14 @@ void main() {
     ];
 
     final recording = recorder();
-    for (final event in [direct, mention, ...skipped]) {
+    for (final event in [direct, mention, textless, ...skipped]) {
       recording.observe(event);
     }
     await recording.idle;
 
     expect(await claimedByApp(direct), isTrue);
     expect(await claimedByApp(mention), isTrue);
+    expect(await claimedByApp(textless), isTrue);
     for (final event in skipped) {
       expect(await claimedByApp(event), isFalse, reason: event.content);
     }
@@ -105,59 +111,98 @@ void main() {
     expect(claims, [event.id]);
   });
 
-  test('claims in the order events arrive, one at a time', () async {
+  test('records nothing once the app leaves the foreground, while the '
+      'connection lingers', () async {
+    final binding = TestWidgetsFlutterBinding.ensureInitialized();
+    final session = RelaySessionNotifier();
+    final container = ProviderContainer(
+      overrides: [relaySessionProvider.overrideWith(() => session)],
+    );
+    addTearDown(() {
+      // Disposed first, so coming back doesn't reconnect.
+      container.dispose();
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+      }
+    });
+    // The app root watches it from the first frame.
+    container.read(appForegroundProvider);
     final claims = <String>[];
-    final gate = Completer<void>();
     final recording = recorder(
-      openStore: () async => _RecordingStore(claims, gate: gate.future),
+      openStore: () async => _RecordingStore(claims),
+      isForeground: () => container.read(appForegroundProvider),
+    );
+    final remove = session.addLiveEventObserver(recording.observe);
+    addTearDown(remove);
+    final subscribe = session.subscribe(
+      NostrFilter(
+        kinds: EventKind.channelEventKinds,
+        tags: {
+          '#h': [dm.id],
+        },
+        limit: 0,
+      ),
+      (_) {},
+    );
+    session.debugHandleMessage(['EOSE', 'l-1']);
+    final unsubscribe = await subscribe;
+    addTearDown(unsubscribe);
+    Future<void> deliver(NostrEvent event) async {
+      session.debugHandleMessage(['EVENT', 'l-1', event.toJson()]);
+      session.debugFlushEventBuffer();
+      await recording.idle;
+    }
+
+    final seen = relay.message(dm, friend, 'on screen');
+    await deliver(seen);
+    // Leaving the app pauses the session, whose socket stays open for a grace
+    // period.
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+    ]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+    final hidden = relay.message(dm, friend, 'after leaving');
+    await deliver(hidden);
+    expect(claims, [seen.id]);
+  });
+
+  test('a store that fails is reported once, and every message is tried '
+      'again', () async {
+    final reporter = RecordingDiagnostics();
+    final claims = <String>[];
+    var opens = 0;
+    final store = _RecordingStore(claims, fail: 1);
+    final recording = recorder(
+      reporter: reporter,
+      openStore: () async {
+        if (opens++ == 0) throw StateError('no storage');
+        return store;
+      },
     );
     final first = relay.message(dm, friend, 'one');
     final second = relay.message(dm, friend, 'two');
 
+    recording.observe(first);
+    await recording.idle;
+    recording.observe(first);
+    await recording.idle;
+    // The open failed, then the record: the first is still not recorded.
+    expect(claims, isEmpty);
     recording
       ..observe(first)
       ..observe(second);
-    await pumpEventQueue();
-    expect(claims, isEmpty);
-    gate.complete();
-    await recording.idle;
-
-    expect(claims, [first.id, second.id]);
-  });
-
-  test(
-    'a store that fails is reported, and later events still record',
-    () async {
-      final reporter = RecordingDiagnostics();
-      final claims = <String>[];
-      final recording = recorder(
-        reporter: reporter,
-        openStore: () async => _RecordingStore(claims, failFirst: true),
-      );
-      final first = relay.message(dm, friend, 'one');
-      final second = relay.message(dm, friend, 'two');
-
-      recording
-        ..observe(first)
-        ..observe(second);
-      await recording.idle;
-
-      expect(reporter.errors, [(StateError, DiagnosticOperation.storedData)]);
-      expect(claims, [second.id]);
-    },
-  );
-
-  test('a store that cannot be opened is reported', () async {
-    final reporter = RecordingDiagnostics();
-    final recording = recorder(
-      reporter: reporter,
-      openStore: () async => throw StateError('no storage'),
-    );
-
-    recording.observe(relay.message(dm, friend, 'one'));
     await recording.idle;
 
     expect(reporter.errors, [(StateError, DiagnosticOperation.storedData)]);
+    expect(claims, [first.id, second.id]);
+    expect(opens, 2);
   });
 
   test(
@@ -192,27 +237,27 @@ void main() {
 }
 
 class _RecordingStore implements ShownMessageStore {
-  _RecordingStore(this.claims, {this.gate, this.failFirst = false});
+  _RecordingStore(this.claims, {this.fail = 0});
 
   final List<String> claims;
-  final Future<void>? gate;
-  bool failFirst;
+
+  /// How many records fail before they succeed.
+  int fail;
 
   @override
   Future<DateTime?> newestShown(String community) async => null;
 
   @override
-  Future<bool> claim(
+  Future<bool> claim(String community, String eventId, DateTime createdAt) =>
+      throw UnimplementedError('the app never claims');
+
+  @override
+  Future<void> recordShown(
     String community,
     String eventId,
     DateTime createdAt,
   ) async {
-    await gate;
-    if (failFirst) {
-      failFirst = false;
-      throw StateError('storage full');
-    }
+    if (fail-- > 0) throw StateError('storage full');
     claims.add(eventId);
-    return true;
   }
 }

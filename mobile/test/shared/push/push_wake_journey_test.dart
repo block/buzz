@@ -42,27 +42,79 @@ void main() {
     );
   }
 
-  test('a message the app received in the foreground does not notify on a '
-      'later wake, and one it did not receive does', () async {
-    final relay = fixture.addCommunity();
-    final dm = relay.dmChannel();
-    final friend = relay.person('Friend');
-    final seen = relay.message(dm, friend, 'seen in the app');
-    final missed = relay.message(dm, friend, 'arrived with the app closed');
+  group('a message the app received in the foreground', () {
+    ForegroundShownRecorder appRecorder(FakePushRelay relay) =>
+        ForegroundShownRecorder(
+          communityId: relay.communityId,
+          myPubkey: relay.me.pubkey,
+          subscriptions: relay.community.pushSubscriptionState.authoritative,
+          isForeground: () => true,
+          openStore: () async => fixture.openStore(),
+          reporter: const NoopDiagnosticReporter(),
+        );
 
-    // The app was open and received the first message live.
-    final recording = ForegroundShownRecorder(
-      communityId: relay.communityId,
-      myPubkey: relay.me.pubkey,
-      subscriptions: relay.community.pushSubscriptionState.authoritative,
-      openStore: () async => fixture.openStore(),
-      reporter: const NoopDiagnosticReporter(),
-    )..observe(seen);
-    await recording.idle;
+    test('does not notify on the first wake, which still looks back one '
+        'reorder window from now', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      relay.message(dm, friend, 'history', age: const Duration(minutes: 25));
+      final seen = relay.message(
+        dm,
+        friend,
+        'seen in the app',
+        age: const Duration(minutes: 14),
+      );
+      final missed = relay.message(dm, friend, 'arrived with the app closed');
 
-    final result = await fixture.wake();
+      final recording = appRecorder(relay)..observe(seen);
+      await recording.idle;
+      final result = await fixture.wake();
 
-    expect(result.notifications.map((n) => n.eventId), [missed.id]);
+      expect(result.notifications.map((n) => n.eventId), [missed.id]);
+    });
+
+    test('does not hide an older one it never received', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      // The last wake was two hours ago.
+      final old = relay.message(
+        dm,
+        friend,
+        'old',
+        age: const Duration(hours: 2),
+      );
+      expect(
+        await fixture.openStore().claim(
+          relay.communityId,
+          old.id,
+          DateTime.fromMillisecondsSinceEpoch(
+            old.createdAt * 1000,
+            isUtc: true,
+          ),
+        ),
+        isTrue,
+      );
+      final missed = relay.message(
+        dm,
+        friend,
+        'sent while the phone was offline',
+        age: const Duration(minutes: 50),
+      );
+      final seen = relay.message(
+        dm,
+        friend,
+        'seen in the app',
+        age: const Duration(minutes: 1),
+      );
+
+      final recording = appRecorder(relay)..observe(seen);
+      await recording.idle;
+      final result = await fixture.wake();
+
+      expect(result.notifications.map((n) => n.eventId), [missed.id]);
+    });
   });
 
   test('a DM and a mention notify, and nothing else does', () async {

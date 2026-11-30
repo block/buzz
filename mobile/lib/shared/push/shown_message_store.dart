@@ -11,12 +11,12 @@ import 'package:path_provider/path_provider.dart';
 const shownMessageReorderWindow = Duration(minutes: 15);
 
 /// The record of messages already shown in a notification, or seen in the
-/// app, so later wakes and the app don't notify for them again.
+/// app, so later wakes don't notify for them again.
 ///
 /// The background wake handler and the foreground app both write it, from
 /// different isolates and possibly different processes, so [claim] must be
 /// atomic: of any number of concurrent claims for one message, exactly one
-/// returns true.
+/// returns true, and none does once [recordShown] has recorded it.
 abstract interface class ShownMessageStore {
   /// The newest time among the messages recorded for [community], or null
   /// when none is. Fetches start [shownMessageReorderWindow] before it.
@@ -33,6 +33,16 @@ abstract interface class ShownMessageStore {
   /// claim must report it as lost (`PushWakeResult.unreported`), even though
   /// the claim may yet return false and cost only a needless fallback.
   Future<bool> claim(String community, String eventId, DateTime createdAt);
+
+  /// Records [eventId] as shown, so no later [claim] for it wins, and touches
+  /// nothing else. The app calls it for each message it receives live, which
+  /// says nothing about the messages before it, so unlike [claim] it never
+  /// moves [newestShown]: a wake still fetches what the app never received.
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  );
 }
 
 /// Opens the shown-message record that the app and background wakes share.
@@ -43,14 +53,16 @@ Future<ShownMessageStore> openShownMessageStore() async {
   );
 }
 
-/// A [ShownMessageStore] kept as two empty marker files per message.
+/// A [ShownMessageStore] kept as empty marker files: a claim marker per
+/// message, and a watermark marker per message a wake claimed.
 ///
 /// The claim marker's name holds only the message's own time and id, which
 /// never change, so every claim for one message names the same file, and
 /// creating it exclusively is atomic across isolates and processes with no
-/// lock to take. The claim that creates it wins.
+/// lock to take. The claim that creates it wins. [recordShown] creates only
+/// this marker.
 ///
-/// The winner then writes a watermark marker: the message's time capped at the
+/// A winning wake then writes a watermark marker: the message's time capped at the
 /// present, so a future-dated message can't hold back later ones.
 /// [newestShown] is the newest watermark, so it needs no shared cursor file
 /// whose concurrent read-modify-write could move it backwards. If the process
@@ -73,6 +85,10 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     '${_root.path}/${sha256.convert(community.codeUnits).toString()}',
   );
 
+  /// Each community's directory, created once for [recordShown], which the
+  /// app calls on its UI isolate for every message it receives.
+  final _created = <String, Future<Directory>>{};
+
   static const _maxMarkerSeconds = 999999999999;
 
   static int _seconds(DateTime time) =>
@@ -81,6 +97,17 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   static String _digits(int seconds) => seconds.toString().padLeft(12, '0');
 
   static final _marker = RegExp(r'^([cw])-([0-9]{12})-([0-9a-f]{64})$');
+
+  static final _eventId = RegExp(r'^[0-9a-f]{64}$');
+
+  static void _checkEventId(String eventId) {
+    if (!_eventId.hasMatch(eventId)) {
+      throw ArgumentError.value(eventId, 'eventId', 'must be 64 hex digits');
+    }
+  }
+
+  static File _claimMarker(Directory directory, int created, String eventId) =>
+      File('${directory.path}/c-${_digits(created)}-$eventId');
 
   Future<List<({bool claim, int seconds, File file})>> _markers(
     Directory directory,
@@ -119,16 +146,12 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     String eventId,
     DateTime createdAt,
   ) async {
-    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(eventId)) {
-      throw ArgumentError.value(eventId, 'eventId', 'must be 64 hex digits');
-    }
+    _checkEventId(eventId);
     final directory = _directory(community);
     await directory.create(recursive: true);
     final created = _seconds(createdAt);
     try {
-      await File(
-        '${directory.path}/c-${_digits(created)}-$eventId',
-      ).create(exclusive: true);
+      await _claimMarker(directory, created, eventId).create(exclusive: true);
     } on PathExistsException {
       return false;
     }
@@ -161,6 +184,35 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       return created >= cutoff;
     } on Object {
       return true;
+    }
+  }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) async {
+    _checkEventId(eventId);
+    final creating = _created[community] ??= _directory(
+      community,
+    ).create(recursive: true);
+    final Directory directory;
+    try {
+      directory = await creating;
+    } on Object {
+      // The next message tries again.
+      if (identical(_created[community], creating)) _created.remove(community);
+      rethrow;
+    }
+    try {
+      await _claimMarker(
+        directory,
+        _seconds(createdAt),
+        eventId,
+      ).create(exclusive: true);
+    } on PathExistsException {
+      // A wake claimed it first.
     }
   }
 }

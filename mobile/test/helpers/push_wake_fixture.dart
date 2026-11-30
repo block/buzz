@@ -310,6 +310,13 @@ class SlowShownMessageStore implements ShownMessageStore {
     await Future<void>.delayed(delay);
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store that holds the claim for [eventId] until [release] completes, then
@@ -347,6 +354,13 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
     _recorded.complete(won);
     return won;
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] fail after [succeed] of them, as when
@@ -369,6 +383,13 @@ class FailingShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] never answer after [succeed] of them,
@@ -391,4 +412,11 @@ class StalledShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }

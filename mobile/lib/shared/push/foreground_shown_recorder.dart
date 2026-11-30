@@ -8,88 +8,112 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../community/community_provider.dart';
 import '../diagnostics/diagnostic_reporter.dart';
 import '../relay/nostr_models.dart';
+import '../relay/app_lifecycle_provider.dart';
 import '../relay/relay_provider.dart';
 import '../relay/relay_session.dart';
-import 'notification_body.dart';
 import 'push_subscription.dart';
 import 'push_wake_eligibility.dart';
 import 'shown_message_store.dart';
 
-/// Records the messages the app receives while it runs as shown, so a later
-/// wake does not notify for them.
+/// Records the messages the app receives while it is in the foreground as
+/// shown, so a later wake does not notify for them.
 ///
 /// A wake does nothing while the app is in the foreground, since the running
 /// app already shows new messages. Without this record, a message that arrived
 /// in the foreground would be found by the next wake after the app goes to the
 /// background, and notify for something the user already saw.
 ///
-/// It records exactly what a wake would notify for: a message from someone
-/// else that one of the subscriptions selects, with text to show. It claims
-/// through the same [ShownMessageStore.claim] as a wake, which is atomic across
-/// isolates, so a wake that runs at the same moment notifies at most once.
+/// It records what a wake would claim: a message from someone else that one of
+/// the subscriptions selects. A wake claims a message with no text too, then
+/// skips it. It records through [ShownMessageStore.recordShown], which shares
+/// the claim marker a wake creates, so a wake that runs at the same moment
+/// notifies at most once, and which leaves the wake's fetch window alone:
+/// receiving one message live says nothing about the ones before it.
+///
+/// It records nothing once the app leaves the foreground, although the
+/// connection outlives that for a grace period and for background work such
+/// as a notification reply. A message that arrives then is not on screen, and
+/// a wake must notify for it.
 ///
 /// It never skips a message for being old. A live event can be old when a
 /// reconnect replays what a lost connection missed, and the user sees that
-/// too. The store itself refuses what is older than its reorder window before
-/// the newest recorded message, which no wake fetches either.
+/// too.
 class ForegroundShownRecorder {
   ForegroundShownRecorder({
     required this.communityId,
     required this.myPubkey,
     required this.subscriptions,
+    required bool Function() isForeground,
     required Future<ShownMessageStore> Function() openStore,
     required this.reporter,
-  }) : _openStore = openStore;
+  }) : _isForeground = isForeground,
+       _openStore = openStore;
 
   final String communityId;
   final String myPubkey;
   final List<BuzzPushSubscription> subscriptions;
   final DiagnosticReporter reporter;
+  final bool Function() _isForeground;
   final Future<ShownMessageStore> Function() _openStore;
 
-  /// Opened by the first claim, so an app that never records one never opens
-  /// it.
-  late final Future<ShownMessageStore> _store = _openStore();
+  /// Opened by the first record, so an app that never records one never opens
+  /// it. An open that fails is tried again by the next message.
+  ShownMessageStore? _store;
+  Future<ShownMessageStore>? _opening;
+
+  /// Only the first failure is reported: storage that fails usually fails for
+  /// every message.
+  bool _reported = false;
 
   /// Event ids already handed to the store: the session delivers one event to
-  /// every subscription it matches, and each would otherwise claim again.
+  /// every subscription it matches, and each would otherwise record again.
   final _handled = <String>{};
   static const _handledMax = 512;
 
-  /// Claims run one at a time, in the order events arrive, as a wake claims
-  /// oldest first: a claim can advance the store's watermark, and a claim
-  /// below its window is refused.
-  Future<void> _tail = Future.value();
+  final _pending = <Future<void>>{};
 
-  /// Completes when every claim started so far has finished.
+  /// Completes when every record started so far has finished.
   @visibleForTesting
-  Future<void> get idle => _tail;
+  Future<void> get idle => Future.wait(_pending.toList());
 
   /// The relay session's live event observer. Returns at once.
   void observe(NostrEvent event) {
+    if (!_isForeground()) return;
     if (event.pubkey.toLowerCase() == myPubkey.toLowerCase()) return;
     if (event.channelId == null) return;
     if (!subscriptions.any((s) => pushSubscriptionMatches(s, event))) return;
-    if (!_handled.add(event.id)) return;
+    final id = event.id;
+    if (!_handled.add(id)) return;
     if (_handled.length > _handledMax) _handled.remove(_handled.first);
-    // A message with no text is never notified for, so there is nothing to
-    // suppress.
-    if (notificationBody(event.content).isEmpty) return;
     final createdAt = DateTime.fromMillisecondsSinceEpoch(
       event.createdAt * 1000,
       isUtc: true,
     );
-    _tail = _tail.then((_) async {
-      try {
-        await (await _store).claim(communityId, event.id, createdAt);
-      } catch (error, stackTrace) {
-        reporter.reportError(
-          error,
-          stackTrace,
-          operation: DiagnosticOperation.storedData,
-        );
-      }
-    });
+    late final Future<void> recording;
+    recording = _record(
+      id,
+      createdAt,
+    ).whenComplete(() => _pending.remove(recording));
+    _pending.add(recording);
+  }
+
+  Future<void> _record(String id, DateTime createdAt) async {
+    final opening = _store == null ? _opening ??= _openStore() : null;
+    try {
+      final store = _store ??= await opening!;
+      await store.recordShown(communityId, id, createdAt);
+    } catch (error, stackTrace) {
+      if (identical(_opening, opening)) _opening = null;
+      // A later delivery of the same message tries again.
+      _handled.remove(id);
+      if (_reported) return;
+      _reported = true;
+      reporter.reportError(
+        error,
+        stackTrace,
+        operation: DiagnosticOperation.storedData,
+      );
+    }
   }
 }
 
@@ -121,6 +145,8 @@ final foregroundShownRecorderProvider = Provider.autoDispose<void>((ref) {
     communityId: community.id,
     myPubkey: myPubkey,
     subscriptions: subscriptions,
+    // Read at each delivery: the provider outlives the foreground by turns.
+    isForeground: () => ref.read(appForegroundProvider),
     openStore: ref.watch(shownMessageStoreOpenerProvider),
     reporter: SignerDiagnosticReporter(
       ref.read(diagnosticReporterProvider),
