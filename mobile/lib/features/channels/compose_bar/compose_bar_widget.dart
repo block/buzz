@@ -697,13 +697,13 @@ class ComposeBar extends HookConsumerWidget {
         final cancellation = UploadCancellationToken();
         final uploadService = ref.read(mediaUploadServiceProvider);
         activeUploadCancellation.value = cancellation;
-        final delivery = sendWithOrigin;
         unawaited(() async {
           var retainedForRetry = false;
           try {
             final uploaded = <BlobDescriptor>[];
             for (var index = 0; index < queuedAttachments.length; index++) {
               final attachment = queuedAttachments[index];
+              if (attachment.gif != null) continue;
               final descriptor = await _uploadPendingAttachment(
                 uploadService,
                 attachment,
@@ -722,18 +722,19 @@ class ComposeBar extends HookConsumerWidget {
               }
             }
             final payload = _ComposeDraftPayload.fromDraft(
-              text: text,
+              text: _withGifUrls(text, queuedAttachments),
               attachments: uploaded,
               customEmoji: customEmoji,
             );
             if (queueGeneration != uploadGeneration.value) return;
             await addMentionedNonMembers();
             if (queueGeneration != uploadGeneration.value) return;
-            await delivery(
+            await sendWithOrigin(
               payload.content,
               outgoing.pubkeys,
               mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
             );
+            _reportSentGifs(queuedAttachments);
           } catch (error) {
             if (cancellation.isCancelled) return;
             if (context.mounted) uploadError.value = _formatUploadError(error);
@@ -1084,7 +1085,7 @@ class ComposeBar extends HookConsumerWidget {
       attachmentSurface,
       isEmojiPickerOpen,
       insertEmoji,
-      queueAttachment,
+      _stageComposerGif(rejectsAttachment, attachments, draftRevision),
     );
 
     return _ComposerDockFrame(

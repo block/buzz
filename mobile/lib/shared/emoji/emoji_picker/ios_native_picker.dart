@@ -21,7 +21,7 @@ Future<void> _presentIosEmojiPicker({
   required void Function(String emoji) onSelect,
   VoidCallback? onDismiss,
   bool nativeEmojiOnly = false,
-  ValueChanged<Uint8List>? onGifSelected,
+  bool Function(ComposerGif)? onGifSelected,
 }) async {
   // Only one native sheet owns the handler at a time. Reject a reentrant open
   // without replacing the live sheet's callbacks, and complete the rejected
@@ -145,81 +145,33 @@ Future<void> _presentIosEmojiPicker({
   final prefs = container.read(savedPrefsProvider);
   final colors = context.colors;
   final locale = Localizations.localeOf(context).toLanguageTag();
-  Uri? gifSearchUri;
-  Future<List<Map<String, String>>> searchGifs(String query) async {
+  GifPickerSession? gifs;
+  if (onGifSelected != null) {
     final config = container.read(relayConfigProvider);
     final base = Uri.parse(config.baseUrl);
-    if (gifSearchUri?.origin != base.origin) gifSearchUri = null;
-    if (gifSearchUri == null) {
-      final response = await mediaClient
-          .get(
-            base.resolve('/info'),
-            headers: {'Accept': 'application/nostr+json'},
-          )
-          .timeout(const Duration(seconds: 10));
-      final info = jsonDecode(response.body);
-      final descriptor = info['gif'];
-      bool safe(dynamic path) =>
-          path is String &&
-          RegExp(r'^/[A-Za-z0-9_/-]+$').hasMatch(path) &&
-          !path.contains('//');
-      if (response.statusCode != 200 ||
-          info['supported_extensions'] is! List ||
-          !info['supported_extensions'].contains('buzz-gif') ||
-          descriptor?['provider'] != 'klipy' ||
-          !safe(descriptor['search']) ||
-          !safe(descriptor['share'])) {
-        throw StateError('GIF search unavailable');
-      }
-      gifSearchUri = base.resolve(descriptor['search'] as String);
-    }
-    final url = gifSearchUri!;
     final key = 'klipy-customer-id:${base.origin}';
     final customer = prefs.getString(key) ?? const Uuid().v4();
-    await prefs.setString(key, customer);
-    final body = utf8.encode(
-      jsonEncode({
-        'query': query.trim(),
-        'locale': locale,
-        'customer_id': customer,
-      }),
+    if (!prefs.containsKey(key)) unawaited(prefs.setString(key, customer));
+    gifs = GifPickerSession(
+      base,
+      mediaClient,
+      locale,
+      customer,
+      (url, bytes) => buildNip98AuthHeader(
+        method: 'POST',
+        url: url.toString(),
+        bodyBytes: bytes,
+        nsec: config.nsec,
+      ),
     );
-    final response = await mediaClient
-        .post(
-          url,
-          body: body,
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': buildNip98AuthHeader(
-              method: 'POST',
-              url: url.toString(),
-              bodyBytes: body,
-              nsec: config.nsec,
-            ),
-          },
-        )
-        .timeout(const Duration(seconds: 12));
-    if (response.statusCode != 200) throw StateError('GIF search failed');
-    final items = jsonDecode(response.body)['data']['data'] as List;
-    return [
-      for (final item in items.whereType<Map>())
-        if (item['type'] == 'gif')
-          if ((item['file']?['sm']?['gif']?['url'] ??
-                  item['file']?['sm']?['webp']?['url'] ??
-                  item['file']?['xs']?['gif']?['url'] ??
-                  item['file']?['md']?['gif']?['url'])
-              case final String url when Uri.tryParse(url)?.scheme == 'https')
-            {'url': url, 'title': item['title'] as String? ?? 'GIF'},
-    ];
   }
-
-  final selectionCancellation = Completer<void>();
   var dismissed = false;
+  var gifStaged = false;
 
   void finish() {
     if (dismissed) return;
     dismissed = true;
-    selectionCancellation.complete();
+    gifs?.close();
     _iosEmojiPickerPresenting = false;
     _nativeEmojiPickerChannel.setMethodCallHandler(null);
     for (final cancel in mediaBytesCancels.values) {
@@ -231,24 +183,21 @@ Future<void> _presentIosEmojiPicker({
 
   _nativeEmojiPickerChannel.setMethodCallHandler((call) async {
     switch (call.method) {
+      case 'gifSupport':
+        return gifs?.discover() ?? false;
       case 'gifSearch':
-        if (onGifSelected == null) throw StateError('GIF search unavailable');
-        return searchGifs(call.arguments as String);
-      case 'selectGif':
-        final url = call.arguments as String;
-        if (onGifSelected == null || Uri.tryParse(url)?.scheme != 'https') {
-          throw StateError('GIF selection unavailable');
-        }
-        final bytes =
-            emojiBytes.lookup(url) ??
-            await MediaImageProvider(
-              url: url,
-              auth: mediaAuth,
-              client: mediaClient,
-              diskCache: mediaDiskCache,
-            ).loadEncodedBytes(cancel: selectionCancellation.future);
-        if (!dismissed && context.mounted) onGifSelected(bytes);
+        final args = call.arguments as Map;
+        return gifs!.search(args['id'] as int, args['query'] as String);
+      case 'cancelGifSearch':
+        gifs?.cancelSearch(call.arguments as int);
         return null;
+      case 'selectGif':
+        final gif = gifs?.selection(call.arguments as String);
+        if (gifStaged || gif == null || dismissed || !context.mounted) {
+          return false;
+        }
+        gifStaged = onGifSelected!(gif);
+        return gifStaged;
       case 'mediaBytes':
         // The sheet decodes custom emoji itself but loads their bytes here, so
         // each emoji downloads once into the media disk cache that chat

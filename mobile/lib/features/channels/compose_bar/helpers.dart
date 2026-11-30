@@ -237,7 +237,7 @@ void _runComposerAction(VoidCallback action) {
 void _showComposerEmojiPicker(
   BuildContext context,
   ValueChanged<String> onSelect,
-  ValueChanged<Uint8List> onGifSelected,
+  bool Function(ComposerGif) onGifSelected,
   VoidCallback onDismiss,
 ) {
   showEmojiPicker(
@@ -903,34 +903,24 @@ VoidCallback _composerEmojiAction(
   ValueNotifier<_AttachmentSurface> attachmentSurface,
   ValueNotifier<bool> isEmojiPickerOpen,
   ValueChanged<String> insertEmoji,
-  void Function(XFile, _PendingAttachmentKind) queueAttachment,
+  bool Function(ComposerGif) onGifSelected,
 ) => () {
   if (isEmojiPickerOpen.value) return;
   _dismissComposerKeyboard(focusNode);
   inputTool.value = null;
   attachmentSurface.value = _AttachmentSurface.closed;
   isEmojiPickerOpen.value = true;
-  _showComposerEmojiPicker(
-    context,
-    insertEmoji,
-    (bytes) => queueAttachment(
-      XFile.fromData(bytes, name: 'GIF'),
-      _PendingAttachmentKind.image,
-    ),
-    () {
-      if (!context.mounted) return;
-      isEmojiPickerOpen.value = false;
-      focusNode.requestFocus();
-      // Native sheets can hide the keyboard without removing Flutter focus.
-      // Wait for an unfocused draft to reconnect before showing its keyboard.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!context.mounted || !focusNode.hasFocus) return;
-        unawaited(
-          SystemChannels.textInput.invokeMethod<void>('TextInput.show'),
-        );
-      });
-    },
-  );
+  _showComposerEmojiPicker(context, insertEmoji, onGifSelected, () {
+    if (!context.mounted) return;
+    isEmojiPickerOpen.value = false;
+    focusNode.requestFocus();
+    // Native sheets can hide the keyboard without removing Flutter focus.
+    // Wait for an unfocused draft to reconnect before showing its keyboard.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!context.mounted || !focusNode.hasFocus) return;
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+    });
+  });
 };
 
 OverlayPortalController _useComposerSuggestionPortal(BuildContext context) {

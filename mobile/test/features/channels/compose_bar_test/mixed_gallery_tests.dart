@@ -42,6 +42,77 @@ class _MixedGalleryService extends _FakeVideoUploadService {
 }
 
 void _mixedGalleryTests() {
+  testWidgets(
+    'GIF sends the original URL without imeta and reports after delivery',
+    (tester) async {
+      const channel = MethodChannel('buzz/native_emoji_picker');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final events = <String>[];
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: _TrayPickerService(),
+          overrides: [
+            mediaHttpClientProvider.overrideWithValue(
+              http_testing.MockClient((req) async {
+                switch (req.url.path) {
+                  case '/info':
+                    return http.Response(
+                      '{"supported_extensions":["buzz-gif"],"gif":{"provider":"klipy","search":"/search","share":"/share"}}',
+                      200,
+                    );
+                  case '/search':
+                    return http.Response(
+                      '{"data":{"data":[{"type":"gif","slug":"cat","file":{"md":{"gif":{"url":"https://cdn.example/full.gif"}},"sm":{"webp":{"url":"https://cdn.example/small.webp"}}}}]}}',
+                      200,
+                    );
+                  case '/share':
+                    events.add('share');
+                    return http.Response('', 503);
+                  default:
+                    throw StateError('Unexpected request');
+                }
+              }),
+            ),
+          ],
+          onSend: (text, mentions, {mediaTags = const []}) async {
+            events.add('sent $text $mediaTags');
+          },
+        ),
+      );
+      await tester.tap(find.text('Message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Emoji'));
+      await tester.pumpAndSettle();
+      Future<dynamic> native(String method, [Object? args]) async {
+        dynamic value;
+        await messenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(MethodCall(method, args)),
+          (reply) {
+            value = channel.codec.decodeEnvelope(reply!);
+          },
+        );
+        return value;
+      }
+
+      expect(await native('gifSupport'), true);
+      await native('gifSearch', {'id': 1, 'query': 'cat'});
+      expect(await native('selectGif', 'cat'), true);
+      expect(await native('selectGif', 'cat'), false);
+      await native('dismissed');
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Remove attachment'), findsOneWidget);
+      expect(events, isEmpty);
+      await _expandComposer(tester);
+      await _tapComposerControl(tester, 'Send');
+      await tester.pumpAndSettle();
+      expect(events, ['sent https://cdn.example/full.gif []', 'share']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   for (final filename in [
     'camera.MOV',
     'clip.mp4',

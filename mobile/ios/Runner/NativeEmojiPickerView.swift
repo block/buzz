@@ -6,7 +6,9 @@ import UIKit
 struct NativeEmojiPickerView: View {
   let data: NativeEmojiPickerData
   let appearance: NativeEmojiPickerAppearance
-  let showGifs: Bool
+  let discoverGifs: Bool
+  @State private var showGifs = false
+  @State private var stagingGif = false
   @State private var gifsSelected = false
   let largeEmoji: Bool
   let onSelect: (String) -> Void
@@ -36,7 +38,7 @@ struct NativeEmojiPickerView: View {
     onSkinToneChanged: @escaping (Int) -> Void,
     onClose: @escaping () -> Void
   ) {
-    self.showGifs = showGifs
+    self.discoverGifs = showGifs
     self.data = data
     self.appearance = appearance
     self.largeEmoji = largeEmoji
@@ -58,6 +60,7 @@ struct NativeEmojiPickerView: View {
       VStack(spacing: 0) {
         if showGifs {
           ContentSegments(selection: $gifsSelected)
+          .disabled(stagingGif)
           .frame(height: 32)
           .padding(.horizontal, 16)
           .padding(.top, 20)
@@ -68,7 +71,17 @@ struct NativeEmojiPickerView: View {
         }
         Divider().overlay(Color(uiColor: appearance.divider))
         if gifsSelected {
-          LiveGIFGrid(query: query, fallbackColor: appearance.secondaryText, onStaged: onClose)
+          LiveGIFGrid(query: query, fallbackColor: appearance.secondaryText) { slug in
+            guard gifsSelected, !stagingGif else { return }
+            stagingGif = true
+            Task { @MainActor in
+              guard stagingGif, gifsSelected else { return }
+              let staged = await NativeEmojiPickerCoordinator.stageGif(slug)
+              if staged && stagingGif && gifsSelected { onClose() }
+              stagingGif = false
+            }
+          }
+          .disabled(stagingGif)
         } else {
           pickerContent.overlay(alignment: .bottom) {
             if showGifs && query.isEmpty {
@@ -87,6 +100,14 @@ struct NativeEmojiPickerView: View {
       }
       .ignoresSafeArea(.container, edges: showGifs ? .bottom : [])
       .background(Color(uiColor: appearance.surface))
+    }
+    .interactiveDismissDisabled(stagingGif)
+    .onDisappear { stagingGif = false }
+    .task {
+      if discoverGifs {
+        let supported = await NativeEmojiPickerCoordinator.supportsGifs()
+        if !Task.isCancelled { showGifs = supported }
+      }
     }
   }
 
@@ -617,13 +638,11 @@ private struct ContentSegments: UIViewRepresentable {
 private struct LiveGIFGrid: View {
   let query: String
   let fallbackColor: UIColor
-  let onStaged: () -> Void
-  @State private var staging = false
-  @State private var selectionFailed = false
+  let onSelect: (String) -> Void
   @State private var rows: [[String: String]] = []
   @State private var loading = true
   @State private var failed = false
-  @State private var retry = 0
+
 
   var body: some View {
     VStack {
@@ -631,7 +650,7 @@ private struct LiveGIFGrid: View {
         if loading {
           ProgressView().padding()
         } else if failed {
-          Button("Retry GIF search") { retry += 1 }.padding()
+          Text("GIF search unavailable").padding()
         } else if rows.isEmpty {
           Text("No GIFs found").padding()
         } else {
@@ -639,17 +658,7 @@ private struct LiveGIFGrid: View {
             ForEach(rows.indices, id: \.self) { index in
               if let raw = rows[index]["url"], let url = URL(string: raw) {
                 Button {
-                  guard !staging else { return }
-                  staging = true
-                  Task {
-                    defer { staging = false }
-                    do {
-                      try await NativeEmojiPickerCoordinator.stageGif(url)
-                      onStaged()
-                    } catch {
-                      selectionFailed = true
-                    }
-                  }
+                  if let slug = rows[index]["slug"] { onSelect(slug) }
                 } label: {
                   NativeEmojiRemoteImage(url: url, fallbackColor: fallbackColor, maximumPixelSize: 300)
                     .id(url)
@@ -660,7 +669,6 @@ private struct LiveGIFGrid: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(staging)
                 .accessibilityLabel(rows[index]["title"] ?? "GIF")
                 .accessibilityIdentifier("gif-result")
               }
@@ -674,10 +682,7 @@ private struct LiveGIFGrid: View {
         .foregroundStyle(.secondary)
         .padding(.bottom, 16)
     }
-    .alert("Couldn’t add GIF", isPresented: $selectionFailed) {
-      Button("OK", role: .cancel) {}
-    }
-    .task(id: "\(retry):\(query)") {
+    .task(id: query) {
       loading = true
       do {
         if !query.isEmpty { try await Task.sleep(nanoseconds: 400_000_000) }

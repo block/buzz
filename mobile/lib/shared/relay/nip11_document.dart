@@ -18,10 +18,16 @@ const nip11Deadline = Duration(seconds: 10);
 Future<Object?> fetchNip11Document(
   http.Client client,
   Uri uri, {
+  Future<void>? cancel,
   Duration deadline = nip11Deadline,
   bool followRedirects = true,
 }) async {
   final abort = Completer<void>();
+  void stop() {
+    if (!abort.isCompleted) abort.complete();
+  }
+
+  cancel?.then((_) => stop());
   final request = http.AbortableRequest('GET', uri, abortTrigger: abort.future)
     ..followRedirects = followRedirects
     ..headers['Accept'] = 'application/nostr+json';

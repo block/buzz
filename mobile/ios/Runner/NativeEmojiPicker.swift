@@ -65,28 +65,34 @@ final class NativeEmojiPickerCoordinator: NSObject,
   @MainActor
   static func searchGifs(_ query: String) async throws -> [[String: String]] {
     guard let channel = activeCoordinator?.channel else { throw NativeEmojiMediaBytesError() }
-    return try await withCheckedThrowingContinuation { continuation in
-      channel.invokeMethod("gifSearch", arguments: query) { result in
-        if let rows = result as? [[String: String]] {
-          continuation.resume(returning: rows)
-        } else {
-          continuation.resume(throwing: NativeEmojiMediaBytesError())
+    nextMediaRequestID += 1
+    let id = nextMediaRequestID
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await withCheckedThrowingContinuation { continuation in
+        channel.invokeMethod("gifSearch", arguments: ["id": id, "query": query]) { result in
+          if let rows = result as? [[String: String]] { continuation.resume(returning: rows) }
+          else { continuation.resume(throwing: NativeEmojiMediaBytesError()) }
         }
       }
+    } onCancel: {
+      Task { @MainActor in channel.invokeMethod("cancelGifSearch", arguments: id) }
     }
   }
 
   @MainActor
-  static func stageGif(_ url: URL) async throws {
-    guard let coordinator = activeCoordinator else { throw NativeEmojiMediaBytesError() }
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      coordinator.channel.invokeMethod("selectGif", arguments: url.absoluteString) { result in
-        if result is FlutterError {
-          continuation.resume(throwing: NativeEmojiMediaBytesError())
-        } else {
-          continuation.resume()
-        }
-      }
+  static func supportsGifs() async -> Bool {
+    guard let channel = activeCoordinator?.channel else { return false }
+    return await withCheckedContinuation { continuation in
+      channel.invokeMethod("gifSupport", arguments: nil) { continuation.resume(returning: $0 as? Bool == true) }
+    }
+  }
+
+  @MainActor
+  static func stageGif(_ slug: String) async -> Bool {
+    guard let channel = activeCoordinator?.channel else { return false }
+    return await withCheckedContinuation { continuation in
+      channel.invokeMethod("selectGif", arguments: slug) { continuation.resume(returning: $0 as? Bool == true) }
     }
   }
 
@@ -144,7 +150,7 @@ final class NativeEmojiPickerCoordinator: NSObject,
       onClose: { [weak self] in self?.dismiss() }
     )
     let controller = UIHostingController(rootView: content)
-    if #available(iOS 16.4, *), content.showGifs {
+    if #available(iOS 16.4, *), content.discoverGifs {
       // Lay out from the presented sheet bounds, including the home-indicator region.
       controller.safeAreaRegions = .keyboard
     }
