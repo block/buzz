@@ -3,6 +3,8 @@ import 'package:buzz/shared/widgets/duo_toolbar.dart';
 import 'package:buzz/shared/widgets/app_list_card.dart';
 import 'package:buzz/shared/widgets/agent_artwork_panel.dart';
 import 'package:buzz/shared/agents/remote_agents.dart';
+import 'package:buzz/shared/hosted/hosted_environment.dart';
+import 'package:buzz/shared/hosted/organization_environment.dart';
 import 'package:buzz/shared/me/me_sync.dart';
 import 'package:buzz/shared/me/default_agent.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
@@ -247,36 +249,44 @@ void main() {
       findsOneWidget,
     );
     await tester.pumpAndSettle();
-    expect(find.byTooltip('Copy public key'), findsOneWidget);
-    final semantics = tester.ensureSemantics();
-    final platformCalls = <MethodCall>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async {
-        platformCalls.add(call);
-        return null;
-      },
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    final relay = Uri.parse(h.community.relayUrl);
+    final hidesPublicKey =
+        OrganizationEnvironment.protects(relay) ||
+        HostedEnvironment.requiresAuth(relay.host);
+    if (hidesPublicKey) {
+      expect(find.byTooltip('Copy public key'), findsNothing);
+    } else {
+      expect(find.byTooltip('Copy public key'), findsOneWidget);
+      final semantics = tester.ensureSemantics();
+      final platformCalls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
-        null,
-      ),
-    );
-    final keyRow = find.byTooltip('Copy public key');
-    await Scrollable.ensureVisible(tester.element(keyRow), alignment: .5);
-    await tester.tapAt(tester.getTopLeft(keyRow) + const Offset(8, 8));
-    await tester.pumpAndSettle();
-    expect(
-      platformCalls.where((call) => call.method == 'Clipboard.setData'),
-      hasLength(1),
-    );
-    expect(
-      platformCalls.where((call) => call.method == 'HapticFeedback.vibrate'),
-      hasLength(1),
-    );
-    expect(find.bySemanticsLabel('Copied public key'), findsOneWidget);
-    semantics.dispose();
+        (call) async {
+          platformCalls.add(call);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final keyRow = find.byTooltip('Copy public key');
+      await Scrollable.ensureVisible(tester.element(keyRow), alignment: .5);
+      await tester.tapAt(tester.getTopLeft(keyRow) + const Offset(8, 8));
+      await tester.pumpAndSettle();
+      expect(
+        platformCalls.where((call) => call.method == 'Clipboard.setData'),
+        hasLength(1),
+      );
+      expect(
+        platformCalls.where((call) => call.method == 'HapticFeedback.vibrate'),
+        hasLength(1),
+      );
+      expect(find.bySemanticsLabel('Copied public key'), findsOneWidget);
+      semantics.dispose();
+    }
 
     await tester.pumpAndSettle();
     expect(find.byTooltip('Delete agent'), findsNothing);
@@ -312,7 +322,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await Scrollable.ensureVisible(
-      tester.element(find.byTooltip('Copy public key')),
+      tester.element(
+        hidesPublicKey
+            ? find.text('Management')
+            : find.byTooltip('Copy public key'),
+      ),
       alignment: .5,
     );
     expect(tester.takeException(), isNull);
@@ -394,7 +408,7 @@ void main() {
       );
       expect(
         tester.getTopLeft(find.text('Delete agent')).dy,
-        greaterThan(tester.getTopLeft(find.text('Public key')).dy),
+        greaterThan(tester.getTopLeft(find.text('Instructions')).dy),
       );
       final deleteCard = find.ancestor(
         of: find.text('Delete agent'),
