@@ -7,16 +7,20 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="bestie-transcripts/"/>
+        <exclude domain="file" path="composer-transcripts/"/>
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml"/>
         <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration.xml"/>
         <exclude domain="file" path="diagnostics_install_id"/>
+        <exclude domain="sharedpref" path="buzz_push.xml"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="bestie-transcripts/"/>
+        <exclude domain="file" path="composer-transcripts/"/>
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml"/>
         <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration.xml"/>
         <exclude domain="file" path="diagnostics_install_id"/>
+        <exclude domain="sharedpref" path="buzz_push.xml"/>
     </device-transfer>
 </data-extraction-rules>

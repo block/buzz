@@ -1,21 +1,33 @@
+import 'package:flutter/foundation.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
+
+import 'diagnostic_reporter.dart';
+import 'relay_error_tags.dart';
 
 /// The one filter every Dart report, breadcrumb and count passes through
 /// before it leaves the device. Reports the native SDKs capture themselves
 /// (native crashes, app hangs) do not pass through it.
 ///
 /// It removes URL query strings and fragments, keeps only attributes on the
-/// allowed list, and drops breadcrumbs that are not from the app's fixed list.
+/// allowed list, drops breadcrumbs that are not from the app's fixed list, and
+/// replaces an error's text unless it is a Dart programmer error.
 /// See "One filter before anything leaves" in
 /// `docs/mobile-diagnostic-reporting.md`.
 abstract final class DiagnosticFilter {
   /// Breadcrumb category the app writes for networking events.
   static const networkCategory = 'network';
 
+  /// Breadcrumb category the app writes for the screen the person moved to.
+  static const navigationCategory = 'navigation';
+
+  /// The one data key of a navigation breadcrumb: a `DiagnosticScreen` name.
+  static const screenKey = 'screen';
+
   /// Breadcrumb category of the SDK's foreground/background entries.
   static const lifecycleCategory = 'app.lifecycle';
 
-  /// Tag carrying the random per-installation identifier on every report.
+  /// Tag carrying the random per-installation identifier on every report, and
+  /// the attribute that carries it on every count.
   static const installIdTag = 'install.id';
 
   /// Attributes the app itself sets on counts and breadcrumbs.
@@ -25,10 +37,15 @@ abstract final class DiagnosticFilter {
   /// version, the release, the member, and the operating system and device.
   static const _sdkAttributePrefixes = ['sentry.', 'user.', 'os.', 'device.'];
 
-  /// Fixed wording that replaces an error's own text.
+  /// Fixed wording that replaces an error's own text, except for Dart's
+  /// programmer-error types.
   static const removedText = 'Error text removed before sending.';
 
-  static const _breadcrumbCategories = {networkCategory, lifecycleCategory};
+  static const _breadcrumbCategories = {
+    networkCategory,
+    navigationCategory,
+    lifecycleCategory,
+  };
 
   /// Device fields that may leave: the hardware and its state, never the
   /// name a person gave it or its locale and timezone.
@@ -113,6 +130,60 @@ abstract final class DiagnosticFilter {
     'trace',
   };
 
+  /// Whether the text of the error [throwable] may leave the device. Dart's
+  /// programmer-error types qualify because developers write their messages,
+  /// for example "Bad state: Using "ref" when a widget is about to or has been
+  /// unmounted is unsafe." The risk, accepted, is a message that interpolates
+  /// a value. The SDK names a [FlutterError] an `AssertionError` because it
+  /// implements one, so this checks the error itself rather than the type
+  /// name the report carries.
+  static bool _keepsText(Object? throwable) => switch (throwable) {
+    FlutterError() => false,
+    StateError() ||
+    TypeError() ||
+    AssertionError() ||
+    UnsupportedError() => true,
+    _ => false,
+  };
+
+  /// The longest first line of a kept error's text that may leave the device.
+  static const _keptTextLimit = 200;
+
+  /// The first line of a kept error's [text], or [removedText] when that line
+  /// may hold a URL or is long. Where a URL ends in free text is ambiguous, so
+  /// none is kept: a `://`, a `?` or `#` after a `:` in the same word (a
+  /// `mailto:` link has no `//`), or any other `?` or `#` followed by anything
+  /// but closing punctuation before the next space replaces the line. So
+  /// nullable types such as `List<String?>` keep a type error readable.
+  /// Object identity hashes (`RenderFlex#1a2b3`) are removed first, so
+  /// Flutter and Riverpod messages that name an object stay readable. A long
+  /// line, or the lines after the first, usually quote other text, such as a
+  /// response body or a wrapped error. A line holding a key-like token (a run
+  /// of 24 or more letters, digits or `+/=._-` that includes a digit, such as
+  /// an `nsec1` key, a hex public key or a bearer token) is replaced too.
+  static String _keptText(String text) {
+    final lineEnd = _lineBreak.firstMatch(text)?.start ?? text.length;
+    // Replaced without scanning: only a line made mostly of identity hashes
+    // could come under the limit after their removal.
+    if (lineEnd > 2 * _keptTextLimit) return removedText;
+    final line = text.substring(0, lineEnd).replaceAll(_identityHash, '');
+    return line.length > _keptTextLimit ||
+            line.contains(_mayHoldUrl) ||
+            line.contains(_mayHoldKey)
+        ? removedText
+        : line;
+  }
+
+  static final _lineBreak = RegExp('[\r\n]');
+  static final _identityHash = RegExp(
+    r'''(?<=[\w>])#[0-9a-f]{5}(?=[?'"`>,.:;)\]}]*(?:\s|$))''',
+  );
+  static final _mayHoldUrl = RegExp(
+    r'''://|:\S*[?#]|[?#](?![?'"`>,.:;)\]}]*(?:\s|$))''',
+  );
+
+  static final _mayHoldKey = RegExp(r'(?=[\w+/=.-]*\d)[\w+/=.-]{24,}');
+
   static final _urlTail = RegExp(
     r'''(\b[a-z][a-z0-9+.-]*://[^\s?#'"]*)[?#][^\s'"]*''',
     caseSensitive: false,
@@ -124,13 +195,18 @@ abstract final class DiagnosticFilter {
 
   /// Whether an attribute [key] may leave the device.
   static bool allowsAttribute(String key) =>
-      appAttributes.contains(key) || _sdkAttributePrefixes.any(key.startsWith);
+      appAttributes.contains(key) ||
+      key == installIdTag ||
+      _sdkAttributePrefixes.any(key.startsWith);
 
-  /// The app tags a report with where it came from and which installation
-  /// sent it; the SDK tags it with its origin and environment.
+  /// The app tags a report with where it came from, which installation sent
+  /// it and, for a relay error, the call and reason class; the SDK tags it
+  /// with its origin and environment.
   static bool _allowsTag(String key) =>
       key == 'operation' ||
       key == installIdTag ||
+      key == RelayErrorTags.callTag ||
+      key == RelayErrorTags.reasonTag ||
       key.startsWith('event.') ||
       allowsAttribute(key);
 
@@ -160,14 +236,22 @@ abstract final class DiagnosticFilter {
         SentryRuntime.fromJson(_only(runtime.toJson(), _runtime)),
     ];
     event.tags?.removeWhere((key, _) => !_allowsTag(key));
+    // Nothing sets additional data today; drop it so nothing later can.
+    // ignore: deprecated_member_use
+    event.extra = null;
     event.message = switch (event.message) {
       final message? => SentryMessage(stripUrlTails(message.formatted)),
       null => null,
     };
     for (final exception in event.exceptions ?? const <SentryException>[]) {
       // An error's text can quote its input, a server's response body or a
-      // URL, so only its type, mechanism type and stack trace are kept.
-      if (exception.value != null) exception.value = removedText;
+      // URL, so only its type, mechanism type and stack trace are kept, and
+      // its text only for the types in [_keepsText].
+      if (exception.value case final value?) {
+        exception.value = _keepsText(exception.throwable)
+            ? _keptText(value)
+            : removedText;
+      }
       exception.mechanism?.data = null;
     }
     event.breadcrumbs = [
@@ -182,6 +266,7 @@ abstract final class DiagnosticFilter {
     if (crumb == null || !_breadcrumbCategories.contains(crumb.category)) {
       return null;
     }
+    if (crumb.category == navigationCategory) return _screenCrumb(crumb);
     crumb.message = switch (crumb.message) {
       final message? => stripUrlTails(message),
       null => null,
@@ -189,6 +274,18 @@ abstract final class DiagnosticFilter {
     if (crumb.category == networkCategory) {
       crumb.data?.removeWhere((key, _) => !appAttributes.contains(key));
     }
+    return crumb;
+  }
+
+  /// A navigation breadcrumb leaves as its screen name and nothing else, and
+  /// only when that name is on the app's list.
+  static Breadcrumb? _screenCrumb(Breadcrumb crumb) {
+    final screen = crumb.data?[screenKey];
+    if (!DiagnosticScreen.values.any((value) => value.name == screen)) {
+      return null;
+    }
+    crumb.message = null;
+    crumb.data = {screenKey: screen};
     return crumb;
   }
 

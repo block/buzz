@@ -1,7 +1,12 @@
 part of '../channels_page_test.dart';
 
 void _filterFeedbackTests(
-  Widget Function({required List<Override> overrides}) buildTestable,
+  Widget Function({
+    required List<Override> overrides,
+    bool realHome,
+    SharedPreferences? prefs,
+  })
+  buildTestable,
 ) {
   testWidgets(
     'deleting an unfiltered section persists offline without filter publication',
@@ -24,6 +29,7 @@ void _filterFeedbackTests(
       final manager = _filterTestManager(onPublish: () => publications++);
       await tester.pumpWidget(
         buildTestable(
+          prefs: prefs,
           overrides: [
             channelsProvider.overrideWith(
               () => _FakeNotifier([
@@ -50,7 +56,6 @@ void _filterFeedbackTests(
                 initialStatus: SessionStatus.disconnected,
               ),
             ),
-            savedPrefsProvider.overrideWithValue(prefs),
             channelFilterProvider.overrideWithValue(manager),
           ],
         ),
@@ -137,12 +142,8 @@ void _filterFeedbackTests(
     );
     await tester.pumpAndSettle();
     expect(find.text('history'), findsNothing);
-    await tester.tap(find.text('Show hidden channels · 1'));
-    await tester.pumpAndSettle();
-    expect(
-      tester.widget<Text>(find.text('history')).style?.fontWeight,
-      FontWeight.w400,
-    );
+    expect(find.text('See all'), findsOneWidget);
+    expect(find.text('forced'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     manager.dispose();
   });
@@ -159,11 +160,19 @@ void _filterFeedbackTests(
         nsec: keys.nsec,
         pubkey: keys.public,
       );
+      final other = Community.create(
+        name: 'Other community',
+        relayUrl: 'https://other.example',
+        nsec: keys.nsec,
+        pubkey: keys.public,
+      );
       await storage.save(community);
+      await storage.save(other);
       await storage.saveActiveId(community.id);
       final relay = _FilterJourneyRelay();
       await tester.pumpWidget(
         buildTestable(
+          prefs: prefs,
           overrides: [
             channelsProvider.overrideWith(
               () => _FakeNotifier([
@@ -192,7 +201,6 @@ void _filterFeedbackTests(
             ),
             communityStorageProvider.overrideWithValue(storage),
             communitySnapshotWriterProvider.overrideWithValue((_) async {}),
-            savedPrefsProvider.overrideWithValue(prefs),
             relaySessionProvider.overrideWith(() => relay),
           ],
         ),
@@ -205,27 +213,29 @@ void _filterFeedbackTests(
       final manager = container.read(channelFilterProvider)!;
       expect(manager.ready, isTrue);
       const reopen = 'Preferences changed. Reopen section options to continue.';
-      FilledButton applyButton() => tester.widget<FilledButton>(
-        find.widgetWithText(FilledButton, 'Apply'),
+      IconButton applyButton() => tester.widget<IconButton>(
+        find.byWidgetPredicate(
+          (widget) => widget is IconButton && widget.tooltip == 'Apply changes',
+        ),
       );
 
       // A push lease write lands while a filter save awaits confirmation: the
       // save completes and the co-staged sort still applies.
-      await tester.tap(find.byTooltip('Channels options'));
+      await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Recent'));
-      await tester.tap(find.text('Unreads'));
-      await tester.tap(find.text('Apply'));
+      await _chooseSectionOption(tester, 'Sort', 'Recent');
+      await _chooseSectionOption(tester, 'View', 'Unreads');
+      await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
       expect(relay.filterPublishes, 1);
-      expect(find.text('Saving…'), findsOneWidget);
+      expect(find.byTooltip('Saving…'), findsOneWidget);
       await communities.reservePushLeaseGeneration(community.id);
       await tester.pumpAndSettle();
       expect(container.read(channelFilterProvider), same(manager));
       expect(find.text(reopen), findsNothing);
       relay.releaseHeld();
       await tester.pumpAndSettle();
-      expect(find.text('Cancel'), findsNothing);
+      expect(find.byTooltip('Apply changes'), findsNothing);
       expect(manager.store.modeFor('channels'), ChannelFilterMode.unreads);
       expect(
         container.read(channelSortProvider).sortModeFor('channels'),
@@ -236,11 +246,11 @@ void _filterFeedbackTests(
       // while it is in flight, then the old read fails. The sheet and manager
       // survive, a sort-only Apply goes through after a reverted filter edit,
       // and the replacement's queued refresh restores write access.
-      await tester.tap(find.byTooltip('Channels options'));
+      await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('All'));
-      await tester.tap(find.text('Unreads'));
-      await tester.tap(find.text('A–Z'));
+      await _chooseSectionOption(tester, 'View', 'All chats');
+      await _chooseSectionOption(tester, 'View', 'Unreads');
+      await _chooseSectionOption(tester, 'Sort', 'A–Z');
       relay.holdNextFilterRead = true;
       unawaited(manager.refresh());
       relay.setReconnecting();
@@ -251,9 +261,9 @@ void _filterFeedbackTests(
       expect(manager.busy, isTrue);
       expect(find.text(reopen), findsNothing);
       expect(applyButton().onPressed, isNotNull);
-      await tester.tap(find.text('Apply'));
+      await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
-      expect(find.text('Cancel'), findsNothing);
+      expect(find.byTooltip('Apply changes'), findsNothing);
       expect(
         container.read(channelSortProvider).sortModeFor('channels'),
         ChannelSortMode.alpha,
@@ -265,9 +275,9 @@ void _filterFeedbackTests(
       expect(manager.store.modeFor('channels'), ChannelFilterMode.unreads);
 
       // A failed load leaves a staged filter edit recoverable from the sheet.
-      await tester.tap(find.byTooltip('Channels options'));
+      await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('All'));
+      await _chooseSectionOption(tester, 'View', 'All chats');
       relay.setReconnecting();
       await tester.pumpAndSettle();
       relay.holdNextFilterRead = true;
@@ -276,29 +286,22 @@ void _filterFeedbackTests(
       relay.releaseHeld(fail: true);
       await tester.pumpAndSettle();
       expect(manager.ready, isFalse);
-      await tester.tap(find.text('Apply'));
+      await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Retry loading preferences'));
       await tester.tap(find.text('Retry loading preferences'));
       await tester.pumpAndSettle();
       expect(manager.ready, isTrue);
-      await tester.tap(find.widgetWithText(FilledButton, 'Apply'));
+      await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
       relay.releaseHeld();
       await tester.pumpAndSettle();
-      expect(find.text('Cancel'), findsNothing);
+      expect(find.byTooltip('Apply changes'), findsNothing);
       expect(manager.store.modeFor('channels'), ChannelFilterMode.all);
 
       // Switching community still abandons the sheet.
-      await tester.tap(find.byTooltip('Channels options'));
+      await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
-      final other = Community.create(
-        name: 'Other community',
-        relayUrl: 'https://other.example',
-        nsec: keys.nsec,
-        pubkey: keys.public,
-      );
-      await communities.addCommunity(other);
       await communities.switchCommunity(other.id);
       await tester.pumpAndSettle();
       expect(find.text(reopen), findsOneWidget);
