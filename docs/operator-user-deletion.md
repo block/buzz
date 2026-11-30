@@ -12,23 +12,26 @@ umask 077
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/user-deletion.XXXXXXXX")
 echo "Operator reports in $OUT"
 ud() { buzz-admin user-deletions "$@"; }
-PREVIEW=$(ud submit --read-only --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" | jq -er .id)
+DELETE_ID=$(ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" | jq -er .id)
 preview_rc=0
-ud run "$PREVIEW" --read-only --write-row-ids "$OUT/preview.ndjson" > "$OUT/preview-run.json" || preview_rc=$?
+ud run "$DELETE_ID" --read-only --write-row-ids "$OUT/preview.ndjson" > "$OUT/preview-run.json" || preview_rc=$?
 ```
 
-A preview needs no approval. Identical submissions reuse the saved request. A completed rerun returns immediately. For an existing request, use the original report files to verify earlier stages.
+Each read-only run started from `DELETE_ID` creates a fresh preview of the same saved inventory and needs its own report path. It runs all stages without approval. To inspect it while it runs, read the ID from the first line of its row file with `head -n 1 "$OUT/preview.ndjson" | jq -er .request_id`, then run `buzz-admin user-deletions inspect <UUID>` against the same database.
 
 ## 2. Inspect the preview
 
+On completion or exit 3, the result JSON contains the preview ID in `.id`. If the command failed before returning JSON, set `PREVIEW` to the UUID from the error and start with the `ud inspect` line below. An error before preview creation has no new ID.
+
 ```bash
+PREVIEW=$(jq -er .id "$OUT/preview-run.json")
 ud inspect "$PREVIEW" > "$OUT/preview.json"
 jq '{target, status, inventory_manifest, stages: [.stage_history[] |
     {stage, target_community_id, status, last_error, result: .metadata_json.result}]}' "$OUT/preview.json"
 echo "Preview exit code: $preview_rc"
 ```
 
-On exit 3, inspect the current stage. If the invocation reached its 100-handler limit, repeat the same run and inspection. If a community is already quiescing or fenced, wait for its deletion to progress before resuming. For a failure, inspect `execution.last_error` and the stage error, fix the cause and observe `next_attempt_at` before retrying. Resume with the same request ID and file. Preserve a file ending in a partial line and use a new path for subsequent attempts.
+On exit 3, inspect the current stage. If the invocation reached its 100-handler limit, resume the preview and inspect again. If a community is already quiescing or fenced, wait for its deletion to progress before resuming. For a failure, inspect `execution.last_error` and the stage error, fix the cause and observe `next_attempt_at` before retrying. To resume, run `ud run "$PREVIEW" --read-only --write-row-ids "$OUT/preview.ndjson"` and inspect `"$PREVIEW"` again. Preserve a file ending in a partial line and use a new path for subsequent attempts.
 
 ## 3. Verify the preview for this user
 
@@ -39,21 +42,19 @@ counts() { jq -r 'select(.record != "attempt") |
 counts "$OUT/preview.ndjson"
 ```
 
-Match the saved target to the user. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Check a sample of selected event keys and storage versions against the source and confirm they still exist. Review any unexpected selection, omission, or shared-file decision before continuing. See the [SQL and storage verification commands](operator-user-deletion-preview.md).
+Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Check a sample of selected event keys and storage versions against the source and confirm they still exist. Review any unexpected selection, omission, or shared-file decision before continuing. See the [SQL and storage verification commands](operator-user-deletion-preview.md).
 
 ## 4. Approve the deletion and run it with a separate row file
 
-On the disposable environment, submit a **deletion request for the same user**. If you switch environments, repeat steps 1–3 there first. Set `APPROVED_BY` to the approving operator. Inspect the deletion request's own inventory. The comparison below prints any changes since the preview.
+Use the original `DELETE_ID` from step 1. If you switch environments, repeat steps 1–3 there first. Set `APPROVED_BY` to the approving operator. Inspect the original and verify that its inventory digest matches the preview you reviewed.
 
 ```bash
-DELETE_ID=$(ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" | jq -er .id)
 ud inspect "$DELETE_ID" > "$OUT/delete-before.json"
-jq '{id, target, status, inventory_manifest, inventory_digest}' "$OUT/delete-before.json"
-diff -u <(jq -S .inventory_manifest "$OUT/preview.json") \
-        <(jq -S .inventory_manifest "$OUT/delete-before.json") || test "$?" -eq 1
+jq '{id, target, status, inventory_digest}' "$OUT/delete-before.json"
+test "$(jq -er .inventory_digest "$OUT/preview.json")" = "$(jq -er .inventory_digest "$OUT/delete-before.json")"
 ```
 
-Resolve differences before approving. For a fresh deletion, approve exactly the digest you inspected, then run. For an already started deletion, review its history and resume using its existing report.
+Approve the original inventory and run deletion. For a deletion already in progress, resume it with its existing report.
 
 ```bash
 DIGEST=$(jq -er .inventory_digest "$OUT/delete-before.json")

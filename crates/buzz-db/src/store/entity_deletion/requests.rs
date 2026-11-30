@@ -141,7 +141,7 @@ pub fn inventory_digest(inventory: &serde_json::Value) -> Result<String> {
     canonical.sort_all_objects();
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
 }
-pub(super) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
+pub(crate) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
     let inventory = request
         .inventory_manifest
         .as_ref()

@@ -215,7 +215,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let db = Db::from_pool(f.pool.clone());
     let preview = db
         .user_deletion_store()
-        .submit_for_mode(&ordinary.target, "reader", None, true)
+        .create_preview(ordinary.id)
         .await
         .unwrap();
     assert_ne!(preview.id, ordinary.id);

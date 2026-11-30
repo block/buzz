@@ -1,6 +1,6 @@
 # Inspect community memberships for user deletion
 
-Inventory, read-only submission and deletion submission select the subject’s current community and channel memberships, plus communities owned by their direct agents. A saved request keeps the list selected for that run.
+Inventory and submission select the subject’s current community and channel memberships, plus communities owned by their direct agents. Submission saves that list for deletion and every preview of the request.
 
 ## Build and choose a database
 
@@ -31,7 +31,7 @@ Use a different container name and port if those are occupied. A full workflow a
 
 ## Inspect the saved inventory
 
-Use the [operator runbook](operator-user-deletion.md) to run read-only, inspect the saved inventory and verify the selection. Read-only submission stores an independent request under a `read-only:` target. A deletion request for the canonical key requires approval of its own inventory digest. Matching resubmissions reuse the original inventory and progress.
+Use the [operator runbook](operator-user-deletion.md) to run read-only, inspect the saved inventory and verify the selection. A read-only run copies the original request's saved inventory and prints the new preview ID. Inspect that ID for preview results. Approve the original request's digest to run deletion. Matching resubmissions reuse the original inventory and progress.
 
 ## Optional: local membership fixture for your key
 
@@ -75,10 +75,10 @@ A failed discovery during submission rolls back the request too.
 The saved inventory determines the route for each community on every run and retry. If an outside owner joins after inventory, an exclusively owned community still proceeds to ordinary community deletion after separate approval. Inspect the saved relationship and owner counts for the original decision and the stage history for its outcome.
 The standalone `inventory` command uses a read-only transaction and needs no workflow tables or migrations.
 
-Preview and submission use the same selector. Read-only execution records the ID of each owned
+The standalone `inventory` command and `submit` use the same selector. A preview copies the saved inventory from its original request. Read-only execution records the ID of each owned
 community it would submit. Delete mode submits or reuses the community-deletion
 request for independent approval.
 
-A workflow uses the saved version-2 inventory. An unsupported workflow version is rejected before execution. Inspect an existing request to see its saved scope. Rerunning it resumes progress against that scope.
+A workflow uses the saved version-2 inventory. An unsupported workflow version is rejected before execution. Inspect an existing request to see its saved scope. To resume a preview, pass its preview ID. To resume deletion, pass the original ID.
 
 See [the executor guide](operator-user-deletion-executor.md) for the owned-community completion check and [the preview guide](operator-user-deletion-preview.md) for a full read-only rehearsal.

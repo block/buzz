@@ -108,9 +108,13 @@ async fn execute(
     let target = row.metadata_json["inputs"]["target"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing target input"))?;
-    let subject = target.strip_prefix("read-only:").unwrap_or(target);
+    // Older preview targets contain just the subject after the prefix.
+    let preview = target.strip_prefix("read-only:");
+    let subject = preview
+        .map(|value| value.splitn(3, '/').nth(2).unwrap_or(value))
+        .unwrap_or(target);
     ensure!(
-        options.delete == (target == subject),
+        options.delete == preview.is_none(),
         "execution mode differs from request"
     );
     if row.stage == "purge_media" {
