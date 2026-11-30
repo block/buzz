@@ -277,6 +277,22 @@ A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
 
+**Official channels.** Owners, admins and maintainers mark an open stream or
+forum channel official with kind:9002 `["official", "true"|"false"]`. Like
+`auto_join`, it takes community authority, not a channel role, and the actor
+need not be a channel member; other tags in the same event still need their
+own authority, and the authority is decided again just before commit,
+under the kind:13534 membership-list lock. `true` needs a channel the event leaves open, listed and
+unarchived; either value needs it open. kind:39000 carries the NIP-32 labels
+`["L", "buzz.community"]` and `["l", "official", "buzz.community"]` only while
+the channel is official, open, listed and unarchived. Designation joins nobody
+and changes no access, posting rights or notifications; each change is
+announced by one kind:40099 `official_changed` system message. Clients find
+every official channel a member can read, joined or not, with
+`{"kinds":[39000], "#l":["official"]}`, which the relay matches in SQL before
+`limit`. Treat a complete result as the whole set and a result that reaches
+`limit` as partial.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -286,7 +302,7 @@ All discovery events include a `d` tag set to the channel UUID (NIP-29 addressab
 
 | Kind | Tags | Content |
 |------|------|---------|
-| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels only); `unlisted` (unlisted channels); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
+| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels only); `unlisted` (unlisted channels); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)); `L=buzz.community` and `l=official` (official channels, see [Community maintainers](#community-maintainers)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
 | **39001** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags with role label (`owner`, `admin`) | Admin list |
 | **39002** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags for all members | Member list |
 
