@@ -1944,3 +1944,86 @@ mod postgres_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind};
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_subscriber::prelude::*;
+
+    /// The exported value of attribute `key`; panics if it is repeated.
+    fn attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
+        let mut values = span
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.to_string());
+        let value = values.next();
+        assert!(values.next().is_none(), "{key} exported twice: {span:?}");
+        value
+    }
+
+    /// A command write whose writer pool cannot hand out a connection must
+    /// export the pool timeout, not only the `IngestError` it is mapped into.
+    /// Fails if `Db::begin_event_write_transaction` loses its datastore span,
+    /// or if `persist_command_event` stops going through it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_acquire_timeout_exports_pool_timed_out_on_command_persistence() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("command-span-test")));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Nothing listens on port 1, so every dial is refused and the pool
+        // keeps retrying until its acquire budget runs out.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy test pool");
+        let db = buzz_db::Db::from_pool(pool);
+        let tenant = TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "command-span.example".to_owned(),
+        );
+        let event = EventBuilder::new(Kind::Custom(KIND_DM_OPEN as u16), "")
+            .sign_with_keys(&Keys::generate())
+            .expect("command event");
+
+        let error = match persist_command_event(&db, &tenant, &event, None).await {
+            Err(error) => error,
+            Ok(_) => panic!("an unreachable writer must fail the write"),
+        };
+        // The response the client receives is unchanged.
+        assert!(
+            matches!(error, IngestError::Internal(ref message)
+                if message.starts_with("error: begin transaction: ")),
+            "{error:?}"
+        );
+
+        provider.force_flush().expect("spans flush");
+        let spans = exporter.get_finished_spans().expect("exported spans");
+        let begin = spans
+            .iter()
+            .find(|span| span.name == "begin_event_write_transaction")
+            .expect("begin_event_write_transaction exports its own datastore span");
+        assert_eq!(
+            attribute(begin, "error.type").as_deref(),
+            Some("pool_timed_out")
+        );
+        assert_eq!(attribute(begin, "db.pool.role").as_deref(), Some("writer"));
+
+        let persist = spans
+            .iter()
+            .find(|span| span.name == "persist_command_event")
+            .expect("persist_command_event datastore span");
+        assert_eq!(
+            attribute(persist, "error.type").as_deref(),
+            Some("ingest_internal")
+        );
+    }
+}

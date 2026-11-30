@@ -14,12 +14,19 @@ use std::future::Future;
 use crate::error::DatastoreSpanError;
 use crate::DbPoolRole;
 
+/// `error.type` of a history read that waited out its admission permit. The
+/// error it returns is the retryable [`sqlx::Error::PoolTimedOut`], but no
+/// pool was asked for a connection, so exporting that name would blame a
+/// reader pool that may be idle.
+pub const ADMISSION_TIMED_OUT: &str = "admission_timed_out";
+
 /// The pool that served an operation, and the route that chose it. Opaque.
 #[derive(Clone, Copy)]
 pub struct Route {
     pool: DbPoolRole,
     decision: &'static str,
     reason: &'static str,
+    admission_expired: bool,
 }
 
 tokio::task_local! {
@@ -36,6 +43,20 @@ pub(crate) fn set_route(pool: DbPoolRole, decision: &'static str, reason: &'stat
             pool,
             decision,
             reason,
+            admission_expired: false,
+        }))
+    });
+}
+
+/// Mark the route of the innermost enclosing `#[datastore_span]` as ended by
+/// an expired admission wait: the operation's `PoolTimedOut` is then recorded
+/// as [`ADMISSION_TIMED_OUT`]. Call it right after the rejecting
+/// [`set_route`]; a later route decision clears the mark.
+pub(crate) fn mark_admission_expired() {
+    let _ = ROUTE.try_with(|slot| {
+        slot.set(slot.get().map(|route| Route {
+            admission_expired: true,
+            ..route
         }))
     });
 }
@@ -76,15 +97,28 @@ pub fn record_route(span: &tracing::Span, default_pool: &'static str, route: Opt
 
 /// Record `error`'s fixed classification on `span`: `error.type`, and for a
 /// Postgres error `db.response.status_code` (SQLSTATE) and
-/// `db.error.constraint`.
+/// `db.error.constraint`. `route` is the one recorded for the same span; an
+/// admission expiry replaces the `PoolTimedOut` it returns with
+/// [`ADMISSION_TIMED_OUT`].
 ///
 /// Both driver fields are checked against their expected shape, so a value
 /// that is not a SQLSTATE or a plain identifier is dropped rather than
 /// recorded.
 #[doc(hidden)]
-pub fn record_error<E: DatastoreSpanError + ?Sized>(span: &tracing::Span, error: &E) {
-    span.record("error.type", error.span_error_type());
-    let Some(sqlx::Error::Database(db)) = error.span_sqlx_error() else {
+pub fn record_error<E: DatastoreSpanError + ?Sized>(
+    span: &tracing::Span,
+    error: &E,
+    route: Option<Route>,
+) {
+    let driver = error.span_sqlx_error();
+    let error_type = match (route, driver) {
+        (Some(route), Some(sqlx::Error::PoolTimedOut)) if route.admission_expired => {
+            ADMISSION_TIMED_OUT
+        }
+        _ => error.span_error_type(),
+    };
+    span.record("error.type", error_type);
+    let Some(sqlx::Error::Database(db)) = driver else {
         return;
     };
     if let Some(code) = db.code().filter(|code| is_sqlstate(code)) {

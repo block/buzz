@@ -1573,6 +1573,21 @@ impl Db {
         &self.history_reads
     }
 
+    /// Check one connection out of the reader pool.
+    ///
+    /// A datastore span of its own, on the reader pool. A routed read that
+    /// misses its reader acquire may still be served by the writer, and the
+    /// operation's span then names the writer; this child keeps the typed
+    /// failure (`error.type=pool_timed_out`, `db.pool.role=reader`) so reader
+    /// saturation stays visible in traces.
+    #[datastore_span(name = "acquire_reader", system = "postgresql", pool = "reader")]
+    async fn checkout_reader(
+        read_pool: &PgPool,
+        operation: observability::ReaderOperation,
+    ) -> sqlx::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        observability::acquire_reader_with_legacy_metrics(read_pool, operation).await
+    }
+
     /// Open a reader request transaction and complete the connection-local
     /// half of the fence proof: `BEGIN ISOLATION LEVEL REPEATABLE READ, READ
     /// ONLY`, then observe the heartbeat token/epoch as the transaction's
@@ -1606,18 +1621,17 @@ impl Db {
         // `read_pool` separately would spend a second budget whenever the
         // capability is uncached — i.e. after a failed boot ping, which is
         // precisely the reader-unavailable case the bound must hold for.
-        let mut conn =
-            match observability::acquire_reader_with_legacy_metrics(read_pool, operation).await {
-                Ok(conn) => conn,
-                Err(sqlx::Error::PoolTimedOut) => {
-                    tracing::warn!("reader pool acquire timed out");
-                    return Err("reader_acquire_timeout");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "reader connection acquire failed");
-                    return Err("reader_validation_error");
-                }
-            };
+        let mut conn = match Self::checkout_reader(read_pool, operation).await {
+            Ok(conn) => conn,
+            Err(sqlx::Error::PoolTimedOut) => {
+                tracing::warn!("reader pool acquire timed out");
+                return Err("reader_acquire_timeout");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reader connection acquire failed");
+                return Err("reader_validation_error");
+            }
+        };
         // The proof is the reader's first wire round trip (no pre-acquire
         // ping, see `connect_read_pool`), so it carries the liveness bound:
         // a half-open socket to a vanished reader would otherwise hang the
@@ -1896,6 +1910,10 @@ impl Db {
     /// `community`, so the compiler rejects a raw transaction or one admitted
     /// for another community. Outside this crate, [`AdmittedTx::commit`] is
     /// the only commit path; see [`AdmittedTx`] for the in-crate limit.
+    ///
+    /// Its own datastore span, so a writer acquire timeout is recorded with
+    /// its typed error even when the caller maps the error into its own type.
+    #[datastore_span(name = "begin_event_write_transaction", system = "postgresql")]
     pub async fn begin_event_write_transaction(
         &self,
         community: CommunityId,
@@ -2061,7 +2079,11 @@ impl Db {
         let history = operation == observability::ReaderOperation::SubscriptionHistory;
         let permit = if history {
             let Some(permit) = self.history_reads.admit(history_reads::PERMIT_WAIT).await else {
-                return Err(Self::reject_history_read(path, "history_read_cap"));
+                let rejected = Self::reject_history_read(path, "history_read_cap");
+                // The client still gets the retryable `PoolTimedOut`, but no
+                // reader was asked for a connection: the span says so.
+                crate::datastore_span::mark_admission_expired();
+                return Err(rejected);
             };
             Some(permit)
         } else {
@@ -2391,6 +2413,199 @@ mod span_route_tests {
     #[datastore_span(name = "outer_test", system = "postgresql")]
     async fn outer_with_routed_child() -> crate::Result<()> {
         routed(&[("replica", "covered")]).await
+    }
+
+    /// Every value a span field was given, with the name of the span it was
+    /// given to.
+    type NamedRecords = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    struct NamedCapture(String, NamedRecords);
+
+    impl Visit for NamedCapture {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let mut records = self.1.lock().expect("capture lock");
+            records.push((self.0.clone(), field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct NamedSpanRecords(NamedRecords);
+
+    impl<S> Layer<S> for NamedSpanRecords
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
+            let name = attrs.metadata().name().to_owned();
+            attrs.record(&mut NamedCapture(name, Arc::clone(&self.0)));
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            context: Context<'_, S>,
+        ) {
+            let name = context
+                .span(id)
+                .map(|span| span.name().to_owned())
+                .unwrap_or_default();
+            values.record(&mut NamedCapture(name, Arc::clone(&self.0)));
+        }
+    }
+
+    /// Run `operation` and return what each of its spans recorded.
+    async fn named_records<T>(operation: impl std::future::Future<Output = T>) -> (T, NamedFields) {
+        let records = NamedRecords::default();
+        let subscriber =
+            tracing_subscriber::registry().with(NamedSpanRecords(Arc::clone(&records)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let output = operation.await;
+        let records = records.lock().expect("capture lock").clone();
+        (output, NamedFields(records))
+    }
+
+    struct NamedFields(Vec<(String, String, String)>);
+
+    impl NamedFields {
+        /// The single value `field` was given on `span`; panics if it was
+        /// recorded twice.
+        fn once(&self, span: &str, field: &str) -> Option<&str> {
+            let mut values = self
+                .0
+                .iter()
+                .filter(|(s, f, _)| s == span && f == field)
+                .map(|(_, _, value)| value.as_str());
+            let value = values.next();
+            assert!(
+                values.next().is_none(),
+                "{span}.{field} recorded twice: {:?}",
+                self.0
+            );
+            value
+        }
+    }
+
+    /// A lazy reader pool whose server accepts TCP and never answers, so every
+    /// acquire runs out `Db::READER_ACQUIRE_TIMEOUT` mid-dial.
+    async fn unresponsive_reader_pool() -> sqlx::PgPool {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let url = format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable");
+        let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parse url");
+        Db::read_pool_options(1).connect_lazy_with(options)
+    }
+
+    /// An armed `Db` whose writer and reader pools are never answered, with
+    /// the replica fence open for bounded reads.
+    async fn unreachable_db(reader: sqlx::PgPool) -> Db {
+        let writer = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy writer pool");
+        let mut db = Db::from_pools(writer, reader);
+        db.fence().force_open_for_tests(chrono::Utc::now());
+        db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
+        db
+    }
+
+    #[datastore_span(name = "history_admission_test", system = "postgresql")]
+    async fn routed_history_read(db: &Db) -> crate::Result<()> {
+        db.route_read(
+            "admission_test",
+            super::RoutePredicate::Bounded,
+            super::observability::ReaderOperation::SubscriptionHistory,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[datastore_span(name = "authorization_fallback_test", system = "postgresql")]
+    async fn routed_authorization_read(db: &Db) -> crate::Result<()> {
+        match db
+            .route_read(
+                "fallback_test",
+                super::RoutePredicate::Bounded,
+                super::observability::ReaderOperation::Authorization,
+            )
+            .await?
+        {
+            super::RouteDecision::Writer => Ok(()),
+            super::RouteDecision::Replica(..) => panic!("an unreachable reader cannot serve"),
+        }
+    }
+
+    /// A history read that waits out its admission permit is shed with the
+    /// retryable `PoolTimedOut`, but it never asked a reader for a connection.
+    /// Its span must not export `pool_timed_out`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn history_admission_expiry_exports_its_own_error_type() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+        let mut held = Vec::new();
+        while let Some(permit) = db.history_reads.admit(std::time::Duration::ZERO).await {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "the fixture must fill the gate");
+
+        let (result, fields) = named_records(routed_history_read(&db)).await;
+
+        // The client still gets the retryable pool timeout.
+        assert!(
+            matches!(result, Err(crate::DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+            "{result:?}"
+        );
+        let span = "history_admission_test";
+        assert_eq!(
+            fields.once(span, "error.type"),
+            Some(crate::datastore_span::ADMISSION_TIMED_OUT)
+        );
+        assert_eq!(fields.once(span, "db.route.decision"), Some("rejected"));
+        assert_eq!(
+            fields.once(span, "db.route.reason"),
+            Some("history_read_cap")
+        );
+        // No reader pool was asked for a connection.
+        assert!(fields.0.iter().all(|(span, ..)| span != "acquire_reader"));
+        assert_eq!(db.history_reads.available(), 0);
+    }
+
+    /// A routed read that misses its reader acquire and is served by the
+    /// writer keeps the reader timeout on a child span, while the operation's
+    /// span names the writer that served it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_fallback_keeps_the_reader_acquire_timeout_on_a_child_span() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+
+        let (result, fields) = named_records(routed_authorization_read(&db)).await;
+
+        result.expect("an authorization read falls back to the writer");
+        let parent = "authorization_fallback_test";
+        assert_eq!(fields.once(parent, "db.pool.role"), Some("writer"));
+        assert_eq!(fields.once(parent, "db.route.decision"), Some("writer"));
+        assert_eq!(
+            fields.once(parent, "db.route.reason"),
+            Some("reader_acquire_timeout")
+        );
+        assert_eq!(fields.once(parent, "error.type"), None);
+
+        let child = "acquire_reader";
+        assert_eq!(fields.once(child, "error.type"), Some("pool_timed_out"));
+        assert_eq!(fields.once(child, "db.pool.role"), Some("reader"));
     }
 
     async fn records<F: std::future::Future<Output = crate::Result<()>>>(

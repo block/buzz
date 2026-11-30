@@ -174,6 +174,7 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
                 ::buzz_db::datastore_span::record_error(
                     &__buzz_datastore_span_7f3a9c,
                     __buzz_datastore_error_7f3a9c,
+                    __buzz_datastore_route_7f3a9c,
                 );
             }
         }

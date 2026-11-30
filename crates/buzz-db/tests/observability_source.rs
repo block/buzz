@@ -154,7 +154,15 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("async fn reader_aurora_capability_on(")
         .expect("routed-reader checkout must precede capability probing")
         .0;
-    assert!(routed_reader.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
+    assert!(routed_reader.contains("Self::checkout_reader(read_pool, operation)"));
+    let reader_checkout = runtime
+        .split_once("async fn checkout_reader(")
+        .expect("runtime must expose the instrumented reader checkout")
+        .1
+        .split_once("async fn proved_reader(")
+        .expect("reader checkout must precede the routed-reader checkout")
+        .0;
+    assert!(reader_checkout.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
     let event_write_transaction = runtime
         .split_once("pub async fn begin_event_write_transaction(")
         .expect("runtime must expose the public event-write transaction seam")
