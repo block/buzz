@@ -6,7 +6,7 @@ Send Later
 
 `draft` `optional` `relay`
 
-This NIP lets an author write a message now and have the relay post it later, while the author's devices are offline. The client signs the message ahead of time and dates it `T`, the moment it should post, then gives it to the relay inside a private, encrypted instruction. At `T` the relay checks that the author may still post, stores the message like any other, and tells the author how the send ended.
+This NIP lets an author write a message now and have the relay post it later, while the author's devices are offline. The client signs the message ahead of time and dates it `T`, the moment it should post, then gives it to the relay inside a private instruction. At `T` the relay checks that the author may still post, stores the message like any other, and tells the author how the send ended.
 
 The relay never holds the author's key. It posts the message inside the `created_at` window it already allows for any event, so the signing rule and the timestamp rule do not change. Readers get an ordinary event and cannot tell that it was sent later.
 
@@ -28,12 +28,11 @@ Both kinds are addressable, and only the author can read them. A **send** is one
   "kind": 30360,
   "pubkey": "<author>",
   "created_at": 1769990000,
-  "content": "<NIP-44 ciphertext of the signed message>",
+  "content": "<the signed message, as JSON>",
   "tags": [
     ["d", "a3f8c2e1b4d79600e5d2f1a8c3b6094d"],
     ["not_before", "1770000000"],
-    ["generation", "1"],
-    ["exec", "2026-11"]
+    ["generation", "1"]
   ]
 }
 ```
@@ -41,11 +40,10 @@ Both kinds are addressable, and only the author can read them. A **send** is one
 - `d` is the send id. It MUST be 16 bytes from a cryptographically secure random source, written as 32 lowercase hex characters. It MUST NOT be derived from the message, the channel or the time.
 - `not_before` is `T`, a Unix timestamp in the format [NIP-ER](NIP-ER.md) defines for this tag.
 - `generation` is the version of the send, in the same format. It starts at `1`.
-- `exec` is the `id` of the relay key that the content is encrypted to ([Support](#support)).
 
 An instruction MUST have each of these tags exactly once, with one value. It MAY also have one `alt` tag ([NIP-31](31.md)). Any other tag makes it malformed, so no channel, mention or thread query can match an instruction.
 
-`content` MUST be a [NIP-44](44.md) version 2 payload, encrypted between the author's key and the `exec` key. The plaintext is the signed message: one JSON object with exactly the members `id`, `pubkey`, `created_at`, `kind`, `tags`, `content` and `sig`. A missing, extra or repeated member is invalid.
+`content` MUST be the signed message: one JSON object with exactly the members `id`, `pubkey`, `created_at`, `kind`, `tags`, `content` and `sig`. A missing, extra or repeated member is invalid.
 
 The message MUST pass all of these:
 
@@ -95,18 +93,17 @@ The relay accepts an instruction wherever it authenticates the sender, such as a
 | 4 | The tags are those of an instruction or a cancel, and `content` is at most `max_content_len` bytes | `invalid: malformed not_before`, otherwise `invalid: malformed instruction` |
 | 5 | The address is not closed | `invalid: send ended` |
 | 6 | The generation and ordering rules hold, and a cancel names an existing send | `invalid: stale generation`, `invalid: stale replacement`, `invalid: no such send` |
-| 7 | A cancel that passes check 13 is accepted here. The remaining checks apply only to an instruction that holds a message | |
+| 7 | A cancel that passes check 12 is accepted here. The remaining checks apply only to an instruction that holds a message | |
 | 8 | The relay is accepting instructions that hold a message: new sends and replacements | `restricted: send later disabled` |
 | 9 | `now - 60 <= T` and `T <= now + max_not_before_delta` | `invalid: not_before in the past`, `invalid: not_before too far` |
-| 10 | `exec` names a `current` or `standby` key, never a `retiring` or unlisted one, and `content` decrypts under it | `invalid: unknown executor key`, `invalid: undecryptable content` |
-| 11 | The plaintext and the message meet [Instruction](#instruction), and the message passes the relay's validity checks for an ordinary event of its kind, apart from the `created_at` tolerance | `invalid: message: <reason>` |
-| 12 | The author may post the message to its channel now: membership, permission to post, channel state, bans and timeouts | `restricted: message: <reason>` |
-| 13 | Under NIP-FI, no disconnect record fences the admission that carried the instruction ([Federated identity](#federated-identity)) | `restricted: authorization denied` |
-| 14 | For a new address, the author has fewer than `max_pending` pending sends in the community | `restricted: send later quota exceeded` |
+| 10 | `content` and the message meet [Instruction](#instruction), and the message passes the relay's validity checks for an ordinary event of its kind, apart from the `created_at` tolerance | `invalid: message: <reason>` |
+| 11 | The author may post the message to its channel now: membership, permission to post, channel state, bans and timeouts | `restricted: message: <reason>` |
+| 12 | Under NIP-FI, no disconnect record fences the admission that carried the instruction ([Federated identity](#federated-identity)) | `restricted: authorization denied` |
+| 13 | For a new address, the author has fewer than `max_pending` pending sends in the community | `restricted: send later quota exceeded` |
 
 A relay MUST NOT refuse a cancel because check 8, a timeout or a lost permission to post would refuse a message. `max_pending` is counted separately for each author key in each community, and an agent's sends count against the agent's own key.
 
-The relay stores an accepted instruction, its generation and the state of the send in one atomic change, and checks 5, 6, 13 and 14 MUST run inside it. A refused instruction MUST change nothing. Once a generation is replaced, the relay MUST NOT release it or keep it readable.
+The relay stores an accepted instruction, its generation and the state of the send in one atomic change, and checks 5, 6, 12 and 13 MUST run inside it. A refused instruction MUST change nothing. Once a generation is replaced, the relay MUST NOT release it or keep it readable.
 
 With each generation the relay MUST also store the owner it verified for the author at acceptance, if any. There is no request at release to take an owner from, so release, the `banned` cancel and the timeout check use the stored one. A NIP-OA `auth` tag on the message MUST be valid with its `created_at` condition evaluated against `T`, at acceptance and again at release.
 
@@ -130,7 +127,7 @@ When a send ends, the relay publishes one status. The exception is the author's 
 ```jsonc
 {
   "kind": 30361,
-  "pubkey": "<executor key>",
+  "pubkey": "<relay key>",
   "created_at": 1770000004,
   "content": "",
   "tags": [
@@ -172,7 +169,7 @@ A relay SHOULD include `reason` for `failed` and `cancelled`, and MUST omit it o
 
 A send has at most one status, and the relay MUST NOT revise it. A relay SHOULD store the status in the atomic change that ends the send. If it stores the status afterwards, it MUST record the outcome durably in that change, MUST sign the status when it stores it, and MUST keep trying until the status is stored.
 
-The relay signs a status with its `current` executor key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is listed in the descriptor's `keys`, whatever the mark. If a client's copy of the descriptor does not list the signer, the client MUST read the descriptor again before it ignores the status, but only once for each unlisted key. The same once-per-key limit applies when a client looks up the `exec` key of an instruction to decrypt it.
+The relay signs a status with its [NIP-11](11.md) `self` key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is that key.
 
 ## Reading
 
@@ -183,7 +180,7 @@ A relay MUST NOT reveal the existence, count, tags, content, time or search matc
 - The owner of an agent cannot read the agent's instructions or statuses.
 - A relay SHOULD close an unauthenticated request that asks only for these kinds with `auth-required:`. When a filter mixes them with other kinds, it MUST omit what the requester may not read.
 
-A client follows its sends with one live subscription. After its `EOSE`, the relay MUST deliver to it every instruction it accepts and every status it stores. A client verifies the signature of an instruction before it decrypts it.
+A client follows its sends with one live subscription. After its `EOSE`, the relay MUST deliver to it every instruction it accepts and every status it stores.
 
 ```jsonc
 ["REQ", "send-later",
@@ -222,13 +219,11 @@ The relay deletes the instruction of a `sent` or relay-cancelled send without pu
 | `failed`, `missed` | Readable to the author for `text_retention` after the status is stored, then deleted | Readable for `status_retention` |
 | Cancelled by the author | The cancel replaces the instruction it cancels, which is deleted. The cancel is readable for `status_retention`, then deleted | none |
 
-Deleting an instruction means that the relay no longer stores its ciphertext or the decrypted message in any form.
+Deleting an instruction means that the relay no longer stores the message it held in any form.
 
 A relay MUST keep at most `max_pending` ended instructions for one author in a community. Cancels and the instructions of `failed` and `missed` sends count together. When the end of a send would take the author past that number, the relay first deletes the ended instruction whose send ended earliest. Its address stays closed. If it held the text of a `failed` or `missed` send, the author loses that text early. If it was a cancel, a complete read then reports that send under rule 3.
 
 So one request can return all of an author's instructions in a community: at most `max_pending` pending and as many ended. A relay MUST advertise a NIP-11 `max_limit` of at least twice `max_pending`, and MUST NOT change either limit in a way that lets those instructions exceed `max_limit`.
-
-A relay MUST keep an executor key in the descriptor for as long as an instruction encrypted to it is pending or readable, or a status signed with it is readable. It MUST keep the secret key for as long as an instruction encrypted to it is pending.
 
 ## Support
 
@@ -240,10 +235,6 @@ Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11]
   "send_later": {
     "v": 1,
     "accepting": true,
-    "keys": [
-      { "id": "2026-11", "pubkey": "<64 hex>", "current": true },
-      { "id": "2026-05", "pubkey": "<64 hex>", "retiring": true }
-    ],
     "kinds": [9],
     "limitation": {
       "max_not_before_delta": 10368000,
@@ -251,7 +242,7 @@ Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11]
       "release_window": 900,
       "text_retention": 604800,
       "status_retention": 2592000,
-      "max_content_len": 65536
+      "max_content_len": 524288
     }
   }
 }
@@ -261,29 +252,20 @@ Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11]
 |--------|---------|
 | `v` | Version of this contract. This document defines `1` |
 | `accepting` | `true` when the relay accepts instructions that hold a message: new sends and replacements. When `false` it accepts only cancels and reads |
-| `keys` | The executor keys: relay keys that instructions are encrypted to and statuses are signed with. Each entry has a unique `id` of 1 to 64 bytes, a `pubkey` and exactly one mark, set to `true` |
 | `kinds` | The kinds a message may have |
 | `limitation` | The limits in [Limits summary](#limits-summary), each a positive integer. A relay MUST enforce the limits it advertises |
 
-| Mark | Meaning |
-|------|---------|
-| `current` | Clients encrypt new instructions to this key, and the relay signs new statuses with it. Exactly one entry is `current` |
-| `standby` | The relay also accepts new instructions under this key while it changes keys |
-| `retiring` | The relay accepts no new instruction under this key and signs no new status with it. It stays listed while something that depends on it is readable |
-
-A relay MAY list its NIP-11 `self` key as an executor key. A relay that hosts several communities MUST serve the descriptor only for a community in which send later is enabled.
+A relay that hosts several communities MUST serve the descriptor only for a community in which send later is enabled.
 
 A client MUST treat the descriptor as absent in any of these cases:
 
 - `supported_extensions` does not contain `"buzz-send-later"`.
 - `v` is not `1`.
-- `v`, `accepting`, `keys`, `kinds`, `limitation` or a limit in [Limits summary](#limits-summary) is missing or has the wrong type.
-- A `keys` entry lacks a member or does not have exactly one mark.
-- `keys` does not contain exactly one `current` entry.
+- `v`, `accepting`, `kinds`, `limitation` or a limit in [Limits summary](#limits-summary) is missing or has the wrong type.
 
 Without a valid descriptor a client MUST NOT publish `kind:30360` and MUST NOT offer send later. A relay that does not implement this NIP may store both kinds as ordinary events that any reader can query.
 
-A client offers send later only while `accepting` is `true`, and keeps `T` and its number of pending sends inside the limits. On `invalid: unknown executor key` it reads the descriptor again and encrypts to the key now marked `current`. If the relay stops serving a valid descriptor, the client treats the state of its pending sends as unknown and reads again when the descriptor returns.
+A client offers send later only while `accepting` is `true`, and keeps `T` and its number of pending sends inside the limits. If the relay stops serving a valid descriptor, the client treats the state of its pending sends as unknown and reads again when the descriptor returns.
 
 ## Late arrival
 
@@ -293,7 +275,7 @@ That delivers a late message, but a reader that records a channel as read up to 
 
 ## Federated identity
 
-In a community that requires NIP-FI, a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation is an acceptance of the deferred action, so the relay stores the admission that carried it. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 13 refuses an instruction. A relay MUST NOT enable send later in such a community unless it implements that section.
+In a community that requires NIP-FI, a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation is an acceptance of the deferred action, so the relay stores the admission that carried it. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 12 refuses an instruction. A relay MUST NOT enable send later in such a community unless it implements that section.
 
 Nothing else in NIP-FI ends an accepted send. At release the relay does not contact the issuer, require a recent assertion or evaluate the community's issuer policy again. An issuer that only stops issuing assertions does not stop a pending send.
 
@@ -301,11 +283,11 @@ Nothing else in NIP-FI ends an accepted send. At release the relay does not cont
 
 The author trusts the relay with the signed message, which is a valid event from the moment it is signed. A relay that misbehaves can withhold it, or post it inside the timestamp window around `T` after a cancel. It cannot forge a message, change one, or post one at another time. Nothing revokes the signed message cryptographically, so a cancel holds only because the relay enforces it.
 
-There is no session at release, so authority to post comes from the author's signatures. A `created_at` condition in an agent's NIP-OA `auth` tag is evaluated against `T`, so an owner's time bound on an agent also bounds how far ahead the agent can send. A [NIP-46](46.md) remote signer needs no delegation: it signs the message for `T`, encrypts it to the executor key and signs the instruction. Signing takes time, so a client that sends now through a remote signer SHOULD expect `invalid: not_before in the past` and retry with a newly signed message.
+There is no session at release, so authority to post comes from the author's signatures. A `created_at` condition in an agent's NIP-OA `auth` tag is evaluated against `T`, so an owner's time bound on an agent also bounds how far ahead the agent can send. A [NIP-46](46.md) remote signer needs no delegation: it signs the message for `T` and signs the instruction. Signing takes time, so a client that sends now through a remote signer SHOULD expect `invalid: not_before in the past` and retry with a newly signed message.
 
-A relay that uses an executor key pair for another encrypted kind MUST NOT accept the ciphertext of one kind as content of the other. A relay SHOULD also count each instruction against the author's ordinary rate limit.
+A relay SHOULD count each instruction against the author's ordinary rate limit.
 
-Someone who can read the relay's storage but does not have the executor secret key learns that an author has a send, its `T`, its generation and how it ended, but not the content or the channel of a pending send.
+The relay stores a pending message in the clear, as it stores a posted one. Someone who can read the relay's storage can therefore read a send before it posts.
 
 ## Limits summary
 
@@ -318,4 +300,4 @@ The relay advertises these in `limitation` ([Support](#support)). Times are in s
 | `release_window` | How long after `T` the relay may still release. It MUST exceed 60 and MUST NOT exceed the relay's `created_at` tolerance for ordinary events | 900 |
 | `text_retention` | How long the instruction of a `failed` or `missed` send stays readable | 604800 (7 days) |
 | `status_retention` | How long a status stays readable. It MUST exceed `text_retention` | 2592000 (30 days) |
-| `max_content_len` | Maximum instruction `content`, in bytes | |
+| `max_content_len` | Maximum instruction `content`, in bytes. It SHOULD fit the largest message the relay accepts live | |
