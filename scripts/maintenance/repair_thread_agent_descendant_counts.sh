@@ -77,7 +77,7 @@ SET TimeZone = 'UTC';
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
-SELECT pg_advisory_xact_lock_shared(community_deletion_lock_key(:'community'::UUID)) \gset lock_
+SELECT pg_advisory_xact_lock_shared(hashtextextended('buzz-community-deletion:' || :'community'::UUID::TEXT, 0)) \gset lock_
 SELECT count(*) > 0 AS more,
        coalesce(max(event_created_at)::TEXT, '') AS last_created_at,
        coalesce((array_agg(encode(event_id, 'hex') ORDER BY event_created_at DESC, event_id DESC))[1], '') AS last_event_id,
