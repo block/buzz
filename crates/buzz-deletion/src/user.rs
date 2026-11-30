@@ -54,9 +54,9 @@ pub enum Command {
         #[arg(long)]
         inventory_digest: String,
     },
-    /// Run an approved workflow; real handlers require explicit --delete.
+    /// Run a read-only preview or an approved deletion.
     Run {
-        /// Approved request UUID.
+        /// Request UUID returned by submit.
         id: Uuid,
         /// Execute implemented handlers. Never stop or restart a relay. Use isolated test data while account gating is unimplemented.
         #[arg(long)]

@@ -11,7 +11,7 @@ use super::handlers::HandlerProgress;
 use super::{handlers, transition::UserDeletionTransition};
 use crate::{DEFAULT_LEASE_DURATION, HEARTBEAT_INTERVAL};
 
-/// Execution controls for an approved user deletion.
+/// Execution controls for a user deletion or preview.
 pub(super) struct RunOptions {
     pub db: buzz_db::Db,
     pub media: Option<std::sync::Arc<buzz_media::MediaStorage>>,
@@ -61,7 +61,7 @@ pub(super) async fn run(
             .is_none_or(|m| m.get("execution_mode").is_none()),
         "unsupported saved execution mode"
     );
-    anyhow::ensure!(options.delete != request.target.starts_with("read-only:"),
+    anyhow::ensure!(options.delete != request.is_user_preview(),
         "real workflow execution requires --delete for a deletion request or --read-only for a read-only request");
     if options.delete && matches!(request.status.as_str(), "completed" | "running") {
         store.resume_delegated_review(id).await?;

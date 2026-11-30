@@ -47,6 +47,23 @@ async fn deletion_visits_only_memberships_saved_at_submission() {
         .await
         .unwrap();
     let deletion = users.submit(&subject, "operator", None).await.unwrap();
+    let error = run(
+        &fixture.store,
+        deletion.id,
+        "worker",
+        &fixture.options(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("unapproved"));
+    assert!(fixture
+        .store
+        .inspect(deletion.id)
+        .await
+        .unwrap()
+        .stage_history
+        .is_empty());
     for request in [&read_only, &deletion] {
         assert_eq!(request.inventory_manifest.as_ref(), Some(&preview));
         users
@@ -203,18 +220,22 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
         .unwrap();
     assert_ne!(preview.id, ordinary.id);
     assert_eq!(preview.inventory_manifest, ordinary.inventory_manifest);
-    f.store
-        .approve(
-            preview.id,
-            "reviewer",
-            preview.inventory_digest.as_deref().unwrap(),
-        )
-        .await
-        .unwrap();
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options();
     options.delete = false;
     options.row_ids = Some(path.clone());
+    options.next_step = true;
+    run(
+        &f.store,
+        preview.id,
+        "reader",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.store.get(preview.id).await.unwrap().status, "running");
+    options.next_step = false;
     run(
         &f.store,
         preview.id,
@@ -226,6 +247,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     .unwrap();
     let done = f.store.inspect(preview.id).await.unwrap();
     assert_eq!(done.request.status, "completed");
+    assert!(done.approvals.is_empty());
     let rows = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let rows: Vec<serde_json::Value> = rows

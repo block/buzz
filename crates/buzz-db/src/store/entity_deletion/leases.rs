@@ -51,10 +51,10 @@ pub(super) async fn read_execution(tx: &mut Tx<'_>, id: Uuid) -> Result<EntityEx
 }
 
 impl EntityDeletionStore {
-    /// Claim one approved, due, unleased request; concurrent claimers cannot both win.
+    /// Claim one due deletion or preview. A destructive request requires approval.
     ///
     /// Expired running requests resume their current row with a new generation.
-    /// A completed, unapproved, not-yet-due, or already-owned request returns `None`.
+    /// A completed, ineligible, not-yet-due, or already-owned request returns `None`.
     pub async fn claim(
         &self,
         id: Uuid,
@@ -67,7 +67,7 @@ impl EntityDeletionStore {
         let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests
-             WHERE id = $1 AND status IN ('approved', 'running', 'retry_wait')
+             WHERE id = $1 AND status IN ('inventoried', 'approved', 'running', 'retry_wait')
                AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
                AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp())
              FOR UPDATE SKIP LOCKED",
@@ -78,7 +78,10 @@ impl EntityDeletionStore {
         let Some(request) = request else {
             return Ok(None);
         };
-        validate_approved_inventory(&mut tx, &request).await?;
+        if request.status == "inventoried" && !request.can_initialize() {
+            return Ok(None);
+        }
+        validate_workflow_inventory(&mut tx, &request).await?;
         let generation = sqlx::query_scalar(
             "UPDATE entity_deletion_requests
              SET lease_owner = $2,
@@ -120,7 +123,7 @@ impl EntityDeletionStore {
              SET lease_expires_at = clock_timestamp() + $4 * interval '1 millisecond',
                  heartbeat_at = clock_timestamp()
              WHERE id = $1 AND lease_owner = $2 AND lease_generation = $3
-               AND status IN ('approved', 'running', 'retry_wait', 'completed')
+               AND status IN ('inventoried', 'approved', 'running', 'retry_wait', 'completed')
                AND lease_expires_at > clock_timestamp()",
         )
         .bind(lease.request_id)
@@ -172,7 +175,7 @@ pub(in crate::store) async fn lock_owned(
     .await?
     .ok_or_else(|| stale_lease(lease))?;
     let owned: bool = sqlx::query_scalar(
-        "SELECT COALESCE(status IN ('approved', 'running', 'retry_wait', 'completed') AND lease_owner = $2 AND lease_generation = $3
+        "SELECT COALESCE(status IN ('inventoried', 'approved', 'running', 'retry_wait', 'completed') AND lease_owner = $2 AND lease_generation = $3
                 AND lease_expires_at > clock_timestamp(), false)
          FROM entity_deletion_requests WHERE id = $1",
     )
@@ -185,6 +188,19 @@ pub(in crate::store) async fn lock_owned(
         return Err(stale_lease(lease));
     }
     Ok(request)
+}
+
+// Stage bookkeeping also runs for previews. Destructive handlers continue to
+// call validate_approved_inventory at their mutation boundary.
+pub(super) async fn validate_workflow_inventory(
+    tx: &mut sqlx::PgConnection,
+    request: &EntityRequest,
+) -> Result<()> {
+    if request.is_user_preview() {
+        validated_inventory_digest(request)?;
+        return Ok(());
+    }
+    validate_approved_inventory(tx, request).await
 }
 
 pub(in crate::store) async fn validate_approved_inventory(

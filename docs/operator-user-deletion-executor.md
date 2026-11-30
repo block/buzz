@@ -24,8 +24,7 @@ completes the community work. A quiescing or fenced community waits until a reru
 A run waiting on community deletion exits with code 3 and prints the outstanding actions. A full
 run that completes exits with code 0. Reaching the per-invocation stage limit exits with code 3 and asks the operator to resume. An interrupted run exits with code 130. An explicit `--next-step` may exit 0 after its requested step.
 
-Follow [Run and verify a read-only user deletion](operator-user-deletion-preview.md)
-for the inventory, approval, full-run, and verification commands.
+Use the [operator runbook](operator-user-deletion.md) for the preview, deletion approval, execution and verification commands.
 
 Both modes accept `--write-row-ids PATH`. If a report ends in a partial row, keep it and resume the same request with a new report path. A valid run creates a private report or appends to an existing report for the same request and mode.
 It records proposals from the stages that actually run, including compound row
@@ -203,7 +202,7 @@ inventories to 1,000 communities.
 ### Starting, branching, and finishing
 
 Claiming saves ownership while preserving the lifecycle status. Thus a crash
-between claim and initialization leaves an `approved` request with no stages.
+between claim and initialization leaves an approved deletion or inventoried preview with no stages.
 The first `get_next_stage` creates the configured initial stage and sets the
 parent to `running` in one transaction. A previously started request with no
 current row and no terminal outcome is an error, not permission to create a
@@ -244,7 +243,7 @@ source of truth. An old non-current stage is never transitioned twice.
 
 | Restart point | Recovery |
 | --- | --- |
-| Before the first transition | Initialize an approved request with empty history |
+| Before the first transition | Initialize an inventoried preview or approved deletion with empty history |
 | During a handler | Resume the unfinished current row after lease takeover |
 | After a saved failure | Wait for the deadline, then retry the same row |
 | After saved success, before transition | Process the completed current row's saved result; do not rerun its handler |
