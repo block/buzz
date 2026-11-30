@@ -120,46 +120,47 @@ class MessageMentionPill extends ConsumerWidget {
         ? Icon(BuzzIcons.bot, size: size, color: ink)
         : BuzzAgentIcon(size: size, color: ink);
 
-    return Container(
-      margin: EdgeInsets.symmetric(
-        horizontal: fontSize / 17,
-        vertical: 2 * fontSize / 17,
-      ),
-      padding: EdgeInsetsDirectional.fromSTEB(
-        hasPicture ? Grid.quarter : Grid.quarter * 1.5,
-        Grid.quarter,
-        Grid.quarter * 3,
-        Grid.quarter,
-      ),
-      decoration: BoxDecoration(
-        color: fill,
-        borderRadius: BorderRadius.circular(isAgent ? Radii.sm : Radii.full),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (hasPicture) ...[
-            ExcludeSemantics(
-              child: AvatarImage(
-                key: ValueKey((key, picture)),
-                imageUrl: picture,
-                radius: size / 2,
-                backgroundColor: Colors.transparent,
-                fallback: icon,
-                isAgent: isAgent,
+    // The span's scale covers the chip's text too, so it must not scale again.
+    return MediaQuery.withNoTextScaling(
+      child: Container(
+        margin: EdgeInsets.symmetric(horizontal: fontSize / 17),
+        padding: EdgeInsetsDirectional.fromSTEB(
+          hasPicture ? Grid.quarter : Grid.quarter * 1.5,
+          Grid.quarter,
+          Grid.quarter * 3,
+          Grid.quarter,
+        ),
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(isAgent ? Radii.sm : Radii.full),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (hasPicture) ...[
+              ExcludeSemantics(
+                child: AvatarImage(
+                  key: ValueKey((key, picture)),
+                  imageUrl: picture,
+                  radius: size / 2,
+                  backgroundColor: Colors.transparent,
+                  fallback: icon,
+                  isAgent: isAgent,
+                  fallbackWhileLoading: true,
+                ),
+              ),
+              const SizedBox(width: Grid.quarter),
+            ] else if (isAgent || !composer)
+              icon,
+            Flexible(
+              child: Text(
+                composer && !isAgent && !hasPicture ? '@$label' : label,
+                style: style,
+                semanticsLabel: semanticsLabel,
               ),
             ),
-            const SizedBox(width: Grid.quarter),
-          ] else if (isAgent || !composer)
-            icon,
-          Flexible(
-            child: Text(
-              composer && !isAgent && !hasPicture ? '@$label' : label,
-              style: style,
-              semanticsLabel: semanticsLabel,
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -43,6 +43,16 @@ class _TwoProfiles extends UserCacheNotifier {
   };
 }
 
+const _alice =
+    'a1000000000000000000000000000000000000000000000000000000000000aa';
+
+class _Alice extends UserCacheNotifier {
+  @override
+  Map<String, UserProfile> build() => const {
+    _alice: UserProfile(pubkey: _alice, displayName: 'Alice'),
+  };
+}
+
 void main() {
   testWidgets(
     'mentions follow identity, bubble, and appearance while staying tappable',
@@ -253,4 +263,49 @@ void main() {
       expect(find.text('@'), findsOneWidget);
     },
   );
+
+  testWidgets('a line with a mention is as tall as a plain line', (
+    tester,
+  ) async {
+    for (final scale in [1.0, 1.353]) {
+      double height() => tester.getSize(find.byType(MessageContent)).height;
+      Future<void> pump(String content) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [userCacheProvider.overrideWith(_Alice.new)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: Scaffold(
+                body: MediaQuery(
+                  data: MediaQueryData(
+                    size: const Size(800, 600),
+                    textScaler: TextScaler.linear(scale),
+                  ),
+                  child: AppMarkdownTheme(
+                    child: SizedBox(
+                      width: 600,
+                      child: MessageContent(
+                        content: content,
+                        tags: const [
+                          ['p', _alice],
+                        ],
+                        mentionNames: const {_alice: 'Alice'},
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await pump('Ask Alice about this.');
+      final plain = height();
+      await pump('Ask @Alice about this.');
+      expect(find.byType(MessageMentionPill), findsOneWidget);
+      expect(height(), plain, reason: 'at $scale×');
+    }
+  });
 }
