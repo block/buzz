@@ -15,6 +15,7 @@ import 'package:buzz/shared/push/android_push_authority.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_relay_capability_provider.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/relay/relay_provider.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
@@ -60,6 +61,7 @@ void main() {
         SharedPreferences.setMockInitialValues({});
         final prefs = await SharedPreferences.getInstance();
         final storage = CommunityStorage(secure: FakeSecureStorage());
+        final shown = _MemoryShownStore();
         final subscriptions = [
           BuzzPushSubscription(
             filter: BuzzPushFilter(kinds: const [9], pTags: ['a' * 64]),
@@ -130,6 +132,7 @@ void main() {
                 (_) async => advertised,
               ),
               appLifecycleProvider.overrideWith(_Lifecycle.new),
+              shownMessageStoreProvider.overrideWith((ref) => shown),
             ],
             child: BuzzPushBootstrap(
               child: MaterialApp(
@@ -157,6 +160,8 @@ void main() {
           expect(gateway.installations, hasLength(1));
           expect(session.leases.last['active'], isTrue);
           expect(session.leases.last['endpoint'], isNotEmpty);
+          // Wakes can start from the time push was set up.
+          expect(await shown.newestShown(community.id), isNotNull);
 
           // The relay reconnects advertising a new executor key: the old key's
           // delegation is revoked while push stays on, and the lease carries a
@@ -286,6 +291,7 @@ void main() {
             return _descriptor;
           }),
           appLifecycleProvider.overrideWith(_Lifecycle.new),
+          shownMessageStoreProvider.overrideWith((ref) => _MemoryShownStore()),
         ],
         child: const BuzzPushBootstrap(child: SizedBox()),
       ),
@@ -536,3 +542,21 @@ BuzzPushLeaseDescriptor _descriptorFor(String executorPubkey) =>
       maxEndpointLength: 2048,
       maxStringLength: 512,
     );
+
+/// A shown-message record in memory: widget tests run on a fake clock, which
+/// real file I/O never completes under.
+class _MemoryShownStore implements ShownMessageStore {
+  final _baselines = <String, DateTime>{};
+
+  @override
+  Future<DateTime?> newestShown(String community) async =>
+      _baselines[community];
+
+  @override
+  Future<void> recordBaseline(String community, DateTime at) async =>
+      _baselines.putIfAbsent(community, () => at);
+
+  @override
+  Future<bool> claim(String community, String eventId, DateTime createdAt) =>
+      throw UnimplementedError();
+}

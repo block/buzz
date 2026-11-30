@@ -103,4 +103,93 @@ void main() {
       isFalse,
     );
   });
+
+  group('baseline', () {
+    test('is the newest time of a community with no record', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect(await store.newestShown('community'), enrolled);
+      // Communities don't share a record.
+      expect(await store.newestShown('another'), isNull);
+    });
+
+    test('is recorded as of now when dated in the future', () async {
+      final store = open();
+      await store.recordBaseline('community', now.add(const Duration(days: 1)));
+      expect(await store.newestShown('community'), now);
+    });
+
+    test('changes nothing once a community has a record', () async {
+      final store = open();
+      final shown = now.subtract(const Duration(minutes: 30));
+      expect(await store.claim('community', _id(1), shown), isTrue);
+
+      await store.recordBaseline('community', now);
+      expect(await store.newestShown('community'), shown);
+
+      // Nor does enrolling again move an earlier baseline.
+      final first = now.subtract(const Duration(hours: 3));
+      await store.recordBaseline('another', first);
+      await store.recordBaseline('another', now);
+      expect(await store.newestShown('another'), first);
+    });
+
+    test('is passed by a later claim, and keeps the reorder window', () async {
+      final store = open();
+      await store.recordBaseline(
+        'community',
+        now.subtract(const Duration(hours: 2)),
+      );
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      expect(
+        await store.newestShown('community'),
+        now.subtract(const Duration(minutes: 1)),
+      );
+      // The baseline is old history now, so it no longer holds a message back.
+      expect(
+        await store.claim(
+          'community',
+          _id(2),
+          now.subtract(const Duration(hours: 2)),
+        ),
+        isFalse,
+      );
+    });
+
+    test('does not hold back a message sent after it', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          enrolled.add(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('concurrent with claims never loses a claim or the record', () async {
+      final enrolled = now.subtract(const Duration(hours: 2));
+      final shown = now.subtract(const Duration(minutes: 1));
+      final results = await Future.wait([
+        for (var i = 0; i < 10; i++)
+          open().recordBaseline('community', enrolled).then((_) => true),
+        for (var i = 0; i < 10; i++) open().claim('community', _id(1), shown),
+      ]);
+      // Of the claims for one message, exactly one wins.
+      expect(results.skip(10).where((won) => won), hasLength(1));
+      // The record is never behind the message that was shown.
+      expect((await open().newestShown('community'))!.isBefore(shown), isFalse);
+    });
+  });
 }

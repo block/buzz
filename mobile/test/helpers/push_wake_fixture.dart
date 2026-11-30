@@ -302,6 +302,10 @@ class SlowShownMessageStore implements ShownMessageStore {
   }
 
   @override
+  Future<void> recordBaseline(String community, DateTime at) =>
+      _inner.recordBaseline(community, at);
+
+  @override
   Future<bool> claim(
     String community,
     String eventId,
@@ -331,6 +335,10 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   @override
   Future<DateTime?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(String community, DateTime at) =>
+      _inner.recordBaseline(community, at);
 
   @override
   Future<bool> claim(
@@ -363,6 +371,10 @@ class FailingShownMessageStore implements ShownMessageStore {
       _inner.newestShown(community);
 
   @override
+  Future<void> recordBaseline(String community, DateTime at) =>
+      _inner.recordBaseline(community, at);
+
+  @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {
     if (community == this.community && succeed-- <= 0) {
       throw const FileSystemException('No space left on device');
@@ -383,6 +395,10 @@ class StalledShownMessageStore implements ShownMessageStore {
   @override
   Future<DateTime?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(String community, DateTime at) =>
+      _inner.recordBaseline(community, at);
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {

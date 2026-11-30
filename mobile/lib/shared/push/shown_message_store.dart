@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
 
 /// How far before the newest shown message a message may be and still be
 /// shown. Wakes can be handled out of order, and the relay accepts a
@@ -8,6 +9,14 @@ import 'package:crypto/crypto.dart';
 /// time than one already shown. Anything older is history. This is the same
 /// window the iOS notification cache uses (`presentationReorderWindow`).
 const shownMessageReorderWindow = Duration(minutes: 15);
+
+/// Opens the shown-message record that the app and background wakes share.
+Future<ShownMessageStore> openShownMessageStore() async {
+  final support = await getApplicationSupportDirectory();
+  return DirectoryShownMessageStore(
+    Directory('${support.path}/shown_messages'),
+  );
+}
 
 /// The record of messages already shown in a notification, or seen in the
 /// app, so later wakes and the app don't notify for them again.
@@ -20,6 +29,16 @@ abstract interface class ShownMessageStore {
   /// The newest time among the messages recorded for [community], or null
   /// when none is. Fetches start [shownMessageReorderWindow] before it.
   Future<DateTime?> newestShown(String community);
+
+  /// Starts the record of [community] at [at], when it has none: the time its
+  /// push was set up, so a wake that comes long after has a start for its
+  /// fetch. Without one a fetch looks back only [shownMessageReorderWindow]
+  /// from the wake, and a message that arrived while the phone was unreachable
+  /// longer than that would be missed.
+  ///
+  /// Does nothing when the community already has a record, so enrolling again
+  /// never moves it, and never moves [newestShown] backwards.
+  Future<void> recordBaseline(String community, DateTime at);
 
   /// Records [eventId] as shown and returns true, unless it is already
   /// recorded or is older than [shownMessageReorderWindow] before the newest
@@ -102,6 +121,26 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     final newest = _newest(await _markers(_directory(community)));
     if (newest == null) return null;
     return DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true);
+  }
+
+  /// The baseline's marker names no message, so every baseline names the same
+  /// id.
+  static final _baselineId = sha256.convert('baseline'.codeUnits).toString();
+
+  @override
+  Future<void> recordBaseline(String community, DateTime at) async {
+    final directory = _directory(community);
+    await directory.create(recursive: true);
+    if (_newest(await _markers(directory)) != null) return;
+    // A watermark is the whole baseline: it is the newest time, capped at the
+    // present like a claim's, and it is pruned like one once messages pass it.
+    // Two baselines, or a claim written between the check and here, only add
+    // markers, and the newest is their maximum, so none of them loses a record.
+    final seconds = _seconds(at);
+    final now = _seconds(_now());
+    await File(
+      '${directory.path}/w-${_digits(seconds < now ? seconds : now)}-$_baselineId',
+    ).create();
   }
 
   @override

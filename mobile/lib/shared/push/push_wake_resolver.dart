@@ -402,8 +402,10 @@ Future<void> _resolveCommunity(
   }
 
   final newest = await store.newestShown(community.id);
-  // Without a record there is no history to bound the fetch, and the message
-  // that caused this wake is recent, so look back one reorder window only.
+  // Enrolling starts the record at the time push was set up, so a wake long
+  // after it still reaches back to the enrollment. A community without one
+  // has no history to bound the fetch, and the message that caused this wake
+  // is recent, so look back one reorder window only.
   final since =
       (newest ?? clock()).millisecondsSinceEpoch ~/ 1000 -
       shownMessageReorderWindow.inSeconds;

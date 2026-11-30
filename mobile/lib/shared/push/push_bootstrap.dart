@@ -20,9 +20,33 @@ import 'push_relay_capability_provider.dart';
 import 'push_subscription.dart';
 import 'push_subscription_provider.dart';
 import 'push_setup_recovery.dart';
+import 'shown_message_store.dart';
 
 const _pushBootstrapRetryDelay = Duration(seconds: 5);
 const _pushBootstrapMaxRetryDelay = Duration(minutes: 15);
+
+/// The record of messages shown in notifications, which the app and the
+/// background wake handler share.
+final shownMessageStoreProvider = FutureProvider<ShownMessageStore>(
+  (ref) => openShownMessageStore(),
+);
+
+/// Starts [communityId]'s shown-message record at the time its Android push
+/// is set up, so a wake that comes long afterwards fetches from there and not
+/// only from its last 15 minutes. It does nothing on iOS, whose notification
+/// extension keeps its own record, and when the community already has one.
+@visibleForTesting
+Future<void> recordAndroidPushBaseline(
+  Future<ShownMessageStore> Function() openStore,
+  String communityId, {
+  DateTime Function()? now,
+}) async {
+  if (defaultTargetPlatform != TargetPlatform.android) return;
+  await (await openStore()).recordBaseline(
+    communityId,
+    (now ?? DateTime.now)(),
+  );
+}
 
 @visibleForTesting
 class BuzzPushAttemptGate {
@@ -627,6 +651,12 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
       ),
     );
     if (grant == null || !stillWanted()) return null;
+    // Before the lease is published, so no wake can come before the record
+    // it starts from. Enrolling again leaves the first one in place.
+    await recordAndroidPushBaseline(
+      () => ref.read(shownMessageStoreProvider.future),
+      community.id,
+    );
     // Relay lease replacement and gateway delegation are independent state
     // machines. Subscription changes advance only the kind-30350 generation;
     // the opaque grant remains reusable until its own authority changes.

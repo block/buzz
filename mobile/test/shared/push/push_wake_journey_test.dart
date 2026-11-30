@@ -966,4 +966,39 @@ void main() {
       expect(lostPasses, 2);
     });
   });
+
+  test('a first wake long after enrollment finds the message that caused it, '
+      'and nothing from before enrollment', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    // Sent well before push was set up, and while the phone was unreachable.
+    final before = relay.message(
+      dm,
+      friend,
+      'before',
+      age: const Duration(hours: 5),
+    );
+    final missed = relay.message(
+      dm,
+      friend,
+      'while the phone was away',
+      age: const Duration(hours: 1),
+    );
+    // Push was set up three hours ago, and no wake has run since.
+    await fixture.openStore().recordBaseline(
+      relay.communityId,
+      pushWakeClock.subtract(const Duration(hours: 3)),
+    );
+
+    final result = await fixture.wake();
+    expect(result.incomplete, isFalse);
+    expect(result.notifications.map((n) => n.eventId), [missed.id]);
+    expect(
+      result.notifications.map((n) => n.eventId),
+      isNot(contains(before.id)),
+    );
+    // Shown now, so the next wake does not repeat it.
+    expect((await fixture.wake()).notifications, isEmpty);
+  });
 }
