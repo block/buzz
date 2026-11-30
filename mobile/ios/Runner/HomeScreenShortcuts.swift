@@ -43,6 +43,10 @@ final class HomeScreenShortcuts {
         }
         UIApplication.shared.shortcutItems = shortcuts
         result(nil)
+      case "discard":
+        UIApplication.shared.shortcutItems = []
+        self?.pending = nil
+        result(nil)
       case "takePending":
         result(self?.pending)
         self?.pending = nil
@@ -56,8 +60,27 @@ final class HomeScreenShortcuts {
   /// Returns false for items this bridge does not own.
   @discardableResult
   func handle(_ item: UIApplicationShortcutItem) -> Bool {
-    guard Self.types.contains(item.type) else { return false }
-    let type = item.type
+    open(item.type)
+  }
+
+  /// Runs the quick action a `buzz://shortcut/<type>` link names, while that
+  /// action is published on the app icon. Returns false for other links.
+  ///
+  /// Home publishes the actions and signing out clears them, so a link opened
+  /// while signed out can't queue an action for the next account to sign in.
+  @discardableResult
+  func open(_ url: URL) -> Bool {
+    guard let type = ShortcutLink.type(of: url),
+      UIApplication.shared.shortcutItems?.contains(where: { $0.type == type }) == true
+    else { return false }
+    return open(type)
+  }
+
+  /// Runs a quick action by type. Returns false for types this bridge does
+  /// not own.
+  @discardableResult
+  func open(_ type: String) -> Bool {
+    guard Self.types.contains(type) else { return false }
     pending = type
     // Sending a tap that is also buffered could reach Dart twice: once from
     // the channel's own buffer and once from takePending.
