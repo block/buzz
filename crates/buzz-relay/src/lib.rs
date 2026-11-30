@@ -77,6 +77,8 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+/// Lets concurrent identical author lookups on `/query` share one read.
+mod shared_lookups;
 /// Per-key gates that let concurrent cache misses share one database read.
 mod shared_reads;
 /// Timing for startup work between metrics bind and serving.
