@@ -76,6 +76,20 @@ final class HomeScreenShortcuts {
     return open(type)
   }
 
+  /// Runs the quick action a Control Center, Lock Screen or Action button
+  /// control names, while Home has a menu published on the app icon.
+  ///
+  /// Controls stay in place after sign-out, which clears the menu, so this
+  /// drops a tap made while signed out instead of queueing it for the next
+  /// account to sign in. It checks for any published item rather than this
+  /// type: Home can publish a menu without Message Bestie (no Bestie yet, or
+  /// before it loads), and Home still routes that tap.
+  @discardableResult
+  func openFromControl(_ type: String) -> Bool {
+    guard UIApplication.shared.shortcutItems?.isEmpty == false else { return false }
+    return open(type)
+  }
+
   /// Runs a quick action by type. Returns false for types this bridge does
   /// not own.
   @discardableResult

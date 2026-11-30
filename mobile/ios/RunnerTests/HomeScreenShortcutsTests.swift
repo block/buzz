@@ -67,12 +67,60 @@ final class HomeScreenShortcutsTests: XCTestCase {
     messenger.invoke("takePending") { pending = $0 }
     XCTAssertNil(pending)
   }
+
+  @MainActor
+  func testControlTapAfterDiscardIsDroppedBeforeDartListens() {
+    // Signed out before any Home took a tap this launch: the tap must not
+    // wait for the next account's Home.
+    publish(["new-chat", "message-bestie"])
+    let bridge = HomeScreenShortcuts()
+    let messenger = ShortcutsTestMessenger()
+    bridge.attach(messenger: messenger)
+    messenger.invoke("discard") { _ in }
+    XCTAssertFalse(bridge.openFromControl("new-chat"))
+    XCTAssertFalse(bridge.openFromControl("message-bestie"))
+    var pending: Any? = "unset"
+    messenger.invoke("takePending") { pending = $0 }
+    XCTAssertNil(pending)
+  }
+
+  @MainActor
+  func testControlTapAfterDiscardIsDroppedWhileDartListens() {
+    // Signed out after an earlier Home took its tap: the tap must not reach
+    // the Dart handler that Home left behind.
+    publish(["new-chat", "message-bestie"])
+    let bridge = HomeScreenShortcuts()
+    let messenger = ShortcutsTestMessenger()
+    bridge.attach(messenger: messenger)
+    messenger.invoke("takePending") { _ in }
+    messenger.invoke("discard") { _ in }
+    XCTAssertFalse(bridge.openFromControl("new-chat"))
+    XCTAssertFalse(bridge.openFromControl("message-bestie"))
+    XCTAssertEqual(messenger.sentToDart, 0)
+  }
+
+  @MainActor
+  func testMessageBestieControlRunsWhenTheMenuLacksIt() {
+    // Home publishes no Message Bestie item until a Bestie loads, but still
+    // routes the control's tap (to the Bestie DM or the Agents page).
+    publish(["new-chat", "new-dm"])
+    let bridge = HomeScreenShortcuts()
+    let messenger = ShortcutsTestMessenger()
+    bridge.attach(messenger: messenger)
+    XCTAssertTrue(bridge.openFromControl("message-bestie"))
+    var pending: Any?
+    messenger.invoke("takePending") { pending = $0 }
+    XCTAssertEqual(pending as? String, "message-bestie")
+  }
 }
 
 private final class ShortcutsTestMessenger: NSObject, FlutterBinaryMessenger {
   private var handler: FlutterBinaryMessageHandler?
-  func send(onChannel channel: String, message: Data?) {}
+  /// Method calls the bridge sent to Dart.
+  private(set) var sentToDart = 0
+  func send(onChannel channel: String, message: Data?) { sentToDart += 1 }
   func send(onChannel channel: String, message: Data?, binaryReply callback: FlutterBinaryReply?) {
+    sentToDart += 1
     callback?(nil)
   }
   func setMessageHandlerOnChannel(_ channel: String,
