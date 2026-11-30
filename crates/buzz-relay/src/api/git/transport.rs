@@ -775,7 +775,7 @@ pub(super) fn hydrate_error_to_response(owner: &str, repo: &str, err: HydrateErr
 ///    its owner's channel role.
 ///
 /// The door then picks what it will show and decides the read
-/// ([`record_read`]), rechecking this authority, before showing it.
+/// ([`read_picked`]), rechecking this authority, before showing it.
 ///
 /// Fail-closed: missing/deleted announcement, invalid owner, missing or
 /// malformed `buzz-channel` binding, non-member, unknown role, and every DB
@@ -898,12 +898,17 @@ pub(super) async fn authorize_git_read(
     Ok(repo_event.event)
 }
 
-/// Decide that `caller` is shown `repo` through `door`, after the door has
-/// picked what it shows (`manifest`, for a Git door) and before it shows it
-/// ([`super::reads::decide`]): refused if the caller may no longer read it,
-/// recorded if it is governed. No record, no read.
+/// How often a door picks again when lands keep moving the repository
+/// between its pick and its decision.
+const READ_PICKS: usize = 3;
+
+/// Pick what `repo` shows through `door` (`pick`, with the manifest digest
+/// it names) and decide that `caller` is shown it ([`super::reads::decide`]),
+/// picking again if a land moved the repository in between. Refused if the
+/// caller may no longer read it, recorded if it is governed: no record, no
+/// read. `None`: there is nothing to show, and nothing was decided.
 #[allow(clippy::too_many_arguments)] // the caller's identity, authority and what it is shown
-pub(super) async fn record_read(
+pub(super) async fn read_picked<T, F>(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     repo: &buzz_core::governance::RepoCoordinate,
@@ -911,31 +916,48 @@ pub(super) async fn record_read(
     grant: Option<&buzz_core::governance::GitGrant>,
     open: bool,
     door: super::reads::Door,
-    manifest: Option<&str>,
-) -> Result<(), Response> {
-    let decided = super::reads::decide(
-        db,
-        community,
-        repo,
-        &caller.to_bytes(),
-        grant,
-        open,
-        door,
-        manifest,
-    )
-    .await;
-    match decided {
-        Ok(true) => Ok(()),
-        Ok(false) => Err((StatusCode::NOT_FOUND, "repository not found").into_response()),
-        Err(e) => {
-            error!(repo = %repo, error = %e, "git read: record failed (deny)");
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "repository read unavailable",
-            )
-                .into_response())
+    mut pick: impl FnMut() -> F,
+) -> Result<Option<(String, T)>, Response>
+where
+    F: Future<Output = Result<Option<(String, T)>, Response>>,
+{
+    use super::reads::Decision;
+    for _ in 0..READ_PICKS {
+        let Some((digest, picked)) = pick().await? else {
+            return Ok(None);
+        };
+        let decided = super::reads::decide(
+            db,
+            community,
+            repo,
+            &caller.to_bytes(),
+            grant,
+            open,
+            door,
+            Some(&digest),
+        )
+        .await;
+        match decided {
+            Ok(Decision::Shown) => return Ok(Some((digest, picked))),
+            Ok(Decision::Refused) => {
+                return Err((StatusCode::NOT_FOUND, "repository not found").into_response())
+            }
+            Ok(Decision::Moved) => continue,
+            Err(e) => {
+                error!(repo = %repo, error = %e, "git read: record failed (deny)");
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "repository read unavailable",
+                )
+                    .into_response());
+            }
         }
     }
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "repository is changing; retry the read",
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1152,15 +1174,10 @@ pub async fn info_refs(
     .await?;
 
     // Load just the verified manifest — no object materialization, no
-    // permit — once: the record below and both paths are about this state.
+    // permit — and decide the read of it: both paths are about this state.
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
-    let Some((digest, manifest)) =
-        super::land::committed_for_read(&state, &auth.tenant, &repo).await?
-    else {
-        return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
-    };
-    record_read(
+    let Some((_, manifest)) = read_picked(
         &state.db,
         auth.tenant.community(),
         &repo,
@@ -1168,9 +1185,12 @@ pub async fn info_refs(
         auth.grant.as_ref(),
         !state.config.require_relay_membership,
         super::reads::Door::Fetch,
-        Some(&digest),
+        || super::land::committed_for_read(&state, &auth.tenant, &repo),
     )
-    .await?;
+    .await?
+    else {
+        return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
+    };
 
     // Track C fast path: only for clone advertisement. The receive-pack
     // advertisement carries a different capability set (report-status,
@@ -1415,20 +1435,17 @@ pub async fn upload_pack(
     let permit = acquire_git_permit(&state, "upload_pack")?;
 
     let repo = super::land::coordinate(&params.owner, repo_name);
-    let committed = super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo).await?;
-    if let Some((digest, _)) = &committed {
-        record_read(
-            &state.db,
-            auth.tenant.community(),
-            &repo,
-            &auth.pubkey,
-            auth.grant.as_ref(),
-            !state.config.require_relay_membership,
-            super::reads::Door::Fetch,
-            Some(digest),
-        )
-        .await?;
-    }
+    let committed = read_picked(
+        &state.db,
+        auth.tenant.community(),
+        &repo,
+        &auth.pubkey,
+        auth.grant.as_ref(),
+        !state.config.require_relay_membership,
+        super::reads::Door::Fetch,
+        || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
+    )
+    .await?;
     let repo = match hydrate_manifest_for_read(
         &state.git_store,
         committed.map(|(_, manifest)| manifest),

@@ -205,8 +205,9 @@ make_hook!(audio_membership_check_hook, before_membership_check);
 // immediately before the relay membership lookup. Closing the pool here makes
 // that lookup fail with the tenant already bound.
 make_hook!(git_membership_hook, before_git_membership);
-// `after_git_read_picked`: fires when a read door has picked what it shows,
-// before the read is decided.
+// `after_git_read_picked`: fires when a read door has picked what it shows:
+// a Git door before its decision, a state door under its decision's locks,
+// before it commits.
 make_hook!(git_read_picked_hook, after_git_read_picked);
 // `after_git_read_decided`: fires when a read is decided and committed,
 // before the door serves what it picked.

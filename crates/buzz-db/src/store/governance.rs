@@ -626,13 +626,24 @@ impl Db {
         open: bool,
     ) -> Result<Option<Event>> {
         let mut tx = self.begin_event_write_transaction(community).await?;
-        fence_authority_read(&mut tx, id).await?;
-        authorize_read(&mut tx, id, actor, grant, open).await?;
-        let result = head(&mut tx, id).await?;
+        let result = read_head(&mut tx, id, actor, grant, open).await?;
         // Commit: resolving the repository may have pinned its channel.
         tx.commit().await?;
         Ok(result)
     }
+}
+
+/// [`Db::governance_head`] in the caller's transaction, which commits it.
+pub async fn read_head(
+    tx: &mut AdmittedTx,
+    id: &DocumentId,
+    actor: &[u8],
+    grant: Option<&GitGrant>,
+    open: bool,
+) -> Result<Option<Event>> {
+    fence_authority_read(tx, id).await?;
+    authorize_read(tx, id, actor, grant, open).await?;
+    head(tx, id).await
 }
 
 #[cfg(test)]

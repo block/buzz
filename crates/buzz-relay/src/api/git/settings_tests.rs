@@ -3080,13 +3080,15 @@ mod external_infra {
     /// A governed read is decided in one step after its door picks what it
     /// shows. Removed from the channel after the pick and before that step,
     /// the reader is refused and nothing is recorded; removed after it, the
-    /// read shows what it picked, recorded with that manifest. A read whose
-    /// record cannot be written shows nothing.
+    /// read shows what it picked, recorded with that manifest. A land after
+    /// the pick and before that step sends the door back to pick again: it
+    /// shows and records the landed manifest. A read whose record cannot be
+    /// written shows nothing.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn a_read_is_decided_once_under_current_authority() {
         for door in ["advertisement", "upload-pack", "default branch"] {
-            for case in ["revoked before", "revoked after", "unrecorded"] {
+            for case in ["revoked before", "revoked after", "moved", "unrecorded"] {
                 let f = Fixture::new().await;
                 f.floor().await;
                 let community = f.tenant.community();
@@ -3149,9 +3151,9 @@ mod external_infra {
                     .unwrap();
                 }
                 let hook = match case {
-                    "revoked before" => Some(crate::nip_fi_test_hooks::git_read_picked_hook::arm(
-                        community,
-                    )),
+                    "revoked before" | "moved" => Some(
+                        crate::nip_fi_test_hooks::git_read_picked_hook::arm(community),
+                    ),
                     "revoked after" => Some(crate::nip_fi_test_hooks::git_read_decided_hook::arm(
                         community,
                     )),
@@ -3164,9 +3166,14 @@ mod external_infra {
                         .await
                         .expect("the read reached its decision in time")
                         .unwrap();
-                    remove().await;
+                    if case == "moved" {
+                        land_branch(&f, "moved").await;
+                    } else {
+                        remove().await;
+                    }
                     release.notify_one();
                 }
+                let landed = f.snapshot().await.digest;
                 let response = read.await.unwrap();
                 if case == "unrecorded" {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -3219,6 +3226,28 @@ mod external_infra {
                             "{label}: the next read is refused"
                         );
                     }
+                    "moved" => {
+                        assert_eq!(status, StatusCode::OK, "{label}");
+                        assert_ne!(landed, picked.digest, "{label}: the land moved it");
+                        let door_name = if door == "default branch" {
+                            "state"
+                        } else {
+                            "fetch"
+                        };
+                        assert_eq!(
+                            rows,
+                            [(Some(door_name.into()), Some(landed.clone()))],
+                            "{label}: recorded with the manifest current at the decision"
+                        );
+                        match door {
+                            "advertisement" => assert!(
+                                shown.contains("refs/heads/moved"),
+                                "{label}: shows the landed refs"
+                            ),
+                            "upload-pack" => assert!(served, "{label}"),
+                            _ => assert!(shown.contains(&landed), "{label}: shows it"),
+                        }
+                    }
                     _ => {
                         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
                         assert!(!served, "{label}");
@@ -3227,6 +3256,121 @@ mod external_infra {
                 }
             }
         }
+    }
+
+    /// Land a new branch at `main`, as the owner.
+    async fn land_branch(f: &Fixture, branch: &str) {
+        let scratch = f.scratch.path().join(branch);
+        std::fs::create_dir(&scratch).unwrap();
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: &scratch,
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &[
+                "update-ref",
+                &format!("refs/heads/{branch}"),
+                "refs/heads/main",
+            ],
+        )
+        .await;
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed,
+            "{branch} landed"
+        );
+    }
+
+    /// A state read selects what it shows under its decision's locks: a
+    /// rules change waits for the read, which shows the rules in force when
+    /// it was decided and records the read before the change.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_state_read_shows_what_it_was_decided_on() {
+        let f = Fixture::new().await;
+        f.floor().await;
+        let community = f.tenant.community();
+        let owner = f.owner.public_key().to_hex();
+        let repo = super::super::super::land::coordinate(&owner, &f.repo).to_string();
+        let document = format!("rules:{repo}");
+        let rules = |count: u32| {
+            format!(
+                r#"{{"version":1,"body":{{"type":"rules","rules":[{{"id":"review","refs":["refs/heads/main"],"labels":{{}},"require":[{{"type":"review","count":{count},"group":null}}]}}]}}}}"#
+            )
+        };
+        let first = f
+            .govern(
+                &f.owner,
+                &document,
+                &buzz_core::governance::ExpectedHead::Absent,
+                &rules(1),
+            )
+            .await;
+        let body = json!([{"governance_head": 1, "document": document}]).to_string();
+        let url =
+            crate::api::bridge::nip98_expected_url(&f.state.config.relay_url, &f.tenant, "/query");
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query")
+            .header("host", f.tenant.host())
+            .header("authorization", token(&f.member, "POST", &url, Some(&body)))
+            .body(Body::from(body))
+            .unwrap();
+        let (arrived, release) = crate::nip_fi_test_hooks::git_read_picked_hook::arm(community);
+        let router = crate::router::build_router(f.state.clone());
+        let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+            .await
+            .expect("the read selected its state in time")
+            .unwrap();
+        let (expected, second) = (
+            buzz_core::governance::ExpectedHead::Event(first.to_hex()),
+            rules(2),
+        );
+        let change = f.govern(&f.owner, &document, &expected, &second);
+        tokio::pin!(change);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut change)
+                .await
+                .is_err(),
+            "the rules change waits for the read"
+        );
+        release.notify_one();
+        let (status, shown) = response(read.await.unwrap()).await;
+        let second = change.await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(
+            shown["head"]["id"],
+            first.to_hex(),
+            "shows the rules it was decided on"
+        );
+        let (read_seq, changed_seq): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT seq FROM audit_log WHERE community_id=$1 AND action='git_read' \
+             AND actor_pubkey=$2 ORDER BY seq DESC LIMIT 1), \
+             (SELECT seq FROM audit_log WHERE community_id=$1 AND action='governance_changed' \
+             AND detail->'state'->>'id'=$3)",
+        )
+        .bind(community.as_uuid())
+        .bind(f.member.public_key().to_bytes().to_vec())
+        .bind(second.to_hex())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(
+            read_seq < changed_seq,
+            "the read is recorded before the change"
+        );
     }
 
     /// Membership works independently; without membership the owner grant

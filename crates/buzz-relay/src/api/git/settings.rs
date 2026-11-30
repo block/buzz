@@ -51,6 +51,13 @@ fn backend(error: impl std::fmt::Display) -> Response {
 
 const STALE: &str = "repository changed concurrently; read the latest manifest and retry";
 
+fn unpublished() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "repository has no published Git state; push a branch first",
+    )
+}
+
 fn conflict() -> Response {
     error(StatusCode::CONFLICT, STALE)
 }
@@ -81,12 +88,7 @@ impl DefaultBranchSnapshot {
     ) -> Result<Self, Response> {
         let (etag, digest, manifest) = super::land::committed_for_write(state, tenant, &repo)
             .await?
-            .ok_or_else(|| {
-                error(
-                    StatusCode::NOT_FOUND,
-                    "repository has no published Git state; push a branch first",
-                )
-            })?;
+            .ok_or_else(unpublished)?;
         Ok(Self {
             tenant: tenant.clone(),
             repo,
@@ -96,24 +98,30 @@ impl DefaultBranchSnapshot {
         })
     }
 
-    /// Decide that `reader` is shown this snapshot.
-    async fn record_read(
-        &self,
+    /// Load the snapshot `reader` is shown, and decide that they are
+    /// ([`super::transport::read_picked`]).
+    async fn read(
         state: &AppState,
+        tenant: &TenantContext,
+        repo: RepoCoordinate,
         reader: &nostr::PublicKey,
         grant: Option<&buzz_core::governance::GitGrant>,
-    ) -> Result<(), Response> {
-        super::transport::record_read(
+    ) -> Result<Self, Response> {
+        let picked = super::transport::read_picked(
             &state.db,
-            self.tenant.community(),
-            &self.repo,
+            tenant.community(),
+            &repo,
             reader,
             grant,
             !state.config.require_relay_membership,
             super::reads::Door::State,
-            Some(&self.digest),
+            || async {
+                let snapshot = Self::load(state, tenant, repo.clone()).await?;
+                Ok(Some((snapshot.digest.clone(), snapshot)))
+            },
         )
-        .await
+        .await?;
+        picked.map(|(_, snapshot)| snapshot).ok_or_else(unpublished)
     }
 
     fn response(&self) -> Value {
@@ -385,10 +393,14 @@ async fn get_default_branch(
     )
     .await?;
     let repo = super::land::coordinate(&owner, repo_name);
-    let snapshot = DefaultBranchSnapshot::load(&state, &auth.tenant, repo).await?;
-    snapshot
-        .record_read(&state, &auth.caller, auth.grant.as_ref())
-        .await?;
+    let snapshot = DefaultBranchSnapshot::read(
+        &state,
+        &auth.tenant,
+        repo,
+        &auth.caller,
+        auth.grant.as_ref(),
+    )
+    .await?;
     Ok(Json(snapshot.response()))
 }
 
@@ -420,10 +432,14 @@ async fn set_default_branch(
         )
     })?;
     let repo = super::land::coordinate(&owner, repo_name);
-    let snapshot = DefaultBranchSnapshot::load(&state, &auth.tenant, repo).await?;
-    snapshot
-        .record_read(&state, &auth.caller, auth.grant.as_ref())
-        .await?;
+    let snapshot = DefaultBranchSnapshot::read(
+        &state,
+        &auth.tenant,
+        repo,
+        &auth.caller,
+        auth.grant.as_ref(),
+    )
+    .await?;
     let serving_write = buzz_deletion::acquire_serving_write(
         &state.db,
         auth.tenant.community(),

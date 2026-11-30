@@ -2,6 +2,7 @@
 use crate::{api::api_error, state::AppState};
 use axum::{http::StatusCode, Json};
 use buzz_core::{governance::RepoCoordinate, TenantContext};
+use buzz_db::git_receipts;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -46,19 +47,11 @@ pub(super) async fn query(
         return Err(invalid());
     }
     let repo: RepoCoordinate = request.repo.parse().map_err(|_| invalid())?;
-    let page = state
-        .db
-        .git_receipts(
-            tenant.community(),
-            &repo,
-            actor.as_bytes(),
-            grant,
-            request.before,
-            request.limit,
-            !state.config.require_relay_membership,
-        )
-        .await
-        .map_err(|error| match error {
+    let open = !state.config.require_relay_membership;
+    let page = super::governance::read_state(state, tenant, &repo, actor, grant, async |tx| {
+        let (before, limit) = (request.before, request.limit);
+        let page = git_receipts::read_page(tx, &repo, actor.as_bytes(), grant, before, limit, open);
+        page.await.map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
                 api_error(StatusCode::FORBIDDEN, "restricted: repository read denied")
             }
@@ -66,8 +59,9 @@ pub(super) async fn query(
                 tracing::error!(%error,"Git receipt query failed");
                 api_error(StatusCode::SERVICE_UNAVAILABLE, "Git receipts unavailable")
             }
-        })?;
-    super::governance::record_read(state, tenant, &repo, actor, grant).await?;
+        })
+    })
+    .await?;
     Ok(Json(
         json!({"git_receipts":1,"community_id":tenant.community().as_uuid(),"repo":repo.to_string(),"receipts":page.receipts,"next_before":page.next_before}),
     ))

@@ -39,8 +39,8 @@ pub(super) async fn query(
     if filters != [json!({"git_effective":1,"repo":repo.to_string()})] {
         return Err(invalid());
     }
-    let effective =
-        resolve(state, tenant, actor, grant, &repo)
+    let effective = super::governance::read_state(state, tenant, &repo, actor, grant, async |tx| {
+        resolve(state, tx, actor, grant, &repo)
             .await
             .map_err(|error| match error {
                 DbError::AccessDenied(_) => {
@@ -53,36 +53,32 @@ pub(super) async fn query(
                         "effective Git policy unavailable; policy cannot authorize a push",
                     )
                 }
-            })?;
-    super::governance::record_read(state, tenant, &repo, actor, grant).await?;
+            })
+    })
+    .await?;
     Ok(Json(effective))
 }
 
+/// The policy inputs, in the read's transaction, under the locks a land
+/// takes ([`super::governance::read_state`]).
 async fn resolve(
     state: &AppState,
-    tenant: &TenantContext,
+    tx: &mut buzz_db::AdmittedTx,
     actor: &nostr::PublicKey,
     grant: Option<&buzz_core::governance::GitGrant>,
     repo: &RepoCoordinate,
 ) -> buzz_db::Result<Value> {
-    let mut tx = state
-        .db
-        .begin_event_write_transaction(tenant.community())
-        .await?;
-    git_land::hold(&mut tx, repo)
-        .await?
-        .ok_or_else(|| DbError::AccessDenied("repository read denied".into()))?;
     buzz_db::governance::authorize_read(
-        &mut tx,
+        tx,
         &DocumentId::Rules(repo.clone()),
         actor.as_bytes(),
         grant,
         !state.config.require_relay_membership,
     )
     .await?;
-    let channel = buzz_db::governance::repo_channel(&mut tx, repo).await?;
-    let policy = gate::read_policy(&mut tx, repo).await?;
-    let tags = git_land::announcement_tags(&mut tx, repo)
+    let channel = buzz_db::governance::repo_channel(tx, repo).await?;
+    let policy = gate::read_policy(tx, repo).await?;
+    let tags = git_land::announcement_tags(tx, repo)
         .await?
         .ok_or_else(|| DbError::InvalidData("missing announcement".into()))?;
     let legacy =
@@ -99,7 +95,7 @@ async fn resolve(
         "delete":git_perms::default_min_role(reference, UpdateKind::Delete).as_str()
     })).collect();
     let result = json!({
-        "git_effective":1,"community_id":tenant.community().as_uuid(),"repo":repo.to_string(),"channel_id":channel,
+        "git_effective":1,"community_id":tx.community().as_uuid(),"repo":repo.to_string(),"channel_id":channel,
         "evaluation":"legacy_and_governance","scope":"policy_inputs_not_push_verdict",
         "floor":{"head":policy.floor.head,"rules":policy.floor.value.0,"label_schema":policy.floor.value.1},
         "trusted":{"head":policy.trusted.head,"checks":policy.trusted.value},
@@ -107,6 +103,5 @@ async fn resolve(
         "rules":{"head":policy.rules.head,"rules":policy.rules.value},
         "legacy":{"source":repo.to_string(),"rules":rules,"default_min_roles":defaults,"role_combination":"stricter_of_default_and_matching_rules"}
     });
-    tx.commit().await?;
     Ok(result)
 }

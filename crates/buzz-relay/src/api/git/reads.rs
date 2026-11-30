@@ -9,11 +9,13 @@
 //! ungoverned was ungoverned when the door picked its state. A governed
 //! read whose record cannot be written is not served.
 //!
-//! The decision is one step ([`decide`]): the reader's authority is
-//! checked, and the read recorded with the manifest a Git door shows, in
-//! one transaction under the locks a land holds (`git_land::hold`). A
-//! revocation that commits first refuses the read; one that commits later
-//! waits for it, and the read shows what it picked.
+//! The decision is one step ([`decide_in`]), in one transaction under the
+//! locks a land holds (`git_land::hold`): what the door picked is still
+//! committed, the reader may still read it, and the read is recorded with
+//! the manifest a Git door shows. A land that moved the repository since
+//! the pick sends the door back to pick again; a revocation that commits
+//! first refuses the read; either one committing later waits for it. A
+//! state door selects what it shows in the decision's transaction.
 use buzz_audit::{AuditAction, AuditError, AuditService, NewAuditEntry};
 use buzz_core::{
     governance::{GitGrant, RepoCoordinate},
@@ -30,10 +32,21 @@ pub(crate) enum Door {
     State,
 }
 
+/// A read's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The reader may read the repository, and a governed read is
+    /// recorded: show what the door picked.
+    Shown,
+    /// The reader may not: show nothing, record nothing.
+    Refused,
+    /// A land moved the repository after the door picked: pick again.
+    Moved,
+}
+
 /// Decide `reader`'s read of `repo` through `door`, after the door picked
-/// what it shows (`manifest`, the digest a Git door shows): in one
-/// transaction under the locks a land holds, the reader may still read the
-/// repository, and a governed read is recorded. False: refused, unrecorded.
+/// what it shows (`manifest`, the digest a Git door shows), in a
+/// transaction of its own: [`decide_in`], then [`record_in`].
 #[allow(clippy::too_many_arguments)] // the reader's identity, authority and what it is shown
 pub(crate) async fn decide(
     db: &buzz_db::Db,
@@ -44,44 +57,90 @@ pub(crate) async fn decide(
     open: bool,
     door: Door,
     manifest: Option<&str>,
-) -> Result<bool, AuditError> {
+) -> Result<Decision, AuditError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
     let mut tx = db.begin_event_write_transaction(community).await?;
-    let channel = git_land::hold(&mut tx, repo).await?.and_then(|h| h.channel);
-    let allowed = match channel {
-        Some(channel) => {
-            let facts = git_land::key_facts(&mut tx, channel, reader).await?;
-            super::authority::credited(&mut tx, &facts, repo, grant, open)
-                .await?
-                .is_ok()
-        }
-        None => false,
-    };
-    if !allowed {
+    let decision = decide_in(&mut tx, repo, reader, grant, open, manifest).await?;
+    if decision != Decision::Shown {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok(decision);
     }
-    if buzz_db::governance::governed(&mut tx, repo).await? {
-        let door = match door {
-            Door::Fetch => "fetch",
-            Door::State => "state",
-        };
-        let mut detail = serde_json::json!({ "door": door });
-        if let Some(manifest) = manifest {
-            detail["manifest"] = manifest.into();
-        }
-        let entry = NewAuditEntry {
-            community_id: community,
-            action: AuditAction::GitRead,
-            actor_pubkey: Some(reader.to_vec()),
-            object_id: Some(repo.to_string()),
-            detail,
-        };
-        AuditService::log_in_transaction(&mut tx, entry).await?;
-    }
+    record_in(&mut tx, repo, reader, door, manifest).await?;
     tx.commit().await?;
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_decided(community).await;
-    Ok(true)
+    Ok(decision)
+}
+
+/// Decide the read in `tx`, taking the locks a land holds, in its order:
+/// the repository is still at `manifest` if the door picked one, and the
+/// reader may still read it. Nothing either depends on changes until `tx`
+/// ends, so a state door selects what it shows after this, in `tx`, and a
+/// shown read is then recorded ([`record_in`]).
+pub(crate) async fn decide_in(
+    tx: &mut buzz_db::AdmittedTx,
+    repo: &RepoCoordinate,
+    reader: &[u8],
+    grant: Option<&GitGrant>,
+    open: bool,
+    manifest: Option<&str>,
+) -> Result<Decision, buzz_db::DbError> {
+    let Some(held) = git_land::hold(tx, repo).await? else {
+        return Ok(Decision::Refused);
+    };
+    // A row without a manifest has never landed: the door shows the cache.
+    if manifest.is_some() && held.manifest.is_some() && held.manifest.as_deref() != manifest {
+        return Ok(Decision::Moved);
+    }
+    let channel = match held.channel {
+        Some(channel) => channel,
+        // Unpinned: the announcement seeds the pin, as at every door; hold
+        // the channel it pins.
+        None => match buzz_db::governance::repo_channel(tx, repo).await {
+            Ok(_) => match git_land::hold(tx, repo).await?.and_then(|h| h.channel) {
+                Some(channel) => channel,
+                None => return Ok(Decision::Refused),
+            },
+            Err(buzz_db::DbError::AccessDenied(_)) => return Ok(Decision::Refused),
+            Err(e) => return Err(e),
+        },
+    };
+    let facts = git_land::key_facts(tx, channel, reader).await?;
+    let credited = super::authority::credited(tx, &facts, repo, grant, open).await?;
+    Ok(match credited {
+        Ok(_) => Decision::Shown,
+        Err(_) => Decision::Refused,
+    })
+}
+
+/// Record a shown read of `repo` in `tx`, if it is governed, with the
+/// manifest a Git door shows.
+pub(crate) async fn record_in(
+    tx: &mut buzz_db::AdmittedTx,
+    repo: &RepoCoordinate,
+    reader: &[u8],
+    door: Door,
+    manifest: Option<&str>,
+) -> Result<(), AuditError> {
+    if !buzz_db::governance::governed(tx, repo).await? {
+        return Ok(());
+    }
+    let door = match door {
+        Door::Fetch => "fetch",
+        Door::State => "state",
+    };
+    let mut detail = serde_json::json!({ "door": door });
+    if let Some(manifest) = manifest {
+        detail["manifest"] = manifest.into();
+    }
+    let entry = NewAuditEntry {
+        community_id: tx.community(),
+        action: AuditAction::GitRead,
+        actor_pubkey: Some(reader.to_vec()),
+        object_id: Some(repo.to_string()),
+        detail,
+    };
+    AuditService::log_in_transaction(tx, entry).await?;
+    Ok(())
 }

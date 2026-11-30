@@ -31,70 +31,81 @@ pub(super) async fn query(
     if filters != [json!({"governance_head": 1, "document": id.to_string()})] {
         return Err(invalid());
     }
-    let head = state
-        .db
-        .governance_head(
-            tenant.community(),
-            &id,
-            actor.as_bytes(),
-            grant,
-            !state.config.require_relay_membership,
-        )
-        .await
-        .map_err(|error| match error {
-            buzz_db::DbError::AccessDenied(_) => {
-                api_error(StatusCode::FORBIDDEN, "restricted: governance read denied")
-            }
-            error => {
-                tracing::error!(%error, "governance read failed");
-                api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "governance head unavailable",
-                )
-            }
-        })?;
-    if let Some(repo) = id.repo() {
-        record_read(state, tenant, repo, actor, grant).await?;
-    }
+    let denied = |error| match error {
+        buzz_db::DbError::AccessDenied(_) => {
+            api_error(StatusCode::FORBIDDEN, "restricted: governance read denied")
+        }
+        error => {
+            tracing::error!(%error, "governance read failed");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "governance head unavailable",
+            )
+        }
+    };
+    let open = !state.config.require_relay_membership;
+    let head = match id.repo() {
+        Some(repo) => {
+            read_state(state, tenant, repo, actor, grant, async |tx| {
+                let head = buzz_db::governance::read_head(tx, &id, actor.as_bytes(), grant, open);
+                head.await.map_err(denied)
+            })
+            .await?
+        }
+        None => state
+            .db
+            .governance_head(tenant.community(), &id, actor.as_bytes(), grant, open)
+            .await
+            .map_err(denied)?,
+    };
     Ok(Json(
         json!({"governance_head": 1, "community_id": tenant.community().as_uuid(), "document": id.to_string(), "head": head}),
     ))
 }
 
-/// Decide a state read of a repository before it is shown
-/// ([`crate::api::git::reads`]): refused if the actor may no longer read it,
-/// recorded if it is governed. No record, no read.
-pub(super) async fn record_read(
+/// Show `actor` the state of `repo` that `select` reads, in one transaction
+/// with the read's decision and record: the decision takes the locks a land
+/// holds and rechecks the actor ([`reads::decide_in`]), `select` reads under
+/// them, and the record commits with it. Nothing the decision or the state
+/// depends on can change before the transaction ends. Refused if the actor
+/// may no longer read it, recorded if it is governed. No record, no read.
+pub(super) async fn read_state<T>(
     state: &AppState,
     tenant: &TenantContext,
     repo: &buzz_core::governance::RepoCoordinate,
     actor: &nostr::PublicKey,
     grant: Option<&buzz_core::governance::GitGrant>,
-) -> Result<(), (StatusCode, Json<Value>)> {
+    select: impl AsyncFnOnce(&mut buzz_db::AdmittedTx) -> Result<T, (StatusCode, Json<Value>)>,
+) -> Result<T, (StatusCode, Json<Value>)> {
     use crate::api::git::reads;
-    let decided = reads::decide(
-        &state.db,
-        tenant.community(),
-        repo,
-        actor.as_bytes(),
-        grant,
-        !state.config.require_relay_membership,
-        reads::Door::State,
-        None,
-    )
-    .await;
-    match decided {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(api_error(
+    let unavailable = |error: &dyn std::fmt::Display| {
+        tracing::error!(%error, "governed read record failed");
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "repository read unavailable",
+        )
+    };
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(tenant.community())
+        .await
+        .map_err(|e| unavailable(&e))?;
+    let open = !state.config.require_relay_membership;
+    let decided = reads::decide_in(&mut tx, repo, actor.as_bytes(), grant, open, None)
+        .await
+        .map_err(|e| unavailable(&e))?;
+    if decided != reads::Decision::Shown {
+        return Err(api_error(
             StatusCode::FORBIDDEN,
             "restricted: repository read denied",
-        )),
-        Err(error) => {
-            tracing::error!(%error, "governed read record failed");
-            Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "repository read unavailable",
-            ))
-        }
+        ));
     }
+    let shown = select(&mut tx).await?;
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::after_git_read_picked(tenant.community()).await;
+    reads::record_in(&mut tx, repo, actor.as_bytes(), reads::Door::State, None)
+        .await
+        .map_err(|e| unavailable(&e))?;
+    tx.commit().await.map_err(|e| unavailable(&e))?;
+    Ok(shown)
 }
