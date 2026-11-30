@@ -478,12 +478,16 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
             .unwrap(),
         IntentOutcome::Invalid
     );
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM personal_read_accounts WHERE community_id=$1")
-            .bind(community.as_uuid())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    // The message's author gets a row of their own from the background
+    // writer; only the reader's matters here.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(actor.public_key().to_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count, 0, "invalid intent rolls back account creation");
     let intent = mark_channel(channel, &event);
     for _ in 0..2 {
