@@ -11,6 +11,7 @@ fn put(integration_id: Uuid, revision: i64) -> Operation {
         integration_id,
         revision,
         mutation: Mutation::PutIntegration {
+            registration: None,
             community_host: "acme.communities.example.org".into(),
             provider: Provider::Github,
             config: IntegrationConfig::default(),
@@ -123,6 +124,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
                 integration_id,
                 revision: 1,
                 mutation: Mutation::PutIntegration {
+                    registration: None,
                     community_host: "acme.communities.example.org".into(),
                     provider: Provider::Github,
                     config: IntegrationConfig::default(),
