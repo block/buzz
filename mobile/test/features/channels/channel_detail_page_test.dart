@@ -404,8 +404,7 @@ Widget _buildTestable({
               baseUrl: 'https://relay.test',
               nsec: nostr.Nip19.encode(
                 prefix: nostr.Nip19Prefix.nsec,
-                data:
-                    '0000000000000000000000000000000000000000000000000000000000000001',
+                data: '0000000000000000000000000000000000000000000000000000000000000001',
               ),
             ),
           ),
@@ -420,9 +419,8 @@ Widget _buildTestable({
               : fakeMessagesNotifier,
         ),
       if (savedPreview != null)
-        savedChannelPreviewProvider(
-          _channelId,
-        ).overrideWith((ref) => savedPreview),
+        savedChannelPreviewProvider(_channelId)
+            .overrideWith((ref) => savedPreview),
       if (savedThreadPreview != null)
         savedThreadPreviewProvider.overrideWith((ref, _) => savedThreadPreview),
       channelMessagesProvider(_huddleChannelId).overrideWith(
@@ -432,9 +430,8 @@ Widget _buildTestable({
           summaries: huddleSummaries,
         ),
       ),
-      channelTypingProvider(
-        _channelId,
-      ).overrideWith(() => typingNotifier ?? _FakeTypingNotifier(typing)),
+      channelTypingProvider(_channelId)
+          .overrideWith(() => typingNotifier ?? _FakeTypingNotifier(typing)),
       channelTypingProvider(_huddleChannelId).overrideWith(
         () =>
             huddleTypingNotifier ??
@@ -585,13 +582,11 @@ Widget _buildTestable({
         (ref, url) async =>
             loadRelayAuthor == null ? huddleRelayAuthor : loadRelayAuthor(url),
       ),
-      huddleLifecycleProvider(
-        _channelId,
-      ).overrideWith((ref) => Stream.value(huddleLifecycle)),
+      huddleLifecycleProvider(_channelId)
+          .overrideWith((ref) => Stream.value(huddleLifecycle)),
       if (huddleHistoryMembership != null)
-        huddleHistoryMembershipProvider(
-          _huddleChannelId,
-        ).overrideWithValue(huddleHistoryMembership),
+        huddleHistoryMembershipProvider(_huddleChannelId)
+            .overrideWithValue(huddleHistoryMembership),
       if (huddleCurrentPubkey != null)
         currentPubkeyProvider.overrideWith((ref) => huddleCurrentPubkey),
       appLifecycleProvider.overrideWith(_TestAppLifecycleNotifier.new),
@@ -661,24 +656,18 @@ Widget _buildNavigationTestable({
       channelMessagesProvider(
         channelB.id,
       ).overrideWith(() => _FakeMessagesNotifier([], channelId: channelB.id)),
-      channelTypingProvider(
-        channelA.id,
-      ).overrideWith(() => _FakeTypingNotifier([], channelId: channelA.id)),
-      channelTypingProvider(
-        channelB.id,
-      ).overrideWith(() => _FakeTypingNotifier([], channelId: channelB.id)),
-      channelDetailsProvider(
-        channelA.id,
-      ).overrideWith((ref) async => ChannelDetails.fromChannel(channelA)),
-      channelDetailsProvider(
-        channelB.id,
-      ).overrideWith((ref) async => ChannelDetails.fromChannel(channelB)),
-      channelMembersProvider(
-        channelA.id,
-      ).overrideWith((ref) async => const <ChannelMember>[]),
-      channelMembersProvider(
-        channelB.id,
-      ).overrideWith((ref) async => const <ChannelMember>[]),
+      channelTypingProvider(channelA.id)
+          .overrideWith(() => _FakeTypingNotifier([], channelId: channelA.id)),
+      channelTypingProvider(channelB.id)
+          .overrideWith(() => _FakeTypingNotifier([], channelId: channelB.id)),
+      channelDetailsProvider(channelA.id)
+          .overrideWith((ref) async => ChannelDetails.fromChannel(channelA)),
+      channelDetailsProvider(channelB.id)
+          .overrideWith((ref) async => ChannelDetails.fromChannel(channelB)),
+      channelMembersProvider(channelA.id)
+          .overrideWith((ref) async => const <ChannelMember>[]),
+      channelMembersProvider(channelB.id)
+          .overrideWith((ref) async => const <ChannelMember>[]),
       userCacheProvider.overrideWith(() => _FakeUserCacheNotifier({})),
       profileProvider.overrideWith(() => _FakeProfileNotifier()),
       channelsProvider.overrideWith(
@@ -1059,7 +1048,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      tester.getTopLeft(find.text('Copy channel name')).dy,
+      tester.getTopLeft(find.text('Copy conversation name')).dy,
       lessThan(tester.getTopLeft(members).dy),
     );
     final copy = find.byIcon(BuzzIcons.copy);
@@ -1083,7 +1072,7 @@ void main() {
       expect(tester.getCenter(leading).dx, center);
     }
     await tester.scrollUntilVisible(
-      find.text('Delete chat'),
+      find.text('Delete conversation'),
       300,
       scrollable: find
           .descendant(
@@ -1094,8 +1083,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     await _capturePresence(tester, 'solo-details-management');
-    expect(find.text('Leave chat'), findsNothing);
-    expect(find.text('Leave channel'), findsNothing);
+    expect(find.text('Leave conversation'), findsNothing);
+    expect(find.text('Leave conversation'), findsNothing);
     await Scrollable.ensureVisible(
       tester.element(find.text('Agent')),
       alignment: 0.5,
@@ -1139,12 +1128,12 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('Leave chat'),
+      find.text('Leave conversation'),
       300,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(find.text('Leave chat'), findsOneWidget);
-    expect(find.text('Delete chat'), findsNothing);
+    expect(find.text('Leave conversation'), findsOneWidget);
+    expect(find.text('Delete conversation'), findsNothing);
   });
 
   for (final fromLauncher in [false, true]) {
@@ -1391,9 +1380,9 @@ void main() {
       expect(find.byType(BestieWelcome), findsOneWidget);
       expect(find.text('Hello!'), hasHistory ? findsOneWidget : findsNothing);
       if (!hasHistory) {
-        final messages =
-            container.read(channelMessagesProvider(_channelId).notifier)
-                as _FakeMessagesNotifier;
+        final messages = container.read(
+          channelMessagesProvider(_channelId).notifier,
+        ) as _FakeMessagesNotifier;
         messages.setMessages([
           _textMsg(
             id: threadIdRoot,
@@ -1482,9 +1471,8 @@ void main() {
       );
       expect(solo.sent, ['After refresh']);
       expect(
-        (await container.read(
-          channelDetailsProvider(_channelId).future,
-        )).labels,
+        (await container.read(channelDetailsProvider(_channelId).future))
+            .labels,
         ['buzz.solo'],
       );
       session.solo = false;
@@ -1492,9 +1480,8 @@ void main() {
       await tester.pumpAndSettle();
       await refresh;
       expect(
-        (await container.read(
-          channelDetailsProvider(_channelId).future,
-        )).labels,
+        (await container.read(channelDetailsProvider(_channelId).future))
+            .labels,
         isEmpty,
       );
       await expectLater(
@@ -1533,9 +1520,9 @@ void main() {
       first: UserProfile(pubkey: first, displayName: 'Scout'),
       second: UserProfile(pubkey: second, displayName: 'Scout'),
     };
-    final expected = IdentityNameSources(
-      profiles: users,
-    ).scope([first, second]).labelFor(first);
+    final expected = IdentityNameSources(profiles: users)
+        .scope([first, second])
+        .labelFor(first);
     expect(expected, isNot('Scout'));
     await tester.pumpWidget(
       _buildTestable(
@@ -1930,9 +1917,8 @@ void main() {
           isMember: true,
         ),
       );
-      Navigator.of(
-        tester.element(find.byType(AddChannelMembersSheet)),
-      ).pop(true);
+      Navigator.of(tester.element(find.byType(AddChannelMembersSheet)))
+          .pop(true);
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('channel-details-members-card')),
@@ -1978,9 +1964,8 @@ void main() {
                 addedAt: DateTime(2025),
               ),
             ),
-            relayAuthorProvider(
-              'wss://relay.example',
-            ).overrideWith((ref) async => relayAuthor),
+            relayAuthorProvider('wss://relay.example')
+                .overrideWith((ref) async => relayAuthor),
           ],
         ),
       );
@@ -3458,13 +3443,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        Navigator.of(
-          tester.element(find.byType(ChannelDetailPage)),
-        ).pushReplacement(
-          MaterialPageRoute<void>(
-            builder: (_) => ChannelDetailPage(channel: channelB),
-          ),
-        );
+        Navigator.of(tester.element(find.byType(ChannelDetailPage)))
+            .pushReplacement(
+              MaterialPageRoute<void>(
+                builder: (_) => ChannelDetailPage(channel: channelB),
+              ),
+            );
         await tester.pumpAndSettle();
 
         socket.messages.clear();
@@ -3756,7 +3740,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       expect(
-        find.text('This channel is archived and read-only on mobile.'),
+        find.text('This conversation is archived and read-only on mobile.'),
         findsOneWidget,
       );
       // Opening a Solo chat reads it through its newest message, archived or
@@ -5342,13 +5326,15 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(UserProfileSheet), findsOneWidget);
-      expect(find.text('Make channel admin'), findsOneWidget);
-      expect(find.text('Remove from channel'), findsOneWidget);
+      expect(find.text('Make conversation admin'), findsOneWidget);
+      expect(find.text('Remove from conversation'), findsOneWidget);
       Navigator.of(tester.element(find.byType(UserProfileSheet))).pop();
       await tester.pumpAndSettle();
       expect(
         tester.widget<Text>(find.text('Add members')).style,
-        Theme.of(tester.element(addRow)).textTheme.bodyLarge,
+        sheetActionTextStyle.copyWith(
+          color: tester.element(addRow).colors.onSurface,
+        ),
       );
       expect(
         tester.getTopLeft(addRow).dy,
@@ -5629,7 +5615,9 @@ void main() {
       expect(seeAllRow, findsOneWidget);
       expect(
         tester.widget<Text>(find.text('See all')).style,
-        Theme.of(tester.element(seeAllRow)).textTheme.bodyLarge,
+        sheetActionTextStyle.copyWith(
+          color: tester.element(seeAllRow).colors.onSurface,
+        ),
       );
       expect(
         find.descendant(of: seeAllRow, matching: find.text('7 members')),
@@ -5943,7 +5931,7 @@ void main() {
 
       expect(find.text('Message'), findsNothing);
       expect(
-        find.text('This channel is archived and read-only on mobile.'),
+        find.text('This conversation is archived and read-only on mobile.'),
         findsOneWidget,
       );
     });
@@ -6085,19 +6073,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Join channel to send messages'), findsOneWidget);
+      expect(find.text('Join conversation to send messages'), findsOneWidget);
       expect(find.text('Message'), findsNothing);
 
       await tester.tap(
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
-      await _scrollDetailsTo(tester, find.text('Join channel'));
-      await tester.tap(find.text('Join channel'));
+      await _scrollDetailsTo(tester, find.text('Join conversation'));
+      await tester.tap(find.text('Join conversation'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Join channel'), findsNothing);
-      expect(find.text('Join channel to send messages'), findsNothing);
+      expect(find.text('Join conversation'), findsNothing);
+      expect(find.text('Join conversation to send messages'), findsNothing);
 
       expect(find.text('Message'), findsOneWidget);
     });
@@ -6169,7 +6157,10 @@ void main() {
 
         await tester.tap(joinButton);
         await tester.pumpAndSettle();
-        expect(find.text('Couldn’t join channel. Try again.'), findsOneWidget);
+        expect(
+          find.text('Couldn’t join conversation. Try again.'),
+          findsOneWidget,
+        );
         expect(find.widgetWithText(FilledButton, 'Join'), findsOneWidget);
         expect(tester.widget<FilledButton>(joinButton).onPressed, isNotNull);
         // The toast sits over the footer until it goes away.
@@ -6211,7 +6202,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('This channel is read-only'), findsOneWidget);
+      expect(find.text('This conversation is read-only'), findsOneWidget);
       expect(find.byKey(const ValueKey('channel-join-button')), findsNothing);
       expect(find.text('Message'), findsNothing);
     });
@@ -6240,7 +6231,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('You’re previewing this channel'), findsOneWidget);
+      expect(find.text('You’re previewing this conversation'), findsOneWidget);
       expect(find.byKey(const ValueKey('channel-join-button')), findsNothing);
     });
 
@@ -6263,8 +6254,8 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
-      await _scrollDetailsTo(tester, find.text('Leave channel'));
-      expect(find.text('Leave channel'), findsOneWidget);
+      await _scrollDetailsTo(tester, find.text('Leave conversation'));
+      expect(find.text('Leave conversation'), findsOneWidget);
     });
 
     testWidgets('Leave lives on the detail page instead of Manage', (
@@ -6289,13 +6280,13 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
-      await _scrollDetailsTo(tester, find.text('Leave channel'));
+      await _scrollDetailsTo(tester, find.text('Leave conversation'));
       final card = tester.widget<AppListCard>(
         find.byKey(const ValueKey('channel-details-lifecycle-card')),
       );
-      expect((card.children.last as AppListRow).title, 'Leave channel');
-      expect(find.text('Delete channel'), findsNothing);
-      await tester.tap(find.text('Leave channel').last);
+      expect((card.children.last as AppListRow).title, 'Leave conversation');
+      expect(find.text('Delete conversation'), findsNothing);
+      await tester.tap(find.text('Leave conversation').last);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
@@ -6360,8 +6351,8 @@ void main() {
           );
         }
         await tester.pumpAndSettle();
-        await _scrollDetailsTo(tester, find.text('Leave channel'));
-        await tester.tap(find.text('Leave channel').last);
+        await _scrollDetailsTo(tester, find.text('Leave conversation'));
+        await tester.tap(find.text('Leave conversation').last);
         await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilledButton, 'Leave'));
         await tester.pumpAndSettle();
@@ -6429,7 +6420,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Edit channel'), findsNothing);
+      expect(find.text('Edit conversation'), findsNothing);
     });
 
     testWidgets('Edit updates name and description without legacy fields', (
@@ -6468,12 +6459,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Mute'), findsOneWidget);
-      expect(find.text('Leave channel'), findsNothing);
+      expect(find.text('Leave conversation'), findsNothing);
       expect(find.text('Topic'), findsNothing);
       expect(find.text('Purpose'), findsNothing);
       expect(find.text('Add Canvas'), findsOneWidget);
 
-      expect(find.text('Edit channel'), findsOneWidget);
+      expect(find.text('Edit conversation'), findsOneWidget);
       await tester.enterText(
         find.byKey(const ValueKey('manage-channel-name')),
         '  #renamed  ',
@@ -6491,12 +6482,15 @@ void main() {
       expect(updatedDescription, 'A new description');
       expect(find.text('renamed'), findsOneWidget);
       expect(find.text('A new description'), findsOneWidget);
-      await _scrollDetailsTo(tester, find.text('Delete channel'));
+      await _scrollDetailsTo(tester, find.text('Delete conversation'));
       final lifecycle = tester.widget<AppListCard>(
         find.byKey(const ValueKey('channel-details-lifecycle-card')),
       );
-      expect((lifecycle.children.last as AppListRow).title, 'Delete channel');
-      expect(find.text('Leave channel'), findsNothing);
+      expect(
+        (lifecycle.children.last as AppListRow).title,
+        'Delete conversation',
+      );
+      expect(find.text('Leave conversation'), findsNothing);
     });
 
     testWidgets('shows empty state when no messages', (tester) async {
@@ -8104,8 +8098,7 @@ void main() {
             expect(
               tester.getBottomLeft(latestMessage).dy,
               closeTo(originalBottom, 1),
-              reason:
-                  'Opening the native attachment menu must not shift the followed messages.',
+              reason: 'Opening the native attachment menu must not shift the followed messages.',
             );
           }
           await tester.tap(find.byType(TextField).first);
@@ -9305,8 +9298,7 @@ void main() {
       final messages = [
         _textMsg(
           id: 'msg1',
-          pubkey:
-              'abcdef0000000000000000000000000000000000000000000000000000000000',
+          pubkey: 'abcdef0000000000000000000000000000000000000000000000000000000000',
           content: 'Hi',
           createdAt: 1000,
         ),
@@ -9341,7 +9333,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Alice'), findsOneWidget);
-      final createdAction = findRichText('created this channel');
+      final createdAction = findRichText('created this conversation');
       expect(createdAction, findsOneWidget);
       expect(
         find.descendant(
@@ -9363,7 +9355,7 @@ void main() {
       );
       final createdText = tester.widget<RichText>(createdAction);
       expect(
-        effectiveFontSizeForText(createdText.text, 'created this channel'),
+        effectiveFontSizeForText(createdText.text, 'created this conversation'),
         12,
       );
     });
@@ -10302,9 +10294,8 @@ void main() {
         // The record makes it an agent, so it renders as one too.
         expect(avatarIn(agentAvatar).isAgent, isTrue);
         expect(
-          avatarIn(
-            find.byKey(const ValueKey('huddle-participant-avatar-self')),
-          ).isAgent,
+          avatarIn(find.byKey(const ValueKey('huddle-participant-avatar-self')))
+              .isAgent,
           isFalse,
         );
         // A person who is not on audio is not in the roster after admission.
@@ -12669,9 +12660,9 @@ void main() {
         final container = ProviderScope.containerOf(
           tester.element(find.byType(MobileHuddleShell)),
         );
-        final lifecycle =
-            container.read(appLifecycleProvider.notifier)
-                as _TestAppLifecycleNotifier;
+        final lifecycle = container.read(
+          appLifecycleProvider.notifier,
+        ) as _TestAppLifecycleNotifier;
         await container
             .read(mobileHuddleControllerProvider.notifier)
             .join(
@@ -13020,9 +13011,9 @@ void main() {
         final container = ProviderScope.containerOf(
           tester.element(find.byType(MobileHuddleShell)),
         );
-        final lifecycle =
-            container.read(appLifecycleProvider.notifier)
-                as _TestAppLifecycleNotifier;
+        final lifecycle = container.read(
+          appLifecycleProvider.notifier,
+        ) as _TestAppLifecycleNotifier;
         final controller = container.read(
           mobileHuddleControllerProvider.notifier,
         );
@@ -13788,7 +13779,7 @@ void main() {
         find.byKey(const ValueKey('system-message-row-sys1')),
         findsNothing,
       );
-      expect(findRichText('joined the channel'), findsNothing);
+      expect(findRichText('joined the conversation'), findsNothing);
     });
 
     testWidgets('opens a profile sheet from a membership activity name', (
@@ -14325,7 +14316,7 @@ void main() {
       expect(find.text('Bob'), findsOneWidget);
       final addedAction = findRichText('added ');
       expect(addedAction, findsOneWidget);
-      expect(find.text('Alice added Bob to the channel'), findsNothing);
+      expect(find.text('Alice added Bob to the conversation'), findsNothing);
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('channel-message-list')),
@@ -14349,7 +14340,7 @@ void main() {
       final actor = find.byKey(const ValueKey('system-message-author-alice'));
       final target = find.byKey(const ValueKey('system-message-author-bob'));
       expect(tester.getCenter(actor).dx, lessThan(tester.getCenter(target).dx));
-      expect(findRichText(' to the channel'), findsOneWidget);
+      expect(findRichText(' to the conversation'), findsOneWidget);
       await tester.tap(target);
       await tester.pumpAndSettle();
       expect(find.byType(UserProfileSheet), findsOneWidget);
@@ -14537,8 +14528,8 @@ void main() {
       for (final id in ['sys1', 'sys3', 'sys4', 'sys5', 'sys6']) {
         expect(find.byKey(ValueKey('system-message-row-$id')), findsNothing);
       }
-      expect(findRichText('joined the channel'), findsNothing);
-      expect(findRichText('left the channel'), findsNothing);
+      expect(findRichText('joined the conversation'), findsNothing);
+      expect(findRichText('left the conversation'), findsNothing);
       expect(findRichText(' were added · '), findsOneWidget);
       expect(findRichText(' was removed'), findsOneWidget);
       for (final name in ['bob', 'gina', '1 other']) {
@@ -14906,7 +14897,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(findRichText(' were added to the channel'), findsOneWidget);
+      expect(findRichText(' were added to the conversation'), findsOneWidget);
       expect(find.text('bob'), findsOneWidget);
       expect(find.text('dave'), findsOneWidget);
       expect(find.text('alice'), findsNothing);
@@ -15936,9 +15927,9 @@ void main() {
       final container = ProviderScope.containerOf(
         tester.element(find.byType(ChannelDetailPage)),
       );
-      final notifier =
-          container.read(meMessagesProvider(_channelId).notifier)
-              as _FakeMessagesNotifier;
+      final notifier = container.read(
+        meMessagesProvider(_channelId).notifier,
+      ) as _FakeMessagesNotifier;
       expect(notifier.loadedEventIds, contains(threadIdReplyZero));
     },
   );
@@ -15979,9 +15970,9 @@ void main() {
       final container = ProviderScope.containerOf(
         tester.element(find.byType(ChannelDetailPage)),
       );
-      final messages =
-          container.read(meMessagesProvider(_channelId).notifier)
-              as _FakeMessagesNotifier;
+      final messages = container.read(
+        meMessagesProvider(_channelId).notifier,
+      ) as _FakeMessagesNotifier;
       messages.setMessages([
         prompt,
         _textMsg(
@@ -16272,9 +16263,9 @@ void main() {
       final container = ProviderScope.containerOf(
         tester.element(find.byType(ChannelDetailPage)),
       );
-      final messages =
-          container.read(channelMessagesProvider(_channelId).notifier)
-              as _FakeMessagesNotifier;
+      final messages = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      ) as _FakeMessagesNotifier;
       messages.setMessages([
         prompt,
         _textMsg(
@@ -17460,9 +17451,8 @@ void main() {
     Widget errorScope(ChannelMessagesNotifier notifier) => ProviderScope(
       overrides: [
         channelMessagesProvider(_channelId).overrideWith(() => notifier),
-        channelTypingProvider(
-          _channelId,
-        ).overrideWith(() => _FakeTypingNotifier([])),
+        channelTypingProvider(_channelId)
+            .overrideWith(() => _FakeTypingNotifier([])),
         userCacheProvider.overrideWith(() => _FakeUserCacheNotifier({})),
         channelsProvider.overrideWith(
           () => _FakeChannelsNotifier([_testChannel]),
@@ -17517,12 +17507,10 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            channelMessagesProvider(
-              _channelId,
-            ).overrideWith(() => _ErrorMessagesNotifier()),
-            channelTypingProvider(
-              _channelId,
-            ).overrideWith(() => _FakeTypingNotifier([])),
+            channelMessagesProvider(_channelId)
+                .overrideWith(() => _ErrorMessagesNotifier()),
+            channelTypingProvider(_channelId)
+                .overrideWith(() => _FakeTypingNotifier([])),
             userCacheProvider.overrideWith(() => _FakeUserCacheNotifier({})),
             channelsProvider.overrideWith(
               () => _FakeChannelsNotifier([_testChannel]),
@@ -17585,10 +17573,10 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Alice'), findsNWidgets(3));
-      expect(findRichText('created this channel'), findsOneWidget);
+      expect(findRichText('created this conversation'), findsOneWidget);
       expect(findRichText('Welcome everyone!'), findsOneWidget);
       expect(find.text('Bob'), findsNWidgets(2));
-      expect(findRichText(' to the channel'), findsOneWidget);
+      expect(findRichText(' to the conversation'), findsOneWidget);
       expect(findRichText('Thanks for the invite!'), findsOneWidget);
     });
   });
@@ -18897,14 +18885,19 @@ void main() {
     // metadata when the relay shares it, and otherwise says why it can't.
     for (final (name, metaVisibility, fail, toast) in [
       ('unjoined open channel opens', 'public', false, null),
-      ('channel the relay withholds', null, false, 'Channel not found here'),
+      (
+        'channel the relay withholds',
+        null,
+        false,
+        'Conversation not found here',
+      ),
       (
         'private channel stays closed',
         'private',
         false,
-        'Channel not found here',
+        'Conversation not found here',
       ),
-      ('failed lookup', 'public', true, 'Could not open the channel'),
+      ('failed lookup', 'public', true, 'Could not open the conversation'),
     ]) {
       testWidgets('unlisted channel link: $name', (tester) async {
         final relay = _ChannelMetadataRelaySession(
@@ -18926,8 +18919,7 @@ void main() {
               _textMsg(
                 id: 'msg1',
                 pubkey: 'alice',
-                content:
-                    '[#random](buzz://channel/8c1d2e3f-0000-4000-8000-00000000000a)',
+                content: '[#random](buzz://channel/8c1d2e3f-0000-4000-8000-00000000000a)',
                 createdAt: 1000,
               ),
             ],
@@ -19079,9 +19071,8 @@ void main() {
           await tester.pumpAndSettle();
           await tester.tap(link.last);
           await tester.pump();
-          Navigator.of(
-            tester.element(find.byType(ChannelDetailPage).last),
-          ).pop();
+          Navigator.of(tester.element(find.byType(ChannelDetailPage).last))
+              .pop();
           await tester.pumpAndSettle();
         }
         await tester.tap(link);
@@ -21835,10 +21826,8 @@ void main() {
         await tester.pumpAndSettle();
 
         final threadHead = formatTimeline([rootEvent]).single;
-        final target = formatTimeline([
-          rootEvent,
-          replies[5],
-        ]).where((message) => message.id == 'reply-5');
+        final target = formatTimeline([rootEvent, replies[5]])
+            .where((message) => message.id == 'reply-5');
         Navigator.of(tester.element(find.byType(ChannelDetailPage))).push(
           MaterialPageRoute<void>(
             builder: (_) => ThreadDetailPage(
@@ -24078,9 +24067,9 @@ class _RecordingOrdinarySender implements SendMessage {
 }
 
 class _SoloMetadataRelaySession extends RelaySessionNotifier {
-  final fixture =
-      jsonDecode(File('../test-fixtures/solo-creation.json').readAsStringSync())
-          as Map<String, dynamic>;
+  final fixture = jsonDecode(
+    File('../test-fixtures/solo-creation.json').readAsStringSync(),
+  ) as Map<String, dynamic>;
   String get creator => fixture['creator'] as String;
   @override
   Future<List<NostrEvent>> queryRelay(

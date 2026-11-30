@@ -4,9 +4,11 @@ import 'channel_sections/pin_shortcuts.dart';
 import '../../shared/widgets/native_conversation_menu.dart';
 import '../../shared/widgets/native_route_controls.dart';
 import '../../shared/emoji/emoji_picker.dart';
+
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
+
 import 'channel_unread.dart';
 import 'channel_sections/collapsed_section_provider.dart';
 import 'channel_filter/channel_filter_activity.dart';
@@ -37,7 +39,9 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:duo_kit/duo_kit.dart';
+
 import '../../shared/widgets/duo_toolbar.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
     show PaintingContext, RenderRepaintBoundary, ScrollCacheExtent;
@@ -220,9 +224,8 @@ class ChannelsPage extends HookConsumerWidget {
       color: context.colors.onSurface,
     );
     final expandedTitleHeight = androidTitle
-        ? MediaQuery.textScalerOf(
-                    context,
-                  ).scale(expandedTitleStyle?.fontSize ?? 32) *
+        ? MediaQuery.textScalerOf(context)
+                      .scale(expandedTitleStyle?.fontSize ?? 32) *
                   (expandedTitleStyle?.height ?? 1.25) +
               Grid.xs
         : 0.0;
@@ -235,7 +238,7 @@ class ChannelsPage extends HookConsumerWidget {
       bottomHeight: headerBottomPadding + expandedTitleHeight,
       useNativeNavigation: !messages || largeMessagesTitle,
       nativeLargeTitle: largeMessagesTitle,
-      alignWithStatusRegion: messages && !largeMessagesTitle,
+      alignWithStatusRegion: messages,
     );
     // A sheet's dim barrier can't composite over Home's native soft edge, so
     // use the Flutter backdrop while another route covers this page.
@@ -606,13 +609,13 @@ class ChannelsPage extends HookConsumerWidget {
           child: SheetActionSection(
             children: [
               ListTile(
-                leading: const Icon(BuzzIcons.hash),
+                leading: const AppListRowIcon(BuzzIcons.hash),
                 title: const Text('New channel'),
                 onTap: () =>
                     Navigator.pop(sheetContext, _QuickAction.createChannel),
               ),
               ListTile(
-                leading: const Icon(BuzzIcons.messageSquare),
+                leading: const AppListRowIcon(BuzzIcons.messageSquare),
                 title: const Text('New DM'),
                 onTap: () => Navigator.pop(sheetContext, _QuickAction.newDm),
               ),
@@ -682,7 +685,7 @@ class ChannelsPage extends HookConsumerWidget {
           nativeLargeTitleWithActions: largeMessagesTitle,
           useNativeNavigation: !messages || largeMessagesTitle,
           nativeLargeTitle: largeMessagesTitle,
-          alignWithStatusRegion: messages && !largeMessagesTitle,
+          alignWithStatusRegion: messages,
           nativeViewSuppressed: headerNativeSuppressed,
           alignLargeTitleWithActions: coverOptions,
           nativeLeading: coverOptions

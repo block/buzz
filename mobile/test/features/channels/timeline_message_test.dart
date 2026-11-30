@@ -237,7 +237,7 @@ void main() {
         actorPubkey: 'pk1',
         targetPubkey: 'pk1',
       );
-      expect(event.describe(resolve), 'Alice joined the channel');
+      expect(event.describe(resolve), 'Alice joined the conversation');
     });
 
     test('member_joined by other', () {
@@ -246,7 +246,7 @@ void main() {
         actorPubkey: 'pk1',
         targetPubkey: 'pk2',
       );
-      expect(event.describe(resolve), 'Alice added Bob to the channel');
+      expect(event.describe(resolve), 'Alice added Bob to the conversation');
     });
 
     test('member_left', () {
@@ -254,7 +254,7 @@ void main() {
         type: SystemEventType.memberLeft,
         actorPubkey: 'pk1',
       );
-      expect(event.describe(resolve), 'Alice left the channel');
+      expect(event.describe(resolve), 'Alice left the conversation');
     });
 
     test('member_removed', () {
@@ -263,7 +263,10 @@ void main() {
         actorPubkey: 'pk1',
         targetPubkey: 'pk2',
       );
-      expect(event.describe(resolve), 'Alice removed Bob from the channel');
+      expect(
+        event.describe(resolve),
+        'Alice removed Bob from the conversation',
+      );
     });
 
     test('topic_changed', () {
@@ -342,7 +345,7 @@ void main() {
         type: SystemEventType.channelCreated,
         actorPubkey: 'pk1',
       );
-      expect(event.describe(resolve), 'Alice created this channel');
+      expect(event.describe(resolve), 'Alice created this conversation');
     });
 
     test('channel_archived', () {
@@ -350,7 +353,7 @@ void main() {
         type: SystemEventType.channelArchived,
         actorPubkey: 'pk1',
       );
-      expect(event.describe(resolve), 'Alice archived this channel');
+      expect(event.describe(resolve), 'Alice archived this conversation');
     });
 
     test('channel_unarchived', () {
@@ -358,7 +361,7 @@ void main() {
         type: SystemEventType.channelUnarchived,
         actorPubkey: 'pk1',
       );
-      expect(event.describe(resolve), 'Alice unarchived this channel');
+      expect(event.describe(resolve), 'Alice unarchived this conversation');
     });
 
     test('huddle_started', () {
@@ -544,10 +547,9 @@ void main() {
       ];
       for (final edits in [sameSecond, sameSecond.reversed.toList()]) {
         expect(
-          formatTimeline([
-            _textMsg(id: threadIdA, content: 'v1'),
-            ...edits,
-          ]).single.content,
+          formatTimeline([_textMsg(id: threadIdA, content: 'v1'), ...edits])
+              .single
+              .content,
           'z wins',
         );
       }
@@ -926,25 +928,28 @@ void main() {
       expect(entries[0].summary!.lastReplyAt, 3000);
     });
 
-    test('summary counts every loaded descendant, not only direct children', () {
-      final messages = formatTimeline([
-        _textMsg(id: threadIdA, createdAt: 1000),
-        _replyMsg(id: threadIdR1, parentId: threadIdA, createdAt: 2000),
-        _replyMsg(
-          id: 'r2',
-          parentId: threadIdR1,
-          rootId: threadIdA,
-          createdAt: 3000,
-        ),
-      ]);
+    test(
+      'summary counts every loaded descendant, not only direct children',
+      () {
+        final messages = formatTimeline([
+          _textMsg(id: threadIdA, createdAt: 1000),
+          _replyMsg(id: threadIdR1, parentId: threadIdA, createdAt: 2000),
+          _replyMsg(
+            id: 'r2',
+            parentId: threadIdR1,
+            rootId: threadIdA,
+            createdAt: 3000,
+          ),
+        ]);
 
-      final entries = buildMainTimelineEntries(messages);
-      // The root badge stands for the whole thread, so the reply to r1 counts
-      // towards threadIdA as well. This matches the relay's `descendant_count` and
-      // the desktop's `buildDescendantStatsByMessageId`.
-      expect(entries[0].summary!.replyCount, 2);
-      expect(entries[0].summary!.lastReplyAt, 3000);
-    });
+        final entries = buildMainTimelineEntries(messages);
+        // The root badge stands for the whole thread, so the reply to r1 counts
+        // towards threadIdA as well. This matches the relay's `descendant_count` and
+        // the desktop's `buildDescendantStatsByMessageId`.
+        expect(entries[0].summary!.replyCount, 2);
+        expect(entries[0].summary!.lastReplyAt, 3000);
+      },
+    );
 
     test('summary has up to 3 unique participant pubkeys', () {
       final messages = formatTimeline([

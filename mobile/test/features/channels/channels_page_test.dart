@@ -247,6 +247,84 @@ void main() {
     ),
   ];
 
+  testWidgets('See all uses the portrait row throughout the route push', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late BuildContext metrics;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: IosNavigationMetricsHost(
+          child: MaterialApp(
+            home: Builder(
+              builder: (context) {
+                metrics = context;
+                return Scaffold(
+                  body: SectionShowMore(
+                    title: 'Team',
+                    channels: testChannels,
+                    buildRow: (channel, [onTap]) => Text(channel.name),
+                    buildDetail: (_) => const SizedBox(),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    IosNavigationMetrics.updatePortraitHeader(metrics, [
+      669,
+      951,
+      0,
+      20,
+      535,
+      56,
+    ]);
+    await tester.pump();
+    await tester.tap(find.text('See all'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final header = find.byWidgetPredicate(
+      (widget) => widget is IosNavigationBar && widget.title == 'Team',
+    );
+    final bar = tester.widget<IosNavigationBar>(header);
+    expect(bar.centerTitleInPane, isTrue);
+    expect(bar.titleInsets.left, greaterThanOrEqualTo(48));
+    expect(bar.titleInsets.right - 134, bar.titleInsets.left);
+    expect(tester.getSize(header).width, 669);
+    expect(bar.leadingTitleRowTop, 26);
+    expect(bar.leading, isNull);
+    final field = find.byType(TextField);
+    final searchY = tester.getTopLeft(field).dy;
+    expect(searchY, greaterThanOrEqualTo(76 + Grid.gutter));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(field).dy, searchY);
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(field).dy, closeTo(48, 1));
+    expect(
+      tester
+          .getRect(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is IosGlassNavigationButton &&
+                  w.semanticLabel == 'Cancel search',
+            ),
+          )
+          .right,
+      lessThanOrEqualTo(535),
+    );
+    expect(header, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('See all opens a searchable section page and selects a chat', (
     tester,
   ) async {
@@ -472,6 +550,14 @@ void main() {
         buildTestable(
           realHome: true,
           overrides: [
+            channelFilterProvider.overrideWithValue(
+              _filterTestManager(
+                cached: ChannelFilterStore.empty().edit(
+                  'channels',
+                  ChannelFilterMode.all,
+                ),
+              ),
+            ),
             channelsProvider.overrideWith(() => _FakeNotifier(channels)),
           ],
         ),
@@ -1631,8 +1717,7 @@ void main() {
         expect(
           homeCalls.where((call) => call.method == 'prepareForReveal').length,
           greaterThan(earlyRestores),
-          reason:
-              'Replay again after the outgoing route and Home transform settle.',
+          reason: 'Replay again after the outgoing route and Home transform settle.',
         );
         expect(position.pixels, 200);
         expect(
@@ -2152,9 +2237,8 @@ void main() {
           final image = await boundary.toImage(pixelRatio: 2);
           final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
           await Directory(directory).create(recursive: true);
-          await File(
-            '$directory/community-${brightness.name}.png',
-          ).writeAsBytes(bytes!.buffer.asUint8List());
+          await File('$directory/community-${brightness.name}.png')
+              .writeAsBytes(bytes!.buffer.asUint8List());
           image.dispose();
         });
       }
@@ -3878,9 +3962,8 @@ void main() {
           final image = await boundary.toImage(pixelRatio: 2);
           final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
           await Directory(directory).create(recursive: true);
-          await File(
-            '$directory/new-channel.png',
-          ).writeAsBytes(bytes!.buffer.asUint8List());
+          await File('$directory/new-channel.png')
+              .writeAsBytes(bytes!.buffer.asUint8List());
           image.dispose();
         });
       }
