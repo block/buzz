@@ -50,7 +50,7 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// Migrations that only add a tenant table, applied after the fence
 /// retirement (0090). Append each new one here.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 2] = [106, 107];
+const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 3] = [106, 107, 109];
 
 /// Create the tenant tables added since the fence retirement, without
 /// recording their migrations. For tests that stop before the retirement but
