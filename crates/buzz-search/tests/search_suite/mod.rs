@@ -107,11 +107,38 @@ pub struct Searcher<'a> {
 impl Searcher<'_> {
     /// [`SearchService::search`], once the backend has caught up.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+        self.catch_up().await;
+        self.fixture.service.search(&self.routed(query)).await
+    }
+
+    /// [`SearchService::search_scored`], once the backend has caught up.
+    pub async fn search_scored(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<buzz_search::ScoredResult, SearchError> {
+        self.catch_up().await;
+        self.fixture
+            .service
+            .search_scored(&self.routed(query))
+            .await
+    }
+
+    /// `query` as the backend under test runs it. A search of every kind
+    /// stays on Postgres, so on OpenSearch it names the indexed kinds: the
+    /// same search there, since the index holds no other kind.
+    fn routed(&self, query: &SearchQuery) -> SearchQuery {
+        let mut query = query.clone();
+        if self.fixture.opensearch.is_some() && query.kinds.is_none() {
+            query.kinds = Some(buzz_db::search_outbox::SEARCHABLE_KINDS.to_vec());
+        }
+        query
+    }
+
+    async fn catch_up(&self) {
         if let Some((indexer, index)) = &self.fixture.opensearch {
             indexer.drain().await.expect("drain the search outbox");
             index.refresh().await.expect("refresh the test index");
         }
-        self.fixture.service.search(query).await
     }
 }
 
@@ -1675,24 +1702,39 @@ pub async fn very_long_query_is_bounded_before_pg_parse(backend: Backend) {
 
     let c = mk_community(&pool, "long-query.example").await;
     let svc = fx.service();
-    let result = svc
-        .search(&SearchQuery {
-            community: c,
-            q: "x".repeat(10_000),
-            channel_scope: ChannelScope::Any,
-            kinds: None,
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: buzz_search::SearchMode::FullText,
-            sort: buzz_search::SearchSort::Relevance,
+    // A pasted line: many words, each split into many parts.
+    let pasted: Vec<String> = (0..40)
+        .map(|word| {
+            (0..40)
+                .map(|part| format!("w{word}p{part}"))
+                .collect::<Vec<_>>()
+                .join("_")
         })
-        .await
-        .expect("long search query should be capped before Postgres parses it");
-
-    assert!(result.hits.is_empty());
+        .collect();
+    for q in ["x".repeat(10_000), pasted.join(" ")] {
+        for mode in [
+            buzz_search::SearchMode::FullText,
+            buzz_search::SearchMode::Prefix,
+        ] {
+            let result = svc
+                .search(&SearchQuery {
+                    community: c,
+                    q: q.clone(),
+                    channel_scope: ChannelScope::Any,
+                    kinds: None,
+                    authors: None,
+                    since: None,
+                    until: None,
+                    page: 1,
+                    per_page: 10,
+                    mode,
+                    sort: buzz_search::SearchSort::Relevance,
+                })
+                .await
+                .expect("a long search query is bounded before the backend parses it");
+            assert!(result.hits.is_empty());
+        }
+    }
 
     fx.teardown(pool).await;
 }
