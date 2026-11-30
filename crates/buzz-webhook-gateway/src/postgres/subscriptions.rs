@@ -297,7 +297,7 @@ impl SubscriptionStore for PostgresStore {
                        SELECT 1 FROM webhook_gateway_messages older
                        WHERE older.group_id = m.group_id AND older.state = 'queued'
                          AND older.group_position < m.group_position)
-                       AND (m.group_key_action <> 'update_message' OR g.last_signed_at IS NULL
+                       AND (m.group_key_action = 'reply_in_thread' OR g.last_signed_at IS NULL
                             OR date_trunc('second', g.last_signed_at) < date_trunc('second', $1::timestamptz))))
                  ORDER BY m.next_attempt_at
                  LIMIT $3
@@ -355,6 +355,32 @@ impl SubscriptionStore for PostgresStore {
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        // Keep the same row and group position until both events are accepted.
+        // Clear the edit's signing state so reply recovery looks up only the reply.
+        if message.needs_thread_reply() && matches!(outcome, ForwardOutcome::Accepted { .. }) {
+            sqlx::query(
+                "WITH edited AS (
+                     UPDATE webhook_gateway_messages
+                     SET group_key_action = 'reply_in_thread', signed_at = NULL, event_id = NULL,
+                         last_error = NULL, next_attempt_at = $5
+                     WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
+                       AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
+                     RETURNING group_id
+                 )
+                 UPDATE webhook_gateway_message_groups g
+                 SET last_signed_at = $6, updated_at = $5
+                 FROM edited WHERE g.id = edited.group_id",
+            )
+            .bind(message.key.integration_id)
+            .bind(&message.key.delivery_id)
+            .bind(message.key.subscription_id)
+            .bind(message.attempts)
+            .bind(now)
+            .bind(message.signed_at)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
         let (state, event_id, error, next_attempt_at, restamp) = match outcome {
             ForwardOutcome::Accepted { event_id } => {
                 (DeliveryState::Accepted, Some(event_id), None, None, false)
@@ -386,7 +412,7 @@ impl SubscriptionStore for PostgresStore {
                  signed_at = CASE WHEN $10 THEN NULL ELSE signed_at END,
                  last_error = $7, next_attempt_at = $8, completed_at = $9
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
-               AND state = 'queued' AND attempts = $4
+               AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
              RETURNING group_id, state, event_id, signed_at)
              UPDATE webhook_gateway_message_groups g
              SET root_event_id = COALESCE(g.root_event_id, s.event_id),
