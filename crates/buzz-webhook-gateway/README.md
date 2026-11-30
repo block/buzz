@@ -1,13 +1,14 @@
 # buzz-webhook-gateway
 
 Receives webhooks from providers (GitHub, PagerDuty, Sentry, incident.io),
-verifies them, and delivers them to each Buzz channel whose subscription matches.
+verifies them, and delivers a message to the channel selected by the payload
+or to each channel whose subscription matches.
 
 ```text
 provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
                                               │ webhook_gateway_deliveries
                                               ▼
-                                           fan-out: CEL filter + message expression
+                                           fan-out: channel expression or subscription filters, then render
                                               │ webhook_gateway_messages
                                               ▼
                                            forwarder: sign message, reply or edit, POST {scheme}://{community_host}/events
@@ -209,8 +210,18 @@ that key target its original message. Each integration and channel has its
 own groups. Idle groups expire after the gateway retention period (14 days by
 default). Omitting `group_key_expr` posts each match as a new message.
 
-The worker currently routes via subscriptions and renders `message_expr`.
-Routing by `channel_expr` and rendering `message_data_expr` are still pending.
+For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
+`channel_expr` to `payload.destination_channel_id`, and `message_expr` to
+`payload.message`. For example, a verified webhook body of
+`{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
+queues one message with that channel's `h` tag. Subscriptions are ignored in
+this mode. A missing value, non-string, malformed UUID or nil UUID fails the
+delivery and records the error in its timeline. The relay checks posting
+permission when the gateway submits the message.
+
+Caller-selected routing requires an owner registration and a signing key that
+matches its bound source-agent. The current single-key sender can exercise one such agent
+locally. Rendering `message_data_expr` is still pending.
 
 ### 7. Send a webhook
 
