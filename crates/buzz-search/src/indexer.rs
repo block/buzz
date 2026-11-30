@@ -112,6 +112,7 @@ pub struct Indexer {
     workers: usize,
     new_index_settle: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
+    leading: Arc<AtomicBool>,
 }
 
 impl Indexer {
@@ -127,7 +128,14 @@ impl Indexer {
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
+            leading: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether [`Indexer::run`] holds the indexer lease right now. The flag
+    /// lags a lost lease by at most one pass.
+    pub fn leading(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.leading)
     }
 
     /// Leave a new index alone for `settle` after its creation instead of
@@ -582,6 +590,7 @@ impl Indexer {
                     leader = None;
                     parked_recovering = false;
                     self.clear_published_parked();
+                    self.leading.store(false, Ordering::Relaxed);
                 }
             }
             if leader.is_none() {
@@ -589,6 +598,7 @@ impl Indexer {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
                         leader = Some(acquired);
+                        self.leading.store(true, Ordering::Relaxed);
                         settled = false;
                         last_parked_retry = None;
                         parked_recovering = false;
