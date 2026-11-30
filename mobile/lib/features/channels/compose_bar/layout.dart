@@ -98,10 +98,20 @@ class _ComposeBarLayout extends HookWidget {
     Animation<double> recordingTransition,
   ) {
     final hasDraft = controller.text.isNotEmpty;
+    // The collapsed draft is a preview capped at half the screen. A nested
+    // scroll view here emptied the iOS accessibility tree.
+    final draftLineHeight =
+        MediaQuery.textScalerOf(context).scale(messageBodyTextStyle.fontSize!) *
+        messageBodyTextStyle.height!;
     final inactiveText = Text(
       hasDraft ? controller.text : resolvedHint,
-      maxLines: hasDraft ? null : 1,
-      overflow: hasDraft ? TextOverflow.clip : TextOverflow.ellipsis,
+      maxLines: hasDraft
+          ? math.max(
+              1,
+              MediaQuery.sizeOf(context).height ~/ 2 ~/ draftLineHeight,
+            )
+          : 1,
+      overflow: TextOverflow.ellipsis,
       style: messageBodyTextStyle.copyWith(
         color: hasDraft
             ? context.colors.onSurface
@@ -197,18 +207,7 @@ class _ComposeBarLayout extends HookWidget {
                         ),
                         child: Align(
                           alignment: Alignment.centerLeft,
-                          child: hasDraft
-                              ? ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxHeight:
-                                        MediaQuery.sizeOf(context).height / 2,
-                                  ),
-                                  child: SingleChildScrollView(
-                                    primary: false,
-                                    child: inactiveText,
-                                  ),
-                                )
-                              : inactiveText,
+                          child: inactiveText,
                         ),
                       ),
                     ),
