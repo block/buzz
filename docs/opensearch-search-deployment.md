@@ -175,8 +175,10 @@ fail, and the outbox grows. To move to a new version:
 2. Upgrade every relay. A relay still on the old version that holds the
    indexer lease would recreate the old index behind the alias, and every
    upgraded relay would then fail its indexing passes.
-3. Delete the old index. The relay creates the new index, clears the
-   backfill progress and backfills every community again.
+3. Delete the old index once the rollout is steady — do not delete it during
+   a deploy or relay restart, so an in-flight lease handoff cannot race with
+   rebuilding the index. The relay creates the new index, clears the backfill
+   progress and backfills every community again.
 4. Wait until `buzz_search_backfill_complete` is `1` for every community and
    `search_outbox` is empty, then move to `1` and later `2`.
 
@@ -194,6 +196,10 @@ fail, and the outbox grows. To move to a new version:
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
+- **Lease drop during index deletion.** The indexer re-checks its lease
+  between steps and batches, but a single bulk batch already in flight when
+  the lease drops during an index deletion could still land on a newly
+  recreated OpenSearch Serverless index during its settle window.
 - **Removed text on disk.** A removed document can no longer be found, but
   its text stays in the index's files until OpenSearch merges them. The
   relay does not force that merge.

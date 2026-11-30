@@ -100,6 +100,45 @@ enum BatchOutcome {
     Failed(SearchError),
 }
 
+/// What one leader pass ended with.
+enum PassOutcome {
+    Idle,
+    MoreWork,
+    LeaseLost,
+}
+
+/// Shared handle to the leader's session advisory lock so `pass()` and
+/// concurrent `drain_worker()` tasks can re-check liveness mid-pass.
+#[derive(Clone)]
+struct LeaseGuard {
+    leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
+    lost: Arc<AtomicBool>,
+}
+
+impl LeaseGuard {
+    fn new(leader: buzz_db::SessionLeader) -> Self {
+        Self {
+            leader: Arc::new(tokio::sync::Mutex::new(leader)),
+            lost: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn is_live(&self) -> bool {
+        if self.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let live = self.leader.lock().await.is_live().await;
+        if !live {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        live
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+}
+
 /// Moves queued events from `search_outbox` into a [`SearchIndex`].
 #[derive(Debug, Clone)]
 pub struct Indexer {
@@ -224,6 +263,13 @@ impl Indexer {
     /// Ends with an info log of the documents written and removed and the
     /// elapsed time, for measuring throughput.
     pub async fn drain(&self) -> Result<DrainReport, IndexerError> {
+        self.drain_with_lease(None).await
+    }
+
+    async fn drain_with_lease(
+        &self,
+        lease: Option<&LeaseGuard>,
+    ) -> Result<DrainReport, IndexerError> {
         let started = Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
         let mut report = DrainReport::default();
@@ -242,15 +288,17 @@ impl Indexer {
         };
         if self.workers == 1 {
             let mut worker_report = DrainReport::default();
-            let outcome = self.drain_worker(&mut worker_report, &stop).await;
+            let outcome = self.drain_worker(&mut worker_report, &stop, lease).await;
             keep(worker_report, outcome);
         } else {
             let mut workers = tokio::task::JoinSet::new();
             for _ in 0..self.workers {
-                let (indexer, stop) = (self.clone(), Arc::clone(&stop));
+                let (indexer, stop, lease) = (self.clone(), Arc::clone(&stop), lease.cloned());
                 workers.spawn(async move {
                     let mut worker_report = DrainReport::default();
-                    let outcome = indexer.drain_worker(&mut worker_report, &stop).await;
+                    let outcome = indexer
+                        .drain_worker(&mut worker_report, &stop, lease.as_ref())
+                        .await;
                     (worker_report, outcome)
                 });
             }
@@ -317,10 +365,17 @@ impl Indexer {
         &self,
         report: &mut DrainReport,
         stop: &AtomicBool,
+        lease: Option<&LeaseGuard>,
     ) -> Result<(), IndexerError> {
         let mut skipped: Vec<CommunityId> = Vec::new();
         let mut failure = None;
         while !stop.load(Ordering::Relaxed) {
+            if let Some(lease) = lease {
+                if !lease.is_live().await {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
             let Some(batch) = search_outbox::claim_batch_share(
                 self.db.pool(),
                 self.batch_size,
@@ -514,12 +569,16 @@ impl Indexer {
     /// at least the settle time old.
     async fn pass(
         &self,
+        lease: &LeaseGuard,
         settled: &mut bool,
         last_parked_retry: &mut Option<Instant>,
         parked_recovering: &mut bool,
-    ) -> Result<bool, IndexerError> {
+    ) -> Result<PassOutcome, IndexerError> {
         let mut created = false;
         if self.index.missing().await? {
+            if !lease.is_live().await {
+                return Ok(PassOutcome::LeaseLost);
+            }
             // A new index is empty, whatever the stored progress says (the
             // old one was deleted or lost): backfill every community. Clear
             // the progress before creating the index, so a crash between the
@@ -532,6 +591,9 @@ impl Indexer {
             // Also when no row was left to remove, as after a crash before
             // the create, so no community still reports a complete backfill.
             self.publish_backfill_progress().await;
+            if !lease.is_live().await {
+                return Ok(PassOutcome::LeaseLost);
+            }
             *settled = false;
             created = self.index.create().await?;
         }
@@ -547,10 +609,22 @@ impl Indexer {
             tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
         }
         *settled = true;
+        if !lease.is_live().await {
+            return Ok(PassOutcome::LeaseLost);
+        }
         let backfilled = self.backfill().await?;
-        self.drain().await?;
+        let drained = self.drain_with_lease(Some(lease)).await;
+        if lease.is_lost() {
+            return Ok(PassOutcome::LeaseLost);
+        }
+        if matches!(drained, Err(IndexerError::Throttled)) {
+            return Err(IndexerError::Throttled);
+        }
         let mut parked_cleared = false;
         if last_parked_retry.is_none_or(|last| last.elapsed() >= self.parked_retry_interval) {
+            if !lease.is_live().await {
+                return Ok(PassOutcome::LeaseLost);
+            }
             *last_parked_retry = Some(Instant::now());
             let limit = if *parked_recovering {
                 self.batch_size
@@ -579,7 +653,12 @@ impl Indexer {
                 }
             }
         }
-        Ok(backfilled > 0 || parked_cleared)
+        drained?;
+        Ok(if backfilled > 0 || parked_cleared {
+            PassOutcome::MoreWork
+        } else {
+            PassOutcome::Idle
+        })
     }
 
     /// Hold the indexer lease and keep the index up to date, forever. Abort
@@ -592,17 +671,18 @@ impl Indexer {
     /// throttling, which is counted and logged apart from failures.
     pub async fn run(self) {
         tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
-        let mut leader: Option<buzz_db::SessionLeader> = None;
+        let mut leader: Option<LeaseGuard> = None;
         let mut settled = false;
         let mut last_parked_retry: Option<Instant> = None;
         let mut parked_recovering = false;
         let mut failures = 0u32;
         let mut throttled = 0u32;
         loop {
-            if let Some(guard) = leader.as_mut() {
+            if let Some(guard) = leader.as_ref() {
                 if !guard.is_live().await {
                     warn!("search indexer lease session lost; re-electing");
                     leader = None;
+                    settled = false;
                     parked_recovering = false;
                     self.clear_published_parked();
                     self.leading.store(false, Ordering::Relaxed);
@@ -612,7 +692,7 @@ impl Indexer {
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
-                        leader = Some(acquired);
+                        leader = Some(LeaseGuard::new(acquired));
                         self.leading.store(true, Ordering::Relaxed);
                         settled = false;
                         last_parked_retry = None;
@@ -629,15 +709,32 @@ impl Indexer {
                 }
             }
             let mut backfilling = false;
-            if leader.is_some() {
+            if let Some(guard) = leader.as_ref() {
                 match self
-                    .pass(&mut settled, &mut last_parked_retry, &mut parked_recovering)
+                    .pass(
+                        guard,
+                        &mut settled,
+                        &mut last_parked_retry,
+                        &mut parked_recovering,
+                    )
                     .await
                 {
-                    Ok(more) => {
+                    Ok(PassOutcome::Idle) => {
                         failures = 0;
                         throttled = 0;
-                        backfilling = more;
+                    }
+                    Ok(PassOutcome::MoreWork) => {
+                        failures = 0;
+                        throttled = 0;
+                        backfilling = true;
+                    }
+                    Ok(PassOutcome::LeaseLost) => {
+                        warn!("search indexer lease session lost mid-pass; re-electing");
+                        leader = None;
+                        settled = false;
+                        parked_recovering = false;
+                        self.clear_published_parked();
+                        self.leading.store(false, Ordering::Relaxed);
                     }
                     Err(IndexerError::Throttled) => {
                         throttled = throttled.saturating_add(1);

@@ -2225,3 +2225,94 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
 
     index.delete().await.expect("delete index");
 }
+
+/// A persistent non-throttled `drain()` error in one community must not
+/// prevent `Indexer::pass` from retrying parked rows in another community.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let failing = search_suite::mk_community(db.pool(), "drain-fail.example").await;
+    let recoverable = search_suite::mk_community(db.pool(), "parked-recover.example").await;
+    let keys = Keys::generate();
+
+    // Complete backfill on both empty communities so `Indexer::run` cannot
+    // clear `rec_msg` via a backfill re-queue instead of `retry_parked`.
+    let indexer = Indexer::new(db.clone(), index.clone());
+    assert_eq!(
+        indexer.backfill().await.expect("complete empty backfill"),
+        0
+    );
+
+    // 1) Park a row in `recoverable` behind a size limit, then lift the limit.
+    let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -20);
+    db.insert_event(recoverable, &rec_msg, None)
+        .await
+        .expect("insert recoverable");
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let parked = indexer.drain().await.expect("park rec_msg");
+    assert_eq!(parked.parked, 1);
+    proxy.set(Bulk::Pass).await;
+
+    // 2) Queue an active row in `failing` that will persistently fail `drain()`
+    //    with HTTP 409 because OpenSearch already holds a higher version.
+    let fail_msg = message_at(&keys, "failing active row", -10);
+    db.insert_event(failing, &fail_msg, None)
+        .await
+        .expect("insert failing");
+    let future_doc = buzz_db::search_outbox::SearchDocument {
+        event_id: *fail_msg.id.as_bytes(),
+        kind: i32::from(fail_msg.kind.as_u16()),
+        pubkey: fail_msg.pubkey.to_bytes(),
+        channel_id: None,
+        channel_type: None,
+        thread_root: None,
+        created_at: chrono::DateTime::from_timestamp(fail_msg.created_at.as_secs() as i64, 0)
+            .expect("timestamp"),
+        content: fail_msg.content.clone(),
+        author_is_agent: false,
+        mentions: Vec::new(),
+    };
+    let ahead = next_version(&db).await + 1_000;
+    let planted = index
+        .write(failing, &[future_doc], &[], ahead)
+        .await
+        .expect("plant higher version");
+    assert!(planted.failed.is_empty() && planted.rejected.is_empty());
+
+    // 3) Run the indexer loop: even though `drain()` fails on `failing` on
+    //    every pass, `recoverable`'s parked row is still retried and cleared.
+    let runner = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_parked_retry_interval(Duration::ZERO)
+            .run(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth")
+            == 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parked row was starved by failing drain"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    runner.abort();
+    let _ = runner.await;
+
+    assert!(indexed(&prefix, recoverable, &rec_msg).await);
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 1);
+
+    index.delete().await.expect("delete index");
+}
