@@ -56,12 +56,19 @@ impl SearchError {
 
 impl buzz_db::error::DatastoreSpanError for SearchError {
     fn span_error_type(&self) -> &'static str {
-        let SearchError::Db(e) = self;
-        e.span_error_type()
+        // Exhaustive on purpose: a new variant must choose its own name.
+        match self {
+            SearchError::Db(e) => e.span_error_type(),
+            SearchError::Engine(_) => "opensearch_error",
+            SearchError::Rejected(_) => "opensearch_rejected",
+            SearchError::Timeout(_) => "opensearch_timeout",
+        }
     }
 
     fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        let SearchError::Db(e) = self;
-        Some(e)
+        match self {
+            SearchError::Db(e) => Some(e),
+            _ => None,
+        }
     }
 }
