@@ -28,10 +28,10 @@ agent's latest kind-0 profile from the mapped relay's `/query` endpoint using
 its configured read identity (`BUZZ_WEBHOOK_SIGNING_KEY`). Apply the gateway
 migrations before enabling the route.
 
-The client provisions the source-agent directly with its hosted key service. It chooses
-the delivery mode during enrolment and waits for relay acceptance of the signed
-kind-0 profile before registering the integration. The profile must include
-`["t","buzz:integration-source"]` and a single `delivery_mode` tag matching the PUT.
+The client provisions the source-agent directly with its hosted key service. It waits
+for relay acceptance of the signed kind-0 profile carrying
+`["t","buzz:integration-source"]`, then sets the delivery mode in the registration
+PUT. The gateway ignores any delivery mode tag on older profiles.
 
 Send `PUT https://gateway.example.org/v1/integrations/{uuid}` with the user's
 NIP-98 `Authorization` header. Sign the full URL, method and SHA-256 of the exact
