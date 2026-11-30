@@ -863,10 +863,10 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
             .await
             .expect("marker");
     assert!(completed.is_none(), "the backfill is still running");
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, false)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 1);
     assert_eq!(
         find(&service, community, "oldword").await,
         vec![
@@ -882,10 +882,10 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
     assert_eq!(restarted.backfill().await.expect("backfill"), 1);
     drain(&restarted, &index).await;
     assert_eq!(restarted.backfill().await.expect("backfill"), 0);
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, true)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 0);
     let everything = vec![
         id(&live),
         id(&stored[4]),
@@ -977,10 +977,10 @@ async fn the_indexer_backfills_on_its_own() {
     let mut indexer = start();
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     wait_until_found(&index, &service, community, "autoword", 5).await;
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, true)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 0);
 
     // The index goes away while the backfill is complete.
     index.delete().await.expect("delete index");
@@ -1006,9 +1006,11 @@ async fn the_indexer_backfills_on_its_own() {
     index.delete().await.expect("delete index");
 }
 
-/// While a new index is backfilled, no community reports a complete
-/// backfill, including one whose progress was already cleared, as by an
-/// operator's `DELETE FROM search_backfill` before deleting the index.
+/// While a backfill runs or is about to, the relay-wide gauge does not
+/// report it complete: while a new index waits to be backfilled, also when
+/// every community's progress was already cleared, as by an operator's
+/// `DELETE FROM search_backfill` before deleting the index, and while a
+/// community created later is backfilled.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
@@ -1016,20 +1018,18 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // What a scrape reports for the community, if anything.
-    let complete = |community: CommunityId| {
-        let series = format!("buzz_search_backfill_complete{{community=\"{community}\"}} ");
-        scrape
-            .render()
-            .lines()
-            .find_map(|line| line.strip_prefix(series.as_str()).map(str::to_owned))
+    // How many communities a scrape reports with a backfill left, if any.
+    let remaining = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix("buzz_search_backfill_remaining_communities ")
+                .map(str::to_owned)
+        })
     };
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
     let proxy = Proxy::start().await;
     let keys = Keys::generate();
-    let mut communities = Vec::new();
     for host in ["first.example", "second.example"] {
         let community = search_suite::mk_community(db.pool(), host).await;
         for n in 0..3 {
@@ -1041,7 +1041,6 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
             .await
             .expect("insert");
         }
-        communities.push(community);
     }
     search_outbox::enable(db.pool())
         .await
@@ -1053,42 +1052,68 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
             .with_new_index_settle(Duration::ZERO)
             .run(),
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !(communities
-            .iter()
-            .all(|community| complete(*community).as_deref() == Some("1"))
-            && search_outbox::depth(db.pool()).await.expect("depth") == 0)
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("both backfills complete and are indexed");
+    // Every backfill completes and is indexed.
+    let settled = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(remaining().as_deref() == Some("0")
+                && search_outbox::depth(db.pool()).await.expect("depth") == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("every backfill completes and is indexed");
+    };
+    settled().await;
 
-    // Rebuild, holding the first write into the new index: the first
-    // community's first batch is queued, the second's not yet. The hold
-    // starts with the create, so a pass before the index delete passes.
-    let (arrived, held) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    proxy
-        .set_create(Create::Then(Bulk::Hold {
-            arrived,
-            release: released,
-        }))
-        .await;
+    // Rebuild, refusing the first create: the progress is cleared, the index
+    // is still missing, and nothing is queued yet.
+    let (refused, stopped) = tokio::sync::oneshot::channel();
+    proxy.set_create(Create::Refuse(refused)).await;
     sqlx::query("DELETE FROM search_backfill")
         .execute(db.pool())
         .await
         .expect("clear backfill progress");
     index.delete().await.expect("delete index");
-    tokio::time::timeout(Duration::from_secs(30), held)
+    tokio::time::timeout(Duration::from_secs(30), stopped)
         .await
-        .expect("the indexer writes into the new index")
-        .expect("hold signal");
-    for community in &communities {
-        assert_eq!(complete(*community).as_deref(), Some("0"), "{community}");
+        .expect("the indexer tries to create the index")
+        .expect("refuse signal");
+    assert_eq!(remaining().as_deref(), Some("2"));
+    settled().await;
+
+    // A community with stored messages not yet queued, as when it was
+    // created after the backfills completed, counts while its backfill runs:
+    // throttling holds the backfill at its first batch.
+    proxy.set(Bulk::Throttle).await;
+    let late = search_suite::mk_community(db.pool(), "third.example").await;
+    for n in 0..3 {
+        db.insert_event(
+            late,
+            &message_at(&keys, &format!("gaugeword {n}"), -n),
+            None,
+        )
+        .await
+        .expect("insert");
     }
-    let _ = release.send(());
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(late.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("unqueue the live writes");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while remaining().as_deref() != Some("1") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the new community's backfill counts");
+    proxy.set(Bulk::Pass).await;
+    settled().await;
+    assert!(
+        !scrape.render().contains("community="),
+        "no series per community"
+    );
     indexer.abort();
     index.delete().await.expect("delete index");
 }
@@ -1137,8 +1162,6 @@ enum Create {
     /// Create the index, then answer HTTP 503, as when the relay stops
     /// right after the cluster created it.
     Lose(tokio::sync::oneshot::Sender<()>),
-    /// Create the index, and apply this to the bulk requests that follow.
-    Then(Bulk),
 }
 
 /// An HTTP proxy in front of the test cluster that can throttle or hold
@@ -1238,7 +1261,6 @@ async fn proxy_request(
                 return unavailable();
             }
             Some(Create::Lose(done)) => lost = Some(done),
-            Some(Create::Then(next)) => *bulk.lock().await = next,
         }
     }
     if parts.uri.path().ends_with("/_bulk") {
