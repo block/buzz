@@ -399,13 +399,12 @@ class _ThreadMessage extends HookConsumerWidget {
                                               agentMentionPubkeys,
                                           channelNames: channelNames,
                                           tags: message.tags,
-                                          baseStyle: messageBodyTextStyle
-                                              .copyWith(
-                                                color: context.colors.onSurface,
-                                                fontStyle: action == null
-                                                    ? FontStyle.normal
-                                                    : FontStyle.italic,
-                                              ),
+                                          baseStyle: chatBodyTextStyle.copyWith(
+                                            color: context.colors.onSurface,
+                                            fontStyle: action == null
+                                                ? FontStyle.normal
+                                                : FontStyle.italic,
+                                          ),
                                           scaleEmojiOnly: action == null,
                                           mediaCarouselTrailingOverflow:
                                               Grid.gutter,

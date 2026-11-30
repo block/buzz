@@ -1,9 +1,7 @@
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
-import 'package:buzz/features/channels/channels_page/filters.dart';
 import 'package:buzz/features/channels/channel_sections/section_show_more.dart';
 import 'package:buzz/shared/widgets/app_list.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
-import 'package:buzz/features/channels/channel_filter/channel_filter_activity.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_provider.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_manager.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_store.dart';
@@ -249,6 +247,84 @@ void main() {
     ),
   ];
 
+  testWidgets('See all uses the portrait row throughout the route push', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late BuildContext metrics;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: IosNavigationMetricsHost(
+          child: MaterialApp(
+            home: Builder(
+              builder: (context) {
+                metrics = context;
+                return Scaffold(
+                  body: SectionShowMore(
+                    title: 'Team',
+                    channels: testChannels,
+                    buildRow: (channel, [onTap]) => Text(channel.name),
+                    buildDetail: (_) => const SizedBox(),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    IosNavigationMetrics.updatePortraitHeader(metrics, [
+      669,
+      951,
+      0,
+      20,
+      535,
+      56,
+    ]);
+    await tester.pump();
+    await tester.tap(find.text('See all'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final header = find.byWidgetPredicate(
+      (widget) => widget is IosNavigationBar && widget.title == 'Team',
+    );
+    final bar = tester.widget<IosNavigationBar>(header);
+    expect(bar.centerTitleInPane, isTrue);
+    expect(bar.titleInsets.left, greaterThanOrEqualTo(48));
+    expect(bar.titleInsets.right - 134, bar.titleInsets.left);
+    expect(tester.getSize(header).width, 669);
+    expect(bar.leadingTitleRowTop, 26);
+    expect(bar.leading, isNull);
+    final field = find.byType(TextField);
+    final searchY = tester.getTopLeft(field).dy;
+    expect(searchY, greaterThanOrEqualTo(76 + Grid.gutter));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(field).dy, searchY);
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(field).dy, closeTo(48, 1));
+    expect(
+      tester
+          .getRect(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is IosGlassNavigationButton &&
+                  w.semanticLabel == 'Cancel search',
+            ),
+          )
+          .right,
+      lessThanOrEqualTo(535),
+    );
+    expect(header, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('See all opens a searchable section page and selects a chat', (
     tester,
   ) async {
@@ -300,6 +376,15 @@ void main() {
         tester.getCenter(find.byType(EditableText)).dy,
         closeTo(center, 1),
       );
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final box = tester.widget<DecoratedBox>(
+          find.ancestor(of: field, matching: find.byType(DecoratedBox)).first,
+        );
+        final decoration = box.decoration as BoxDecoration;
+        expect(decoration.color, const Color(0xFFF5F5F6));
+        expect(decoration.border, isNotNull);
+        return;
+      }
       final surface = tester.widget<ConcentricSheetSurface>(
         find.byType(ConcentricSheetSurface),
       );
@@ -342,7 +427,19 @@ void main() {
     await tester.pumpAndSettle();
     final editable = tester.state<EditableTextState>(find.byType(EditableText));
     final idleTop = tester.getTopLeft(find.byType(TextField)).dy;
-    await tester.tap(find.byType(TextField));
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final capsule = tester.getRect(
+        find
+            .ancestor(
+              of: find.byType(TextField),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      await tester.tapAt(capsule.topCenter + const Offset(0, 2));
+    } else {
+      await tester.tap(find.byType(TextField));
+    }
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
     final movingTop = tester.getTopLeft(find.byType(TextField)).dy;
@@ -474,6 +571,14 @@ void main() {
         buildTestable(
           realHome: true,
           overrides: [
+            channelFilterProvider.overrideWithValue(
+              _filterTestManager(
+                cached: ChannelFilterStore.empty().edit(
+                  'channels',
+                  ChannelFilterMode.all,
+                ),
+              ),
+            ),
             channelsProvider.overrideWith(() => _FakeNotifier(channels)),
           ],
         ),
@@ -620,17 +725,33 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Active in the past'), findsNothing);
       await _chooseSectionOption(tester, 'View', 'Active');
-      await _chooseSectionOption(tester, 'Active in the past', '7 days');
+      await _chooseSectionOption(tester, 'Active in the past', '3 days');
+      await _chooseSectionOption(tester, 'Active in the past', 'Custom…');
+      expect(find.text('Active in the past'), findsNothing);
+      await tester.drag(find.byType(ListWheelScrollView), const Offset(0, -44));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('3 days'), findsOneWidget);
+      await _chooseSectionOption(tester, 'Active in the past', 'Custom…');
+      final wheel = tester.widget<ListWheelScrollView>(
+        find.byType(ListWheelScrollView),
+      );
+      (wheel.controller! as FixedExtentScrollController).jumpToItem(10);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Use period'));
+      await tester.pumpAndSettle();
+      expect(find.text('11 days'), findsOneWidget);
       expect(manager.store.modeFor('channels'), ChannelFilterMode.unreads);
       await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
       expect(manager.store.modeFor('channels'), ChannelFilterMode.active);
-      expect(manager.store.windowFor('channels'), 7 * 86400);
+      expect(manager.store.windowFor('channels'), 11 * 86400);
       await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
       final days = tester.widget<AppListRow>(
         find.ancestor(
-          of: find.text('7 days'),
+          of: find.text('11 days'),
           matching: find.byType(AppListRow),
         ),
       );
@@ -3917,7 +4038,8 @@ void main() {
         'description': '',
         'ttl': null,
       });
-      expect(find.text('Bad state: Try again'), findsOneWidget);
+      // A StateError shows its message, not Dart's `Bad state: ` wrapper.
+      expect(find.text('Try again'), findsOneWidget);
       expectSingleFieldLabels();
 
       final nameField = tester.widget<TextField>(
@@ -3982,48 +4104,57 @@ void main() {
     },
   );
 
-  testWidgets('create channel sheet shows a taken-name refusal as plain text', (
-    tester,
-  ) async {
-    await tester.pumpWidget(
-      buildTestable(
-        overrides: [
-          channelsProvider.overrideWith(() => _FakeNotifier(testChannels)),
-          // Same shape relay_session completes a refused publish with.
-          channelActionsProvider.overrideWith(
-            (ref) => _RefusingCreateActions(
-              Exception(
-                'invalid: an open channel named "Launch" already exists',
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'create channel sheet shows refusals and lost connections as plain text',
+    (tester) async {
+      // Same shape relay_session completes a refused publish with.
+      final actions = _RefusingCreateActions(
+        Exception('invalid: an open channel named "Launch" already exists'),
+      );
+      await tester.pumpWidget(
+        buildTestable(
+          overrides: [
+            channelsProvider.overrideWith(() => _FakeNotifier(testChannels)),
+            channelActionsProvider.overrideWith((ref) => actions),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Create'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('New channel'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const Key('create-channel-name')),
-      'Launch',
-    );
-    await tester.pump();
-    // The sheet submits from the keyboard's done action.
-    await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Create'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New channel'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('create-channel-name')),
+        'Launch',
+      );
+      await tester.pump();
+      // The sheet submits from the keyboard's done action.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
 
-    expect(
-      find.text('An open channel named "Launch" already exists'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('Exception'), findsNothing);
-    expect(find.textContaining('invalid:'), findsNothing);
-    // The sheet stays open so the user can pick another name.
-    expect(find.text('New channel'), findsOneWidget);
-  });
+      expect(
+        find.text('An open channel named "Launch" already exists'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Exception'), findsNothing);
+      expect(find.textContaining('invalid:'), findsNothing);
+      // The sheet stays open so the user can pick another name.
+      expect(find.text('New channel'), findsOneWidget);
+
+      // Retrying after the connection drops replaces the refusal.
+      actions.error = RelayNotConnectedError();
+      await tester.tap(find.byKey(const Key('create-channel-submit')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Couldn’t create channel. No connection.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('already exists'), findsNothing);
+      expect(find.textContaining('Bad state'), findsNothing);
+    },
+  );
 
   dmRecipientLayoutTests(
     (overrides) => buildTestable(
@@ -4585,7 +4716,7 @@ void main() {
 
     expect(
       tester.widget<Text>(find.text('general')).style?.fontWeight,
-      FontWeight.w500,
+      FontWeight.w400,
     );
     expect(
       tester.widget<Text>(find.text('general')).style?.color,
@@ -4665,7 +4796,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           tester.widget<Text>(find.text('general')).style?.fontWeight,
-          FontWeight.w500,
+          FontWeight.w400,
         );
         expect(
           find.byKey(const ValueKey('channel-attention-dot-1')),
@@ -4822,7 +4953,7 @@ void main() {
       if (!hiddenByUnreads) {
         expect(
           tester.widget<Text>(find.text('general')).style?.fontWeight,
-          bold ? FontWeight.w600 : FontWeight.w500,
+          bold ? FontWeight.w600 : FontWeight.w400,
         );
       }
       final attentionDot = find.byKey(
@@ -5408,7 +5539,7 @@ class _CreateSheetActions implements ChannelActions {
 class _RefusingCreateActions implements ChannelActions {
   _RefusingCreateActions(this.error);
 
-  final Object error;
+  Object error;
 
   @override
   Future<Channel> createChannel({

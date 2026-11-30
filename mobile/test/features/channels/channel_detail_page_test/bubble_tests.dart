@@ -176,7 +176,7 @@ void bubbleLayoutTests() {
           await tester.longPress(target);
           await tester.pumpAndSettle();
           expect(find.text('Copy text'), findsOneWidget);
-          expect(find.text('Reply'), findsOneWidget);
+          expect(find.text('Reply'), own ? findsNothing : findsOneWidget);
           if (own) {
             expect(find.text('Edit message'), findsOneWidget);
             expect(find.text('Delete message'), findsOneWidget);
@@ -934,7 +934,7 @@ void bubbleLayoutTests() {
     final card = find.byKey(const ValueKey('activity-card-single-line'));
     final icon = find.descendant(of: card, matching: find.byType(Icon));
     expect(icon, findsNothing);
-    expect(findRichText('archived this channel'), findsOneWidget);
+    expect(findRichText('archived this conversation'), findsOneWidget);
   });
 
   testWidgets(

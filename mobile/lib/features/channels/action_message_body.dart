@@ -41,8 +41,7 @@ class ActionMessageBody extends StatelessWidget {
     if (!active) return child;
     final scaler = MediaQuery.textScalerOf(context);
     final firstLineHeight =
-        scaler.scale(messageBodyTextStyle.fontSize!) *
-        messageBodyTextStyle.height!;
+        scaler.scale(chatBodyTextStyle.fontSize!) * chatBodyTextStyle.height!;
     final textInset = ((Grid.xl - firstLineHeight) / 2).clamp(0.0, Grid.xl);
     final avatarInset = ((firstLineHeight - Grid.xl) / 2).clamp(
       0.0,
