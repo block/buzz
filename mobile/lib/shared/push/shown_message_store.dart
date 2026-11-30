@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// How far before the newest shown message a message may be and still be
@@ -18,6 +20,38 @@ Future<ShownMessageStore> openShownMessageStore() async {
   );
 }
 
+/// Opens the shown-message record for the app. Each caller opens it afresh,
+/// so a failed open fails only that attempt and the caller's retry opens it
+/// again.
+final shownMessageStoreOpenerProvider =
+    Provider<Future<ShownMessageStore> Function()>(
+      (ref) => openShownMessageStore,
+    );
+
+/// Starts [communityId]'s shown-message record at the time its Android push
+/// is set up, so a wake that comes long afterwards fetches from there and not
+/// only from its last 15 minutes. With [restart], as when the user turns push
+/// back on, it starts the record afresh even when one exists, so the first
+/// wake doesn't reach back into the time push was off. It does nothing on
+/// iOS, whose notification extension keeps its own record.
+Future<void> recordAndroidPushBaseline(
+  Future<ShownMessageStore> Function() openStore,
+  String communityId, {
+  bool restart = false,
+  DateTime Function()? now,
+}) async {
+  if (defaultTargetPlatform != TargetPlatform.android) return;
+  await (await openStore()).recordBaseline(
+    communityId,
+    (now ?? DateTime.now)(),
+    restart: restart,
+  );
+}
+
+/// The newest time recorded for a community, and whether that is only the
+/// baseline enrollment set, with no shown message at or after it.
+typedef ShownRecordNewest = ({DateTime at, bool baseline});
+
 /// The record of messages already shown in a notification, or seen in the
 /// app, so later wakes and the app don't notify for them again.
 ///
@@ -28,7 +62,9 @@ Future<ShownMessageStore> openShownMessageStore() async {
 abstract interface class ShownMessageStore {
   /// The newest time among the messages recorded for [community], or null
   /// when none is. Fetches start [shownMessageReorderWindow] before it.
-  Future<DateTime?> newestShown(String community);
+  /// `baseline` is true while that time is a baseline's and no shown message
+  /// is as new; a tie with a shown message counts as shown.
+  Future<ShownRecordNewest?> newestShown(String community);
 
   /// Starts the record of [community] at [at], when it has none: the time its
   /// push was set up, so a wake that comes long after has a start for its
@@ -37,8 +73,14 @@ abstract interface class ShownMessageStore {
   /// longer than that would be missed.
   ///
   /// Does nothing when the community already has a record, so enrolling again
-  /// never moves it, and never moves [newestShown] backwards.
-  Future<void> recordBaseline(String community, DateTime at);
+  /// never moves it, unless [restart]: then it records [at] even so, and
+  /// keeps every shown message, so a message shown before is still not shown
+  /// again. Neither moves [newestShown] backwards.
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  });
 
   /// Records [eventId] as shown and returns true, unless it is already
   /// recorded or is older than [shownMessageReorderWindow] before the newest
@@ -92,9 +134,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 
   static final _marker = RegExp(r'^([cw])-([0-9]{12})-([0-9a-f]{64})$');
 
-  Future<List<({bool claim, int seconds, File file})>> _markers(
-    Directory directory,
-  ) async {
+  Future<List<_Marker>> _markers(Directory directory) async {
     if (!await directory.exists()) return const [];
     return [
       await for (final entry in directory.list())
@@ -103,12 +143,13 @@ class DirectoryShownMessageStore implements ShownMessageStore {
             (
               claim: match.group(1) == 'c',
               seconds: int.parse(match.group(2)!),
+              id: match.group(3)!,
               file: entry,
             ),
     ];
   }
 
-  static int? _newest(Iterable<({bool claim, int seconds, File file})> all) {
+  static int? _newest(Iterable<_Marker> all) {
     final watermarks = [
       for (final marker in all)
         if (!marker.claim) marker.seconds,
@@ -117,10 +158,17 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   }
 
   @override
-  Future<DateTime?> newestShown(String community) async {
-    final newest = _newest(await _markers(_directory(community)));
+  Future<ShownRecordNewest?> newestShown(String community) async {
+    final all = await _markers(_directory(community));
+    final newest = _newest(all);
     if (newest == null) return null;
-    return DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true);
+    return (
+      at: DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true),
+      baseline: all.every(
+        (marker) =>
+            marker.claim || marker.seconds < newest || marker.id == _baselineId,
+      ),
+    );
   }
 
   /// The baseline's marker names no message, so every baseline names the same
@@ -128,14 +176,20 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   static final _baselineId = sha256.convert('baseline'.codeUnits).toString();
 
   @override
-  Future<void> recordBaseline(String community, DateTime at) async {
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) async {
     final directory = _directory(community);
     await directory.create(recursive: true);
-    if (_newest(await _markers(directory)) != null) return;
+    if (!restart && _newest(await _markers(directory)) != null) return;
     // A watermark is the whole baseline: it is the newest time, capped at the
     // present like a claim's, and it is pruned like one once messages pass it.
     // Two baselines, or a claim written between the check and here, only add
     // markers, and the newest is their maximum, so none of them loses a record.
+    // A restart leaves the claims in place: the next claim prunes those below
+    // the new window, which no fetch from it reaches.
     final seconds = _seconds(at);
     final now = _seconds(_now());
     await File(
@@ -196,3 +250,5 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 }
 
 int _max(int a, int b) => a > b ? a : b;
+
+typedef _Marker = ({bool claim, int seconds, String id, File file});

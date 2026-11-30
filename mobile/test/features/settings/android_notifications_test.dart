@@ -132,7 +132,9 @@ void main() {
                 (_) async => advertised,
               ),
               appLifecycleProvider.overrideWith(_Lifecycle.new),
-              shownMessageStoreProvider.overrideWith((ref) => shown),
+              shownMessageStoreOpenerProvider.overrideWithValue(
+                () async => shown,
+              ),
             ],
             child: BuzzPushBootstrap(
               child: MaterialApp(
@@ -161,7 +163,7 @@ void main() {
           expect(session.leases.last['active'], isTrue);
           expect(session.leases.last['endpoint'], isNotEmpty);
           // Wakes can start from the time push was set up.
-          expect(await shown.newestShown(community.id), isNotNull);
+          expect((await shown.newestShown(community.id))?.at, isNotNull);
 
           // The relay reconnects advertising a new executor key: the old key's
           // delegation is revoked while push stays on, and the lease carries a
@@ -291,7 +293,9 @@ void main() {
             return _descriptor;
           }),
           appLifecycleProvider.overrideWith(_Lifecycle.new),
-          shownMessageStoreProvider.overrideWith((ref) => _MemoryShownStore()),
+          shownMessageStoreOpenerProvider.overrideWithValue(
+            () async => _MemoryShownStore(),
+          ),
         ],
         child: const BuzzPushBootstrap(child: SizedBox()),
       ),
@@ -549,12 +553,24 @@ class _MemoryShownStore implements ShownMessageStore {
   final _baselines = <String, DateTime>{};
 
   @override
-  Future<DateTime?> newestShown(String community) async =>
-      _baselines[community];
+  Future<ShownRecordNewest?> newestShown(String community) async =>
+      switch (_baselines[community]) {
+        final at? => (at: at, baseline: true),
+        null => null,
+      };
 
   @override
-  Future<void> recordBaseline(String community, DateTime at) async =>
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) async {
+    if (restart) {
+      _baselines[community] = at;
+    } else {
       _baselines.putIfAbsent(community, () => at);
+    }
+  }
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) =>

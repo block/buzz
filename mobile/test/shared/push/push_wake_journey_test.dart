@@ -968,7 +968,7 @@ void main() {
   });
 
   test('a first wake long after enrollment finds the message that caused it, '
-      'and nothing from before enrollment', () async {
+      'and nothing older than a wake can be', () async {
     final relay = fixture.addCommunity();
     final dm = relay.dmChannel();
     final friend = relay.person('Friend');
@@ -979,11 +979,18 @@ void main() {
       'before',
       age: const Duration(hours: 5),
     );
+    // Sent after enrollment, but its wake expired at the relay long ago.
+    final expired = relay.message(
+      dm,
+      friend,
+      'expired',
+      age: const Duration(hours: 2),
+    );
     final missed = relay.message(
       dm,
       friend,
       'while the phone was away',
-      age: const Duration(hours: 1),
+      age: const Duration(minutes: 50),
     );
     // Push was set up three hours ago, and no wake has run since.
     await fixture.openStore().recordBaseline(
@@ -996,9 +1003,38 @@ void main() {
     expect(result.notifications.map((n) => n.eventId), [missed.id]);
     expect(
       result.notifications.map((n) => n.eventId),
-      isNot(contains(before.id)),
+      isNot(anyOf(contains(before.id), contains(expired.id))),
     );
     // Shown now, so the next wake does not repeat it.
     expect((await fixture.wake()).notifications, isEmpty);
+  });
+
+  test('a community whose messages never notify reads only the last hour '
+      'on every wake', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    // Push was set up two days ago, and since then only I have written, from
+    // another device, more than the wake reads in its pages.
+    await fixture.openStore().recordBaseline(
+      relay.communityId,
+      pushWakeClock.subtract(const Duration(days: 2)),
+    );
+    for (var i = 0; i < 300; i++) {
+      relay.message(
+        dm,
+        relay.me,
+        'from my laptop $i',
+        at: pushWakeClock.subtract(Duration(hours: 2, minutes: i)),
+      );
+    }
+
+    for (var wake = 0; wake < 2; wake++) {
+      final before = relay.queries.length;
+      final result = await fixture.wake();
+      // Complete, so no generic alert is posted for it.
+      expect(result.incomplete, isFalse);
+      expect(result.notifications, isEmpty);
+      expect(relay.queries.length - before, lessThan(3));
+    }
   });
 }

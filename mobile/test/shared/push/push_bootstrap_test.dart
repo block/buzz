@@ -32,7 +32,7 @@ void main() {
         'community',
         now: () => now,
       );
-      expect(await store.newestShown('community'), now);
+      expect((await store.newestShown('community'))?.at, now);
 
       // Enrolling again, as every renewal does, keeps the first.
       final later = now.add(const Duration(days: 20));
@@ -41,7 +41,17 @@ void main() {
         'community',
         now: () => later,
       );
-      expect(await store.newestShown('community'), now);
+      expect((await store.newestShown('community'))?.at, now);
+
+      // Turning push back on starts it afresh.
+      store = DirectoryShownMessageStore(directory, now: () => later);
+      await recordAndroidPushBaseline(
+        () async => store,
+        'community',
+        restart: true,
+        now: () => later,
+      );
+      expect((await store.newestShown('community'))?.at, later);
     });
 
     test('is not recorded on iOS', () async {
@@ -51,7 +61,7 @@ void main() {
         'community',
         now: () => now,
       );
-      expect(await store.newestShown('community'), isNull);
+      expect((await store.newestShown('community'))?.at, isNull);
     });
   });
 

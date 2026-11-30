@@ -65,9 +65,9 @@ void main() {
     // back later ones.
     expect(await claim(4, const Duration(days: -365)), isTrue);
     expect(await claim(5, const Duration(minutes: 1)), isTrue);
-    expect(await store.newestShown('community'), now);
+    expect((await store.newestShown('community'))?.at, now);
     // Communities don't share a record.
-    expect(await store.newestShown('another'), isNull);
+    expect((await store.newestShown('another'))?.at, isNull);
     expect(await open().claim('another', _id(1), now), isTrue);
   });
 
@@ -109,15 +109,15 @@ void main() {
       final store = open();
       final enrolled = now.subtract(const Duration(hours: 2));
       await store.recordBaseline('community', enrolled);
-      expect(await store.newestShown('community'), enrolled);
+      expect((await store.newestShown('community'))?.at, enrolled);
       // Communities don't share a record.
-      expect(await store.newestShown('another'), isNull);
+      expect((await store.newestShown('another'))?.at, isNull);
     });
 
     test('is recorded as of now when dated in the future', () async {
       final store = open();
       await store.recordBaseline('community', now.add(const Duration(days: 1)));
-      expect(await store.newestShown('community'), now);
+      expect((await store.newestShown('community'))?.at, now);
     });
 
     test('changes nothing once a community has a record', () async {
@@ -126,13 +126,13 @@ void main() {
       expect(await store.claim('community', _id(1), shown), isTrue);
 
       await store.recordBaseline('community', now);
-      expect(await store.newestShown('community'), shown);
+      expect((await store.newestShown('community'))?.at, shown);
 
       // Nor does enrolling again move an earlier baseline.
       final first = now.subtract(const Duration(hours: 3));
       await store.recordBaseline('another', first);
       await store.recordBaseline('another', now);
-      expect(await store.newestShown('another'), first);
+      expect((await store.newestShown('another'))?.at, first);
     });
 
     test('is passed by a later claim, and keeps the reorder window', () async {
@@ -149,10 +149,10 @@ void main() {
         ),
         isTrue,
       );
-      expect(
-        await store.newestShown('community'),
-        now.subtract(const Duration(minutes: 1)),
-      );
+      expect(await store.newestShown('community'), (
+        at: now.subtract(const Duration(minutes: 1)),
+        baseline: false,
+      ));
       // The baseline is old history now, so it no longer holds a message back.
       expect(
         await store.claim(
@@ -178,6 +178,48 @@ void main() {
       );
     });
 
+    test('is reported until a message as new as it is shown', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect(await store.newestShown('community'), (
+        at: enrolled,
+        baseline: true,
+      ));
+      // A message from the same second counts as shown.
+      expect(await store.claim('community', _id(1), enrolled), isTrue);
+      expect(await store.newestShown('community'), (
+        at: enrolled,
+        baseline: false,
+      ));
+    });
+
+    test(
+      'restarts when push is turned back on, and keeps what was shown',
+      () async {
+        final store = open();
+        final shown = now.subtract(const Duration(minutes: 1));
+        await store.recordBaseline(
+          'community',
+          now.subtract(const Duration(days: 3)),
+        );
+        expect(await store.claim('community', _id(1), shown), isTrue);
+
+        await store.recordBaseline('community', now, restart: true);
+        expect(await store.newestShown('community'), (at: now, baseline: true));
+        // Turned off and on again within the window, the message shown before
+        // is still not shown again.
+        expect(await store.claim('community', _id(1), shown), isFalse);
+        // A restart dated in the future is recorded as of now.
+        await store.recordBaseline(
+          'community',
+          now.add(const Duration(days: 1)),
+          restart: true,
+        );
+        expect((await store.newestShown('community'))?.at, now);
+      },
+    );
+
     test('concurrent with claims never loses a claim or the record', () async {
       final enrolled = now.subtract(const Duration(hours: 2));
       final shown = now.subtract(const Duration(minutes: 1));
@@ -189,7 +231,10 @@ void main() {
       // Of the claims for one message, exactly one wins.
       expect(results.skip(10).where((won) => won), hasLength(1));
       // The record is never behind the message that was shown.
-      expect((await open().newestShown('community'))!.isBefore(shown), isFalse);
+      expect(
+        (await open().newestShown('community'))!.at.isBefore(shown),
+        isFalse,
+      );
     });
   });
 }
