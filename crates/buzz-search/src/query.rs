@@ -11,6 +11,7 @@
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
+use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -443,6 +444,12 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
 
     // Search is a current-state surface; old artifact snapshots cannot match.
     qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
+
+    // NIP-SL kinds are private. `search_tsv` cannot learn a kind without
+    // rewriting `events` (docs/database.md rule 6), so the query excludes them.
+    qb.push(format_args!(
+        " AND kind NOT IN ({KIND_SCHEDULE_INSTRUCTION}, {KIND_SCHEDULE_STATUS})"
+    ));
 
     // Channel scope — see `ChannelScope` doc for the four-case mapping. The
     // emitted SQL fragments are identical to the legacy 2x2 tuple for the

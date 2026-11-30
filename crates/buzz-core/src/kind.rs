@@ -111,6 +111,19 @@ pub const KIND_EVENT_REMINDER: u32 = 30300;
 /// dedicated push lease tables.
 pub const KIND_PUSH_LEASE: u32 = 30350;
 
+/// NIP-SL: send-later instruction (parameterized replaceable, author-only).
+///
+/// Carries an author-signed message as JSON in `content`, or an empty cancel,
+/// for the relay to post at its `not_before` time. Reads are author-only (see
+/// [`AUTHOR_ONLY_KINDS`]).
+pub const KIND_SCHEDULE_INSTRUCTION: u32 = 30360;
+
+/// NIP-SL: send-later status (parameterized replaceable, relay-signed).
+///
+/// The outcome of one scheduled send, readable only by the author named in its
+/// `p` tag (see [`P_GATED_KINDS`] and [`RESULT_GATED_KINDS`]).
+pub const KIND_SCHEDULE_STATUS: u32 = 30361;
+
 /// NIP-PMA: owner-encrypted private managed-agent aggregate.
 ///
 /// Addressed by `(owner pubkey, kind, agent pubkey)`. The signed outer tags
@@ -142,6 +155,7 @@ pub const AUTHOR_ONLY_KINDS: &[u32] = &[
     KIND_EVENT_REMINDER,
     KIND_PUSH_LEASE,
     KIND_PRIVATE_MANAGED_AGENT,
+    KIND_SCHEDULE_INSTRUCTION,
 ];
 
 /// Returns `true` if the event is readable only by its author: an
@@ -191,6 +205,7 @@ pub const RESULT_GATED_KINDS: &[u32] = &[
     KIND_AGENT_TURN_METRIC,
     KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION,
+    KIND_SCHEDULE_STATUS,
 ];
 
 /// Kinds whose stored events have `#p`-bound read access — readable only by
@@ -205,6 +220,12 @@ pub const RESULT_GATED_KINDS: &[u32] = &[
 /// caught by `p_gated_persistent_kinds_have_storage_null_tsvector` in
 /// `crates/buzz-search/tests/fts_integration.rs`).
 ///
+/// [`KIND_SCHEDULE_STATUS`] is the exception: `search_tsv` cannot learn a kind
+/// without rewriting `events`, so the schema skip-set does not list it and
+/// the search query in `crates/buzz-search/src/query.rs` excludes it by kind,
+/// as it does the author-only [`KIND_SCHEDULE_INSTRUCTION`]. The same test
+/// covers it through that query.
+///
 /// Ephemeral kinds (20000–29999, e.g. [`KIND_AGENT_OBSERVER_FRAME`]) are
 /// included for filter-layer enforcement but are never stored, so the
 /// storage-layer search defense does not apply to them.
@@ -218,6 +239,9 @@ pub const P_GATED_KINDS: &[u32] = &[
     // readable by any unauthenticated or non-owner party, including via `ids`
     // filters — see NIP-AM §Relay Behavior.
     KIND_AGENT_TURN_METRIC,
+    // NIP-SL: a schedule status reveals that its author scheduled a message
+    // and how it ended. The relay signs it, so it is result-gated as well.
+    KIND_SCHEDULE_STATUS,
 ];
 
 /// NIP-AP: Agent Persona (parameterized replaceable, owner-authored).
@@ -743,6 +767,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_AGENT_PROFILE,
     KIND_AGENT_ENGRAM,
     KIND_EVENT_REMINDER,
+    KIND_SCHEDULE_INSTRUCTION,
+    KIND_SCHEDULE_STATUS,
     KIND_PERSONA,
     KIND_TEAM,
     KIND_MANAGED_AGENT,
@@ -961,6 +987,7 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
             | KIND_THREAD_WINDOW_BOUNDS
             | KIND_MEMBERSHIP_SNAPSHOT
             | KIND_MEMBERSHIP_PUBLIC
+            | KIND_SCHEDULE_STATUS
     )
 }
 
@@ -986,6 +1013,8 @@ const _: () = assert!(is_parameterized_replaceable(KIND_PRIVATE_MANAGED_AGENT));
 const _: () = assert!(is_parameterized_replaceable(KIND_EMOJI_ENTRY)); // 30180 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WORKFLOW_DEF)); // 30620 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EVENT_REMINDER)); // 30300 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_SCHEDULE_INSTRUCTION)); // 30360 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_SCHEDULE_STATUS)); // 30361 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_DM_VISIBILITY)); // 30622 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_CHANNEL_PINS)); // 30623 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_PROJECT)); // 30621 ∈ 30000–39999
@@ -1072,6 +1101,15 @@ mod tests {
         assert_eq!(KIND_MEMBERSHIP_PUBLIC, 39009);
         assert!(is_relay_only_kind(KIND_MEMBERSHIP_PUBLIC));
         assert!(ALL_KINDS.contains(&KIND_MEMBERSHIP_PUBLIC));
+    }
+
+    #[test]
+    fn schedule_kinds_are_private_and_only_the_relay_writes_a_status() {
+        assert!(AUTHOR_ONLY_KINDS.contains(&KIND_SCHEDULE_INSTRUCTION));
+        assert!(P_GATED_KINDS.contains(&KIND_SCHEDULE_STATUS));
+        assert!(RESULT_GATED_KINDS.contains(&KIND_SCHEDULE_STATUS));
+        assert!(is_relay_only_kind(KIND_SCHEDULE_STATUS));
+        assert!(!is_relay_only_kind(KIND_SCHEDULE_INSTRUCTION));
     }
 
     #[test]
