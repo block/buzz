@@ -23,6 +23,7 @@ pub(super) fn fixture() -> Fixture {
     let state = AppState {
         store: store.clone(),
         secrets: secrets.clone(),
+        user_management: None,
         relay_pubkeys: Arc::new(vec![relay.public_key()]),
         intake: crate::http::IntakeLimits {
             max_body_bytes: 1024,
@@ -42,7 +43,7 @@ pub(super) fn fixture() -> Fixture {
     }
 }
 
-fn signed_header(keys: &Keys, method: &str, url: &str, body: Option<&[u8]>) -> String {
+pub(super) fn signed_header(keys: &Keys, method: &str, url: &str, body: Option<&[u8]>) -> String {
     let mut tags = vec![
         Tag::parse(["u", url]).unwrap(),
         Tag::parse(["method", method]).unwrap(),
@@ -192,6 +193,18 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     ] {
         configured[field] = serde_json::json!(value);
     }
+    let (status, refused) = call(
+        &fx,
+        &fx.relay,
+        "PUT",
+        &path,
+        &path,
+        Some(configured.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"], "delivery_mode_immutable");
+    configured["delivery_mode"] = "channel_subscriptions".into();
     let (status, updated) = call(
         &fx,
         &fx.relay,

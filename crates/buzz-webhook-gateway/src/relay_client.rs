@@ -13,10 +13,11 @@
 //! Every HTTP status the relay can return maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
 use nostr::nips::nip98::HttpData;
 use nostr::nips::nip98::HttpMethod;
-use nostr::{Event, JsonUtil, NostrSigner, Url};
+use nostr::{Event, EventBuilder, JsonUtil, NostrSigner, Tag, Url};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -84,16 +85,19 @@ impl HttpRelayClient {
     }
 }
 
-async fn authorization(
+pub(crate) async fn authorization(
     url: &Url,
     body: &[u8],
     signer: &Arc<dyn NostrSigner>,
 ) -> Result<String, String> {
-    HttpData::new(url.clone(), HttpMethod::POST)
-        .payload(Sha256Hash::hash(body))
-        .to_authorization(signer)
+    // The relay consumes event IDs. Identical reads within a second need distinct proofs.
+    let data = HttpData::new(url.clone(), HttpMethod::POST).payload(Sha256Hash::hash(body));
+    let event = EventBuilder::http_auth(data)
+        .tag(Tag::identifier(Uuid::new_v4().to_string()))
+        .sign(signer)
         .await
-        .map_err(|e| format!("sign request: {e}"))
+        .map_err(|e| format!("sign request: {e}"))?;
+    Ok(format!("Nostr {}", STANDARD.encode(event.as_json())))
 }
 
 #[async_trait]
@@ -201,7 +205,7 @@ fn transport_error(error: &reqwest::Error) -> String {
     }
 }
 
-async fn bounded_body(
+pub(crate) async fn bounded_body(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<String, reqwest::Error> {

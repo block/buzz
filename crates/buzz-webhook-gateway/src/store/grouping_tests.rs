@@ -34,6 +34,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             integration_id: id,
             revision: 1,
             mutation: Mutation::PutIntegration {
+                registration: None,
                 community_host: "relay.example.org".into(),
                 provider: Provider::Pagerduty,
                 config,

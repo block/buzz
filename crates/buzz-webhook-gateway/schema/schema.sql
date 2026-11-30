@@ -13,3 +13,5 @@
 \i tables/public/webhook_gateway_subscriptions.sql
 \i tables/public/webhook_gateway_messages.sql
 \i tables/public/webhook_gateway_message_groups.sql
+\i tables/public/webhook_gateway_user_proofs.sql
+\i tables/public/webhook_gateway_agent_bindings.sql
