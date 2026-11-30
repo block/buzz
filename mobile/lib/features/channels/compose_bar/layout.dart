@@ -467,10 +467,6 @@ class _ComposeBarLayout extends HookWidget {
         allowedMimeTypes: _pastedImageMimeTypes,
         onContentInserted: onContentInserted,
       ),
-      // Give wrapped mention chips room above and below their baseline.
-      strutStyle: controller.bindings.isEmpty
-          ? null
-          : const StrutStyle(forceStrutHeight: false),
       minLines: 1,
       maxLines: 5,
       style: messageBodyTextStyle,
