@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:buzz/shared/community/community.dart';
+import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 
 import 'package:buzz/shared/push/push_wake_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
 import 'package:buzz/shared/utils/string_utils.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -39,6 +41,29 @@ void main() {
       isTrue,
     );
   }
+
+  test('a message the app received in the foreground does not notify on a '
+      'later wake, and one it did not receive does', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final seen = relay.message(dm, friend, 'seen in the app');
+    final missed = relay.message(dm, friend, 'arrived with the app closed');
+
+    // The app was open and received the first message live.
+    final recording = ForegroundShownRecorder(
+      communityId: relay.communityId,
+      myPubkey: relay.me.pubkey,
+      subscriptions: relay.community.pushSubscriptionState.authoritative,
+      openStore: () async => fixture.openStore(),
+      reporter: const NoopDiagnosticReporter(),
+    )..observe(seen);
+    await recording.idle;
+
+    final result = await fixture.wake();
+
+    expect(result.notifications.map((n) => n.eventId), [missed.id]);
+  });
 
   test('a DM and a mention notify, and nothing else does', () async {
     final relay = fixture.addCommunity();

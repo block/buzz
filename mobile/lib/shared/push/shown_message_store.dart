@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
 
 /// How far before the newest shown message a message may be and still be
 /// shown. Wakes can be handled out of order, and the relay accepts a
@@ -32,6 +33,14 @@ abstract interface class ShownMessageStore {
   /// claim must report it as lost (`PushWakeResult.unreported`), even though
   /// the claim may yet return false and cost only a needless fallback.
   Future<bool> claim(String community, String eventId, DateTime createdAt);
+}
+
+/// Opens the shown-message record that the app and background wakes share.
+Future<ShownMessageStore> openShownMessageStore() async {
+  final support = await getApplicationSupportDirectory();
+  return DirectoryShownMessageStore(
+    Directory('${support.path}/shown_messages'),
+  );
 }
 
 /// A [ShownMessageStore] kept as two empty marker files per message.
