@@ -112,7 +112,7 @@ void main() {
       final origins = <Rect?>[];
       final sent = <String>[];
       var number = 0;
-      await tester.pumpWidget(
+      Future<void> showAgent(String agent) => tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
           child: MaterialApp(
@@ -121,7 +121,7 @@ void main() {
               body: SoloFollowUps(
                 scope: 'identity/chat',
                 channelId: 'chat',
-                agent: 'agent',
+                agent: agent,
                 connected: true,
                 busy: false,
                 composer: (submit, [text, queue, onEditChanged]) => Column(
@@ -151,6 +151,7 @@ void main() {
           ),
         ),
       );
+      await showAgent('agent');
       for (var i = 0; i < 3; i++) {
         await tester.tap(find.text('Submit'));
         await tester.pumpAndSettle();
@@ -267,6 +268,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(sent.last, 'message 7');
       expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+      await tester.tap(find.text('Submit'));
+      await tester.pumpAndSettle();
+      await showAgent('second');
+      await tester.tap(find.text('Submit'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+      expect(sent.last, 'message 9');
+      expect(find.text('message 8'), findsOneWidget);
+      await showAgent('agent');
+      activity.complete('chat', 10);
+      await tester.pumpAndSettle();
+      expect(sent.last, 'message 8');
     },
   );
 }

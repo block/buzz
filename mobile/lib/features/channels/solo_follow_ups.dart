@@ -118,22 +118,25 @@ class _QueueView {
     }
   }
 
+  _Row? get nextForAgent =>
+      rows.where((row) => row['agent'] == widget.agent).firstOrNull;
+
   void scheduleDelivery() {
     if (rows.isEmpty || sending) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      final next = nextForAgent;
       if (!mounted ||
           ModalRoute.of(context)?.isCurrent == false ||
           sending ||
-          rows.isEmpty ||
+          next == null ||
           error != null ||
           widget.busy ||
           !widget.connected ||
-          widget.agent != rows.first['agent'] ||
-          (rows.first['sending'] == true && rows.first['signed'] == null) ||
+          (next['sending'] == true && next['signed'] == null) ||
           activityLease != null) {
         return;
       }
-      unawaited(deliver(rows.first, automatic: true));
+      unawaited(deliver(next, automatic: true));
     });
   }
 
@@ -157,7 +160,7 @@ class _QueueView {
     List<List<String>> mediaTags = const [],
   }) async {
     if (!ref.read(followUpBehavior) ||
-        (!widget.busy && activityLease == null && rows.isEmpty) ||
+        (!widget.busy && activityLease == null && nextForAgent == null) ||
         widget.agent == null) {
       if (widget.agent != null &&
           (mentions.isEmpty || mentions.contains(widget.agent))) {
@@ -270,7 +273,7 @@ class _QueueView {
     if (row == null) return;
     final immediate =
         !ref.read(followUpBehavior) ||
-        (!widget.busy && activityLease == null && rows.isEmpty);
+        (!widget.busy && activityLease == null && nextForAgent == null);
     final replacement = <String, dynamic>{
       ...draftFields(content),
       'text': content,
