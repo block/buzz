@@ -32,6 +32,36 @@ impl DeletionStore {
         Ok(())
     }
 
+    pub(super) async fn check_user_child_before_quiescing(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        token: &LeaseToken,
+    ) -> Result<()> {
+        // A schema predating user-child provenance can only contain ordinary community requests.
+        let expanded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='community_deletion_requests'::regclass
+             AND attname='user_deletion_target' AND NOT attisdropped)",
+        ).fetch_one(&mut **tx).await?;
+        if expanded {
+            let target: Option<String> = sqlx::query_scalar(
+                "SELECT user_deletion_target FROM community_deletion_requests WHERE id=$1",
+            )
+            .bind(token.request_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if let Some(target) = target {
+                crate::user_deletion::check_community_ownership(
+                    tx,
+                    &target,
+                    *token.community_id.as_uuid(),
+                    true,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Find the current request, including terminal requests. If only aborted
     /// requests exist, return the latest one; callers must not silently recreate it.
     pub async fn find_for_community(
