@@ -121,9 +121,11 @@ exists. The tag test matches the one clients use to fold these messages
 
 The relay keeps the count in `thread_agent_reply_counts`, one row per thread
 root that has had an agent-audience reply; no row means 0. The reply insert
-(`insert_event_with_thread_metadata_tx`) and every soft delete
+(`insert_event_with_thread_metadata_tx`), every soft delete
 (`soft_delete_event_and_update_thread_in_tx`, which NIP-09, kind 9005 and admin
-deletes share) adjust it in the same transaction as `descendant_count`.
+deletes share) and user content cleanup (`user_deletion/content_batches/account.sql`,
+before it scrubs or deletes a batch) adjust it in the same transaction as
+`descendant_count`.
 
 It is a table, not a `thread_metadata` column, because adding a column to
 `thread_metadata` takes an `ACCESS EXCLUSIVE` lock on a table every reply
