@@ -53,6 +53,11 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on a search that serves results, sent to OpenSearch too so it
+/// stops a search the relay gave up on. Below the Postgres search's 20
+/// second statement timeout and the desktop's 30 second request timeout, so
+/// the relay answers before its clients give up.
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a bulk write, which is slower than a search: the first writes
 /// into a new Serverless index took 20 seconds. A write that times out is
 /// sent again while the first may still be applied late.
@@ -510,16 +515,21 @@ impl SearchIndex {
         Ok(outcome)
     }
 
-    /// Run a message search against the alias.
-    pub(crate) async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
-        self.search_scored(query).await.map(Into::into)
+    /// Search the index, bounded by `timeout` on both the client and the
+    /// cluster.
+    pub(crate) async fn search(
+        &self,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Result<SearchResult, SearchError> {
+        self.search_scored(query, timeout).await.map(Into::into)
     }
 
-    /// Run a message search against the alias, keeping each hit's score
-    /// parts.
+    /// [`Self::search`], keeping each hit's score parts.
     pub(crate) async fn search_scored(
         &self,
         query: &SearchQuery,
+        timeout: Duration,
     ) -> Result<ScoredResult, SearchError> {
         let PageBounds {
             page,
@@ -556,7 +566,8 @@ impl SearchIndex {
         let response = self
             .client
             .search(SearchParts::Index(&[&self.alias]))
-            .body(search_body(query, text, offset, size, now))
+            .request_timeout(timeout)
+            .body(search_body(query, text, offset, size, now, timeout))
             .send()
             .await
             .map_err(transport_error)?;
@@ -565,7 +576,7 @@ impl SearchIndex {
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
         if body["timed_out"] == true {
-            return Err(SearchError::Engine(crate::error::SEARCH_TIMED_OUT.into()));
+            return Err(SearchError::Timeout("search timed out"));
         }
         if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
             return Err(SearchError::Engine("search shards failed".into()));
@@ -686,13 +697,14 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; `text` decides what matches and its Q.
 /// Relevance order is Q times the age factor at `now`; newest order is by
-/// time alone.
+/// time alone. `timeout` bounds the search on the cluster.
 fn search_body(
     query: &SearchQuery,
     text: relevance::TextQuery,
     offset: i64,
     per_page: u32,
     now: i64,
+    timeout: Duration,
 ) -> Value {
     let mut filter =
         vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
@@ -728,6 +740,7 @@ fn search_body(
         "size": per_page,
         // No hit count: counting would visit every match.
         "track_total_hits": false,
+        "timeout": format!("{}ms", timeout.as_millis()),
         "_source": ["event_id", "kind", "author", "channel", "created_at"],
         "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
     });
@@ -792,7 +805,7 @@ async fn checked(response: Response) -> Result<Value, SearchError> {
 
 fn transport_error(error: opensearch::Error) -> SearchError {
     if error.is_timeout() {
-        SearchError::Engine(crate::error::REQUEST_TIMED_OUT.into())
+        SearchError::Timeout("request timed out")
     } else {
         SearchError::Engine("request failed".into())
     }

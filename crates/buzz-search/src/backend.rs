@@ -15,7 +15,9 @@
 //! A search that names a kind outside
 //! [`buzz_db::search_outbox::SEARCHABLE_KINDS`], or names no kinds, stays on
 //! Postgres at every setting: the index would silently drop those results.
-//! That is a routing rule known before the search runs, not a fallback: an
+//! So does a full-text search using syntax the index does not parse (a
+//! `"phrase"`, a `-word` exclusion or `or`). That is a routing rule known
+//! before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
 //!
 //! Metrics and the shadow log line never carry query text.
@@ -206,21 +208,25 @@ impl OpenSearchBackend {
 fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
     if !index_holds_kinds(query) {
         Some("unindexed_kinds")
-    } else if query.mode == SearchMode::FullText && has_web_search_syntax(&query.q) {
-        Some("web_search_syntax")
+    } else if query.mode == SearchMode::FullText && uses_search_syntax(&query.q) {
+        Some("unsupported_syntax")
     } else {
         None
     }
 }
 
-/// Whether `q` may use the syntax Postgres' `websearch_to_tsquery` gives
-/// full-text search: a `"quoted phrase"`, a `-word` to exclude, or `or`
-/// between words. The OpenSearch query reads every piece as a word to match,
-/// so it would require nothing of a phrase and match an excluded word.
-fn has_web_search_syntax(q: &str) -> bool {
-    q.contains('"')
-        || q.split_whitespace()
-            .any(|word| word.len() > 1 && word.starts_with('-') || word.eq_ignore_ascii_case("or"))
+/// Whether `text` uses syntax that Postgres' `websearch_to_tsquery` reads
+/// and the index's word match does not: a `"` (a phrase), a word that
+/// starts with `-` (an exclusion), or a standalone `or`. The index would
+/// match the words of a phrase anywhere and require an excluded word, so
+/// these full-text searches stay on Postgres. It errs toward Postgres: a
+/// `-` that Postgres reads as part of a word still counts. Prefix searches
+/// read no syntax on either backend.
+fn uses_search_syntax(text: &str) -> bool {
+    text.contains('"')
+        || text
+            .split_whitespace()
+            .any(|word| word.starts_with('-') || word.eq_ignore_ascii_case("or"))
 }
 
 /// Whether the index holds every kind `query` can return: it names kinds,
@@ -259,7 +265,7 @@ async fn shadow(
     permit: OwnedSemaphorePermit,
 ) {
     let started = Instant::now();
-    let outcome = tokio::time::timeout(deadline, index.search(&query)).await;
+    let outcome = tokio::time::timeout(deadline, index.search(&query, deadline)).await;
     let elapsed = started.elapsed();
     // The slot bounds OpenSearch queries in flight, not Postgres: free it
     // before waiting for Postgres' hits.

@@ -146,7 +146,12 @@ impl SearchService {
         match route {
             Route::Postgres => postgres().await,
             Route::OpenSearch(index) => {
-                primary(Engine::OpenSearch, query, index.search(query)).await
+                primary(
+                    Engine::OpenSearch,
+                    query,
+                    index.search(query, opensearch::SEARCH_TIMEOUT),
+                )
+                .await
             }
             Route::Shadow(compare) => {
                 let result = postgres().await;
@@ -166,7 +171,7 @@ impl SearchService {
             .as_ref()
             .and_then(|opensearch| opensearch.serving(query))
         {
-            Some(index) => index.search_scored(query).await,
+            Some(index) => index.search_scored(query, opensearch::SEARCH_TIMEOUT).await,
             None => query::search(&self.pool, query).await.map(Into::into),
         }
     }

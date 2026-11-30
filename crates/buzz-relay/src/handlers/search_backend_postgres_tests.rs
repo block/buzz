@@ -627,18 +627,25 @@ async fn a_slow_or_failing_shadow_does_not_touch_the_response() {
     }
 }
 
-/// At 2, an OpenSearch failure or timeout fails the search through the
-/// usual CLOSED error: no silent fallback to Postgres. A timeout counts as
-/// one, apart from other errors.
+/// At 2, an OpenSearch failure or timeout fails the search: no silent
+/// fallback to Postgres. A timeout closes with the stable timeout reason, as
+/// a Postgres timeout does, and counts apart from other errors.
 /// Mutation: answer from Postgres when OpenSearch fails → RED. Count a
-/// timeout as an error → RED.
+/// timeout as an error → RED. Close a timeout as `search failed` → RED.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres and Redis"]
 async fn at_two_an_opensearch_failure_fails_the_search() {
     let recorder = DebuggingRecorder::new();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let mut recorded = Recorded::new(&recorder);
-    for (answer, outcome) in [(Answer::Error, "error"), (Answer::TimedOut, "timeout")] {
+    for (answer, outcome, closed) in [
+        (Answer::Error, "error", super::req::SEARCH_FAILED_CLOSED),
+        (
+            Answer::TimedOut,
+            "timeout",
+            super::req::QUERY_TIMED_OUT_CLOSED,
+        ),
+    ] {
         let cluster = FakeCluster::start(answer).await;
         let f = Fixture::new(cluster.index.clone(), Duration::from_secs(1)).await;
         let c = f.community().await;
@@ -648,7 +655,7 @@ async fn at_two_an_opensearch_failure_fails_the_search() {
 
         assert_eq!(
             f.search(&c, &c.owner, &needle).await,
-            Err(super::req::SEARCH_FAILED_CLOSED.to_owned()),
+            Err(closed.to_owned()),
             "{outcome}"
         );
         recorded.collect();
@@ -1036,7 +1043,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
     assert_eq!(
         recorded.counter(
             "buzz_search_opensearch_skipped_total",
-            &[("setting", "opensearch"), ("reason", "web_search_syntax")],
+            &[("setting", "opensearch"), ("reason", "unsupported_syntax")],
         ),
         3
     );
