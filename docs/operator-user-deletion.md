@@ -2,7 +2,7 @@
 
 **Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** The user write gate is unimplemented. The user and their agents can still write during cleanup. Keep the relay online throughout.
 
-Use Bash, `jq` and `buzz-admin`. Load the intended `DATABASE_URL`, `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET`, region and storage credentials. The preview reads source data and writes workflow history. Configure the deployment's trusted relay signer so both runs cover the same signed records. Set `USER_PUBKEY` (hex or npub) and `REQUESTED_BY`. Run the blocks in one shell. Keep the reports private because they contain row keys and storage identifiers.
+Use Bash, `jq` and `buzz-admin`. Load the intended `DATABASE_URL`, `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET`, region and storage credentials. The preview reads source data and writes workflow history. Configure the deployment's trusted relay signer so both runs cover the same signed records. Set `USER_PUBKEY` (hex or npub) and `REQUESTED_BY`. Keep the requesting operator’s shell open through verification. The approver uses a separate shell in step 4. Keep the reports private because they contain row keys and storage identifiers.
 
 ## 1. Run read-only with a row file
 
@@ -46,19 +46,40 @@ Check that the original request targets the user and that the preview lists the 
 
 ## 4. Approve the deletion and run it with a separate row file
 
-Use the original `DELETE_ID` from step 1. If you switch environments, repeat steps 1–3 there first. Set `APPROVED_BY` to the approving operator. Inspect the original and verify that its inventory digest matches the preview you reviewed.
+**Requesting operator — stop after preview verification and hand off to a different person.** Give the approver the target, original request ID, preview ID, reviewed inventory digest, and your verification findings through a private channel. Print the IDs and digest from the verified preview.
+
+```bash
+jq --arg original "$DELETE_ID" '{target, original_id: $original, preview_id: .id, inventory_digest}' "$OUT/preview.json"
+```
+
+Wait for the other person to record their decision. The CLI takes the approver name from a command-line argument. The operators are responsible for making this a two-person review.
+
+**Independent approver — review in your own shell.** Connect to the same environment. If the environment changes, repeat steps 1–3 there first. Set `DELETE_ID`, `PREVIEW` and `DIGEST` from the handoff. Set `APPROVED_BY` to your own operator identity. Inspect both requests and review the findings. Confirm the target, completed preview and matching inventory digests before deciding.
+
+```bash
+buzz-admin user-deletions inspect "$PREVIEW" | jq '{id, target, status, inventory_digest, stage_history}'
+buzz-admin user-deletions inspect "$DELETE_ID" | jq '{id, target, requested_by, status, inventory_digest}'
+```
+
+If you approve, record your decision against the **original** ID and the digest you reviewed, then notify the requester.
+
+```bash
+buzz-admin user-deletions approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
+```
+
+**Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity.
 
 ```bash
 ud inspect "$DELETE_ID" > "$OUT/delete-before.json"
-jq '{id, target, status, inventory_digest}' "$OUT/delete-before.json"
-test "$(jq -er .inventory_digest "$OUT/preview.json")" = "$(jq -er .inventory_digest "$OUT/delete-before.json")"
+jq '.approvals[] | {approved_by, approved_at, inventory_digest}' "$OUT/delete-before.json"
+DIGEST=$(jq -er .inventory_digest "$OUT/preview.json")
+jq -e --arg digest "$DIGEST" '.status == "approved" and .inventory_digest == $digest and
+    (.requested_by as $requester | any(.approvals[]; .inventory_digest == $digest and .approved_by != $requester))' "$OUT/delete-before.json"
 ```
 
-Approve the original inventory and run deletion. For a deletion already in progress, resume it with its existing report.
+Once you have confirmed the independent approval, run deletion. To resume an approved deletion already in progress, repeat this run command with its existing report.
 
 ```bash
-DIGEST=$(jq -er .inventory_digest "$OUT/delete-before.json")
-ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
 delete_rc=0
 ud run "$DELETE_ID" --delete --write-row-ids "$OUT/delete.ndjson" > "$OUT/delete-run.json" || delete_rc=$?
 ```
@@ -72,7 +93,7 @@ jq '{status, execution, stages: [.stage_history[] | {stage, target_community_id,
 echo "Deletion exit code: $delete_rc"
 ```
 
-Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `global_cleanup` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), approve the child separately and run it. Once the community reaches `tombstone`, repeat the **run and inspect** commands for the same `DELETE_ID` and report path. For a stage limit or failure, use the recovery steps in step 2.
+Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `global_cleanup` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat the **run and inspect** commands for the same `DELETE_ID` and report path. For a stage limit or failure, use the recovery steps in step 2.
 
 ## 6. Verify what finished and tell the user what remains
 
