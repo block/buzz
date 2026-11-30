@@ -423,7 +423,7 @@ void iosControlsTests() {
       await tester.pumpWidget(agentComposer());
       await tester.pumpAndSettle();
       // Exercise recovery when the initial prefill was cleared.
-      await tester.tap(find.text('@Scout '));
+      await tester.tap(_collapsedInput);
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '');
       await tester.pumpAndSettle();
