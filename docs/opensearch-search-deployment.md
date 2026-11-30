@@ -2,7 +2,8 @@
 
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
-messages stored before it was set. Searches still run on Postgres.
+messages stored before it was set. Searches run on Postgres unless the
+`search.backend` flag says otherwise.
 
 | Variable | Meaning |
 | --- | --- |
@@ -10,7 +11,7 @@ messages stored before it was set. Searches still run on Postgres.
 | `BUZZ_OPENSEARCH_USERNAME`, `BUZZ_OPENSEARCH_PASSWORD` | Optional basic auth. Set both or neither. |
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
-| `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE` for the length of a bulk request, so leave the pool room for them. |
+| `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE`, in an open transaction, for the length of a bulk request, so the relay refuses to start with more workers than half the pool. |
 | `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL for now, because deleting a community leaves its messages in the index. Use it only on relays without real data. |
 
 ## AWS request signing
@@ -65,6 +66,13 @@ While OpenSearch is down the queue grows without bound. Check it with:
 psql -c 'SELECT count(*), min(created_at) FROM search_outbox'
 ```
 
+A batch's index write ends within 60 seconds, or within three quarters of
+the database's `idle_in_transaction_session_timeout` (`BUZZ_DB_IDLE_TXN_TIMEOUT_MS`,
+60 seconds by default) when that is shorter: 45 seconds by default. Postgres
+ends a transaction that idles longer, which would lose the batch while its
+request is still in flight. A lower timeout than a slow cluster needs for
+one bulk request stops indexing; the queue keeps its rows.
+
 The index holds the words of every indexed message, DMs included, so anyone
 who can query the cluster can search them. Limit cluster access to the relays.
 
@@ -89,9 +97,72 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 
 | Metric | Act when |
 | --- | --- |
+| `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. If `buzz_search_index_rejected_total` rises with it, a rejected row is the oldest one queued and the lag grows until it is removed. After an outage it stays up for up to a minute. |
+| `buzz_search_outbox_depth` | It keeps growing, as with the lag. Counted up to 100,000 rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good, and their rows stay queued. |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
 | `buzz_search_backfill_complete` | `1` means every stored message of the community is queued, not yet indexed. Move searches to OpenSearch once it is `1` for every community and `search_outbox` has emptied. |
+| `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned. |
+| `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
+| `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. |
+| `buzz_search_backend_flag_invalid_total` | It is not zero: `search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+
+Only the relay that holds the indexer lease samples the lag and depth, every 15 seconds. The exporter drops a gauge that stops updating after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so a relay that lost the lease stops reporting them, and so does the lease holder while its sample query fails. A missing series is not an empty queue.
+
+## Choosing the search backend
+
+The integer flag `search.backend` holds one value for the whole relay, so a
+relay never serves some communities from one backend and some from the
+other:
+
+| Value | Results from | OpenSearch |
+| --- | --- | --- |
+| `0` (default, and any unknown value) | Postgres | not queried |
+| `1` (shadow) | Postgres | runs the same first-page query alongside; only compared and measured |
+| `2` | OpenSearch | a failed search fails the request; nothing falls back to Postgres |
+
+Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkly
+(the `relay` context) a change applies within seconds. The `environment`
+provider is read at startup, so a change there takes a restart:
+
+```sh
+BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_SEARCH_BACKEND=1 just relay
+```
+
+Searches that name a kind other than a message kind (people search) or no
+kinds stay on Postgres at every value (`unindexed_kinds`), as do full-text
+searches with a `"quoted phrase"`, a `-word` to exclude or `or` between
+words (`unsupported_syntax`), which OpenSearch does not read yet.
+
+The backends differ on edited messages: Postgres matches the text a message
+was stored with, and the index holds its latest edit. OpenSearch
+also matches words one or two typos away, and a query of three or more
+words needs only three quarters of them, when sorted by relevance. So
+shadow overlap drops for searches that touch edited messages, misspell a
+word or name more words than a message holds, and moving to `2` changes
+their results. Prefix searches overlap less too: OpenSearch
+completes a last word from 2 characters where Postgres needs 3 (a shorter
+one finds nothing there), and the two rank prefix matches differently.
+
+A new message is searchable on OpenSearch only after the index refreshes:
+every 30 seconds on a self-hosted cluster, on its own schedule on
+Serverless. Postgres finds it as soon as it is stored.
+
+## Changing the mapping
+
+The index name carries its mapping version (`buzz-messages-v2`), and a relay
+never writes into an index of another version: if the alias `buzz-messages`
+points elsewhere, every indexing pass fails, searches through OpenSearch
+fail, and the outbox grows. To move to a new version:
+
+1. Set `search.backend` to `0`.
+2. Upgrade every relay. A relay still on the old version that holds the
+   indexer lease would recreate the old index behind the alias, and every
+   upgraded relay would then fail its indexing passes.
+3. Delete the old index. The relay creates the new index, clears the
+   backfill progress and backfills every community again.
+4. Wait until `buzz_search_backfill_complete` is `1` for every community and
+   `search_outbox` is empty, then move to `1` and later `2`.
 
 If `buzz_search_index_rejected_total` rises, investigate the rejection and
 fix the cause. The relay retries rejected rows automatically. A sustained

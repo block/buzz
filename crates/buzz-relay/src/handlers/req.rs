@@ -1887,11 +1887,12 @@ fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
 /// (e.g. the read replica it queries is down).
 pub(crate) const SEARCH_FAILED_CLOSED: &str = "error: search failed";
 
-/// CLOSED reason for a failed NIP-50 search: a search cancelled by the search
-/// pool's statement timeout gets the stable timeout reason, like any other
-/// cancelled read; anything else is the retryable [`SEARCH_FAILED_CLOSED`].
+/// CLOSED reason for a failed NIP-50 search: a search that ran out of time
+/// (the Postgres statement timeout or an OpenSearch timeout) gets the stable
+/// timeout reason, like any other cancelled read; anything else is the
+/// retryable [`SEARCH_FAILED_CLOSED`].
 fn search_closed_reason(e: &buzz_search::SearchError) -> &'static str {
-    if e.is_statement_cancelled() {
+    if e.is_timeout() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         SEARCH_FAILED_CLOSED

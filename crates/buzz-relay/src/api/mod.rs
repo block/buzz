@@ -56,13 +56,14 @@ pub(crate) fn db_read_error(
     read_error(context, e.is_statement_cancelled(), e.kind())
 }
 
-/// [`db_read_error`] for a search: a search cancelled by the search pool's
-/// statement timeout gets the same 503 `query timed out`.
+/// [`db_read_error`] for a search: a search that ran out of time (the
+/// Postgres statement timeout or an OpenSearch timeout) gets the same 503
+/// `query timed out`.
 pub(crate) fn search_read_error(
     context: &str,
     e: &buzz_search::SearchError,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    read_error(context, e.is_statement_cancelled(), e.kind())
+    read_error(context, e.is_timeout(), e.kind())
 }
 
 /// Only the error kind is logged: DB error text can repeat a bound value.
