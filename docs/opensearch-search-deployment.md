@@ -55,8 +55,19 @@ not enough: the backfill reads only live messages, so it would leave the
 documents of messages deleted in the meantime. Deleting one community's row
 backfills that community again.
 
-To turn indexing off, unset the URL and restart the relays. Queued rows stay
-until it is back on.
+To pause indexing, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
+rows stay until it is back on. Keep `BUZZ_OPENSEARCH_URL` (and its auth or
+SigV4 settings) configured on `buzz-admin deletions` while the index still
+exists: once indexing has ever run, the database marks the index as maintained
+and community deletion fails closed if `BUZZ_OPENSEARCH_URL` is unset.
+
+To permanently decommission OpenSearch after stopping every indexing relay and
+deleting the cluster or index, clear the queues and mark the version sequence
+uncalled (preserving its high-water mark in case indexing is ever re-enabled):
+
+```sh
+psql -c "TRUNCATE search_outbox, search_backfill; SELECT setval('search_index_version', (SELECT last_value FROM search_index_version), false);"
+```
 
 ## Operating
 

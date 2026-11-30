@@ -3823,4 +3823,208 @@ mod postgres_tests {
 
         index.delete().await.expect("cleanup test index");
     }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres, Redis and OpenSearch"]
+    async fn execute_stage_wires_opensearch_preflight_purge_and_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+
+        // Minimal local S3 stub returning empty version listings so Approved,
+        // Fenced, and CachePurged run through `execute_stage` without external S3.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub S3 listener");
+        let s3_endpoint = format!("http://{}", listener.local_addr().expect("stub S3 addr"));
+        let s3_server = tokio::spawn(async move {
+            let body =
+                "<ListVersionsResult><Name>test</Name><IsTruncated>false</IsTruncated></ListVersionsResult>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let (db, mut services, mut claim) =
+            claimed_test_deletion("deletion-search-stage-wiring").await;
+        buzz_db::search_outbox::enable(db.pool())
+            .await
+            .expect("enable search outbox");
+        services.media = Arc::new(
+            MediaStorage::new(&buzz_media::MediaConfig {
+                s3_endpoint,
+                s3_access_key: "test".to_string(),
+                s3_secret_key: "test".to_string(),
+                s3_bucket: "test".to_string(),
+                s3_region: "us-east-1".to_string(),
+                s3_addressing_style: buzz_media::S3AddressingStyle::Path,
+                max_image_bytes: 1,
+                max_gif_bytes: 1,
+                max_video_bytes: 1,
+                max_file_bytes: 1,
+                public_base_url: "http://localhost/media".to_string(),
+                upload_records_enabled: false,
+                upload_ip_header: None,
+                upload_port_header: None,
+            })
+            .expect("construct stub media service"),
+        );
+        services.redis = redis_connection(&redis_url).expect("connect test Redis");
+
+        // W1: Approved fails closed on OpenSearch preflight before fencing.
+        let unreachable = buzz_search::opensearch::OpenSearchConfig::parse_parts(
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            None,
+        )
+        .expect("parse unreachable URL")
+        .expect("unreachable config");
+        services.search =
+            Some(SearchIndex::new(&unreachable).expect("construct unreachable search client"));
+        let preflight_err = execute_stage(&services, &claim, &CancellationToken::new())
+            .await
+            .expect_err("Approved must fail when OpenSearch preflight fails");
+        assert!(
+            preflight_err.to_string().contains("OpenSearch preflight"),
+            "unexpected preflight error: {preflight_err}"
+        );
+        let still_approved = services
+            .store
+            .get(claim.request.id)
+            .await
+            .expect("reload unfenced request");
+        assert_eq!(
+            still_approved.stage,
+            DeletionStage::Approved,
+            "community must remain unfenced when OpenSearch preflight fails"
+        );
+
+        // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
+        let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
+        let index = SearchIndex::new(&OpenSearchConfig {
+            url: opensearch_url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix,
+        })
+        .expect("construct SearchIndex");
+        index.ensure().await.expect("ensure OpenSearch index");
+
+        let target = claim.request.community_id;
+        let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let make_doc = |seed: u8, text: &str| buzz_db::search_outbox::SearchDocument {
+            event_id: [seed; 32],
+            kind: 9,
+            pubkey: [0x22; 32],
+            channel_id: None,
+            channel_type: None,
+            author_is_agent: false,
+            thread_root: None,
+            mentions: Vec::new(),
+            created_at: chrono::Utc::now(),
+            content: text.to_string(),
+        };
+        let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
+        let v1 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("target version");
+        assert!(index
+            .write(target, &target_docs, &[], v1)
+            .await
+            .expect("write target docs")
+            .failed
+            .is_empty());
+        let v2 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("bystander version");
+        assert!(index
+            .write(bystander, &[make_doc(3, "bystander")], &[], v2)
+            .await
+            .expect("write bystander doc")
+            .failed
+            .is_empty());
+        index.refresh().await.expect("refresh seeded docs");
+        services.search = Some(index.clone());
+
+        // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
+        for expected_next in [
+            DeletionStage::Fenced,
+            DeletionStage::Drained,
+            DeletionStage::BindingsRemoved,
+            DeletionStage::PostgresPurged,
+            DeletionStage::CachePurged,
+            DeletionStage::LogicallyVerified,
+        ] {
+            execute_stage(&services, &claim, &CancellationToken::new())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "execute_stage failed advancing from {:?} to {:?}: {err:#}",
+                        claim.request.stage, expected_next
+                    )
+                });
+            claim.request = services
+                .store
+                .get(claim.request.id)
+                .await
+                .expect("reload request after stage advance");
+            assert_eq!(claim.request.stage, expected_next);
+        }
+
+        // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
+        assert_eq!(
+            index
+                .count_community_documents(target)
+                .await
+                .expect("target count after execute_stage"),
+            0
+        );
+        assert_eq!(
+            index
+                .count_community_documents(bystander)
+                .await
+                .expect("bystander count after execute_stage"),
+            1
+        );
+        let inspection = services
+            .store
+            .inspect(claim.request.id)
+            .await
+            .expect("inspect completed deletion");
+        let cache_checkpoint = inspection
+            .checkpoints
+            .iter()
+            .find(|cp| cp.unit_key == "purge_cache_namespace")
+            .expect("purge_cache_namespace checkpoint");
+        assert_eq!(
+            cache_checkpoint.detail["deleted_search_documents"],
+            serde_json::json!(2)
+        );
+        let verified_checkpoint = inspection
+            .checkpoints
+            .iter()
+            .find(|cp| cp.unit_key == "verify_cross_store_absence")
+            .expect("verify_cross_store_absence checkpoint");
+        assert_eq!(
+            verified_checkpoint.detail["search_index"],
+            serde_json::json!(true)
+        );
+
+        s3_server.abort();
+        index.delete().await.expect("cleanup test index");
+    }
 }
