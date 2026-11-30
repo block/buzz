@@ -252,6 +252,60 @@ async fn an_agent_land_holds_its_owner() {
     land.commit().await.expect("commit");
 }
 
+/// The owner relation is read one level deep: with P owning O and O owning
+/// A, A's facts name O and O's standing, never P's, so banning P leaves A's
+/// admission standing (PR limit: owner chains).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_facts_are_read_one_level() {
+    let f = fixture().await;
+    let (p, o) = (pk(), pk());
+    for (key, owner) in [(o, p), (f.member, o)] {
+        sqlx::query(
+            "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)",
+        )
+        .bind(f.community.as_uuid())
+        .bind(key.as_slice())
+        .bind(owner.as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("record owner");
+    }
+    for key in [p, o] {
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(f.community.as_uuid())
+        .bind(hex::encode(key))
+        .execute(&f.pool)
+        .await
+        .expect("insert member");
+    }
+    sqlx::query(
+        "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+         VALUES ($1, $2, true, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(p.as_slice())
+    .bind(o.as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("ban P");
+    let mut land = f.tx().await;
+    hold(&mut land, &f.repo).await.expect("hold");
+    let facts = key_facts(&mut land, f.channel, &f.member)
+        .await
+        .expect("facts");
+    let (recorded, theirs) = facts.owner.clone().expect("owner facts");
+    assert_eq!(recorded, o, "A's owner is O");
+    assert!(!theirs.banned, "O's own standing, not P's ban");
+    assert!(
+        facts.git_admitted(false),
+        "a ban two levels up does not reach A"
+    );
+    land.rollback().await.expect("rollback");
+}
+
 /// Two lands hold the same repository at once; the second swap waits for the
 /// first to commit, then misses because the row moved.
 #[tokio::test]

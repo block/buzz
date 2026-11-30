@@ -283,6 +283,19 @@ fn approvers_are_judged_by_their_standing_now() {
     assert!(!c.lands(), "eligibility-at-approve: banned");
 }
 
+/// Who fills a human slot: any key with no recorded owner that is not a
+/// trusted check key, by its own standing. The relay does not enroll people;
+/// a key whose owner was never recorded counts as a person (PR limit:
+/// human enrollment).
+#[test]
+fn an_unrecorded_key_counts_as_a_person() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.rows = vec![approve(1, ALICE)];
+    assert!(c.lands(), "no owner recorded: a person");
+    c.approvers.insert(ALICE.into(), agent("member", "member"));
+    assert!(!c.lands(), "an owner recorded: an agent");
+}
+
 /// Seeds untrusted-check, trusted-for-any-check, first-pass-wins.
 #[test]
 fn checks_take_the_latest_trusted_result() {
