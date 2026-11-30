@@ -12,6 +12,11 @@ web_dir := "web"
 # `just mesh=1 staging` / `just mesh=1 production`.
 mesh := ""
 
+# Opt-in OpenSearch message index. Off by default so Postgres-only work skips
+# the extra JVM container. Turn on with `just search=1 relay` / `just search=1 dev`
+# / `just search=1 setup`, or by uncommenting BUZZ_OPENSEARCH_URL in .env.
+search := ""
+
 # Reset only the current standalone desktop instance before launch.
 # Usage: `just fresh=1 desktop-standalone`.
 fresh := ""
@@ -47,7 +52,7 @@ bootstrap:
 
 # Start Docker services, run migrations, install desktop deps
 setup: bootstrap
-    ./scripts/dev-setup.sh
+    BUZZ_DEV_SEARCH="{{search}}" ./scripts/dev-setup.sh
 
 # Install git hooks via lefthook (dispatches from the shared .git/hooks dir so all
 # linked worktrees inherit the same hooks without a worktree-relative .hooks path)
@@ -72,15 +77,15 @@ reset:
 
 # Stop all dev services (keep data)
 down:
-    docker compose down
+    docker compose --profile '*' down
 
 # Show dev service status
 ps:
-    docker compose ps
+    docker compose --profile '*' ps
 
 # Tail all service logs
 logs *ARGS:
-    docker compose logs -f {{ARGS}}
+    docker compose --profile '*' logs -f {{ARGS}}
 
 # ─── Build & Check ───────────────────────────────────────────────────────────
 
@@ -183,6 +188,31 @@ _ensure-sidecar-stubs:
         [[ -e "$stub" ]] || : > "$stub"
     done
 
+# Ensure the opt-in OpenSearch dev container is running and healthy
+_ensure-opensearch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+    if [[ "$os" == "healthy" ]]; then
+        echo "OpenSearch already healthy"
+        exit 0
+    fi
+    echo "Starting OpenSearch..."
+    docker compose --profile search up -d opensearch
+    echo -n "Waiting for OpenSearch"
+    for i in $(seq 1 60); do
+        os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+        if [[ "$os" == "healthy" ]]; then
+            echo " ready"
+            exit 0
+        fi
+        echo -n "."
+        sleep 2
+    done
+    echo " timed out"
+    docker logs buzz-opensearch 2>&1 | tail -30 >&2 || true
+    exit 1
+
 # Ensure Docker dev services (Postgres, Redis, etc.) are running and healthy
 _ensure-services:
     #!/usr/bin/env bash
@@ -191,23 +221,42 @@ _ensure-services:
     redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
     if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
         echo "Services already healthy"
-        exit 0
-    fi
-    echo "Starting services..."
-    docker compose up -d || true
-    echo -n "Waiting for services"
-    for i in $(seq 1 40); do
-        pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
-        redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
-        if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
-            echo " ready"
-            exit 0
+    else
+        echo "Starting services..."
+        docker compose up -d || true
+        echo -n "Waiting for services"
+        ready=false
+        for i in $(seq 1 40); do
+            pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
+            redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
+            if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
+                echo " ready"
+                ready=true
+                break
+            fi
+            echo -n "."
+            sleep 3
+        done
+        if [[ "$ready" != true ]]; then
+            echo " timed out"
+            exit 1
         fi
-        echo -n "."
-        sleep 3
-    done
-    echo " timed out"
-    exit 1
+    fi
+    want_opensearch=false
+    if [[ -n "{{search}}" ]]; then
+        want_opensearch=true
+    else
+        os_url="${BUZZ_OPENSEARCH_URL:-}"
+        if [[ -z "$os_url" && -f .env ]]; then
+            os_url="$(bash -c 'set -a; source .env >/dev/null 2>&1; printf "%s" "${BUZZ_OPENSEARCH_URL:-}"')"
+        fi
+        case "${os_url%/}" in
+            http://localhost:9200|http://127.0.0.1:9200) want_opensearch=true ;;
+        esac
+    fi
+    if [[ "$want_opensearch" == true ]]; then
+        "{{justfile_directory()}}/bin/just" _ensure-opensearch
+    fi
 
 # Apply database migrations and seed the local dev community if the dev database is running
 _ensure-migrations: _ensure-services
@@ -692,10 +741,44 @@ test-unit:
 test-integration:
     ./scripts/run-tests.sh integration
 
+# Run PostgreSQL-backed tests (auto-starts Docker services and sets local DB env)
+[positional-arguments]
+test-postgres *ARGS: _ensure-services
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="{{justfile_directory()}}/bin:$PATH"
+    # Full lane (no args) or any buzz-search/opensearch selection needs OpenSearch.
+    if [[ $# -eq 0 ]] || [[ " $* " == *"buzz-search"* ]] || [[ " $* " == *"opensearch"* ]]; then
+        "{{justfile_directory()}}/bin/just" _ensure-opensearch
+    fi
+    export PGHOST="${PGHOST:-localhost}"
+    export PGPORT="${PGPORT:-5432}"
+    export PGUSER="${PGUSER:-buzz}"
+    export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
+    export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
+    export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
+    export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
+    ./scripts/postgres-test-run.sh "$@"
+
+# Run search integration tests (Postgres FTS + OpenSearch; auto-starts Postgres and OpenSearch)
+[positional-arguments]
+test-search *ARGS: _ensure-services _ensure-opensearch
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="{{justfile_directory()}}/bin:$PATH"
+    export PGHOST="${PGHOST:-localhost}"
+    export PGPORT="${PGPORT:-5432}"
+    export PGUSER="${PGUSER:-buzz}"
+    export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
+    export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
+    export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
+    export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
+    ./scripts/postgres-test-run.sh -p buzz-search --tests "$@"
+
 # Enforce-mode upload/publication/read journey (requires PostgreSQL and Redis).
 # Uses the isolated PostgreSQL runner, including CLI edits and the target index.
 test-media-access:
-    ./scripts/postgres-test-run.sh -p buzz-relay -p buzz-db --lib -E 'test(/^api::media_access_postgres_tests::/) | test(effective_edit_uses_target_index) | test(historical_edit_preflight)'
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-relay -p buzz-db --lib -E 'test(/^api::media_access_postgres_tests::/) | test(effective_edit_uses_target_index) | test(historical_edit_preflight)'
 
 # Regenerate the model-capability normative corpus from the production Rust
 # resolver. The corpus is a golden snapshot, never hand-edited: this runs the
@@ -772,9 +855,17 @@ relay: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     cargo run -p buzz-relay
 
 # Post one root + N replies (and a few reactions) to the local dev relay, for eyeballing long threads
@@ -786,9 +877,17 @@ relay-web: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     [[ -d node_modules ]] || pnpm install
     pnpm -C web build
     BUZZ_WEB_DIR=./web/dist cargo run -p buzz-relay
@@ -841,9 +940,17 @@ admin-check: fmt-check
 relay-release: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     cargo run -p buzz-relay --release
 
 
@@ -852,9 +959,17 @@ dev *ARGS: bootstrap _ensure-sidecar-stubs _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
+    fi
     bind_addr="${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
     relay_port="${bind_addr##*:}"; [[ -n "$relay_port" ]] || relay_port=3000
     health_port="${BUZZ_HEALTH_PORT:-8080}"
