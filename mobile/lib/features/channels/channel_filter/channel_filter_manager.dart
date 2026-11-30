@@ -10,6 +10,7 @@ import 'channel_filter_store.dart';
 /// Whole-record LWW, with an explicit preflight and confirmed readback. Cached
 /// data is display-only. No automatic publication or retry of failed edits.
 class ChannelFilterManager extends ChangeNotifier {
+  final String coordinate;
   final String pubkey;
   final ChannelSortCrypto crypto;
   final Future<List<NostrEvent>> Function() fetch;
@@ -25,6 +26,7 @@ class ChannelFilterManager extends ChangeNotifier {
   int _createdAt = 0;
 
   ChannelFilterManager({
+    this.coordinate = 'channel-filter',
     required this.pubkey,
     required this.crypto,
     required this.fetch,
@@ -46,7 +48,7 @@ class ChannelFilterManager extends ChangeNotifier {
               (e) =>
                   e.kind == EventKind.readState &&
                   e.pubkey == pubkey &&
-                  e.getTagValue('d') == 'channel-filter' &&
+                  e.getTagValue('d') == coordinate &&
                   e.createdAt <=
                       DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300,
             )
@@ -115,11 +117,13 @@ class ChannelFilterManager extends ChangeNotifier {
   Future<void> save(
     String group,
     ChannelFilterMode mode, {
+    int? previewCount,
     int? windowSeconds,
     bool removeWindow = false,
   }) => _save(
     group,
     mode,
+    previewCount: previewCount,
     windowSeconds: windowSeconds,
     removeWindow: removeWindow,
   );
@@ -129,6 +133,7 @@ class ChannelFilterManager extends ChangeNotifier {
   Future<void> clearDeletedSection(String sectionId) async {
     final group = 'section:$sectionId';
     if (store.modeFor(group) == ChannelFilterMode.all &&
+        store.countFor(group) == sectionCounts.first &&
         !(store.toJson()['activeWindowSeconds'] as Map? ?? {}).containsKey(
           group,
         )) {
@@ -145,6 +150,7 @@ class ChannelFilterManager extends ChangeNotifier {
   Future<void> _save(
     String group,
     ChannelFilterMode mode, {
+    int? previewCount,
     int? windowSeconds,
     bool removeWindow = false,
     bool deletedSection = false,
@@ -160,6 +166,7 @@ class ChannelFilterManager extends ChangeNotifier {
       store = store.edit(
         group,
         mode,
+        previewCount: previewCount,
         windowSeconds: windowSeconds,
         removeWindow: removeWindow,
         remoteCreatedAt: _createdAt,
@@ -172,6 +179,7 @@ class ChannelFilterManager extends ChangeNotifier {
       final next = fresh.edit(
         group,
         mode,
+        previewCount: previewCount,
         windowSeconds: windowSeconds,
         removeWindow: removeWindow,
         remoteCreatedAt: _createdAt,
@@ -184,6 +192,7 @@ class ChannelFilterManager extends ChangeNotifier {
       final confirmed = await _read();
       if (confirmed.modeFor(group) != mode ||
           confirmed.windowFor(group) != next.windowFor(group) ||
+          confirmed.countFor(group) != next.countFor(group) ||
           (removeWindow &&
               (confirmed.toJson()['activeWindowSeconds'] as Map?)?.containsKey(
                     group,

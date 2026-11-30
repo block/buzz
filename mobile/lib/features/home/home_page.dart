@@ -1,8 +1,10 @@
+import '../../shared/widgets/native_route_controls.dart';
 import 'dart:ui' as ui;
 
 import 'package:duo_kit/duo_kit.dart';
 
 import '../../shared/widgets/adaptive_conversation_pane.dart';
+import '../../shared/widgets/buzz_navigation_metrics.dart';
 import '../../shared/widgets/duo_workspace_scaffold.dart';
 import '../../shared/widgets/duo_toolbar.dart';
 import '../../shared/widgets/ios_navigation_metrics.dart';
@@ -29,7 +31,6 @@ import '../activity/inbox_unread_provider.dart';
 import '../channels/channels_page.dart';
 import '../search/search_page.dart';
 import 'home_screen_shortcut_host.dart';
-import 'messages_filters.dart';
 import 'messages_navigation_bar.dart';
 import '../../shared/widgets/covered_route_keyboard_insets.dart';
 
@@ -87,10 +88,8 @@ class HomePage extends HookConsumerWidget {
 
     final communitySurfaceProgress = useState(0.0);
     final recordingFocus = useState(false);
-    final filter = useState('All');
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
     final inboxLabel = hasUnreadInbox ? 'Activity, unread items' : 'Activity';
-    final reselect = useValueNotifier(0);
     final newChat = useValueNotifier<VoidCallback?>(null);
     final newWorkspace = useValueNotifier<VoidCallback?>(null);
     final newChannel = useValueNotifier<VoidCallback?>(null);
@@ -129,6 +128,7 @@ class HomePage extends HookConsumerWidget {
       BottomUpPageRoute<void>(
         builder: (_) => AdaptiveConversationDestination(
           preferredListWidth: sidebarWidth,
+          listToolbarSlots: 1,
           child: const ActivityPage(),
         ),
         reducedMotion: reducedMotion,
@@ -136,8 +136,6 @@ class HomePage extends HookConsumerWidget {
     );
     final messages = ChannelsPage(
       settingsPageBuilder: settingsPageBuilder,
-      messagesActionsWidth:
-          2 * (defaultTargetPlatform == TargetPlatform.iOS ? 44 : 48) + Grid.xs,
       messagesActionsBuilder: (openSwitcher, avatarKey) {
         final moreActions = [
           // An internal build reaches only its organization's community.
@@ -171,7 +169,7 @@ class HomePage extends HookConsumerWidget {
             builder: (_, nativeControlsVisible) =>
                 defaultTargetPlatform == TargetPlatform.iOS &&
                     !nativeControlsVisible
-                ? const SizedBox(width: 44, height: 44)
+                ? const SizedBox.square(dimension: buzzNavigationActionSize)
                 : Stack(
                     alignment: Alignment.center,
                     children: [
@@ -180,9 +178,9 @@ class HomePage extends HookConsumerWidget {
                           ? IosGlassNavigationButton(
                               icon: IosGlassNavigationIcon.bell,
                               semanticLabel: inboxLabel,
-                              width: 44,
-                              height: 44,
-                              controlSize: 44,
+                              width: buzzNavigationActionSize,
+                              height: buzzNavigationActionSize,
+                              controlSize: buzzNavigationActionSize,
                               foregroundColor: context.colors.onSurface,
                               onPressed: openInbox,
                             )
@@ -265,14 +263,14 @@ class HomePage extends HookConsumerWidget {
                         ? '?'
                         : communityName.characters.first.toUpperCase(),
                     accessibilityLabel: 'Community menu',
-                    width: 44,
-                    height: 44,
+                    width: buzzNavigationActionSize,
+                    height: buzzNavigationActionSize,
                     plain: false,
                   )
                 : recordingFocus.value &&
                       defaultTargetPlatform == TargetPlatform.iOS
                 ? SizedBox.square(
-                    dimension: 44,
+                    dimension: buzzNavigationActionSize,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -307,29 +305,11 @@ class HomePage extends HookConsumerWidget {
           ),
         ];
       },
-      messagesFilters: (isCollapsed) => MessagesFilters(
-        useNativeGlass: !recordingFocus.value,
-        isCollapsed: isCollapsed,
-        selected: filter.value,
-        onSelected: (value) {
-          filter.value = value;
-          reselect.value++;
-        },
-      ),
-      soloSliver: solo == null
-          ? null
-          : SliverOffstage(
-              key: const ValueKey('messages-solo-inventory'),
-              offstage: filter.value == 'Team',
-              sliver: solo,
-            ),
-      showTeam: filter.value != 'Solo',
-      showTeamHeading: filter.value == 'All',
+      soloSliver: solo,
       newChannelAction: newChannel,
       newDmAction: newDm,
       communityInvitePageBuilder: communityInvitePageBuilder,
       communityAppearancePageBuilder: communityAppearancePageBuilder,
-      tabReselection: reselect,
       onSettingsTransitionProgress: (progress) {
         communitySurfaceProgress.value = progress;
       },
@@ -367,18 +347,14 @@ class HomePage extends HookConsumerWidget {
         child: Builder(builder: defaultAgentBuilder),
       ),
       creationActions: [
-        (
-          label: 'New chat',
-          symbol: 'square.and.pencil',
-          onPressed: newChat.value,
-        ),
+        (label: 'New chat', symbol: 'message.circle', onPressed: newChat.value),
+        (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
+        (label: 'New DM', symbol: 'person.circle', onPressed: newDm.value),
         (
           label: 'New workspace',
-          symbol: 'workspace',
+          symbol: 'folder',
           onPressed: newWorkspace.value,
         ),
-        (label: 'New DM', symbol: 'bubble.left', onPressed: newDm.value),
-        (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
       ],
     );
     return DuoWorkspaceScaffold(
@@ -397,7 +373,11 @@ class HomePage extends HookConsumerWidget {
                         strip!.rect.center.dx,
                       ) -
                       strip.rect.center.dx -
-                      100,
+                      (256 -
+                              (isCompactDuoWindow(context)
+                                  ? duoCoverRailActionSize
+                                  : 56)) /
+                          2,
                   0,
                 ),
                 child: SafeArea(
@@ -585,13 +565,6 @@ class _NativeControlsGate extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
-    final route = ModalRoute.of(context);
-    final coveringProgress = useAnimation(
-      route?.secondaryAnimation ?? kAlwaysDismissedAnimation,
-    );
-    return builder(
-      context,
-      (route?.isCurrent ?? true) && coveringProgress == 0,
-    );
+    return builder(context, useNativeRouteControlsVisible(context));
   }
 }

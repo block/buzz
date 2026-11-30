@@ -1,8 +1,10 @@
 import 'message_reply_drag_target.dart';
+
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 
 import 'dart:async';
 import 'dart:convert';
+
 import '../../shared/widgets/ios_media_carousel.dart';
 import '../../shared/widgets/message_attachment_corners.dart';
 
@@ -232,7 +234,13 @@ class MessageContent extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final markdownTheme = GptMarkdownTheme.of(context);
-    final chatColors = ChatColors.of(context);
+    final resolvedChatColors = ChatColors.of(context);
+    // The fallback palette is newly allocated; keep the nested theme stable so
+    // unchanged messages do not reparse their Markdown on parent rebuilds.
+    final chatColors = useMemoized(() => resolvedChatColors, [
+      resolvedChatColors.outgoing,
+      resolvedChatColors.foreground,
+    ]);
     final ownTextColor = chatColors.foreground;
     // Own-bubble links share the bubble ink; markdown marks them by underline.
     final linkColor = ownMessage ? ownTextColor : context.colors.tertiary;
@@ -396,6 +404,7 @@ class MessageContent extends HookConsumerWidget {
     }, [markdownContent, mentionPresentationKey]);
 
     final inlinePatterns = _useMessageInlinePatterns(
+      ownBubble: bubble && ownMessage,
       content: content,
       finalContent: finalContent,
       mentionNames: resolvedMentionNames,
@@ -457,7 +466,7 @@ class MessageContent extends HookConsumerWidget {
           ),
           // Chips, media links and taps are handled in _buildLink, so the
           // package's own tap is not used.
-          inlineLinkBuilder: (link) => _buildLink(
+          inlineLinkBuilder: (link) => _buildMentionOrLink(
             link,
             ref,
             unmaskInlinePatterns(link.url),
@@ -545,15 +554,19 @@ class MessageContent extends HookConsumerWidget {
                           shape: const _MessageBubbleShape(),
                           child: Padding(
                             padding: EdgeInsets.fromLTRB(
-                              Grid.xs,
-                              Grid.xxs,
-                              Grid.xs,
+                              messageBubbleHorizontalInset,
+                              messageBubbleVerticalInset,
+                              messageBubbleHorizontalInset,
                               hasReactions && index == segments.length - 1
                                   ? Grid.xs
-                                  : Grid.xxs,
+                                  : messageBubbleVerticalInset,
                             ),
                             child: Theme(
                               data: Theme.of(context).copyWith(
+                                extensions: [
+                                  ...Theme.of(context).extensions.values,
+                                  chatColors,
+                                ],
                                 colorScheme: context.colors.copyWith(
                                   primary: linkColor,
                                 ),
@@ -586,19 +599,12 @@ class MessageContent extends HookConsumerWidget {
           : CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (bubble)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Grid.xs),
-            child: Text(
-              '${trailingGallery.items.length} ${trailingGallery.items.any((item) => item.isVideo) ? 'attachments' : 'photos'}',
-              key: const ValueKey('message-media-stack-count'),
-              style: context.textTheme.labelSmall?.copyWith(
-                color: context.colors.onSurfaceVariant,
-              ),
-            ),
-          ),
+        if (bubble) _MessageImageStackCount(items: trailingGallery.items),
         if (trailingGallery.content.trim().isNotEmpty) markdown,
         MessageReplyDragTarget(
+          // The photo stack is narrower than the row it aligns itself in, so
+          // it marks its own deck for the long press.
+          opensActions: !bubble,
           child: MessageAttachmentCorners(
             borderRadius: _attachmentCorners(
               start: bubbleStart && trailingGallery.content.trim().isEmpty,
@@ -1110,16 +1116,16 @@ class _MessageCodeBlock extends HookWidget {
             ChatColors.of(context).outgoing,
           );
     return Container(
-      // In a bubble, the vertical margin brings the bubble's 8px vertical
-      // padding up to its 16px side padding, so the block is inset evenly and
-      // its corners stay concentric with the bubble's.
       margin: bubble
-          ? const EdgeInsets.symmetric(vertical: Grid.xs - Grid.xxs)
+          ? const EdgeInsets.symmetric(
+              vertical:
+                  messageBubbleHorizontalInset - messageBubbleVerticalInset,
+            )
           : const EdgeInsets.only(top: Grid.half),
       decoration: BoxDecoration(
         color: surface,
         borderRadius: BorderRadius.circular(
-          bubble ? Radii.container - Grid.xs : 12,
+          bubble ? Radii.container - messageBubbleHorizontalInset : 12,
         ),
         border: Border.all(
           color:
