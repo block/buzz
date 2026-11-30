@@ -36,6 +36,6 @@ struct MessageBestieControlIntent: AppIntent {
 @MainActor
 private func openShortcut(_ type: String) {
   #if !BUZZ_CONTROLS_EXTENSION
-    HomeScreenShortcuts.shared.open(type)
+    HomeScreenShortcuts.shared.openFromControl(type)
   #endif
 }
