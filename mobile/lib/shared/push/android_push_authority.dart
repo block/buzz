@@ -57,7 +57,15 @@ abstract interface class AndroidPushStateStore {
 
 class SecureAndroidPushStateStore implements AndroidPushStateStore {
   SecureAndroidPushStateStore({FlutterSecureStorage? secure})
-    : _secure = secure ?? communitySecureStorage;
+    : _secure = secure ?? communitySecureStorage,
+      _readOnly = false;
+
+  /// A store that only reads, for the background wake handler: it leaves the
+  /// legacy state for the foreground app to drop, so a wake makes no storage
+  /// write, and it can't write.
+  SecureAndroidPushStateStore.readOnly({FlutterSecureStorage? secure})
+    : _secure = secure ?? communitySecureStorage,
+      _readOnly = true;
 
   static const _key = 'buzz_android_push_authority_v2';
 
@@ -66,18 +74,26 @@ class SecureAndroidPushStateStore implements AndroidPushStateStore {
   static const _legacyKey = 'buzz_android_push_authority_v1';
 
   final FlutterSecureStorage _secure;
+  final bool _readOnly;
   Future<void>? _legacyDropped;
 
   @override
   Future<String?> read() async {
-    await (_legacyDropped ??= _secure.delete(key: _legacyKey));
+    if (!_readOnly) {
+      await (_legacyDropped ??= _secure.delete(key: _legacyKey));
+    }
     return _secure.read(key: _key);
   }
 
   @override
-  Future<void> write(String? value) => value == null
-      ? _secure.delete(key: _key)
-      : _secure.write(key: _key, value: value);
+  Future<void> write(String? value) {
+    if (_readOnly) {
+      throw StateError('A read-only Android push state store was written.');
+    }
+    return value == null
+        ? _secure.delete(key: _key)
+        : _secure.write(key: _key, value: value);
+  }
 }
 
 /// The Android installation and its delegations.

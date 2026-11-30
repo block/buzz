@@ -537,6 +537,21 @@ void main() {
     expect(await secure.read(key: 'buzz_android_push_authority_v2'), 'state');
   });
 
+  test(
+    'the read-only store leaves the previous storage key in place',
+    () async {
+      final secure = FakeSecureStorage();
+      await secure.write(key: 'buzz_android_push_authority_v1', value: '{}');
+      await secure.write(key: 'buzz_android_push_authority_v2', value: 'state');
+      final store = SecureAndroidPushStateStore.readOnly(secure: secure);
+
+      expect(await store.read(), 'state');
+
+      expect(await secure.read(key: 'buzz_android_push_authority_v1'), '{}');
+      expect(() => store.write('other'), throwsStateError);
+    },
+  );
+
   // ---- opt-in fence ----
 
   test(

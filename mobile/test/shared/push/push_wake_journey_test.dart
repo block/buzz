@@ -207,6 +207,66 @@ void main() {
     );
   });
 
+  test('a relay key that fails to read costs no sender name', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final message = relay.message(relay.dmChannel(), friend, 'hi');
+
+    final result = await fixture.wake(
+      relayMetadataKey: (_) async => throw const FormatException('corrupt'),
+    );
+
+    final notification = result.notifications.single;
+    expect(notification.eventId, message.id);
+    expect(notification.title, 'Friend');
+    expect(result.incomplete, isFalse);
+  });
+
+  test('a direct message does not wait for the relay key', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final message = relay.message(relay.dmChannel(), friend, 'hi');
+
+    final result = await fixture.wake(
+      relayMetadataKey: (_) => Completer<String?>().future,
+    );
+
+    final notification = result.notifications.single;
+    expect(notification.eventId, message.id);
+    expect(notification.title, 'Friend');
+    expect(result.incomplete, isFalse);
+  });
+
+  test(
+    'a mention waits for the relay key only inside the names budget',
+    () async {
+      final relay = fixture.addCommunity();
+      final friend = relay.person('Friend');
+      final message = relay.message(
+        relay.channel(),
+        friend,
+        'hi',
+        mention: relay.me,
+      );
+
+      final watch = Stopwatch()..start();
+      final result = await fixture.wake(
+        relayMetadataKey: (_) => Completer<String?>().future,
+        timeouts: const PushWakeTimeouts(
+          metadata: Duration(milliseconds: 100),
+          total: Duration(seconds: 5),
+        ),
+      );
+
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      final notification = result.notifications.single;
+      expect(notification.eventId, message.id);
+      expect(notification.conversationTitle, isNull);
+      expect(result.failedCommunityIds, isEmpty);
+      expect(result.incomplete, isFalse);
+    },
+  );
+
   test('shown messages stay shown, and a missed wake is recovered', () async {
     final relay = fixture.addCommunity();
     final first = relay.dmChannel();

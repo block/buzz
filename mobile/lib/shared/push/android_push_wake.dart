@@ -142,10 +142,14 @@ Future<Map<String, String>> Function(Community) _headlessRelayHeaders() {
 /// relay it hasn't enrolled for, or one that advertised none, so the wake
 /// shows no relay-signed channel titles for it. A build with no push gateway
 /// never enrolls, so it knows none.
+///
+/// The stored state is read once per wake, on the first lookup, and every
+/// community's key comes from that one read.
 Future<String?> Function(Community) _enrolledRelayMetadataKey() {
   if (!Env.pushGatewayConfigured) return (_) async => null;
-  final store = SecureAndroidPushStateStore();
+  final store = SecureAndroidPushStateStore.readOnly();
   final gatewayUrl = Uri.parse(Env.pushGatewayUrl);
+  Future<Map<String, String>>? keys;
   return (community) async {
     final String origin;
     try {
@@ -154,9 +158,7 @@ Future<String?> Function(Community) _enrolledRelayMetadataKey() {
       // A relay URL with no origin never had a grant.
       return null;
     }
-    return (await readAndroidPushRelayMetadataKeys(
-      store,
-      gatewayUrl: gatewayUrl,
-    ))[origin];
+    keys ??= readAndroidPushRelayMetadataKeys(store, gatewayUrl: gatewayUrl);
+    return (await keys!)[origin];
   };
 }

@@ -495,6 +495,16 @@ Future<void> _resolveCommunity(
     return (events: found.values.toList(), complete: complete);
   }
 
+  // The relay's metadata key is read alongside the message fetch, and only a
+  // channel title, which only a mention shows, waits for it. A read that fails
+  // means no key: the title is presentation, and the sender names don't depend
+  // on it.
+  final relayKeyLookup = relayMetadataKey == null
+      ? null
+      : Future.sync(() => relayMetadataKey(community)).then<String?>(
+          (key) => key?.toLowerCase(),
+          onError: (Object _) => null,
+        );
   final fetch = await fetchMessages();
   final selected = <({NostrEvent event, PushWakeCategory category})>[];
   for (final event in fetch.events) {
@@ -598,44 +608,54 @@ Future<void> _resolveCommunity(
         ? timeouts.metadata
         : run.remaining(timeouts);
     if (kept.isNotEmpty && metadataBudget > Duration.zero) {
-      try {
-        final people = {for (final n in kept) senders[n.eventId]!}.toList();
-        final channelIds = {for (final n in kept) n.target.channelId}.toList();
-        // A channel's kind 39000 is signed by the relay, so its titles are
-        // asked of the relay's own key only. Without that key there is
-        // nobody to trust for them, and the profile lookup goes alone.
-        final relayKey = (await relayMetadataKey?.call(
-          community,
-        ))?.toLowerCase();
-        final metadata = await query([
-          {
-            'kinds': [EventKind.profile],
-            'authors': people,
-            'limit': people.length,
-          },
-          if (relayKey != null)
+      final step = Stopwatch()..start();
+      // The key waits inside the names budget, and a key that doesn't come in
+      // time is no key.
+      final relayKey =
+          relayKeyLookup != null &&
+              kept.any((n) => n.category != PushWakeCategory.directMessage)
+          ? await relayKeyLookup.timeout(metadataBudget, onTimeout: () => null)
+          : null;
+      final queryBudget = metadataBudget - step.elapsed;
+      if (queryBudget > Duration.zero) {
+        try {
+          final people = {for (final n in kept) senders[n.eventId]!}.toList();
+          final channelIds = {
+            for (final n in kept) n.target.channelId,
+          }.toList();
+          // A channel's kind 39000 is signed by the relay, so its titles are
+          // asked of the relay's own key only. Without that key there is
+          // nobody to trust for them, and the profile lookup goes alone.
+          final metadata = await query([
             {
-              'kinds': [39000],
-              'authors': [relayKey],
-              '#d': channelIds,
-              'limit': channelIds.length,
+              'kinds': [EventKind.profile],
+              'authors': people,
+              'limit': people.length,
             },
-        ], timeout: metadataBudget);
-        // A relay can't put words in a person's mouth: a profile must be
-        // signed by its author. A channel's title must be signed by the
-        // relay's key, whatever the relay answered the filter with.
-        final verified = metadata
-            .where(
-              (event) =>
-                  _hasValidIdAndSignature(event) &&
-                  (event.kind != 39000 ||
-                      event.pubkey.toLowerCase() == relayKey),
-            )
-            .toList();
-        names = _profileNames(verified);
-        channels = _channelNames(verified);
-      } on Object {
-        // Keep the fallback labels.
+            if (relayKey != null)
+              {
+                'kinds': [39000],
+                'authors': [relayKey],
+                '#d': channelIds,
+                'limit': channelIds.length,
+              },
+          ], timeout: queryBudget);
+          // A relay can't put words in a person's mouth: a profile must be
+          // signed by its author. A channel's title must be signed by the
+          // relay's key, whatever the relay answered the filter with.
+          final verified = metadata
+              .where(
+                (event) =>
+                    _hasValidIdAndSignature(event) &&
+                    (event.kind != 39000 ||
+                        event.pubkey.toLowerCase() == relayKey),
+              )
+              .toList();
+          names = _profileNames(verified);
+          channels = _channelNames(verified);
+        } on Object {
+          // Keep the fallback labels.
+        }
       }
     }
     run.notifications.addAll([
