@@ -44,6 +44,7 @@ ParsedProfileEvent parseProfileEvent(NostrEvent event) {
       displayName: data.displayName,
       avatarUrl: data.avatarUrl,
       about: data.about,
+      timeZone: data.timeZone,
       nip05Handle: data.nip05,
       ownerPubkey: verifiedOaOwnerPubkey(event.tags, event.pubkey),
       ownerEvidence: carriesOwnerAttestation(event) ? event : null,

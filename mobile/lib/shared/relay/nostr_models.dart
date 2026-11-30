@@ -254,6 +254,7 @@ class ProfileData {
   final String? displayName;
   final String? avatarUrl;
   final String? about;
+  final String? timeZone;
   final String? nip05;
 
   const ProfileData({
@@ -261,6 +262,7 @@ class ProfileData {
     this.displayName,
     this.avatarUrl,
     this.about,
+    this.timeZone,
     this.nip05,
   });
 
@@ -276,6 +278,10 @@ class ProfileData {
           (meta['display_name'] as String?) ?? (meta['name'] as String?),
       avatarUrl: meta['picture'] as String?,
       about: meta['about'] as String?,
+      timeZone: switch (meta['tz']) {
+        String zone => zone,
+        _ => null,
+      },
       nip05: meta['nip05'] as String?,
     );
   }

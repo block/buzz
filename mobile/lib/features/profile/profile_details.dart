@@ -90,6 +90,24 @@ class ProfileDetails {
     this.lead,
     this.teammates = const [],
   });
+
+  ProfileDetails withSharedTimeZone(String? zone) {
+    if (zone == null || !_locations.containsKey(zone) || zone == timeZone) {
+      return this;
+    }
+    return ProfileDetails(
+      talkToMeAbout: talkToMeAbout,
+      personal: personal,
+      team: team,
+      tenure: tenure,
+      city: city,
+      timeZone: zone,
+      coordinates: coordinates,
+      lead: lead,
+      teammates: teammates,
+    );
+  }
+
   final String? talkToMeAbout;
   final List<ProfileField> personal;
   final List<ProfileField> team;

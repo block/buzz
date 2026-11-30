@@ -9,6 +9,7 @@ class UserProfile {
   final String? displayName;
   final String? avatarUrl;
   final String? about;
+  final String? timeZone;
   final String? nip05Handle;
 
   /// NIP-OA verified owner pubkey from the profile's `auth` tag; non-null
@@ -29,6 +30,7 @@ class UserProfile {
     this.displayName,
     this.avatarUrl,
     this.about,
+    this.timeZone,
     this.nip05Handle,
     this.ownerPubkey,
     this.ownerEvidence,
@@ -39,6 +41,10 @@ class UserProfile {
     displayName: json['display_name'] as String?,
     avatarUrl: json['avatar_url'] as String?,
     about: json['about'] as String?,
+    timeZone: switch (json['tz']) {
+      String zone => zone,
+      _ => null,
+    },
     nip05Handle: json['nip05_handle'] as String?,
   );
 

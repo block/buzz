@@ -202,6 +202,7 @@ class UserProfileSheet extends HookConsumerWidget {
     final profile =
         ref.watch(userCacheProvider.select((cache) => cache[pk])) ??
         ref.read(userCacheProvider.notifier).get(pk);
+    final effectiveDetails = details.withSharedTimeZone(profile?.timeZone);
     final presenceMap = ref.watch(presentedPresenceProvider);
     final presence = presenceMap[pk];
     final statusCache = ref.watch(userStatusCacheProvider);
@@ -446,12 +447,14 @@ class UserProfileSheet extends HookConsumerWidget {
                 body: true,
                 textStyle: context.textTheme.bodyMedium,
               ),
-            if (!isAgent && (details.city != null || details.timeZone != null))
+            if (!isAgent &&
+                (effectiveDetails.city != null ||
+                    effectiveDetails.timeZone != null))
               Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: ProfileHeaderClock(
-                  city: details.city,
-                  zoneName: details.timeZone,
+                  city: effectiveDetails.city,
+                  zoneName: effectiveDetails.timeZone,
                 ),
               ),
             SizedBox(height: edgeToEdgeRoster ? Grid.xs : Grid.xxs),
@@ -569,7 +572,7 @@ class UserProfileSheet extends HookConsumerWidget {
               ] else
                 ProfileDetailsCards(
                   horizontalInset: edgeToEdgeRoster ? 16 : 0,
-                  details: details,
+                  details: effectiveDetails,
                   about: about,
                   ldap: verified?.username,
                   username: verified?.username ?? nip05,

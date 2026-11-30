@@ -49,7 +49,7 @@ void main() {
   test('profiles persist across launches and revalidate once', () async {
     // First launch: nothing on disk, so the name loads from the relay.
     final first = _ProfileSession([
-      Future.value([_profile('v1', 1, 'Alice')]),
+      Future.value([_profile('v1', 1, 'Alice', zone: 'Europe/Paris')]),
     ]);
     final launch1 = cacheScope(first);
     final cache1 = launch1.read(userCacheProvider.notifier);
@@ -66,6 +66,7 @@ void main() {
     final launch2 = cacheScope(offline);
     final cache2 = launch2.read(userCacheProvider.notifier);
     expect(cache2.get(_alice)?.displayName, 'Alice');
+    expect(cache2.get(_alice)?.timeZone, 'Europe/Paris');
     expect(await cache2.preload(const [_alice]), isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(offline.requests, 1);
@@ -91,6 +92,7 @@ void main() {
     // the restored profile; it confirms with the relay itself.
     final resolved = await cache3.resolve(const [_alice]);
     expect(resolved[_alice]?.displayName, 'Alice Renamed');
+    expect(resolved[_alice]?.timeZone, isNull);
     expect(online.requests, 2);
     held.complete(const []);
     await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -334,15 +336,16 @@ NostrEvent _signedProfile({
   );
 }
 
-NostrEvent _profile(String id, int createdAt, String name) => NostrEvent(
-  id: id,
-  pubkey: _alice,
-  createdAt: createdAt,
-  kind: 0,
-  tags: const [],
-  content: jsonEncode({'name': name}),
-  sig: 'sig',
-);
+NostrEvent _profile(String id, int createdAt, String name, {String? zone}) =>
+    NostrEvent(
+      id: id,
+      pubkey: _alice,
+      createdAt: createdAt,
+      kind: 0,
+      tags: const [],
+      content: jsonEncode({'name': name, 'tz': ?zone}),
+      sig: 'sig',
+    );
 
 ({UserProfile profile, int createdAt, String eventId}) _parsed(
   String pubkey,

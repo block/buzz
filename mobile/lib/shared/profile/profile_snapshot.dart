@@ -169,6 +169,7 @@ class ProfileSnapshotStorage {
       'display_name': ?profile.displayName,
       'avatar_url': ?profile.avatarUrl,
       'about': ?profile.about,
+      'tz': ?profile.timeZone,
       'nip05': ?profile.nip05Handle,
       'owner': ?profile.ownerPubkey,
     };
@@ -186,6 +187,7 @@ class ProfileSnapshotStorage {
         displayName: json['display_name'] as String?,
         avatarUrl: json['avatar_url'] as String?,
         about: json['about'] as String?,
+        timeZone: json['tz'] as String?,
         nip05Handle: json['nip05'] as String?,
         ownerPubkey: json['owner'] as String?,
         ownerEvidence: _decodeEvidence(
@@ -212,6 +214,7 @@ class ProfileSnapshotStorage {
         displayName: data.displayName,
         avatarUrl: data.avatarUrl,
         about: data.about,
+        timeZone: data.timeZone,
         nip05Handle: data.nip05,
         ownerPubkey: json['owner'] as String?,
         ownerEvidence: event,

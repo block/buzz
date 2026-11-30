@@ -1,3 +1,4 @@
+import 'package:buzz/features/profile/profile_details.dart';
 import 'package:buzz/shared/widgets/avatar_image.dart';
 import 'package:buzz/features/profile/user_status_cache_provider.dart';
 import 'package:buzz/features/profile/user_status.dart';
@@ -46,6 +47,37 @@ class _VerifiedProfiles extends VerifiedProfilesNotifier {
 void main() {
   final scout = 'a' * 64;
   final other = 'b' * 64;
+
+  testWidgets('a member can share and withdraw their time zone', (
+    tester,
+  ) async {
+    final cache = _UserCache({scout: UserProfile(pubkey: scout)});
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [userCacheProvider.overrideWith(() => cache)],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(body: UserProfileSheet(pubkey: scout)),
+        ),
+      ),
+    );
+    for (final zone in ['Europe/Paris', 'invalid', null]) {
+      cache.replace(UserProfile(pubkey: scout, timeZone: zone));
+      await tester.pump();
+      final expected = zone == 'Europe/Paris' ? zone : null;
+      expect(
+        find.byType(ProfileHeaderClock),
+        expected == null ? findsNothing : findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<ProfileDetailsCards>(find.byType(ProfileDetailsCards))
+            .details
+            .timeZone,
+        expected,
+      );
+    }
+  });
 
   for (final hasPubkey in [true, false]) {
     testWidgets(
