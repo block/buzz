@@ -1,4 +1,4 @@
-import '../channels/solo_follow_ups.dart';
+import '../../shared/settings/follow_up_behavior.dart';
 import '../../shared/widgets/buzz_setting_menu.dart';
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';

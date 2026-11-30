@@ -1,4 +1,8 @@
 import 'dart:typed_data';
+import 'dart:convert';
+import 'dart:io';
+import 'package:buzz/shared/crypto/nip44.dart';
+import 'package:buzz/features/channels/solo_queue_store.dart';
 import 'package:buzz/features/channels/composer_send_origin.dart';
 import 'package:buzz/features/channels/queued_follow_up_row.dart';
 import 'package:buzz/features/channels/agent_activity/observer_models.dart';
@@ -43,6 +47,54 @@ class _Activity extends ObserverRelayNotifier {
 }
 
 void main() {
+  test(
+    'migrates the old queue and restores large edits with independent encrypted rows',
+    () async {
+      final key = Uint8List(32);
+      const scope = 'account/community/chat';
+      final legacy = {
+        'text': 'legacy',
+        'mentions': [],
+        'media': [],
+        'agent': 'agent',
+      };
+      SharedPreferences.setMockInitialValues({
+        'solo-follow-ups.v1.$scope': nip44Encrypt(key, jsonEncode([legacy])),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final directory = await Directory.systemTemp.createTemp('solo-queue');
+      addTearDown(() => directory.delete(recursive: true));
+      final path = '${directory.path}/queue.sqlite';
+      final container = ProviderContainer(
+        overrides: [queueDatabasePath.overrideWithValue(path)],
+      );
+      addTearDown(container.dispose);
+      final db = container.read(queueDatabase);
+      final store = SoloQueueStore(scope, prefs, () => key, db, path: path);
+      expect(store.rows.single, legacy);
+      store.editing = {...legacy, 'text': '😀' * 20000};
+      await store.save();
+      expect(prefs.containsKey(store.oldKey), isFalse);
+      final before =
+          (jsonDecode(db.select('SELECT ids FROM queue_order').single['ids'])
+              as List);
+      expect(before, hasLength(2));
+      expect(
+        SoloQueueStore(scope, prefs, () => key, db).editing!['text'],
+        '😀' * 20000,
+      );
+      store.editing!['text'] = 'changed';
+      await store.save();
+      final after =
+          (jsonDecode(db.select('SELECT ids FROM queue_order').single['ids'])
+              as List);
+      expect(after.first, before.first);
+      expect(after.last, isNot(before.last));
+      final reopened = SoloQueueStore(scope, prefs, () => key, db);
+      expect(reopened.rows.single, legacy);
+      expect(reopened.editing!['text'], 'changed');
+    },
+  );
   testWidgets(
     'completion or expired agent activity releases one follow-up at a time',
     (tester) async {

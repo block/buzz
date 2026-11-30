@@ -1,4 +1,5 @@
 import 'solo_follow_ups.dart';
+import 'solo_queue_store.dart';
 import '../../shared/widgets/app_list.dart';
 import 'package:duo_kit/duo_kit.dart';
 
@@ -781,6 +782,8 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       );
     }
 
+    final queueScope =
+        '${ref.watch(relayConfigProvider).baseUrl}/$currentPubkey/${channel.id}';
     Widget composer(
       ComposeBarOnSend submit, [
       String? editText,
@@ -789,6 +792,17 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     ]) => ComposeBar(
       onQueuedEditChanged: onEditChanged,
       queuedEditText: editText,
+      queuedBindings: editText == null
+          ? const []
+          : ref.read(soloQueueStore(queueScope)).editing?['bindings']
+                    as List? ??
+                const [],
+      onQueuedBindingsChanged: editText == null
+          ? null
+          : (bindings) {
+              final store = ref.read(soloQueueStore(queueScope));
+              store.editing?['bindings'] = bindings;
+            },
       aboveComposer: queue,
       channelId: channel.id,
       focusNode: editText == null ? composerFocusNode : null,
@@ -801,8 +815,6 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       channelName: resolvedChannel.isDm ? '' : resolvedChannel.name,
       onSend: submit,
     );
-    final queueScope =
-        '${ref.watch(relayConfigProvider).baseUrl}/$currentPubkey/${channel.id}';
     return FrostedScaffold(
       extendHeaderUnderRail: true,
       foreground:

@@ -3,6 +3,8 @@ part of '../compose_bar.dart';
 class ComposeBar extends HookConsumerWidget {
   final Widget? aboveComposer;
   final String? queuedEditText;
+  final List<dynamic> queuedBindings;
+  final ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged;
   final ValueChanged<String>? onQueuedEditChanged;
   final String channelId;
   final String channelName;
@@ -39,6 +41,8 @@ class ComposeBar extends HookConsumerWidget {
     super.key,
     required this.channelId,
     this.queuedEditText,
+    this.queuedBindings = const [],
+    this.onQueuedBindingsChanged,
     this.onQueuedEditChanged,
     this.aboveComposer,
     this.interactionLocked = false,
@@ -149,6 +153,8 @@ class ComposeBar extends HookConsumerWidget {
     final prefillText = useRef<String?>(null);
     _useComposeDraftLifecycle(
       queuedEditText: queuedEditText,
+      queuedBindings: queuedBindings,
+      onQueuedBindingsChanged: onQueuedBindingsChanged,
       onQueuedEditChanged: onQueuedEditChanged,
       focusNode: focusNode,
       context: context,
@@ -525,13 +531,22 @@ class ComposeBar extends HookConsumerWidget {
       final mentions = controller.mentions;
       final code = controller._styledCodeRanges(draft);
       final submittedOrigin = ComposerSendOrigin.capture(sendSurfaceKey);
+      final bindings = [
+        for (final m in controller.bindings) m.toDraft().toJson(),
+      ];
+      late final String wireText;
       Future<void> sendWithOrigin(
         String content,
         List<String> mentionPubkeys, {
         List<List<String>> mediaTags = const [],
       }) => ComposerSendOrigin.run(
         submittedOrigin,
-        () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+        () => ComposerSendOrigin.withDraft(
+          draft,
+          bindings,
+          wireText,
+          () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+        ),
       );
       final submittedDraftRevision = draftRevision.value;
       final cleanupStoredDraft = ref
@@ -588,6 +603,7 @@ class ComposeBar extends HookConsumerWidget {
         mentions,
         nameEnds: nameEnds,
       ).trim();
+      wireText = text;
       final outgoing = _OutgoingMentions(selectedMentions);
       // Read before any await. These actions belong to this community and
       // refuse to run after a switch, so an Invite answered after a switch
@@ -687,7 +703,7 @@ class ComposeBar extends HookConsumerWidget {
         final draftAttachments = List<_PendingAttachment>.of(attachments.value);
         final draftMentions = controller.bindings;
         final draftMentionsInvalid = controller.mentionsInvalid;
-        clearComposer();
+        if (queuedEditText == null) clearComposer();
         final clearedDraftRevision = draftRevision.value;
         uploadingCount.value += 1;
         uploadProgress.value = 0;

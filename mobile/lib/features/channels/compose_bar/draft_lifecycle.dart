@@ -88,6 +88,8 @@ Future<void> _sendTextOnlyDraft({
 
 void _useComposeDraftLifecycle({
   required String? queuedEditText,
+  required List<dynamic> queuedBindings,
+  required ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
   required ValueChanged<String>? onQueuedEditChanged,
   required FocusNode focusNode,
   required BuildContext context,
@@ -115,6 +117,8 @@ void _useComposeDraftLifecycle({
     controller,
     focusNode,
     queuedEditText,
+    queuedBindings,
+    onQueuedBindingsChanged,
     onQueuedEditChanged,
   );
   final editingQueuedMessage = queuedEditText != null;
@@ -306,22 +310,37 @@ String _composeEditorKey(
 
 void _useQueuedEdit(
   BuildContext context,
-  TextEditingController controller,
+  _MarkdownEditingController controller,
   FocusNode focusNode,
   String? queuedEditText,
+  List<dynamic> queuedBindings,
+  ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
   ValueChanged<String>? onQueuedEditChanged,
 ) {
   useEffect(() {
     final text = queuedEditText;
     if (text != null) {
-      controller.value = TextEditingValue(
-        text: text,
-        selection: TextSelection.collapsed(offset: text.length),
+      controller.replaceDraft(
+        TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        ),
+        mentions: [
+          for (final raw in queuedBindings)
+            if (ComposeDraftMention.fromJson(raw, text) case final binding?)
+              _ComposerMention.restored(binding, text),
+        ],
       );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted) focusNode.requestFocus();
       });
-      void recordEdit() => onQueuedEditChanged?.call(controller.text);
+      void recordEdit() {
+        onQueuedBindingsChanged?.call([
+          for (final m in controller.bindings) m.toDraft().toJson(),
+        ]);
+        onQueuedEditChanged?.call(controller.text);
+      }
+
       controller.addListener(recordEdit);
       return () => controller.removeListener(recordEdit);
     }

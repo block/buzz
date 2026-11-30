@@ -24,9 +24,7 @@ class _SendButton extends StatelessWidget {
             : () => _runComposerAction(onTap),
         style: IconButton.styleFrom(
           backgroundColor: ChatColors.of(context).outgoing,
-          disabledBackgroundColor: ChatColors.of(
-            context,
-          ).outgoing.withValues(alpha: 0.5),
+          disabledBackgroundColor: context.colors.surfaceContainerHighest,
           shape: const CircleBorder(),
         ),
         padding: EdgeInsets.zero,
@@ -39,7 +37,9 @@ class _SendButton extends StatelessWidget {
             : Icon(
                 BuzzIcons.arrowUp,
                 size: 18,
-                color: ChatColors.of(context).foreground,
+                color: isDisabled
+                    ? context.colors.onSurfaceVariant
+                    : ChatColors.of(context).foreground,
               ),
       ),
     );

@@ -1,36 +1,23 @@
 import 'dart:async';
-import 'dart:convert';
+import 'solo_queue_store.dart';
+import 'queued_event_journal.dart';
+import '../../shared/relay/nostr_models.dart';
 
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
-import '../../shared/theme/theme_provider.dart';
-import '../../shared/me/me_sync.dart';
-import '../../shared/crypto/nip44.dart';
+import '../../shared/settings/follow_up_behavior.dart';
+import 'package:flutter_hooks/flutter_hooks.dart';
+
 import 'agent_activity/observer_models.dart';
 import 'compose_bar.dart';
 import 'composer_send_origin.dart';
 import 'queued_follow_up_row.dart';
 import 'agent_activity/observer_subscription.dart';
 
-final followUpBehavior = NotifierProvider<FollowUpBehavior, bool>(
-  FollowUpBehavior.new,
-);
-
-class FollowUpBehavior extends Notifier<bool> {
-  @override
-  bool build() =>
-      ref.watch(savedPrefsProvider).getBool('solo-queue-follow-ups') ?? false;
-
-  Future<void> setQueued(bool queued) async {
-    state = queued;
-    await ref.read(savedPrefsProvider).setBool('solo-queue-follow-ups', queued);
-  }
-}
-
 typedef _Row = Map<String, dynamic>;
 
-class SoloFollowUps extends ConsumerStatefulWidget {
+class SoloFollowUps extends HookConsumerWidget {
   const SoloFollowUps({
     super.key,
     required this.scope,
@@ -55,14 +42,42 @@ class SoloFollowUps extends ConsumerStatefulWidget {
   composer;
 
   @override
-  ConsumerState<SoloFollowUps> createState() => _SoloFollowUpsState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final store = ref.watch(soloQueueStore(scope));
+    useListenable(store);
+    final view = useMemoized(() => _QueueView(context, ref, store, this), [
+      store,
+    ]);
+    useEffect(() => view.dispose, [view]);
+    view.update(this);
+    return view.build(context);
+  }
 }
 
-class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
-  late List<_Row> rows;
+class _QueueView {
+  _QueueView(this.context, this.ref, this.store, this.widget) {
+    store.views.add(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) store.changed();
+    });
+    if (rows.isNotEmpty) holdForActivity(typingGrace);
+  }
+  final BuildContext context;
+  final WidgetRef ref;
+  final SoloQueueStore store;
+  SoloFollowUps widget;
+  bool get mounted => context.mounted;
+  void setState(VoidCallback change) {
+    change();
+    store.changed();
+  }
+
+  List<_Row> get rows => store.rows;
+  final surfaceKeys = <_Row, GlobalKey>{};
+  GlobalKey rowKey(_Row row) => surfaceKeys.putIfAbsent(row, GlobalKey.new);
   _Row? departing;
   bool inserted = false;
-  bool get sending => departing != null;
+  bool get sending => store.delivering != null;
   Timer? activityLease;
   (int, int) lastActivity = (0, 0);
 
@@ -72,73 +87,68 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
 
   void holdForActivity(Duration duration) {
     activityLease?.cancel();
+    if (!ref.read(followUpBehavior) && rows.isEmpty) return;
     activityLease = Timer(duration, () {
       if (mounted) setState(() => activityLease = null);
     });
   }
 
-  @override
   void dispose() {
+    store.views.remove(this);
+    if (store.views.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (store.views.isNotEmpty) store.changed();
+      });
+    }
     activityLease?.cancel();
-    super.dispose();
   }
 
-  _Row? editing;
-  String? error;
-  String get storageKey => 'solo-follow-ups.v1.${widget.scope}';
+  _Row? get editing => store.editing;
+  set editing(_Row? value) => store.editing = value;
+  String? get error => store.error;
+  set error(String? value) => store.error = value;
 
-  @override
-  void initState() {
-    super.initState();
-    final stored = ref.read(savedPrefsProvider).getString(storageKey);
-    final decoded = stored == null
-        ? []
-        : jsonDecode(nip44Decrypt(ref.read(meSyncProvider).key, stored));
-    rows = ((decoded is List ? decoded : decoded['rows']) as List).cast<_Row>();
-    editing = decoded is Map ? decoded['draft'] as _Row? : null;
-    if (rows.isNotEmpty) holdForActivity(typingGrace);
-  }
-
-  @override
-  void didUpdateWidget(SoloFollowUps oldWidget) {
-    super.didUpdateWidget(oldWidget);
+  void update(SoloFollowUps next) {
+    final oldWidget = widget;
+    widget = next;
     if (widget.agent != oldWidget.agent ||
         (!oldWidget.connected && widget.connected)) {
       lastActivity = (0, 0);
       holdForActivity(typingGrace);
     }
-    scheduleDelivery();
   }
 
   void scheduleDelivery() {
+    if (rows.isEmpty || sending) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
+          ModalRoute.of(context)?.isCurrent == false ||
           sending ||
           rows.isEmpty ||
           error != null ||
           widget.busy ||
           !widget.connected ||
           widget.agent != rows.first['agent'] ||
-          rows.first['sending'] == true ||
+          (rows.first['sending'] == true && rows.first['signed'] == null) ||
           activityLease != null) {
         return;
       }
-      unawaited(deliver(rows.first));
+      unawaited(deliver(rows.first, automatic: true));
     });
   }
 
-  Future<void> save() async {
-    final prefs = ref.read(savedPrefsProvider);
-    final stored = rows.isEmpty && editing == null
-        ? await prefs.remove(storageKey)
-        : await prefs.setString(
-            storageKey,
-            nip44Encrypt(
-              ref.read(meSyncProvider).key,
-              jsonEncode({'rows': rows, 'draft': editing}),
-            ),
-          );
-    if (!stored) throw StateError('Could not save queued follow-ups.');
+  Future<void> save() {
+    store.changed();
+    return store.save();
+  }
+
+  Map<String, dynamic> draftFields(String content) {
+    final draft = ComposerSendOrigin.draft;
+    if (draft == null || !content.startsWith(draft.wireText)) return {};
+    return {
+      'editText': draft.text + content.substring(draft.wireText.length),
+      'bindings': draft.bindings,
+    };
   }
 
   Future<void> submit(
@@ -157,6 +167,7 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
       return;
     }
     final row = <String, dynamic>{
+      ...draftFields(content),
       'text': content,
       'mentions': mentions,
       'media': mediaTags,
@@ -166,21 +177,28 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
     try {
       await save();
     } catch (_) {
-      if (mounted) setState(() => rows.remove(row));
+      rows.remove(row);
+      store.changed();
       rethrow;
     }
   }
 
-  Future<void> deliver(_Row row) async {
-    if (sending || !widget.connected) return;
+  Future<void> deliver(_Row row, {bool automatic = false}) async {
+    if (sending || !rows.contains(row) || !widget.connected) return;
+    if ((row['mentions'] as List).isEmpty && widget.agent != row['agent']) {
+      setState(
+        () => error = 'Select the original agent to send this follow-up.',
+      );
+      return;
+    }
     setState(() {
+      store.delivering = row;
       departing = row;
       inserted = false;
       error = null;
     });
     try {
-      row['sending'] = true;
-      final key = GlobalObjectKey(row);
+      final key = rowKey(row);
       final origin = ComposerSendOrigin.capture(key);
       final animate =
           origin != null && !MediaQuery.disableAnimationsOf(context);
@@ -188,7 +206,22 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         save(),
         if (animate) Future<void>.delayed(QueuedFollowUpRow.transitionDuration),
       ]);
-      if (!mounted) return;
+      if (!mounted ||
+          (automatic &&
+              (widget.busy ||
+                  activityLease != null ||
+                  widget.agent != row['agent']))) {
+        return;
+      }
+      final journal = QueuedEventJournal(
+        row['signed'] == null
+            ? null
+            : NostrEvent.fromJson(row['signed'] as Map<String, dynamic>),
+        (event) async {
+          row['signed'] = event.toJson();
+          await save();
+        },
+      );
       final mentions = (row['mentions'] as List).cast<String>();
       if (mentions.isEmpty || mentions.contains(widget.agent)) {
         holdForActivity(typingGrace);
@@ -199,27 +232,32 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
           () {
             if (mounted) setState(() => inserted = true);
           },
-          () => widget.send(
-            row['text'] as String,
-            mentions.isEmpty ? [row['agent'] as String] : mentions,
-            mediaTags: [
-              for (final tag in row['media'] as List)
-                (tag as List).cast<String>(),
-            ],
+          () => journal.run(
+            () => widget.send(
+              row['text'] as String,
+              mentions,
+              mediaTags: [
+                for (final tag in row['media'] as List)
+                  (tag as List).cast<String>(),
+              ],
+            ),
           ),
         ),
       );
-      if (!mounted) return;
-      setState(() => rows.remove(row));
-      await save();
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => error = 'Couldn’t send follow-up. Tap Send now to retry.',
-        );
+      final index = rows.indexOf(row);
+      rows.remove(row);
+      try {
+        await save();
+      } catch (_) {
+        rows.insert(index, row);
+        rethrow;
       }
+    } catch (_) {
+      error = 'Couldn’t send follow-up. Tap Send now to retry.';
     } finally {
-      if (mounted) setState(() => departing = null);
+      store.delivering = null;
+      departing = null;
+      store.changed();
     }
   }
 
@@ -230,42 +268,80 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
   }) async {
     final row = editing;
     if (row == null) return;
-    final recipients = {
-      ...(row['mentions'] as List).cast<String>(),
-      ...mentions,
-    }.toList();
-    final tags = [
-      for (final tag in row['media'] as List) (tag as List).cast<String>(),
-      ...mediaTags,
-    ];
-    await submit(content, recipients, mediaTags: tags);
-    if (!mounted) return;
-    setState(() => editing = null);
-    await save();
+    final immediate =
+        !ref.read(followUpBehavior) ||
+        (!widget.busy && activityLease == null && rows.isEmpty);
+    final replacement = <String, dynamic>{
+      ...draftFields(content),
+      'text': content,
+      'mentions': mentions,
+      'media': [
+        for (final raw in row['media'] as List)
+          if (raw is List &&
+              raw.isNotEmpty &&
+              raw.first == 'imeta' &&
+              raw.whereType<String>().any(
+                (field) =>
+                    field.startsWith('url ') &&
+                    content.contains('](${field.substring(4)})'),
+              ))
+            raw,
+        ...mediaTags,
+      ],
+      'agent': widget.agent,
+    };
+    // Commit both sides of the edit in one index update.
+    rows.add(replacement);
+    final submittedDraft = ComposerSendOrigin.draft;
+    if (submittedDraft == null || submittedDraft.text == row['text']) {
+      editing = null;
+    }
+    try {
+      await save();
+    } catch (_) {
+      rows.remove(replacement);
+      editing ??= row;
+      store.changed();
+      rethrow;
+    }
+    if (immediate && mounted && rows.contains(replacement)) {
+      await deliver(replacement);
+    }
   }
 
-  @override
   Widget build(BuildContext context) {
-    final activity = ref.watch(
-      observerRelayProvider.select((state) {
-        var started = 0;
-        var finished = 0;
-        for (final frame
-            in state.framesByAgent[widget.agent] ?? const <ObserverFrame>[]) {
-          if (frame.channelId != widget.channelId) continue;
-          final time =
-              DateTime.tryParse(frame.timestamp)?.millisecondsSinceEpoch ?? 0;
-          if ((frame.kind == 'turn_started' || frame.kind == 'turn_liveness') &&
-              time > started) {
-            started = time;
-          }
-          if (frame.kind == 'turn_completed' && time > finished) {
-            finished = time;
-          }
-        }
-        return (started, finished);
-      }),
-    );
+    final observeActivity = ref.watch(followUpBehavior) || rows.isNotEmpty;
+    if (!observeActivity) {
+      activityLease?.cancel();
+      activityLease = null;
+    }
+    final activity = observeActivity
+        ? ref.watch(
+            observerRelayProvider.select((state) {
+              var started = 0;
+              var finished = 0;
+              for (final frame
+                  in state.framesByAgent[widget.agent] ??
+                      const <ObserverFrame>[]) {
+                if (frame.channelId != widget.channelId) continue;
+                final time =
+                    DateTime.tryParse(
+                      frame.timestamp,
+                    )?.millisecondsSinceEpoch ??
+                    0;
+                if ((frame.kind == 'turn_started' ||
+                        frame.kind == 'turn_liveness') &&
+                    time > started) {
+                  started = time;
+                }
+                if (frame.kind == 'turn_completed' && time > finished) {
+                  finished = time;
+                }
+              }
+              return (started, finished);
+            }),
+          )
+        : (0, 0);
     if (activity != lastActivity) {
       lastActivity = activity;
       if (activity.$1 > activity.$2) {
@@ -275,6 +351,7 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         activityLease = null;
       }
     }
+    surfaceKeys.removeWhere((row, _) => !rows.contains(row));
     scheduleDelivery();
     final queue = rows.isEmpty
         ? null
@@ -303,21 +380,29 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
                     if (!identical(departing, row) || !inserted)
                       QueuedFollowUpRow(
                         key: ObjectKey(row),
-                        surfaceKey: GlobalObjectKey(row),
+                        surfaceKey: rowKey(row),
                         departing: identical(departing, row),
                         text: (row['text'] as String).isEmpty
                             ? 'Attachment'
                             : row['text'] as String,
                         status:
-                            row['sending'] == true && !identical(departing, row)
+                            (row['sending'] == true || row['signed'] != null) &&
+                                !identical(departing, row)
                             ? 'Check the chat before retrying'
                             : null,
-                        edit: sending || editing != null
+                        edit:
+                            sending ||
+                                editing != null ||
+                                row['signed'] != null ||
+                                row['sending'] == true
                             ? null
                             : () async {
                                 setState(() {
                                   rows.remove(row);
-                                  editing = row;
+                                  editing = {
+                                    ...row,
+                                    'text': row['editText'] ?? row['text'],
+                                  };
                                   error = null;
                                 });
                                 await save();
@@ -343,15 +428,23 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (rows.isEmpty && error != null) Text(error!),
         Offstage(
           offstage: editing != null,
           child: widget.composer(submit, null, editing == null ? queue : null),
         ),
-        if (editing case final row?)
+        if (editing case final row?
+            when identical(store.views.lastOrNull, this))
           widget.composer(saveEdit, row['text'] as String, queue, (value) {
             if (identical(editing, row) && row['text'] != value) {
               row['text'] = value;
-              unawaited(save());
+              unawaited(
+                save().catchError((Object _) {
+                  store.error =
+                      'Couldn’t save this edit. Keep this chat open and retry.';
+                  store.changed();
+                }),
+              );
             }
           }),
       ],

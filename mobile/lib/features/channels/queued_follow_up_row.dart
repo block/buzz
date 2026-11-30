@@ -26,6 +26,7 @@ class QueuedFollowUpRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasActions = send != null || edit != null || remove != null;
     final colors = Theme.of(context).colorScheme;
     final background = Theme.of(context).scaffoldBackgroundColor;
     // Desktop queue rows use the standard border (neutral-3 light, neutral-5 dark).
@@ -159,7 +160,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                       iconSize: 16,
                                       width: 44,
                                       height: 48,
-                                      enabled: edit != null,
+                                      enabled: hasActions,
                                       eagerGestures: false,
                                       foregroundColor: colors.onSurfaceVariant,
                                       actions: [
@@ -188,7 +189,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                 builder: (anchor) => action(
                                   'Queued message options',
                                   BuzzIcons.ellipsis,
-                                  edit == null
+                                  !hasActions
                                       ? null
                                       : () async {
                                           final items = [
