@@ -240,6 +240,10 @@ client that reads it.
   own synced preferences moves them here once: one `set_state` per muted
   conversation (100 per request), then stops writing them there.
 
+All of this is client code. The relay serves the reads; it does not make them.
+For Buzz's own clients that is buzz-app for the desktop and web app, and
+`mobile/` in this repository for the mobile app.
+
 ## Writes
 
 `POST /buzz/v1/me/read-state` accepts 1–100 independent intents:
