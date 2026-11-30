@@ -12,14 +12,18 @@ async fn caller_routing_memory() {
     exercise(Arc::new(MemoryStore::default()), None).await;
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
-async fn caller_routing_postgres() {
-    let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap();
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
-    PostgresStore::migrate_scratch(&pool).await.unwrap();
-    verify_schema(&pool).await;
-    exercise(Arc::new(PostgresStore::new(pool.clone())), Some(&pool)).await;
+mod postgres_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
+    async fn migration_schema_and_caller_routing() {
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        PostgresStore::migrate_scratch(&pool).await.unwrap();
+        verify_schema(&pool).await;
+        exercise(Arc::new(PostgresStore::new(pool.clone())), Some(&pool)).await;
+    }
 }
 
 async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
