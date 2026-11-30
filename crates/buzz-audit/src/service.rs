@@ -182,6 +182,36 @@ impl AuditService {
         Ok(true)
     }
 
+    /// Verify one community's whole chain from its genesis entry, a page at a
+    /// time, and return its head (last seq and hash) for anchoring outside the
+    /// database. A missing first entry, a gap or an edited row fails; rows cut
+    /// from the newest end show only against an earlier anchored head.
+    pub async fn verify_from_genesis(
+        &self,
+        community: CommunityId,
+    ) -> Result<Option<(i64, Vec<u8>)>, AuditError> {
+        const PAGE: i64 = 10_000;
+        let mut head: Option<(i64, Vec<u8>)> = None;
+        loop {
+            let from = head.as_ref().map_or(1, |(seq, _)| seq + 1);
+            let page = self.get_entries(community, from, PAGE).await?;
+            for entry in &page {
+                // Genesis has no predecessor; every later row names the last.
+                let prev = head.as_ref().map(|(_, hash)| hash.as_slice());
+                if entry.prev_hash.as_deref() != prev {
+                    return Err(AuditError::ChainViolation { seq: entry.seq });
+                }
+                if compute_hash(entry)?.as_slice() != entry.hash.as_slice() {
+                    return Err(AuditError::HashMismatch { seq: entry.seq });
+                }
+                head = Some((entry.seq, entry.hash.clone()));
+            }
+            if (page.len() as i64) < PAGE {
+                return Ok(head);
+            }
+        }
+    }
+
     /// Returns up to `limit` entries from one community's chain starting at
     /// `from_seq`, ordered by sequence number. Scoped to `community` — never
     /// returns another community's rows.
@@ -637,6 +667,72 @@ mod postgres_tests {
         // won't match A's stored hash → HashMismatch. The forge is rejected.
         let r = svc.verify_chain(CommunityId::from_uuid(b), 1, 1).await;
         assert!(matches!(r, Err(AuditError::HashMismatch { seq: 1 })));
+    }
+
+    /// The whole-chain check returns the head, and fails on an edited row, a
+    /// row rewritten with its own hash recomputed, a removed middle row and a
+    /// removed genesis row.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn verify_from_genesis_returns_the_head_and_finds_each_break() {
+        let _g = db_lock().lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let svc = AuditService::new(pool.clone());
+        let c = make_community(&pool).await;
+        let community = CommunityId::from_uuid(c);
+        assert_eq!(svc.verify_from_genesis(community).await.unwrap(), None);
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(svc.log(new_entry(c, AuditAction::GitLanded)).await.unwrap());
+        }
+        let last = last.unwrap();
+        assert_eq!(
+            svc.verify_from_genesis(community).await.unwrap(),
+            Some((4, last.hash.clone()))
+        );
+        let edit =
+            "UPDATE audit_log SET detail = '{\"test\": false}' WHERE community_id = $1 AND seq = 3";
+        let cut = "DELETE FROM audit_log WHERE community_id = $1 AND seq = $2";
+        sqlx::query(edit).bind(c).execute(&pool).await.unwrap();
+        assert!(matches!(
+            svc.verify_from_genesis(community).await,
+            Err(AuditError::HashMismatch { seq: 3 })
+        ));
+        // A forger who recomputes the edited row's hash breaks the next link.
+        let mut forged = svc.get_entries(community, 3, 1).await.unwrap().remove(0);
+        forged.hash = compute_hash(&forged).unwrap().to_vec();
+        sqlx::query("UPDATE audit_log SET hash = $1 WHERE community_id = $2 AND seq = 3")
+            .bind(&forged.hash)
+            .bind(c)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.verify_from_genesis(community).await,
+            Err(AuditError::ChainViolation { seq: 4 })
+        ));
+        sqlx::query(cut)
+            .bind(c)
+            .bind(3_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.verify_from_genesis(community).await,
+            Err(AuditError::ChainViolation { seq: 4 })
+        ));
+        sqlx::query(cut)
+            .bind(c)
+            .bind(1_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            svc.verify_from_genesis(community).await,
+            Err(AuditError::ChainViolation { seq: 2 })
+        ));
     }
 
     #[tokio::test]
