@@ -145,8 +145,7 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
     switch indexPath.section {
     case 0:
       installEmojiEditorRow(in: cell, button: emojiButton, field: statusField,
-                            background: color("containerBackgroundArgb", fallback: .secondarySystemGroupedBackground),
-                            radius: CGFloat(configuration["containerCornerRadius"] as? Double ?? 16))
+                            background: color("containerBackgroundArgb", fallback: .secondarySystemGroupedBackground))
     case 1:
       if indexPath.row == 1 {
         embed(datePicker, in: cell)

@@ -712,12 +712,17 @@ private func emojiThumbnail(_ selection: [String: Any]) -> UIImage? {
 /// Lay out the emoji control and text input used by the section and status editors.
 @MainActor
 func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UITextField,
-                           background: UIColor, radius: CGFloat) {
+                           background: UIColor, radius: CGFloat? = nil) {
   cell.backgroundColor = .clear
   cell.clipsToBounds = false
-  let fieldContainer = UIView()
-  fieldContainer.layer.cornerRadius = radius
-  fieldContainer.layer.cornerCurve = .continuous
+  let fieldContainer: UIView
+  if let radius {
+    fieldContainer = UIView()
+    fieldContainer.layer.cornerRadius = radius
+    fieldContainer.layer.cornerCurve = .continuous
+  } else {
+    fieldContainer = CapsuleFieldContainer()
+  }
   fieldContainer.backgroundColor = background
   field.translatesAutoresizingMaskIntoConstraints = false
   fieldContainer.addSubview(field)
@@ -739,4 +744,11 @@ func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UI
     field.topAnchor.constraint(equalTo: fieldContainer.topAnchor),
     field.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor),
   ])
+}
+
+private final class CapsuleFieldContainer: UIView {
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    layer.cornerRadius = bounds.height / 2
+  }
 }
