@@ -5,6 +5,7 @@ import 'profile_artwork_theme.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import '../../shared/theme/grid.dart';
 import '../../shared/widgets/agent_artwork_panel.dart';
 import '../../shared/widgets/app_list_card.dart';
 import '../../shared/widgets/buzz_sheet_header.dart';
@@ -415,7 +416,11 @@ class ProfileSheetLayout extends HookConsumerWidget {
                                     opacity: progress,
                                     child: BuzzSheetHeader(
                                       leading: SizedBox.square(
-                                        dimension: buzzNavigationActionSize,
+                                        dimension:
+                                            Theme.of(context).platform ==
+                                                TargetPlatform.android
+                                            ? Grid.xl
+                                            : buzzNavigationActionSize,
                                         child: back,
                                       ),
                                       trailing: const SizedBox.shrink(),
