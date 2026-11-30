@@ -51,6 +51,7 @@ final class NativeAttachmentPopoverViewController:
   private var activeCameraCaptureID: Int64?
   private var isFinishing = false
   private var didNotifyDismissal = false
+  private var restoreMenuCorners: [() -> Void] = []
   private var menuMargins: UIEdgeInsets?
   private var keyboardDismissalOffset: CGFloat = 0
   var menuStackHeightConstraint: NSLayoutConstraint?
@@ -89,18 +90,10 @@ final class NativeAttachmentPopoverViewController:
   override func viewDidLoad() {
     super.viewDidLoad()
     view.backgroundColor = .clear
-    view.layer.cornerRadius = NativeAttachmentPopoverStyle.cornerRadius
-    view.layer.cornerCurve = .continuous
-    view.layer.borderColor = UIColor.black.withAlphaComponent(0.04).cgColor
-    view.layer.borderWidth = NativeAttachmentPopoverStyle.borderWidth
-    view.layer.shadowColor = UIColor.black.cgColor
-    view.layer.shadowOpacity = NativeAttachmentPopoverStyle.shadowOpacity
-    view.layer.shadowRadius = NativeAttachmentPopoverStyle.shadowRadius
-    view.layer.shadowOffset = NativeAttachmentPopoverStyle.shadowOffset
-    view.clipsToBounds = false
-
     let glassEffect = UIGlassEffect(style: .regular)
     glassEffect.isInteractive = true
+    // UIKit already supplies the compact menu background.
+    glassView.alpha = 0
     glassView.effect = glassEffect
     glassView.translatesAutoresizingMaskIntoConstraints = false
     glassView.layer.cornerRadius = NativeAttachmentPopoverStyle.cornerRadius
@@ -130,11 +123,6 @@ final class NativeAttachmentPopoverViewController:
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    view.layer.shadowPath = surface == .menu ?
-      UIBezierPath(
-        roundedRect: view.bounds,
-        cornerRadius: NativeAttachmentPopoverStyle.cornerRadius
-      ).cgPath : nil
     cameraPreviewLayer?.frame = cameraPreviewView?.bounds ?? .zero
   }
 
@@ -408,13 +396,7 @@ final class NativeAttachmentPopoverViewController:
           keyboardDismissalOffset: verticalOffset
         )
       }
-      let radius = isExpanding
-        ? self.expandedCornerRadius(for: targetSize)
-        : NativeAttachmentPopoverStyle.cornerRadius
-      for panelView in [self.view!, self.glassView, self.contentHost, nextView] {
-        panelView.cornerConfiguration = .uniformCorners(radius: .fixed(radius))
-      }
-      nextView.clipsToBounds = true
+      self.glassView.alpha = isExpanding ? 1 : 0
       if isExpanding, let container = self.popoverPresentationController?.containerView {
         // Resolve UIKit's destination geometry in this animation transaction.
         // The presentation layers then travel straight to the corrected frame.
@@ -423,14 +405,37 @@ final class NativeAttachmentPopoverViewController:
         self.alignExpandedPanelToWindow()
         container.layoutIfNeeded()
       }
-      // UIKit draws the popover surround outside the controller's content.
-      // Apply the same silhouette to each panel-sized presentation wrapper.
-      var wrapper = self.view.superview
-      while let current = wrapper, current !== self.presentationController?.containerView,
-        current.bounds.size == self.view.bounds.size {
-        current.cornerConfiguration = .uniformCorners(radius: .fixed(radius))
-        current.clipsToBounds = true
-        wrapper = current.superview
+      if isExpanding {
+        let radius = self.expandedCornerRadius(for: targetSize)
+        let corners = UICornerConfiguration.uniformCorners(radius: .fixed(radius))
+        nextView.cornerConfiguration = corners
+        nextView.clipsToBounds = true
+        var panelViews = [self.view!, self.glassView, self.contentHost]
+        var wrapper = self.view.superview
+        while let current = wrapper, current !== self.presentationController?.containerView,
+          current.bounds.size == self.view.bounds.size {
+          panelViews.append(current)
+          wrapper = current.superview
+        }
+        // Presentation wrappers can each start with different UIKit defaults.
+        // Restore those exact values when the picker shrinks back to the menu.
+        if self.restoreMenuCorners.isEmpty {
+          self.restoreMenuCorners = panelViews.map { panel in
+            let original = panel.cornerConfiguration
+            let clipped = panel.clipsToBounds
+            return { [weak panel] in
+              panel?.cornerConfiguration = original
+              panel?.clipsToBounds = clipped
+            }
+          }
+        }
+        for panel in panelViews {
+          panel.cornerConfiguration = corners
+          panel.clipsToBounds = true
+        }
+      } else {
+        self.restoreMenuCorners.forEach { $0() }
+        self.restoreMenuCorners.removeAll()
       }
       previousView?.alpha = 0
       nextView.alpha = 1

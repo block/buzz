@@ -403,10 +403,6 @@ enum NativeAttachmentMenuTypography {
 
 enum NativeAttachmentPopoverStyle {
   static let cornerRadius: CGFloat = 20
-  static let shadowOpacity: Float = 0.18
-  static let shadowRadius: CGFloat = 12
-  static let shadowOffset = CGSize(width: 0, height: 6)
-  static let borderWidth: CGFloat = 1
 }
 
 func makeNativeAttachmentMenuButton(

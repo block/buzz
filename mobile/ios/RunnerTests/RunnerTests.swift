@@ -1863,8 +1863,6 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(font.fontName.hasPrefix("Inter"))
     XCTAssertTrue(titleLabel?.font.fontName.hasPrefix("Inter") == true)
     XCTAssertEqual(NativeAttachmentPopoverStyle.cornerRadius, 20)
-    XCTAssertEqual(NativeAttachmentPopoverStyle.borderWidth, 1)
-    XCTAssertEqual(NativeAttachmentPopoverStyle.shadowOpacity, 0.18)
 
     button.sendActions(for: .primaryActionTriggered)
     XCTAssertTrue(didSelect)
