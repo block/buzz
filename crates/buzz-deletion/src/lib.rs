@@ -352,8 +352,7 @@ struct Services {
     media: Arc<MediaStorage>,
     redis: RedisConnection,
     search: Option<SearchIndex>,
-    #[cfg(test)]
-    search_verification_settle_delay_override: Option<Duration>,
+    settle_delay: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -635,8 +634,7 @@ async fn connect_services_with_store(store: DeletionStore) -> Result<Services> {
         media,
         redis,
         search,
-        #[cfg(test)]
-        search_verification_settle_delay_override: None,
+        settle_delay: VERIFICATION_SETTLE_DELAY,
     })
 }
 
@@ -1982,21 +1980,13 @@ async fn verify_search_index_absence(
         return Ok(());
     }
     let community = token.community_id;
-    #[cfg(test)]
-    let settle_delay = services
-        .search_verification_settle_delay_override
-        .unwrap_or(VERIFICATION_SETTLE_DELAY);
-    #[cfg(not(test))]
-    let settle_delay = VERIFICATION_SETTLE_DELAY;
 
     // Wait out any timed-out or lost-lease indexer bulk write still in flight
     // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
     // is unavailable), then refresh if supported and re-purge. If any
     // stragglers appear, retry so a zero count is only accepted after a full
     // quiet settle window.
-    if !settle_delay.is_zero() {
-        sleep_while_leased(settle_delay, heartbeat_lost).await?;
-    }
+    sleep_while_leased(services.settle_delay, heartbeat_lost).await?;
     if !search.is_serverless() {
         run_guarded_external_step(
             services,
@@ -2344,7 +2334,7 @@ mod postgres_tests {
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
             search: None,
-            search_verification_settle_delay_override: Some(Duration::ZERO),
+            settle_delay: Duration::ZERO,
         };
         (db, services, claim)
     }
@@ -2416,7 +2406,7 @@ mod postgres_tests {
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
             search: None,
-            search_verification_settle_delay_override: Some(Duration::ZERO),
+            settle_delay: Duration::ZERO,
         };
         (db, services, *request, inventory)
     }
@@ -3804,7 +3794,7 @@ mod postgres_tests {
             .await
             .expect_err("verification must fail when a document remains");
         assert!(
-            err.to_string().contains("1 retained search documents"),
+            err.to_string().contains("1 late search documents"),
             "unexpected verification error: {err}"
         );
         assert!(
