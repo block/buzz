@@ -39,7 +39,11 @@ impl UserDeletionStore {
         let mut raw = self.pool.begin().await?;
         timeouts(&mut raw).await?;
         // Serialize changes to the owner set before removing any membership.
-        crate::deletion::lock_community_deletion(&mut raw, CommunityId::from_uuid(community))
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(crate::deletion::community_deletion_lock_key(
+                CommunityId::from_uuid(community),
+            ))
+            .execute(&mut *raw)
             .await?;
         if let Some((lease, id)) = stage {
             validate_stage(&mut raw, lease, id, options).await?;

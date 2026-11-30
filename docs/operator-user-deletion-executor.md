@@ -16,9 +16,9 @@ For a community owned exclusively by the user and their direct agents, read-only
 `would_submit` action. Delete mode submits or reuses a child request for separate approval. Its
 `delete_owned_community` stage stays `submitted` while the child is outstanding.
 The worker continues through the approved inventory so independent cleanup and
-other submissions can finish in the same run. Communities with another owner stay active.
+other submissions can finish in the same run. Communities with an outside owner at inventory time take the participation cleanup path.
 The approved inventory shows human and agent ownership plus other owner and member counts.
-The child request carries that impact in its reason and checks exclusive ownership again before quiescing.
+The child request carries that impact in its reason and follows the ordinary community approval and execution process.
 For each approved community the worker reads its lifecycle from `communities`. A tombstone
 completes the community work. A quiescing or fenced community waits until a rerun observes its tombstone.
 A run waiting on community deletion exits with code 3 and prints the outstanding actions. A full
@@ -27,7 +27,7 @@ run that completes exits with code 0. Reaching the per-invocation stage limit ex
 Follow [Run and verify a read-only user deletion](operator-user-deletion-preview.md)
 for the inventory, approval, full-run, and verification commands.
 
-Both modes accept `--write-row-ids PATH`. A valid run creates a private report or appends to an existing report for the same request and mode.
+Both modes accept `--write-row-ids PATH`. If a report ends in a partial row, keep it and resume the same request with a new report path. A valid run creates a private report or appends to an existing report for the same request and mode.
 It records proposals from the stages that actually run, including compound row
 keys, file hashes and storage versions. A proposal can precede a failed batch.
 Media identifies target uploader cleanup by file hash. The file contains
@@ -51,7 +51,7 @@ snapshots (kind 30622) for the user and currently owned agents. A snapshot must 
 signed by that trusted relay, have no channel, and have exactly one canonical
 `d` tag and one `p` tag matching its stored viewer coordinate. Conflicting,
 malformed or untrusted snapshots are left outside the supported scope. Without
-the trusted relay key, a read-only result names this omission. The workflow refuses delete mode before claiming the request. The CLI uses `--relay-pubkey` first, then the saved signer, then the public key from `BUZZ_RELAY_PRIVATE_KEY`. Selected snapshots and
+the trusted relay key, a read-only result names this omission. Delete runs with outstanding work require a trusted relay key before claiming the request. Rerunning a finished request returns 0 without a key. The CLI uses `--relay-pubkey` first, then the saved signer, then the public key from `BUZZ_RELAY_PRIVATE_KEY`. Selected snapshots and
 their dependent delivery records are removed, including historical soft-deleted
 rows. DM conversations, other participants' preferences and encrypted message
 copies are not selected by this rule.

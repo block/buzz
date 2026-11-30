@@ -936,58 +936,12 @@ impl DeletionStore {
         reason: Option<&str>,
         expected_community: Option<CommunityId>,
     ) -> Result<DeletionRequest> {
-        self.submit_checked(
-            community_host,
-            requested_by,
-            reason,
-            expected_community,
-            None,
-        )
-        .await
-    }
-
-    /// Create an operator-origin child only while the user or a direct agent
-    /// still owns the pinned community. The child needs its own approval.
-    pub async fn submit_for_user_deletion(
-        &self,
-        community: CommunityId,
-        target: &str,
-        requested_by: &str,
-        reason: &str,
-    ) -> Result<DeletionRequest> {
-        self.submit_checked(
-            None,
-            requested_by,
-            Some(reason),
-            Some(community),
-            Some(target),
-        )
-        .await
-    }
-
-    async fn submit_checked(
-        &self,
-        community_host: Option<&str>,
-        requested_by: &str,
-        reason: Option<&str>,
-        expected_community: Option<CommunityId>,
-        user_target: Option<&str>,
-    ) -> Result<DeletionRequest> {
         if community_host.is_none() && expected_community.is_none() {
             return Err(DbError::DeletionSafety(
                 "community host or ID is required".into(),
             ));
         }
         let mut tx = self.pool.begin().await?;
-        if let (Some(community), Some(subject)) = (expected_community, user_target) {
-            crate::user_deletion::check_community_ownership(
-                &mut tx,
-                subject,
-                *community.as_uuid(),
-                true,
-            )
-            .await?;
-        }
         // Keep resolution and admission together, including when a caller pins
         // the immutable ID. NO KEY UPDATE permits `FOR KEY SHARE` reference checks.
         let target: Option<Uuid> = sqlx::query_scalar(
@@ -1046,16 +1000,6 @@ impl DeletionStore {
         .bind(reason)
         .fetch_optional(&mut *tx)
         .await?;
-        if let (Some(row), Some(subject)) = (&row, user_target) {
-            // Keep ordinary operator submissions usable before the expand migration.
-            sqlx::query(
-                "UPDATE community_deletion_requests SET user_deletion_target=$2 WHERE id=$1",
-            )
-            .bind(row.try_get::<Uuid, _>("id")?)
-            .bind(subject)
-            .execute(&mut *tx)
-            .await?;
-        }
         tx.commit().await?;
         let target_label = community_host.map(str::to_owned).unwrap_or_else(|| {
             expected_community
@@ -1984,8 +1928,6 @@ impl DeletionStore {
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 lock_community_deletion(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
-                self.check_user_child_before_quiescing(&mut tx, token)
-                    .await?;
                 let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 sqlx::query(
@@ -3460,15 +3402,15 @@ async fn guard_manifest_chunk_write(
     Ok(())
 }
 
-pub(crate) async fn lock_community_deletion(
-    conn: &mut PgConnection,
+async fn lock_community_deletion(
+    tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {
     crate::observability::observe_advisory_lock(
         crate::observability::LockType::Deletion,
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(community_deletion_lock_key(community))
-            .execute(conn),
+            .execute(&mut **tx),
     )
     .await?;
     Ok(())

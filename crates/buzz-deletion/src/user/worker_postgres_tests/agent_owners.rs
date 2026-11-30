@@ -114,97 +114,38 @@ async fn agent_owned_communities_are_listed_once_and_need_separate_approval() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn agent_ownership_change_blocks_media_and_preserves_the_message() {
-    assert_stale_participant_stops(false).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn agent_ownership_change_after_media_preserves_the_message() {
-    assert_stale_participant_stops(true).await;
-}
-
-async fn assert_stale_participant_stops(after_media: bool) {
-    let f = media_fixture::fixture().await;
-    if after_media {
-        let options = RunOptions {
-            next_step: true,
-            ..f.options()
-        };
-        run(
-            &f.store,
-            f.id,
-            "worker",
-            &options,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    }
-    let human = f.store.get(f.id).await.unwrap().target;
+async fn co_owner_added_after_inventory_does_not_change_the_saved_route() {
+    let f = media_fixture::fixture_with_roles(&["owner"]).await;
     let community = Uuid::from_u128(11);
-    let agent = add_agent_owner(&f, community, &human).await;
-    let message = nostr::EventBuilder::new(nostr::Kind::Custom(9), "agent message")
-        .sign_with_keys(&agent)
-        .unwrap();
-    f.options()
-        .db
-        .insert_event(buzz_core::CommunityId::from_uuid(community), &message, None)
-        .await
-        .unwrap();
-    let error = run(
+    add_agent_owner(
+        &f,
+        community,
+        &nostr::Keys::generate().public_key().to_hex(),
+    )
+    .await;
+    let options = f.options();
+    let code = run(
         &f.store,
         f.id,
         "worker",
-        &f.options(),
+        &options,
         &CancellationToken::new(),
     )
     .await
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("differs from the approved inventory"));
-    if !after_media {
-        assert_eq!(f.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(f.uploader_count().await, 1);
-    }
-    let messages: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE community_id=$1 AND pubkey=decode($2,'hex')",
-    )
-    .bind(community)
-    .bind(agent.public_key().to_hex())
-    .fetch_one(&f.pool)
-    .await
     .unwrap();
-    assert_eq!(messages, 1);
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn loss_of_ownership_after_media_prevents_a_new_community_request() {
-    let f = media_fixture::fixture_with_roles(&["owner"]).await;
-    let community = Uuid::from_u128(11);
-    let one = RunOptions {
-        next_step: true,
-        ..f.options()
-    };
-    run(&f.store, f.id, "worker", &one, &CancellationToken::new())
-        .await
+    assert_eq!(code, 3);
+    let saved = f.store.inspect(f.id).await.unwrap();
+    let row = saved
+        .stage_history
+        .iter()
+        .find(|row| row.stage == "delete_owned_community")
         .unwrap();
-    sqlx::query("UPDATE relay_members SET role='member' WHERE community_id=$1")
-        .bind(community)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let error = run(&f.store, f.id, "worker", &one, &CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("differs from the approved inventory"));
-    assert!(one
-        .db
-        .deletion_store()
-        .find_for_community(buzz_core::CommunityId::from_uuid(community))
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        row.metadata_json["inputs"]["community"]["other_owner_count"],
+        0
+    );
+    assert_eq!(row.metadata_json["result"]["reason"], "approval_required");
+    assert_eq!(row.status, "submitted");
 }
 
 #[tokio::test]
@@ -222,19 +163,44 @@ async fn external_co_owner_keeps_the_community_out_of_whole_community_deletion()
     assert_eq!(row["owned_by_human"], false);
     assert_eq!(row["other_owner_count"], 1);
     assert_eq!(row["other_member_count"], 1);
-    let db = f.options().db;
-    let error = db
-        .deletion_store()
-        .submit_for_user_deletion(
-            buzz_core::CommunityId::from_uuid(community),
-            &alice,
-            "operator",
-            "account deletion",
+    let request = users
+        .submit_for_mode(&alice, "operator", None, true)
+        .await
+        .unwrap();
+    users
+        .approve(
+            request.id,
+            "approver",
+            request.inventory_digest.as_deref().unwrap(),
         )
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("ownership"));
-    assert!(db
+        .unwrap();
+    let options = RunOptions {
+        delete: false,
+        ..f.options()
+    };
+    assert_eq!(
+        run(
+            &f.store,
+            request.id,
+            "worker",
+            &options,
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let saved = f.store.inspect(request.id).await.unwrap();
+    let stages: Vec<_> = saved
+        .stage_history
+        .iter()
+        .filter(|row| row.target_community_id == Some(community))
+        .map(|row| row.stage.as_str())
+        .collect();
+    assert_eq!(stages, ["purge_content", "purge_account", "purge_profile"]);
+    assert!(options
+        .db
         .deletion_store()
         .find_for_community(buzz_core::CommunityId::from_uuid(community))
         .await

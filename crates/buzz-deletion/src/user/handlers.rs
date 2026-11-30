@@ -42,9 +42,7 @@ async fn execute_and_save(
 ) -> Result<HandlerProgress> {
     if let Some(community) = row.target_community_id {
         if row.stage != "delete_owned_community" || !options.delete {
-            let state = options
-                .db
-                .deletion_store()
+            let state = store
                 .community_state(buzz_core::CommunityId::from_uuid(community))
                 .await?;
             match state.as_str() {
@@ -116,12 +114,6 @@ async fn execute(
         "execution mode differs from request"
     );
     if row.stage == "purge_media" {
-        let request = store.get(lease.request_id).await?;
-        options
-            .db
-            .user_deletion_store()
-            .check_owned_inventory(subject, &UserDeletionInventory::read(&request)?)
-            .await?;
         return purge_media(row, options, subject).await;
     }
     if row.stage == "purge_content" {
@@ -264,9 +256,14 @@ async fn handle_remaining_stage(
                 }
             };
             let db = &options.db;
-            let metadata =
-                super::owned_community::run_stage(&request, row, &db.deletion_store(), storage)
-                    .await?;
+            let metadata = super::owned_community::run_stage(
+                store,
+                &request,
+                row,
+                &db.deletion_store(),
+                storage,
+            )
+            .await?;
             if let Some(ids) = options.ids(row) {
                 ids.record(serde_json::json!({"child_request_id":metadata["child_request_id"],"action":"delegate"}))?;
             }

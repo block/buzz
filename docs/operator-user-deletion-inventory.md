@@ -120,14 +120,14 @@ inventory is not regenerated on resubmission.
 
 1. Normalize the hex key or npub.
 2. Select communities from `relay_members` and active channel memberships (`channel_members.removed_at IS NULL`). Historical messages alone do not select a community.
-3. Include communities where a direct agent has the owner role in the same community as its ownership record. Human or agent ownership takes precedence over participant membership.
+3. Include communities where a direct agent has the owner role in the same community as its ownership record. Select whole-community deletion only when every owner is the user or one of those agents. An outside co-owner selects participant cleanup.
 4. Include archived or deleting communities that meet the same membership rule. Return each community once, ordered by UUID.
 
 Discovery uses one statement snapshot, a 30-second timeout, and a 1,000-community
 cap. Errors and oversized results fail rather than return partial inventories.
 A failed discovery during submission rolls back the request too.
 
-Before global media cleanup starts, the worker checks the approved ownership routes against current ownership. Community cleanup checks again when committing participant batches or creating a child request. An existing child has its own approval and the parent can follow it after its owner records disappear. If a new owner requires a different route, inspect the request and the current inventory. Retrying the same request keeps its original approved scope.
+The saved inventory determines the route for each community on every run and retry. If an outside owner joins after inventory, an exclusively owned community still proceeds to ordinary community deletion after separate approval. Inspect the saved relationship and owner counts for the original decision and the stage history for its outcome.
 Preview uses a read-only transaction and needs no workflow tables or migrations.
 
 Preview and submission use the same selector. Read-only execution records the ID of each owned

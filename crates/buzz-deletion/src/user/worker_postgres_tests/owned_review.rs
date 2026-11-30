@@ -106,9 +106,16 @@ async fn final_review_rechecks_only_outstanding_communities() {
         }
     }
     let before = serde_json::to_value(f.store.inspect(f.id).await.unwrap()).unwrap();
-    run(&f.store, f.id, "reviewer", &options, &shutdown)
-        .await
-        .unwrap();
+    let completed_options = RunOptions {
+        relay_pubkey: None,
+        ..options
+    };
+    assert_eq!(
+        run(&f.store, f.id, "reviewer", &completed_options, &shutdown)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(
         before,
         serde_json::to_value(f.store.inspect(f.id).await.unwrap()).unwrap()
@@ -145,6 +152,14 @@ async fn old_premature_completion_reopens_at_final_review() {
     sqlx::query("UPDATE entity_deletion_requests SET status = 'completed', completed_at = now() WHERE id = $1")
         .bind(f.id).execute(&f.pool).await.unwrap();
 
+    let missing_key = RunOptions {
+        relay_pubkey: None,
+        ..f.options()
+    };
+    let error = run(&f.store, f.id, "recover", &missing_key, &shutdown)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("trusted relay signer"));
     run(&f.store, f.id, "recover", &options, &shutdown)
         .await
         .unwrap();
@@ -216,7 +231,7 @@ async fn final_review_reports_missing_and_blocked_children_without_resubmission(
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn cancelled_child_requires_intervention_and_a_transfer_is_reported() {
+async fn cancelled_child_still_requires_intervention_after_a_transfer() {
     let f = media_fixture::fixture_with_roles(&["owner"]).await;
     let options = f.options();
     let shutdown = CancellationToken::new();
@@ -252,10 +267,12 @@ async fn cancelled_child_requires_intervention_and_a_transfer_is_reported() {
         .execute(&f.pool)
         .await
         .unwrap();
-    let error = run(&f.store, f.id, "after-transfer", &options, &shutdown)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("ownership"));
+    assert_eq!(
+        run(&f.store, f.id, "after-transfer", &options, &shutdown)
+            .await
+            .unwrap(),
+        3
+    );
     assert_eq!(
         children
             .find_for_community(community)

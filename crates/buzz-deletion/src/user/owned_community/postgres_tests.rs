@@ -816,7 +816,7 @@ async fn database_failure_is_not_hidden_by_an_existing_child() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn new_co_owner_prevents_an_approved_user_child_from_quiescing() {
+async fn approved_community_request_quiesces_after_a_new_owner_joins() {
     let f = fixture().await;
     let (media, server) = submission_media().await;
     let store = f.db.deletion_store();
@@ -837,7 +837,9 @@ async fn new_co_owner_prevents_an_approved_user_child_from_quiescing() {
         .await
         .unwrap()
         .unwrap();
-    let error = store.begin_quiescing(&claim.lease).await.unwrap_err();
-    assert!(error.to_string().contains("ownership"));
-    assert_eq!(store.community_state(f.community).await.unwrap(), "active");
+    store.begin_quiescing(&claim.lease).await.unwrap();
+    assert_eq!(
+        f.store.community_state(f.community).await.unwrap(),
+        "quiescing"
+    );
 }

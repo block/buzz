@@ -43,8 +43,8 @@ It supplies the full `delete_owned_community` stage row. The handler reloads the
 row through `start_stage`, validates its target/community against the approved
 parent inventory, and requires `relationship: "owner"`.
 
-1. **Read the community state.** A tombstone completes the stage. For a quiescing or fenced community, record a wait. Use the child request, when present, to explain what the operator needs to do. For an active community, look up the existing request by community ID and recheck ownership.
-2. **Submit only when missing.** Confirm current ownership and pin the approved community ID when submitting. Create an operator-origin
+1. **Read the community state.** A tombstone completes the stage. For a quiescing or fenced community, record a wait. Use the child request, when present, to explain what the operator needs to do. For an active community, look up the existing request by its approved community ID.
+2. **Submit only when missing.** Pin the approved community ID when submitting. Create an operator-origin
    request, prepare/freeze its inventory, and return its ID and current stage. Concurrent
    submissions converge on the existing community request. A child is never
    approved or executed by this handler.

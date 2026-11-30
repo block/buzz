@@ -213,8 +213,4 @@ async fn migration_schema_user_deletion_upgrades_from_search_index_version() {
     let constraint: String = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='entity_deletion_stage_history'::regclass AND conname='entity_deletion_stage_history_status_check'")
         .fetch_one(&pool).await.unwrap();
     assert!(constraint.contains("'submitted'"));
-    sqlx::query("SELECT user_deletion_target FROM community_deletion_requests LIMIT 0")
-        .execute(&pool)
-        .await
-        .unwrap();
 }

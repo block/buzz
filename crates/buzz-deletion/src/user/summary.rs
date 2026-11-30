@@ -148,7 +148,7 @@ pub(super) async fn final_review(
             }
             let db = &options.db;
             let (observation, complete) =
-                super::owned_community::refresh(&saved.request, stage, &db.deletion_store())
+                super::owned_community::refresh(store, &saved.request, stage, &db.deletion_store())
                     .await?;
             store
                 .save_owned_observation(lease, current.id, stage.id, observation.clone(), complete)

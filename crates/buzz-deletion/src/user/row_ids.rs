@@ -48,7 +48,7 @@ pub(super) fn open_report(path: &Path, id: uuid::Uuid, delete: bool) -> anyhow::
         BufReader::new((&file).take(65536)).read_until(b'\n', &mut first)?;
         ensure!(
             first.last() == Some(&b'\n'),
-            "existing report has no complete header or first row"
+            "existing report has no complete header or first row. Keep this file and resume the same request with --write-row-ids pointing to a new path."
         );
         let record: Value = serde_json::from_slice(&first)?;
         ensure!(
@@ -60,7 +60,7 @@ pub(super) fn open_report(path: &Path, id: uuid::Uuid, delete: bool) -> anyhow::
         file.read_exact(&mut last)?;
         ensure!(
             last[0] == b'\n',
-            "existing report ends in an incomplete row"
+            "existing report ends in an incomplete row. Keep this file and resume the same request with --write-row-ids pointing to a new path."
         );
     }
     writeln!(

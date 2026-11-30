@@ -63,11 +63,14 @@ pub(super) async fn run(
     );
     anyhow::ensure!(options.delete != request.target.starts_with("read-only:"),
         "real workflow execution requires --delete for a deletion request or --read-only for a read-only request");
-    anyhow::ensure!(!options.delete || options.relay_pubkey.is_some(),
-        "delete requires a trusted relay signer for hidden-DM preferences; configure BUZZ_RELAY_PRIVATE_KEY or supply --relay-pubkey");
     if options.delete && matches!(request.status.as_str(), "completed" | "running") {
         store.resume_delegated_review(id).await?;
+        if request.status == "completed" && store.get(id).await?.status == "completed" {
+            return Ok(0);
+        }
     }
+    anyhow::ensure!(!options.delete || options.relay_pubkey.is_some(),
+        "delete requires a trusted relay signer for hidden-DM preferences; configure BUZZ_RELAY_PRIVATE_KEY or supply --relay-pubkey");
     let Some(lease) = store.claim(id, owner, DEFAULT_LEASE_DURATION).await? else {
         if store.get(id).await?.status == "completed" {
             return Ok(0);

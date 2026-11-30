@@ -4,6 +4,17 @@ use super::stages::{invalid, require_running_stage};
 use super::*;
 
 impl EntityDeletionStore {
+    /// Read the pinned community's lifecycle when inspecting a user deletion.
+    pub async fn community_state(&self, community: crate::CommunityId) -> Result<String> {
+        sqlx::query_scalar("SELECT deletion_state FROM communities WHERE id=$1")
+            .bind(community.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                DbError::DeletionSafety(format!("missing approved community {community}"))
+            })
+    }
+
     /// Record an owned community observation during submission or final review.
     /// Only the current handler's lease may amend its request's history.
     pub async fn save_owned_observation(

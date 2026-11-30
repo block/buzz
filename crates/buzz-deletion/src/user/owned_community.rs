@@ -1,6 +1,6 @@
 //! Owned-community delegation. The caller owns claim, heartbeat and release.
 
-use crate::community::prepare_submission;
+use crate::community::submit_and_prepare;
 use crate::RETRY_DELAY;
 use anyhow::{bail, Context, Result};
 use buzz_core::CommunityId;
@@ -54,7 +54,7 @@ async fn observe(
     media: &MediaStorage,
 ) -> Result<OwnedCommunityOutcome> {
     let request = store.get(lease.request_id).await?;
-    let observation = resolve_child(&request, row, community_store, Some(media)).await?;
+    let observation = resolve_child(store, &request, row, community_store, Some(media)).await?;
     let completed = observed_complete(&observation);
     if completed {
         store.save_stage_success(lease, row.id, observation).await?;
@@ -66,12 +66,13 @@ async fn observe(
 }
 
 pub(super) async fn run_stage(
+    store: &EntityDeletionStore,
     request: &EntityRequest,
     row: &EntityStage,
     communities: &DeletionStore,
     storage: &MediaStorage,
 ) -> Result<Value> {
-    resolve_child(request, row, communities, Some(storage)).await
+    resolve_child(store, request, row, communities, Some(storage)).await
 }
 
 const DELETION_COMPLETE: &str = "logical_deletion_complete";
@@ -110,6 +111,7 @@ pub(super) fn approved_community(
 }
 
 async fn resolve_child(
+    store: &EntityDeletionStore,
     request: &EntityRequest,
     row: &EntityStage,
     community_store: &DeletionStore,
@@ -125,7 +127,7 @@ async fn resolve_child(
         .get("waiting")
         .or_else(|| row.metadata_json.get("result"));
     let saved_id = previous.and_then(|value| value["child_request_id"].as_str());
-    let state = community_store.community_state(community).await?;
+    let state = store.community_state(community).await?;
     let mut status = json!({
         "kind":"community_deletion", "delegated":true, "community_id":community.as_uuid(),
         "community_host":row.metadata_json["inputs"]["community"]["label"], "community_state":state,
@@ -152,12 +154,7 @@ async fn resolve_child(
         _ => bail!("unknown deletion state {state} for community {community}"),
     }
     let child = match community_store.find_for_community(community).await? {
-        Some(child) => {
-            community_store
-                .check_user_deletion_owner(community, &request.target)
-                .await?;
-            child
-        }
+        Some(child) => child,
         None if saved_id.is_some() || media.is_none() => {
             status["reason"] = "submitted_request_missing".into();
             status["operator_action"] =
@@ -171,20 +168,13 @@ async fn resolve_child(
                 reason.push_str(&format!(". At inventory: human owner {}, agent owner {}, other owners {}, other members {count}.",
                     impact["owned_by_human"] == true, impact["owned_by_agent"] == true, impact["other_owner_count"]));
             }
-            let submission = community_store
-                .submit_for_user_deletion(
-                    community,
-                    &request.target,
-                    &request.requested_by,
-                    &reason,
-                )
-                .await;
-            prepare_submission(
+            submit_and_prepare(
                 community_store,
                 media.context("missing storage for submission")?,
                 None,
+                &request.requested_by,
+                Some(&reason),
                 Some(community),
-                submission,
             )
             .await?
         }
@@ -195,11 +185,12 @@ async fn resolve_child(
 }
 
 pub(super) async fn refresh(
+    store: &EntityDeletionStore,
     request: &EntityRequest,
     row: &EntityStage,
     communities: &DeletionStore,
 ) -> Result<(Value, bool)> {
-    let result = resolve_child(request, row, communities, None).await?;
+    let result = resolve_child(store, request, row, communities, None).await?;
     let complete = observed_complete(&result);
     Ok((result, complete))
 }
