@@ -428,6 +428,19 @@ pub async fn handle_side_effects(
 /// the target exists.
 pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or not deletable by you";
 
+/// Kinds that no NIP-09 `kind:5` deletion request may touch, whoever sends it.
+/// Denied with [`DELETION_TARGET_DENIED`] before any authority or privacy-tag
+/// diagnostic so callers cannot learn whether a target exists or what kind it
+/// has.
+fn undeletable_by_request(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_VERIFIED_PROFILE
+            | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+            | buzz_core::kind::KIND_SCHEDULE_STATUS
+    )
+}
+
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
 /// is its effective author or that author's owning human; `None` when the
 /// target is missing or `actor` has no authority over it.
@@ -444,8 +457,9 @@ pub(crate) async fn authorized_standard_deletion_target(
     else {
         return Ok(None);
     };
-    // The profile's p tag names its subject, not an author with deletion rights.
-    if event_kind_u32(&target.event) == KIND_VERIFIED_PROFILE {
+    // The profile's p tag names its subject, not an author with deletion rights;
+    // NIP-09 deletion requests never reach NIP-SL schedule instructions or statuses.
+    if undeletable_by_request(event_kind_u32(&target.event)) {
         return Ok(None);
     }
     let author = effective_message_author(&target.event, &state.relay_keypair.public_key());
@@ -521,7 +535,7 @@ pub async fn validate_standard_deletion_event(
             return Err(anyhow::anyhow!("invalid a-tag format"));
         }
         if let Ok(target_kind) = parts[0].parse() {
-            if target_kind == KIND_VERIFIED_PROFILE {
+            if undeletable_by_request(target_kind) {
                 anyhow::bail!(DELETION_TARGET_DENIED);
             }
             check_deletion_privacy_k_tag(event, target_kind)?;
@@ -3406,6 +3420,10 @@ async fn handle_a_tag_deletion(
         super::push_lease::KIND_PUSH_LEASE => {
             tracing::debug!(d_tag, "NIP-09 deletion ignored for push lease");
         }
+        // NIP-SL: kind:5 never deletes or modifies schedule instructions or statuses.
+        buzz_core::kind::KIND_SCHEDULE_INSTRUCTION | buzz_core::kind::KIND_SCHEDULE_STATUS => {
+            tracing::debug!(d_tag, kind = kind_num, "NIP-09 deletion ignored for NIP-SL");
+        }
         buzz_core::kind::KIND_WORKFLOW_DEF => {
             // Workflow deletion belongs to the atomic persistence path in ingest.
             return Err(anyhow::anyhow!(
@@ -3613,10 +3631,13 @@ async fn plan_standard_deletion_targets(
         else {
             continue;
         };
-        if u32::from(target.event.kind.as_u16()) == super::push_lease::KIND_PUSH_LEASE {
+        let target_kind = u32::from(target.event.kind.as_u16());
+        if target_kind == super::push_lease::KIND_PUSH_LEASE || undeletable_by_request(target_kind)
+        {
             tracing::debug!(
                 target_id = %hex::encode(&target_id),
-                "NIP-09 deletion ignored for push lease"
+                kind = target_kind,
+                "NIP-09 deletion ignored for protected kind"
             );
             continue;
         }

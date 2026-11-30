@@ -188,3 +188,132 @@ async fn schedule_events_reach_only_their_author() {
         }
     }
 }
+
+/// NIP-09 `kind:5` deletion requests targeting a stored `kind:30360`
+/// instruction or relay-signed `kind:30361` status (by `e` or `a` tag, with or
+/// without a `k` tag, from either the author or an agent's owning human) are
+/// rejected with `DELETION_TARGET_DENIED`, never leak existence/kind through
+/// privacy-tag diagnostics, leave both stored events live, and persist no
+/// `kind:5` event.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn nip09_deletion_refuses_schedule_instructions_and_statuses() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let agent = Keys::generate();
+    let agent_hex = agent.public_key().to_hex();
+    let relay_hex = f.state.relay_keypair.public_key().to_hex();
+    let schedule = Uuid::new_v4().simple().to_string();
+
+    // Link agent to owner so `is_agent_owner` is true on this community.
+    for keys in [&owner, &agent] {
+        f.state
+            .db
+            .ensure_user(f.tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("ensure user");
+    }
+    f.state
+        .db
+        .set_agent_owner(
+            f.tenant.community(),
+            &agent.public_key().to_bytes(),
+            &owner.public_key().to_bytes(),
+        )
+        .await
+        .expect("link agent owner");
+
+    let instruction = signed(
+        &agent,
+        KIND_SCHEDULE_INSTRUCTION,
+        "{}",
+        &[
+            &["d", &schedule],
+            &["not_before", "1900000000"],
+            &["generation", "1"],
+        ],
+    );
+    let status = signed(
+        &f.state.relay_keypair,
+        KIND_SCHEDULE_STATUS,
+        "",
+        &[
+            &["d", &format!("{agent_hex}:{schedule}")],
+            &["p", &agent_hex],
+            &["status", "missed"],
+            &["generation", "1"],
+        ],
+    );
+
+    f.state
+        .db
+        .insert_event(f.tenant.community(), &instruction, None)
+        .await
+        .expect("store instruction");
+    f.state
+        .db
+        .insert_event(f.tenant.community(), &status, None)
+        .await
+        .expect("store status");
+
+    let instr_id = instruction.id.to_hex();
+    let status_id = status.id.to_hex();
+    let instr_a = format!("{KIND_SCHEDULE_INSTRUCTION}:{agent_hex}:{schedule}");
+    let status_a = format!("{KIND_SCHEDULE_STATUS}:{relay_hex}:{agent_hex}:{schedule}");
+
+    let cases: [(&str, Vec<Vec<&str>>); 8] = [
+        (
+            "30360 e-tag with k",
+            vec![vec!["e", &instr_id], vec!["k", "30360"]],
+        ),
+        ("30360 e-tag without k", vec![vec!["e", &instr_id]]),
+        (
+            "30360 a-tag with k",
+            vec![vec!["a", &instr_a], vec!["k", "30360"]],
+        ),
+        ("30360 a-tag without k", vec![vec!["a", &instr_a]]),
+        (
+            "30361 e-tag with k",
+            vec![vec!["e", &status_id], vec!["k", "30361"]],
+        ),
+        ("30361 e-tag without k", vec![vec!["e", &status_id]]),
+        (
+            "30361 a-tag with k",
+            vec![vec!["a", &status_a], vec!["k", "30361"]],
+        ),
+        ("30361 a-tag without k", vec![vec!["a", &status_a]]),
+    ];
+
+    for (actor, who) in [(&agent, "author"), (&owner, "agent_owner")] {
+        for (label, tags) in &cases {
+            let tag_slices: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+            let del = signed(actor, buzz_core::kind::KIND_DELETION, "", &tag_slices);
+            let del_id = del.id;
+            match ingest_event(&f.state, &f.tenant, del, http_auth(actor)).await {
+                Err(IngestError::Rejected(msg)) => {
+                    assert!(
+                        msg.contains(crate::handlers::side_effects::DELETION_TARGET_DENIED),
+                        "{who} {label}: expected DELETION_TARGET_DENIED, got {msg:?}"
+                    );
+                }
+                Err(other) => panic!("{who} {label}: expected Rejected, got {other:?}"),
+                Ok(_) => panic!("{who} {label}: expected refusal, got accepted"),
+            }
+            assert!(
+                f.state
+                    .db
+                    .get_event_by_id_for_event_write(f.tenant.community(), del_id.as_bytes())
+                    .await
+                    .expect("lookup kind:5")
+                    .is_none(),
+                "{who} {label}: refused kind:5 must not be stored"
+            );
+        }
+    }
+
+    // Both stored NIP-SL events remain live and readable by the author.
+    assert_eq!(
+        sorted(req(&f, &agent, json!({ "ids": [&instr_id, &status_id] })).await),
+        sorted(vec![instr_id, status_id]),
+    );
+}
