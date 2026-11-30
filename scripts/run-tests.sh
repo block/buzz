@@ -199,6 +199,9 @@ run_unit_tests() {
   run_test_step "buzz-admin user-deletion intake command tests" \
     cargo test -p buzz-admin user_deletions::tests -- --nocapture
 
+  run_test_step "buzz-admin channel-discovery mode boundary tests" \
+    cargo test -p buzz-admin channel_discovery::tests -- --nocapture
+
   # Multi-tenant conformance gate: independent replay checker + golden
   # fixtures (buzz-conformance). Pure in-process trace replay, no infra.
   run_test_step "buzz-conformance tests" \
