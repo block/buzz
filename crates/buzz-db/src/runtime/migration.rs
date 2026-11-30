@@ -47,17 +47,12 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
     .await
 }
 
-/// Migrations that only add a tenant table, applied after the fence
-/// retirement (0090). Append each new one here.
+/// Add later schema required by the deletion catalog to fixtures that retain
+/// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 2] = [106, 107];
-
-/// Create the tenant tables added since the fence retirement, without
-/// recording their migrations. For tests that stop before the retirement but
-/// exercise the whole deletion catalog, and never migrate further.
-#[cfg(test)]
-pub(crate) async fn create_tenant_tables_added_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    for version in TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT {
+pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
+    // Tenant tables (0106, 0107) and upload lease attribution (0110).
+    for version in [106, 107, 110] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
