@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn drain_refuses_active_and_abandoned_uploads_then_allows_completed_uploads() {
+async fn drain_counts_only_current_uploads_for_the_requested_user() {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap();
@@ -36,29 +36,25 @@ async fn drain_refuses_active_and_abandoned_uploads_then_allows_completed_upload
     assert!(error.contains("active=1"), "{error}");
     a.finish().await.unwrap();
     assert!(handle(&db, &alice.to_hex(), true).await.unwrap().drained);
+    assert!(handle(&db, &bob.to_hex(), true).await.is_err());
+    sqlx::query("UPDATE community_serving_write_leases SET lease_until=now()-interval '1 second' WHERE id=$1")
+        .bind(b.lease().id).execute(db.pool()).await.unwrap();
+    assert!(handle(&db, &bob.to_hex(), true).await.unwrap().drained);
     b.finish().await.unwrap();
-    let abandoned = crate::acquire_media_upload(&db, community, &alice, None)
+    let agent = nostr::Keys::generate().public_key();
+    let upload = crate::acquire_media_upload(&db, community, &agent, Some(&alice))
         .await
         .unwrap();
-    let token = abandoned.lease().clone();
-    db.deletion_store()
-        .begin_media_upload_write(&token)
-        .await
-        .unwrap();
-    drop(abandoned);
-    sqlx::query("UPDATE community_serving_write_leases SET media_lease_until=now()-interval '1 second' WHERE id=$1")
-        .bind(token.id).execute(db.pool()).await.unwrap();
-    db.deletion_store()
-        .reap_expired_serving_write_leases(100)
+    assert_eq!(
+        inspect(&db, &alice.to_hex(), true).await.unwrap().activity[0].active,
+        1
+    );
+    upload.finish().await.unwrap();
+    let legacy = crate::acquire_serving_write(&db, community, "media_upload")
         .await
         .unwrap();
     let report = inspect(&db, &alice.to_hex(), true).await.unwrap();
-    assert!(!report.drained);
-    assert_eq!(report.activity[0].unresolved, 1);
-    // Simulate an independently confirmed completion, using the exact lease token.
-    db.deletion_store()
-        .release_serving_write_lease(&token)
-        .await
-        .unwrap();
-    assert!(handle(&db, &alice.to_hex(), true).await.unwrap().drained);
+    assert_eq!(report.activity[0].active, 0);
+    assert_eq!(report.activity[0].unattributed, 1);
+    legacy.finish().await.unwrap();
 }

@@ -21,7 +21,7 @@ pub struct MediaDrainReport {
     pub pubkey: String,
     /// This check covers media uploads only.
     pub scope: &'static str,
-    /// No active, unresolved, or unattributed uploads were observed.
+    /// No active or unattributed uploads were observed.
     pub drained: bool,
     /// Per-community counts; unrelated attributed uploads are excluded.
     pub activity: Vec<MediaUploadActivity>,
@@ -48,7 +48,7 @@ pub async fn inspect(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<Med
     })
 }
 
-/// Fail immediately if an upload is active or its completion is uncertain.
+/// Fail immediately if an upload is active or unattributed.
 /// A future workflow caller may save success only when this function succeeds.
 pub async fn handle(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<MediaDrainReport> {
     let report = inspect(db, pubkey, uploads_blocked).await?;
@@ -58,10 +58,9 @@ pub async fn handle(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<Medi
 
 fn require_drained(report: &MediaDrainReport) -> Result<()> {
     let active: i64 = report.activity.iter().map(|r| r.active).sum();
-    let unresolved: i64 = report.activity.iter().map(|r| r.unresolved).sum();
     let unattributed: i64 = report.activity.iter().map(|r| r.unattributed).sum();
     ensure!(report.drained,
-        "cannot continue: media uploads active={active}, unresolved={unresolved}, unattributed={unattributed}; user must remain blocked; retry after uploads finish or unresolved operations are reconciled");
+        "cannot continue: media uploads active={active}, unattributed={unattributed}; user must remain blocked; retry after uploads finish");
     Ok(())
 }
 

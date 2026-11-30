@@ -9,11 +9,7 @@ CREATE TABLE community_serving_write_leases (
     generation BIGINT NOT NULL DEFAULT 1 CHECK (generation > 0),
     -- Community fence generation observed when this lease was acquired.
     fence_generation BIGINT NOT NULL CHECK (fence_generation >= 0),
-    -- Attributed uploads use infinity here so old reapers cannot erase uncertain work.
     lease_until TIMESTAMPTZ NOT NULL,
-    media_lease_until TIMESTAMPTZ,
-    media_write_started BOOLEAN NOT NULL DEFAULT false,
-    CHECK ((actor_pubkey IS NULL) = (media_lease_until IS NULL)),
     heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
