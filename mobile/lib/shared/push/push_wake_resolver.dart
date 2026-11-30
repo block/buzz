@@ -93,10 +93,18 @@ class PushWakeNotification {
     this.conversationTitle,
     required this.category,
     required this.target,
+    required this.accountPubkey,
+    required this.relayUrl,
   });
 
   final String eventId;
   final DateTime createdAt;
+
+  /// The account (lowercase hex public key) and relay the message was read
+  /// for, so a caller can check before posting that the community still
+  /// belongs to the same account and relay.
+  final String accountPubkey;
+  final String relayUrl;
 
   /// The sender's name.
   final String title;
@@ -122,6 +130,8 @@ class PushWakeNotification {
         conversationTitle: conversationTitle,
         category: category,
         target: target,
+        accountPubkey: accountPubkey,
+        relayUrl: relayUrl,
       );
 }
 
@@ -245,10 +255,7 @@ Future<PushWakeResult> resolvePushWake({
     }
     final eligible = [
       for (final community in communities)
-        if (community.pushNotificationsEnabled &&
-            (community.nsec?.isNotEmpty ?? false) &&
-            community.pushSubscriptionState.authoritative.isNotEmpty)
-          community,
+        if (pushWakeCommunityEligible(community)) community,
     ];
     final tasks = [
       for (final community in eligible)
@@ -300,6 +307,21 @@ Future<PushWakeResult> resolvePushWake({
   }
 }
 
+/// Whether a wake reads [community]: push is on, it has a signing key and a
+/// subscription the relay has accepted.
+bool pushWakeCommunityEligible(Community community) =>
+    community.pushNotificationsEnabled &&
+    (community.nsec?.isNotEmpty ?? false) &&
+    community.pushSubscriptionState.authoritative.isNotEmpty;
+
+/// The account a wake reads [community] as: its public key, lowercase. Null
+/// when it has no usable key.
+String? pushWakeAccountPubkey(Community community) {
+  final nsec = community.nsec;
+  if (nsec == null || nsec.isEmpty) return null;
+  return (community.pubkey ?? pubkeyFromNsec(nsec))?.toLowerCase();
+}
+
 /// How long claims already running get to finish once the wake's budget is
 /// spent. Bounded, so a claim that never answers can't hold the wake.
 const _claimGrace = Duration(milliseconds: 250);
@@ -343,7 +365,7 @@ Future<void> _resolveCommunity(
   required DateTime Function() clock,
 }) async {
   final nsec = community.nsec!;
-  final mine = (community.pubkey ?? pubkeyFromNsec(nsec))?.toLowerCase();
+  final mine = pushWakeAccountPubkey(community);
   if (mine == null) throw StateError('Community has no usable key');
   final subscriptions = community.pushSubscriptionState.authoritative;
   final config = RelayConfig(baseUrl: community.relayUrl, nsec: nsec);
@@ -569,6 +591,8 @@ Future<void> _resolveCommunity(
           body: body,
           conversationId: '${community.id}:$channelId',
           category: category,
+          accountPubkey: mine,
+          relayUrl: community.relayUrl,
           target: PushWakeTarget(
             communityId: community.id,
             channelId: channelId,

@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:buzz/shared/community/community.dart';
+import 'package:buzz/shared/push/android_push_wake.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
+import 'package:buzz/shared/push/push_wake_runner.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
 import 'package:http/http.dart' as http;
@@ -41,6 +43,20 @@ class PushWakeFixture {
   /// over the same files.
   ShownMessageStore openStore() =>
       DirectoryShownMessageStore(directory, now: () => pushWakeClock);
+
+  /// The headless handler over a run that reads these relays' communities.
+  /// [loadNow] answers the handler's own read just before it posts, which is
+  /// where a sign-out that landed during the run shows; by default it sees the
+  /// communities as they are.
+  PushWakeChannelHandler handler({
+    Future<List<Community>> Function()? loadNow,
+    Duration? grace,
+  }) => PushWakeChannelHandler(
+    PushWakeRunner((budget) => wake(timeouts: PushWakeTimeouts(total: budget))),
+    loadCommunities:
+        loadNow ?? () async => [for (final r in relays) r.community],
+    revalidationGrace: grace ?? wakeRevalidationGrace,
+  );
 
   Future<PushWakeResult> wake({
     ShownMessageStore? store,

@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../community/community.dart';
+import '../community/community_storage.dart';
 import '../hosted/builderlab_account.dart';
 import '../http/app_http_client.dart';
 import '../hosted/hosted_relay_auth.dart';
@@ -55,11 +56,27 @@ Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) => {
   'unreported': result.unreported,
 };
 
+/// The longest the handler waits to read the communities again before it
+/// posts a wake's notifications.
+const wakeRevalidationGrace = Duration(milliseconds: 500);
+
 /// Answers the native handler's wake requests from a [PushWakeRunner].
+///
+/// The runner reads the communities when a pass starts, and a run can last
+/// seconds, so the account may sign out, leave a community or turn push off
+/// meanwhile. Before the notifications are handed over to be posted, they are
+/// checked against the communities as they are now, and any whose community,
+/// account, relay or push setting changed is dropped.
 class PushWakeChannelHandler {
-  PushWakeChannelHandler(this._runner);
+  PushWakeChannelHandler(
+    this._runner, {
+    required Future<List<Community>> Function() loadCommunities,
+    this.revalidationGrace = wakeRevalidationGrace,
+  }) : _loadCommunities = loadCommunities;
 
   final PushWakeRunner _runner;
+  final Future<List<Community>> Function() _loadCommunities;
+  final Duration revalidationGrace;
   Future<PushWakeResult>? _latest;
 
   /// Runs a wake, or joins the one in progress, within [remaining] when the
@@ -69,7 +86,37 @@ class PushWakeChannelHandler {
     // The runner hands every caller of one run the same future.
     if (identical(run, _latest)) return run.then((_) => joinedWake);
     _latest = run;
-    return run.then(pushWakeChannelPayload);
+    return run.then(_stillWanted).then(pushWakeChannelPayload);
+  }
+
+  /// [result] without the notifications whose community changed since they
+  /// were read. Those messages are already recorded as shown, and dropping
+  /// them is the point: the user no longer wants them.
+  ///
+  /// When the communities can't be read in time nothing can be checked, so the
+  /// error propagates instead of posting unchecked previews. The handler then
+  /// shows its generic notification, since the messages are lost to later
+  /// wakes.
+  Future<PushWakeResult> _stillWanted(PushWakeResult result) async {
+    if (result.notifications.isEmpty) return result;
+    final communities = await _loadCommunities().timeout(revalidationGrace);
+    final current = {
+      for (final community in communities)
+        if (pushWakeCommunityEligible(community)) community.id: community,
+    };
+    bool unchanged(PushWakeNotification notification) {
+      final community = current[notification.target.communityId];
+      return community != null &&
+          community.relayUrl == notification.relayUrl &&
+          pushWakeAccountPubkey(community) == notification.accountPubkey;
+    }
+
+    return PushWakeResult(
+      notifications: [...result.notifications.where(unchanged)],
+      failedCommunityIds: result.failedCommunityIds,
+      interrupted: result.interrupted,
+      unreported: result.unreported,
+    );
   }
 }
 
@@ -86,14 +133,17 @@ Future<void> runAndroidPushWake() async {
   useDartIoHttpOnly();
   final store = await _openShownMessageStore();
   final relayHeaders = _headlessRelayHeaders();
+  final communityStorage = CommunityStorage();
   final handler = PushWakeChannelHandler(
     PushWakeRunner(
       (budget) => resolvePushWake(
         store: store,
+        loadCommunities: communityStorage.loadAll,
         relayHeaders: relayHeaders,
         timeouts: PushWakeTimeouts(total: budget),
       ),
     ),
+    loadCommunities: communityStorage.loadAll,
   );
   androidPushWakeChannel.setMethodCallHandler(
     (call) => switch (call.method) {

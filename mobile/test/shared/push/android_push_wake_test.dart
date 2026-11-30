@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/android_push_wake.dart';
+import 'package:buzz/shared/push/push_subscription.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 import 'package:buzz/shared/push/push_wake_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,9 +29,7 @@ void main() {
       final dm = relay.dmChannel();
       final mention = relay.message(room, friend, 'look', mention: relay.me);
       final direct = relay.message(dm, friend, 'hello');
-      final handler = PushWakeChannelHandler(
-        PushWakeRunner((_) => fixture.wake()),
-      );
+      final handler = fixture.handler();
 
       final payload = await handler.wake();
 
@@ -68,9 +68,7 @@ void main() {
     test('reports a wake that could not read every community', () async {
       final relay = fixture.addCommunity();
       relay.unreachable = true;
-      final handler = PushWakeChannelHandler(
-        PushWakeRunner((_) => fixture.wake()),
-      );
+      final handler = fixture.handler();
 
       final payload = await handler.wake();
 
@@ -85,6 +83,7 @@ void main() {
           (_) async =>
               const PushWakeResult(notifications: [], unreported: true),
         ),
+        loadCommunities: () async => const [],
       ).wake();
       expect(lost['unreported'], isTrue);
     });
@@ -98,9 +97,7 @@ void main() {
         relay.message(dm, friend, 'hello');
         final hold = Completer<void>();
         relay.hold = hold;
-        final handler = PushWakeChannelHandler(
-          PushWakeRunner((_) => fixture.wake()),
-        );
+        final handler = fixture.handler();
 
         final first = handler.wake();
         final second = handler.wake();
@@ -116,9 +113,7 @@ void main() {
       final relay = fixture.addCommunity();
       final dm = relay.dmChannel();
       final friend = relay.person('Friend');
-      final handler = PushWakeChannelHandler(
-        PushWakeRunner((_) => fixture.wake()),
-      );
+      final handler = fixture.handler();
       relay.message(dm, friend, 'one');
       expect((await handler.wake())['notifications'] as List, hasLength(1));
 
@@ -139,6 +134,9 @@ void main() {
           budgets.add(budget);
           return fixture.wake(timeouts: PushWakeTimeouts(total: budget));
         }),
+        loadCommunities: () async => [
+          for (final r in fixture.relays) r.community,
+        ],
       );
       // A slow engine start leaves less than the runner's own budget; a sent
       // time past it, a missing one, or one already spent fall back to the
@@ -158,6 +156,123 @@ void main() {
           reason: '$arguments',
         );
       }
+    });
+  });
+
+  group('before the notifications are posted', () {
+    late FakePushRelay relay;
+
+    setUp(() {
+      relay = fixture.addCommunity();
+      relay.message(relay.dmChannel(), relay.person('Friend'), 'hello');
+    });
+
+    Future<List<Object?>> notifications(
+      Future<List<Community>> Function() loadNow,
+    ) async =>
+        (await fixture.handler(loadNow: loadNow).wake())['notifications']
+            as List<Object?>;
+
+    test('a community that is unchanged still posts', () async {
+      expect(await notifications(() async => [relay.community]), hasLength(1));
+    });
+
+    test('a community removed during the run posts nothing', () async {
+      expect(await notifications(() async => const []), isEmpty);
+    });
+
+    test('a community whose push was turned off posts nothing', () async {
+      final off = relay.community.copyWith(pushNotificationsEnabled: false);
+      expect(await notifications(() async => [off]), isEmpty);
+    });
+
+    test('a community whose subscription was cleared posts nothing', () async {
+      final cleared = relay.community.copyWith(
+        pushSubscriptionState: const BuzzPushLeaseSubscriptionState.desired(),
+      );
+      expect(await notifications(() async => [cleared]), isEmpty);
+    });
+
+    test('a community now signed in as someone else posts nothing', () async {
+      final other = FakePerson('Other');
+      final replaced = relay.community.copyWith(
+        pubkey: other.pubkey,
+        nsec: other.keys.nsec,
+      );
+      expect(await notifications(() async => [replaced]), isEmpty);
+    });
+
+    test('a community that moved to another relay posts nothing', () async {
+      final moved = relay.community.copyWith(
+        relayUrl: 'https://elsewhere.example.org',
+      );
+      expect(await notifications(() async => [moved]), isEmpty);
+    });
+
+    test('only the community that changed loses its notifications', () async {
+      final kept = fixture.addCommunity();
+      kept.message(kept.dmChannel(), kept.person('Other'), 'hi');
+      final payload = await fixture
+          .handler(loadNow: () async => [kept.community])
+          .wake();
+
+      expect(
+        [for (final n in payload['notifications'] as List) (n as Map)['body']],
+        ['hi'],
+      );
+    });
+
+    test('a community removed while the relay answers posts nothing', () async {
+      final hold = Completer<void>();
+      relay.hold = hold;
+      var removed = false;
+      final handler = fixture.handler(
+        loadNow: () async => removed ? const [] : [relay.community],
+      );
+
+      final payload = handler.wake();
+      // The sign-out lands while the relay is still thinking.
+      removed = true;
+      hold.complete();
+
+      expect((await payload)['notifications'], isEmpty);
+    });
+
+    test('communities that cannot be read fail the wake loudly', () async {
+      final unread = fixture.handler(
+        loadNow: () => Completer<List<Community>>().future,
+        grace: const Duration(milliseconds: 20),
+      );
+      await expectLater(unread.wake(), throwsA(isA<TimeoutException>()));
+
+      // The first wake recorded its message as shown, so this one has a new
+      // message to post.
+      relay.message(
+        relay.dmChannel(),
+        relay.person('Friend'),
+        'again',
+        age: const Duration(minutes: 1),
+      );
+      final broken = fixture.handler(
+        loadNow: () async => throw StateError('storage'),
+      );
+      await expectLater(broken.wake(), throwsA(isA<StateError>()));
+    });
+
+    test('a wake with nothing to post reads no communities again', () async {
+      relay.unreachable = true;
+      var reads = 0;
+      final payload = await fixture
+          .handler(
+            loadNow: () async {
+              reads++;
+              return [relay.community];
+            },
+          )
+          .wake();
+
+      expect(payload['incomplete'], isTrue);
+      expect(reads, 0);
     });
   });
 
