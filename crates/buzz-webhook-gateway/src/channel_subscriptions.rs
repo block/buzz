@@ -51,6 +51,22 @@ impl Drop for Session {
     }
 }
 
+enum Change {
+    None,
+    Remove(Uuid),
+    Compile(Uuid, Uuid),
+}
+
+async fn compile_rule(
+    event: Box<Event>,
+    artifact: Uuid,
+    channel: Uuid,
+) -> Result<Result<Rule, RuleError>, String> {
+    tokio::task::spawn_blocking(move || Rule::compile(&event, artifact, channel))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct RuleSet(BTreeMap<Uuid, (EventId, Option<Arc<Rule>>)>);
 
@@ -65,17 +81,38 @@ impl RuleSet {
         channels: &BTreeSet<Uuid>,
         agent: PublicKey,
     ) -> Result<bool, WsClientError> {
-        self.apply_with(
-            event,
-            channels,
-            agent,
-            |event, artifact, channel| async move {
-                tokio::task::spawn_blocking(move || Rule::compile(&event, artifact, channel))
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
-        .await
+        self.apply_with(event, channels, agent, compile_rule).await
+    }
+
+    fn change(&self, event: &Event, channels: &BTreeSet<Uuid>, agent: PublicKey) -> Change {
+        let Some(artifact) = tag(event, "d").and_then(|value| Uuid::parse_str(value).ok()) else {
+            return Change::None;
+        };
+        let channel = tag(event, "h").and_then(|value| Uuid::parse_str(value).ok());
+        let agent_hex = agent.to_hex();
+        let Some(channel) = channel.filter(|channel| {
+            event.kind.as_u16() == subscription_artifact::KIND
+                && tag(event, "op") != Some("delete")
+                && tag(event, "type") == Some(subscription_artifact::RECORD_TYPE)
+                && channels.contains(channel)
+                && subscription_artifact::id(*channel, agent) == artifact
+                && event.tags.iter().any(|tag| {
+                    matches!(
+                        tag.as_slice(),
+                        [name, value, ..] if name == "p" && value == &agent_hex
+                    )
+                })
+        }) else {
+            return if self.0.contains_key(&artifact) {
+                Change::Remove(artifact)
+            } else {
+                Change::None
+            };
+        };
+        if self.0.get(&artifact).is_some_and(|(id, _)| *id == event.id) {
+            return Change::None;
+        }
+        Change::Compile(artifact, channel)
     }
 
     async fn apply_with<F, Fut>(
@@ -89,30 +126,12 @@ impl RuleSet {
         F: FnOnce(Box<Event>, Uuid, Uuid) -> Fut,
         Fut: Future<Output = Result<Result<Rule, RuleError>, String>>,
     {
-        let Some(artifact) = tag(&event, "d").and_then(|value| Uuid::parse_str(value).ok()) else {
-            return Ok(false);
-        };
-        let channel = tag(&event, "h").and_then(|value| Uuid::parse_str(value).ok());
-        let agent_hex = agent.to_hex();
-        let Some(channel) = channel.filter(|channel| {
-            event.kind.as_u16() == subscription_artifact::KIND
-                && tag(&event, "op") != Some("delete")
-                && tag(&event, "type") == Some(subscription_artifact::RECORD_TYPE)
-                && channels.contains(channel)
-                && subscription_artifact::id(*channel, agent) == artifact
-                && event.tags.iter().any(|tag| {
-                    matches!(
-                        tag.as_slice(),
-                        [name, value, ..] if name == "p" && value == &agent_hex
-                    )
-                })
-        }) else {
-            return Ok(self.0.remove(&artifact).is_some());
+        let (artifact, channel) = match self.change(&event, channels, agent) {
+            Change::None => return Ok(false),
+            Change::Remove(artifact) => return Ok(self.0.remove(&artifact).is_some()),
+            Change::Compile(artifact, channel) => (artifact, channel),
         };
         let event_id = event.id;
-        if self.0.get(&artifact).is_some_and(|(id, _)| *id == event_id) {
-            return Ok(false);
-        }
         let compiled = compile(event, artifact, channel)
             .await
             .map_err(WsClientError::UnexpectedMessage)?;
@@ -184,16 +203,15 @@ impl ChannelSubscriptions {
                 let identity = Arc::new(());
                 let task_identity = identity.clone();
                 let sessions = self.sessions.clone();
-                let task = tokio::spawn(async move {
-                    run_until_idle(url, signer, agent, sender, activity_rx).await;
-                    let mut sessions = sessions.lock().await;
-                    if sessions
-                        .get(&key)
-                        .is_some_and(|session| Arc::ptr_eq(&session.identity, &task_identity))
-                    {
-                        sessions.remove(&key);
-                    }
-                });
+                let task = tokio::spawn(run_until_idle(
+                    url,
+                    signer,
+                    sender,
+                    activity_rx,
+                    sessions,
+                    key,
+                    task_identity,
+                ));
                 Session {
                     rules: receiver,
                     task,
@@ -219,18 +237,28 @@ impl ChannelSubscriptions {
 async fn run_until_idle(
     url: String,
     signer: Arc<dyn NostrSigner>,
-    agent: PublicKey,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
     mut activity: watch::Receiver<Instant>,
+    sessions: Arc<Mutex<HashMap<(String, PublicKey), Session>>>,
+    key: (String, PublicKey),
+    identity: Arc<()>,
 ) {
     tokio::select! {
-        () = supervise(url, signer, agent, sender.clone()) => {},
+        () = supervise(url, signer, key.1, sender.clone()) => {},
         () = async {
             loop {
                 let deadline = *activity.borrow_and_update() + IDLE_TIMEOUT;
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => {
-                        if Instant::now() >= *activity.borrow() + IDLE_TIMEOUT { break; }
+                        let mut sessions = sessions.lock().await;
+                        if let Some(session) = sessions.get(&key) {
+                            if !Arc::ptr_eq(&session.identity, &identity) { return; }
+                            if Instant::now() >= *session.activity.borrow() + IDLE_TIMEOUT {
+                                sender.send_replace(None);
+                                sessions.remove(&key);
+                                return;
+                            }
+                        } else { return; }
                     }
                     result = activity.changed() => if result.is_err() { break; },
                 }
@@ -252,10 +280,12 @@ async fn supervise(
         let mut healthy_since = None;
         let result = sync_session(&url, &signer, agent, &sender, &mut healthy_since).await;
         sender.send_replace(None);
-        cap_ms = next_cap(
+        let (next, wait) = reconnect_wait(
             cap_ms,
+            result.is_ok(),
             healthy_since.is_some_and(|started: Instant| started.elapsed() >= HEALTHY_SESSION),
         );
+        cap_ms = next;
         match result {
             Ok(()) => tracing::debug!(%url, "refreshing webhook channel subscriptions"),
             Err(error) => {
@@ -263,15 +293,17 @@ async fn supervise(
             }
         }
         // Draw jitter from the same system RNG used for random UUIDs.
-        tokio::time::sleep(jitter(cap_ms)).await;
+        tokio::time::sleep(jitter(wait)).await;
     }
 }
 
-fn next_cap(cap_ms: u64, healthy: bool) -> u64 {
-    if healthy {
-        500
+fn reconnect_wait(cap_ms: u64, deliberate: bool, healthy: bool) -> (u64, u64) {
+    let cap = if healthy { 500 } else { cap_ms };
+    if deliberate {
+        (cap, 500)
     } else {
-        (cap_ms * 2).min(30_000)
+        let next = (cap * 2).min(30_000);
+        (next, next)
     }
 }
 
@@ -310,21 +342,7 @@ async fn sync_session(
                 subscription_id,
                 event,
             } if subscription_id.starts_with("rules-") => {
-                apply_live(
-                    &mut rules,
-                    event,
-                    &channels,
-                    agent,
-                    sender,
-                    |event, artifact, channel| async move {
-                        tokio::task::spawn_blocking(move || {
-                            Rule::compile(&event, artifact, channel)
-                        })
-                        .await
-                        .map_err(|error| error.to_string())
-                    },
-                )
-                .await?;
+                apply_live(&mut rules, event, &channels, agent, sender, compile_rule).await?;
             }
             RelayMessage::Closed {
                 subscription_id,
@@ -349,6 +367,9 @@ where
     F: FnOnce(Box<Event>, Uuid, Uuid) -> Fut,
     Fut: Future<Output = Result<Result<Rule, RuleError>, String>>,
 {
+    if matches!(rules.change(&event, channels, agent), Change::None) {
+        return Ok(());
+    }
     sender.send_replace(None);
     rules.apply_with(event, channels, agent, compile).await?;
     sender.send_replace(Some(Arc::new(rules.clone())));
@@ -685,24 +706,38 @@ mod tests {
         let agent = keys.public_key();
         let signer: Arc<dyn NostrSigner> = Arc::new(keys);
         let (sender, receiver) = watch::channel(Some(Arc::new(RuleSet::default())));
-        let (_activity, activity_rx) = watch::channel(Instant::now() - IDLE_TIMEOUT);
+        let (activity, activity_rx) = watch::channel(Instant::now() - IDLE_TIMEOUT);
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let key = ("example.org".to_owned(), agent);
+        let identity = Arc::new(());
+        sessions.lock().await.insert(
+            key.clone(),
+            Session {
+                rules: receiver.clone(),
+                task: tokio::spawn(std::future::pending()),
+                activity,
+                identity: identity.clone(),
+            },
+        );
         timeout(
             Duration::from_secs(1),
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
                 signer,
-                agent,
                 sender,
                 activity_rx,
+                sessions,
+                key,
+                identity,
             ),
         )
         .await
         .unwrap();
         assert!(receiver.borrow().is_none());
-        assert_eq!(next_cap(500, false), 1000);
-        assert_eq!(next_cap(1000, false), 2000);
-        assert_eq!(next_cap(30_000, false), 30_000);
-        assert_eq!(next_cap(8000, true), 500);
+        assert_eq!(reconnect_wait(500, false, false), (1000, 1000));
+        assert_eq!(reconnect_wait(1000, false, false), (2000, 2000));
+        assert_eq!(reconnect_wait(30_000, false, false), (30_000, 30_000));
+        assert_eq!(reconnect_wait(8000, false, true), (1000, 1000));
         assert!(check_membership_limit(999).is_ok());
         assert!(check_membership_limit(1000)
             .unwrap_err()
@@ -711,5 +746,102 @@ mod tests {
         for _ in 0..10 {
             assert!((250..500).contains(&jitter(500).as_millis()));
         }
+    }
+
+    #[tokio::test]
+    async fn lookup_wins_over_idle_retirement_queued_at_boundary() {
+        use crate::signer::GatewayKeySigner;
+        let keys = Keys::generate();
+        let agent = keys.public_key();
+        let signer: Arc<dyn NostrSigner> = Arc::new(keys.clone());
+        let source = Arc::new(ChannelSubscriptions::new(
+            RelayScheme::Http,
+            Arc::new(GatewayKeySigner::new(keys)),
+        ));
+        let key = ("example.org".to_owned(), agent);
+        let identity = Arc::new(());
+        let old = Arc::new(RuleSet::default());
+        let (sender, receiver) = watch::channel(Some(old.clone()));
+        let (activity, activity_rx) = watch::channel(Instant::now() - IDLE_TIMEOUT);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let sessions = source.sessions.clone();
+        let task_sessions = sessions.clone();
+        let task_key = key.clone();
+        let task_identity = identity.clone();
+        let mut locked = sessions.lock().await;
+        let task = tokio::spawn(async move {
+            start_rx.await.unwrap();
+            run_until_idle(
+                "ws://127.0.0.1:1".into(),
+                signer,
+                sender,
+                activity_rx,
+                task_sessions,
+                task_key,
+                task_identity,
+            )
+            .await;
+        });
+        locked.insert(
+            key.clone(),
+            Session {
+                rules: receiver,
+                task,
+                activity,
+                identity,
+            },
+        );
+        let lookup_source = source.clone();
+        let lookup =
+            tokio::spawn(
+                async move { lookup_source.snapshot("example.org", Uuid::new_v4()).await },
+            );
+        tokio::task::yield_now().await;
+        start_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        drop(locked);
+        let snapshot = timeout(Duration::from_secs(1), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&snapshot.rules, &old));
+        tokio::task::yield_now().await;
+        assert!(snapshot.is_current());
+        assert!(sessions.lock().await.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn repeated_head_keeps_published_snapshot_current() {
+        let agent = Keys::generate().public_key();
+        let channel = Uuid::new_v4();
+        let channels = BTreeSet::from([channel]);
+        let event = test_head(channel, agent, "true");
+        let mut rules = RuleSet::default();
+        rules.apply(event.clone(), &channels, agent).await.unwrap();
+        let old = Arc::new(rules.clone());
+        let (sender, receiver) = watch::channel(Some(old.clone()));
+        let snapshot = Snapshot {
+            rules: old,
+            receiver,
+        };
+        apply_live(&mut rules, event, &channels, agent, &sender, compile_rule)
+            .await
+            .unwrap();
+        assert!(snapshot.is_current());
+        assert!(!snapshot.receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn deliberate_resync_uses_minimum_wait_without_changing_cap() {
+        let mut cap = 8_000;
+        for _ in 0..5 {
+            let (next, wait) = reconnect_wait(cap, true, false);
+            assert_eq!(wait, 500);
+            assert_eq!(next, cap);
+            cap = next;
+        }
+        assert_eq!(reconnect_wait(cap, false, false), (16_000, 16_000));
+        assert_eq!(reconnect_wait(cap, true, true), (500, 500));
     }
 }
