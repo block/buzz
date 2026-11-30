@@ -427,6 +427,12 @@ pub async fn swap(
     .transpose()
 }
 
+/// One repository's push receipts, through `idx_audit_git_landed`.
+const INTRODUCERS_SQL: &str = "SELECT DISTINCT coalesce(encode(u.agent_owner_pubkey,'hex'), a.detail->>'for', encode(a.actor_pubkey,'hex')) \
+     FROM audit_log a LEFT JOIN users u ON u.community_id=a.community_id AND u.pubkey=a.actor_pubkey \
+     WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push' \
+       AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])";
+
 /// All principals who brought any of these commits on any ref. For legacy
 /// push receipts without commit lists, conservatively exclude that pusher.
 /// Without a complete commit list, exclude every prior pusher.
@@ -437,17 +443,12 @@ pub async fn introducers(
     commits: Option<&[String]>,
 ) -> Result<Vec<String>> {
     let community = tx.community();
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT coalesce(encode(u.agent_owner_pubkey,'hex'), a.detail->>'for', encode(a.actor_pubkey,'hex')) \
-         FROM audit_log a LEFT JOIN users u ON u.community_id=a.community_id AND u.pubkey=a.actor_pubkey \
-         WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push' \
-           AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])"
-     )
-    .bind(community.as_uuid())
-    .bind(repo.to_string())
-    .bind(commits)
-    .fetch_all(tx.conn())
-    .await?)
+    Ok(sqlx::query_scalar(INTRODUCERS_SQL)
+        .bind(community.as_uuid())
+        .bind(repo.to_string())
+        .bind(commits)
+        .fetch_all(tx.conn())
+        .await?)
 }
 
 impl Db {

@@ -526,3 +526,82 @@ async fn an_archive_racing_a_land_changes_nothing() {
     land.commit().await.expect("commit");
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m1"));
 }
+
+/// Prior introducers come from the repository's own push receipts through
+/// their index, not a scan of the community's whole audit history.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn introducers_read_only_this_repositorys_receipts() {
+    let f = fixture().await;
+    let (alice, bob) = (hex::encode(pk()), hex::encode(pk()));
+    // A long history: reads of this repository and lands on others.
+    sqlx::query(
+        "INSERT INTO audit_log (community_id, seq, hash, action, actor_pubkey, object_id, detail) \
+         SELECT $1, n, decode(lpad(to_hex(n), 64, '0'), 'hex'), \
+                CASE WHEN n % 2 = 0 THEN 'git_read' ELSE 'git_landed' END, decode($2, 'hex'), \
+                CASE WHEN n % 2 = 0 THEN $3 ELSE 'other-' || n END, \
+                jsonb_build_object('kind', 'push', 'brought', jsonb_build_array('c')) \
+         FROM generate_series(1, 20000) n",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&bob)
+    .bind(f.repo.to_string())
+    .execute(&f.pool)
+    .await
+    .expect("history");
+    for (seq, brought) in [(20001_i64, "c"), (20002, "d")] {
+        sqlx::query(
+            "INSERT INTO audit_log (community_id, seq, hash, action, actor_pubkey, object_id, detail) \
+             VALUES ($1, $2, decode(lpad(to_hex($2), 64, '0'), 'hex'), 'git_landed', decode($3, 'hex'), $4, \
+                     jsonb_build_object('kind', 'push', 'brought', jsonb_build_array($5::text)))",
+        )
+        .bind(f.community.as_uuid())
+        .bind(seq)
+        .bind(&alice)
+        .bind(f.repo.to_string())
+        .bind(brought)
+        .execute(&f.pool)
+        .await
+        .expect("receipt");
+    }
+    sqlx::raw_sql("ANALYZE audit_log")
+        .execute(&f.pool)
+        .await
+        .expect("analyze");
+    let mut tx = f.tx().await;
+    let commits = vec!["c".to_owned()];
+    assert_eq!(
+        introducers(&mut tx, &f.repo, Some(&commits))
+            .await
+            .expect("introducers"),
+        vec![alice.clone()]
+    );
+    // Only a fixed EXPLAIN prefix and the production SQL are concatenated.
+    let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) {INTRODUCERS_SQL}");
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+        .bind(f.community.as_uuid())
+        .bind(f.repo.to_string())
+        .bind(Some(&commits))
+        .fetch_one(tx.conn())
+        .await
+        .expect("explain");
+    fn indexes(node: &serde_json::Value, found: &mut Vec<String>) {
+        assert!(
+            node["Node Type"] != "Seq Scan" || node["Relation Name"] != "audit_log",
+            "audit_log scanned: {node}"
+        );
+        if let Some(index) = node["Index Name"].as_str() {
+            found.push(index.to_owned());
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            indexes(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    indexes(&plan[0]["Plan"], &mut found);
+    assert!(
+        found.iter().any(|index| index == "idx_audit_git_landed"),
+        "{found:?}: {plan}"
+    );
+    tx.rollback().await.expect("rollback");
+}
