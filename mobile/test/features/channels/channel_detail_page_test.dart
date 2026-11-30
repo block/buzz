@@ -13993,7 +13993,7 @@ void main() {
               of: find.byType(UserProfileSheet),
               matching: find.text('npub1kzc…uyv8'),
             ),
-            findsNWidgets(2),
+            findsOneWidget,
           );
           // The full hex key is never rendered either.
           expect(find.text(bobPubkey), findsNothing);

@@ -119,6 +119,10 @@ class ProfileDetails {
   final ({double latitude, double longitude})? coordinates;
 }
 
+String profilePublicKeyLabel(String npub) => npub.length <= 10
+    ? npub
+    : '${npub.substring(0, 5)}…${npub.substring(npub.length - 5)}';
+
 class ProfileDetailsCards extends StatelessWidget {
   const ProfileDetailsCards({
     super.key,
@@ -145,6 +149,26 @@ class ProfileDetailsCards extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final npub = publicKey;
+    final keyRow = npub == null
+        ? null
+        : Semantics(
+            button: onCopyKey != null,
+            label: onCopyKey == null
+                ? 'Public key unavailable'
+                : copied
+                ? 'Copied public key'
+                : 'Copy public key',
+            value: npub,
+            onTap: onCopyKey,
+            excludeSemantics: true,
+            child: _ArtworkFact(
+              label: 'Public key',
+              value: onCopyKey == null ? npub : profilePublicKeyLabel(npub),
+              onTap: onCopyKey,
+              copied: copied,
+            ),
+          );
     final hasLocation =
         (details.city?.trim().isNotEmpty ?? false) ||
         _locations.containsKey(details.timeZone) ||
@@ -266,6 +290,7 @@ class ProfileDetailsCards extends StatelessWidget {
                     ),
                     const SizedBox(height: 16),
                   ],
+                  ?keyRow,
                 ]
                 .map(
                   (child) => child is _TeamStrip || horizontalInset == 0
@@ -353,21 +378,8 @@ class ProfileDetailsCards extends StatelessWidget {
               ],
             ),
         if (hasLocation) _LocationCard(details: details, avatarUrl: avatarUrl),
-        if (publicKey != null)
-          AppListCard(
-            outlined: true,
-            iconColumnWidth: Grid.md,
-            horizontalPadding: 0,
-            children: [
-              _ProfileRow(
-                label: 'Public key',
-                value: publicKey!,
-                icon: BuzzIcons.hash,
-                onCopy: onCopyKey,
-                copied: copied,
-              ),
-            ],
-          ),
+        if (keyRow != null)
+          Align(alignment: AlignmentDirectional.centerStart, child: keyRow),
       ],
     );
   }
@@ -466,7 +478,13 @@ class _FactRows extends StatelessWidget {
 }
 
 class _ArtworkFact extends StatelessWidget {
-  const _ArtworkFact({required this.label, required this.value, this.onTap});
+  const _ArtworkFact({
+    required this.label,
+    required this.value,
+    this.onTap,
+    this.copied = false,
+  });
+  final bool copied;
   final String label, value;
   final VoidCallback? onTap;
   @override
@@ -493,7 +511,10 @@ class _ArtworkFact extends StatelessWidget {
                 padding: const EdgeInsetsDirectional.only(start: Grid.half),
                 child: Transform.translate(
                   offset: Offset(0, 2 / MediaQuery.devicePixelRatioOf(context)),
-                  child: const Icon(BuzzIcons.copy, size: 14),
+                  child: Icon(
+                    copied ? BuzzIcons.check : BuzzIcons.copy,
+                    size: 14,
+                  ),
                 ),
               ),
           ],
@@ -515,7 +536,6 @@ class _ProfileRow extends StatelessWidget {
     required this.label,
     required this.value,
     this.onCopy,
-    this.copied = false,
     this.onOpen,
     this.portrait,
   });
@@ -523,7 +543,6 @@ class _ProfileRow extends StatelessWidget {
   final IconData icon;
   final String label, value;
   final VoidCallback? onCopy, onOpen;
-  final bool copied;
   @override
   Widget build(BuildContext context) {
     if (portrait case final avatar?) {
@@ -546,9 +565,7 @@ class _ProfileRow extends StatelessWidget {
       icon: icon,
       title: label,
       subtitle: value.isEmpty ? null : value,
-      trailing: onCopy == null
-          ? null
-          : Icon(copied ? BuzzIcons.check : BuzzIcons.copy, size: 16),
+      trailing: onCopy == null ? null : const Icon(BuzzIcons.copy, size: 16),
       onTap: onCopy ?? onOpen,
     );
   }

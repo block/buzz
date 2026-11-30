@@ -19,6 +19,8 @@ import '../../shared/widgets/buzz_toast.dart';
 import '../../shared/identity_names/identity_names.dart';
 import '../../shared/identity_names/identity_names_provider.dart';
 import '../../shared/relay/relay.dart';
+import '../../shared/hosted/organization_environment.dart';
+import '../../shared/hosted/hosted_environment.dart';
 import '../../shared/theme/theme.dart';
 import '../../shared/utils/string_utils.dart';
 import '../../shared/widgets/avatar_shape.dart';
@@ -244,7 +246,13 @@ class UserProfileSheet extends HookConsumerWidget {
     // Canonical npub for the copy action; null when [pubkey] is not a valid
     // identity, in which case the copy tile is disabled — an invalid key is
     // never placed on the clipboard.
-    final npub = fullNpub(pubkey);
+    final relay = Uri.parse(
+      ref.watch(relayConfigProvider.select((c) => c.baseUrl)),
+    );
+    final showPublicKey =
+        !(OrganizationEnvironment.protects(relay) ||
+            HostedEnvironment.requiresAuth(relay.host));
+    final npub = showPublicKey ? fullNpub(pubkey) : null;
 
     // Keep the opening surface's comparison context and qualified identity.
     final opener = names;
@@ -509,64 +517,67 @@ class UserProfileSheet extends HookConsumerWidget {
             children: [
               if (isAgent) ...[
                 if (agentIdentity != null) Builder(builder: agentIdentity!),
-                AppListCard(
-                  outlined: true,
-                  label: 'Public key',
-                  horizontalPadding: 0,
-                  children: [
-                    Semantics(
-                      button: true,
-                      enabled: npub != null,
-                      label: copied.value
-                          ? 'Copied public key'
-                          : 'Copy public key',
-                      value: npub,
-                      liveRegion: true,
-                      child: Tooltip(
-                        message: 'Copy public key',
-                        excludeFromSemantics: true,
-                        child: InkWell(
-                          onTap: npub == null ? null : copyPublicKey,
-                          child: Padding(
-                            padding: const EdgeInsets.all(Grid.xs),
-                            child: ExcludeSemantics(
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      npub ?? 'Public key unavailable',
-                                      style: context.textTheme.bodySmall,
+                if (showPublicKey)
+                  AppListCard(
+                    outlined: true,
+                    label: 'Public key',
+                    horizontalPadding: 0,
+                    children: [
+                      Semantics(
+                        button: true,
+                        enabled: npub != null,
+                        label: copied.value
+                            ? 'Copied public key'
+                            : 'Copy public key',
+                        value: npub,
+                        liveRegion: true,
+                        child: Tooltip(
+                          message: 'Copy public key',
+                          excludeFromSemantics: true,
+                          child: InkWell(
+                            onTap: npub == null ? null : copyPublicKey,
+                            child: Padding(
+                              padding: const EdgeInsets.all(Grid.xs),
+                              child: ExcludeSemantics(
+                                child: Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        npub == null
+                                            ? 'Public key unavailable'
+                                            : profilePublicKeyLabel(npub),
+                                        style: context.textTheme.bodySmall,
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(width: Grid.xs),
-                                  AnimatedSwitcher(
-                                    duration: profileReduceMotion(context)
-                                        ? Duration.zero
-                                        : const Duration(milliseconds: 180),
-                                    switchInCurve: Curves.easeOutCubic,
-                                    switchOutCurve: Curves.easeInCubic,
-                                    transitionBuilder: (child, animation) =>
-                                        ScaleTransition(
-                                          scale: animation,
-                                          child: child,
-                                        ),
-                                    child: Icon(
-                                      copied.value
-                                          ? BuzzIcons.check
-                                          : BuzzIcons.copy,
-                                      key: ValueKey(copied.value),
-                                      size: 18,
+                                    const SizedBox(width: Grid.xs),
+                                    AnimatedSwitcher(
+                                      duration: profileReduceMotion(context)
+                                          ? Duration.zero
+                                          : const Duration(milliseconds: 180),
+                                      switchInCurve: Curves.easeOutCubic,
+                                      switchOutCurve: Curves.easeInCubic,
+                                      transitionBuilder: (child, animation) =>
+                                          ScaleTransition(
+                                            scale: animation,
+                                            child: child,
+                                          ),
+                                      child: Icon(
+                                        copied.value
+                                            ? BuzzIcons.check
+                                            : BuzzIcons.copy,
+                                        key: ValueKey(copied.value),
+                                        size: 18,
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
                 if (agentSettings != null) Builder(builder: agentSettings!),
               ] else
                 ProfileDetailsCards(
@@ -576,7 +587,7 @@ class UserProfileSheet extends HookConsumerWidget {
                   ldap: verified?.username,
                   username: verified?.username ?? nip05,
                   avatarUrl: avatarUrl,
-                  publicKey: npub == null ? 'Unavailable' : shortPubkey(npub),
+                  publicKey: showPublicKey ? npub ?? 'Unavailable' : null,
                   onLead: onLead ?? (lead) => _openLead(context, lead),
                   onCopyKey: npub == null ? null : copyPublicKey,
                   copied: copied.value,

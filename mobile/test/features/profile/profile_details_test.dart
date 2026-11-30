@@ -205,7 +205,6 @@ void main() {
                       about: width == 264 ? '  ' : 'Profile biography',
                       username: 'alex',
                       ldap: 'alex',
-                      publicKey: 'npub-example',
                     ),
                   ),
                 ),
@@ -217,7 +216,6 @@ void main() {
       final team = tester.getTopLeft(find.text('Team'));
       final tenure = tester.getTopLeft(find.text('Tenure'));
       expect(find.text('Public key'), findsNothing);
-      expect(find.text('npub-example'), findsNothing);
       expect(find.text('Team'), findsOneWidget);
       expect(find.text('Design'), findsOneWidget);
       expect(find.text('Org'), findsNothing);

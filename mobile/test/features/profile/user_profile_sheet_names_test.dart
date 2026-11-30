@@ -6,6 +6,9 @@ import 'package:buzz/shared/widgets/navigation_backdrop.dart';
 import 'package:buzz/features/profile/profile_sheet_layout.dart';
 import 'package:buzz/shared/widgets/native_profile_sheet.dart';
 import 'package:flutter/services.dart';
+import 'package:buzz/shared/relay/relay_provider.dart';
+import 'package:buzz/shared/hosted/builderlab_build.dart';
+import 'package:buzz/shared/utils/string_utils.dart';
 import 'package:buzz/shared/widgets/buzz_toast.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_directory.dart';
@@ -125,6 +128,97 @@ void main() {
       findsNothing,
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('people profiles copy the full npub from the compact label', (
+    tester,
+  ) async {
+    final npub = fullNpub(scout)!;
+    String? clipboard;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard = call.arguments['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          userCacheProvider.overrideWith(
+            () => _UserCache({scout: UserProfile(pubkey: scout)}),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(body: UserProfileSheet(pubkey: scout)),
+        ),
+      ),
+    );
+    final row = find.bySemanticsLabel('Copy public key');
+    expect(find.text('Public key'), findsOneWidget);
+    expect(
+      find.text('${npub.substring(0, 5)}…${npub.substring(npub.length - 5)}'),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(row);
+    await tester.tap(row);
+    await tester.pump();
+    expect(clipboard, npub);
+    expect(find.bySemanticsLabel('Copied public key'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+  }, variant: TargetPlatformVariant.mobile());
+
+  for (final agent in [false, true]) {
+    testWidgets(
+      'public key follows community sign-in on an open profile (agent: $agent)',
+      (tester) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              userCacheProvider.overrideWith(
+                () => _UserCache({scout: UserProfile(pubkey: scout)}),
+              ),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: Scaffold(
+                body: UserProfileSheet(pubkey: scout, agentPresentation: agent),
+              ),
+            ),
+          ),
+        );
+        final scope = ProviderScope.containerOf(
+          tester.element(find.byType(UserProfileSheet)),
+        );
+        final config = scope.read(relayConfigProvider.notifier);
+        final managedHost =
+            BuilderlabBuild.relayDomains.firstOrNull ?? 'managed.example';
+        config.update(baseUrl: 'https://$managedHost');
+        await tester.pump();
+        final managedBuild = BuilderlabBuild.distribution != null;
+        expect(
+          find.text('Public key'),
+          managedBuild ? findsNothing : findsOneWidget,
+        );
+        expect(
+          find.bySemanticsLabel('Copy public key'),
+          managedBuild ? findsNothing : findsOneWidget,
+        );
+        config.update(baseUrl: 'https://self-hosted.invalid');
+        await tester.pump();
+        expect(find.text('Public key'), findsOneWidget);
+        expect(find.bySemanticsLabel('Copy public key'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
+    );
+  }
 
   for (final hasPubkey in [true, false]) {
     testWidgets(
