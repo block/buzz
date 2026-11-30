@@ -58,7 +58,10 @@ pub(super) fn open_report(path: &Path, id: uuid::Uuid, delete: bool) -> anyhow::
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
-        ensure!(last == [b'\n'], "existing report ends in an incomplete row");
+        ensure!(
+            last[0] == b'\n',
+            "existing report ends in an incomplete row"
+        );
     }
     writeln!(
         file,
