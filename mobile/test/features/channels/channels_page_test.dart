@@ -639,17 +639,33 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Active in the past'), findsNothing);
       await _chooseSectionOption(tester, 'View', 'Active');
-      await _chooseSectionOption(tester, 'Active in the past', '7 days');
+      await _chooseSectionOption(tester, 'Active in the past', '3 days');
+      await _chooseSectionOption(tester, 'Active in the past', 'Custom…');
+      expect(find.text('Active in the past'), findsNothing);
+      await tester.drag(find.byType(ListWheelScrollView), const Offset(0, -44));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('3 days'), findsOneWidget);
+      await _chooseSectionOption(tester, 'Active in the past', 'Custom…');
+      final wheel = tester.widget<ListWheelScrollView>(
+        find.byType(ListWheelScrollView),
+      );
+      (wheel.controller! as FixedExtentScrollController).jumpToItem(10);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Use period'));
+      await tester.pumpAndSettle();
+      expect(find.text('11 days'), findsOneWidget);
       expect(manager.store.modeFor('channels'), ChannelFilterMode.unreads);
       await tester.tap(find.byTooltip('Apply changes'));
       await tester.pumpAndSettle();
       expect(manager.store.modeFor('channels'), ChannelFilterMode.active);
-      expect(manager.store.windowFor('channels'), 7 * 86400);
+      expect(manager.store.windowFor('channels'), 11 * 86400);
       await tester.tap(find.byTooltip('Team options'));
       await tester.pumpAndSettle();
       final days = tester.widget<AppListRow>(
         find.ancestor(
-          of: find.text('7 days'),
+          of: find.text('11 days'),
           matching: find.byType(AppListRow),
         ),
       );
@@ -3936,7 +3952,8 @@ void main() {
         'description': '',
         'ttl': null,
       });
-      expect(find.text('Bad state: Try again'), findsOneWidget);
+      // A StateError shows its message, not Dart's `Bad state: ` wrapper.
+      expect(find.text('Try again'), findsOneWidget);
       expectSingleFieldLabels();
 
       final nameField = tester.widget<TextField>(
@@ -4001,48 +4018,57 @@ void main() {
     },
   );
 
-  testWidgets('create channel sheet shows a taken-name refusal as plain text', (
-    tester,
-  ) async {
-    await tester.pumpWidget(
-      buildTestable(
-        overrides: [
-          channelsProvider.overrideWith(() => _FakeNotifier(testChannels)),
-          // Same shape relay_session completes a refused publish with.
-          channelActionsProvider.overrideWith(
-            (ref) => _RefusingCreateActions(
-              Exception(
-                'invalid: an open channel named "Launch" already exists',
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'create channel sheet shows refusals and lost connections as plain text',
+    (tester) async {
+      // Same shape relay_session completes a refused publish with.
+      final actions = _RefusingCreateActions(
+        Exception('invalid: an open channel named "Launch" already exists'),
+      );
+      await tester.pumpWidget(
+        buildTestable(
+          overrides: [
+            channelsProvider.overrideWith(() => _FakeNotifier(testChannels)),
+            channelActionsProvider.overrideWith((ref) => actions),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Create'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('New channel'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const Key('create-channel-name')),
-      'Launch',
-    );
-    await tester.pump();
-    // The sheet submits from the keyboard's done action.
-    await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Create'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New channel'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('create-channel-name')),
+        'Launch',
+      );
+      await tester.pump();
+      // The sheet submits from the keyboard's done action.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
 
-    expect(
-      find.text('An open channel named "Launch" already exists'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('Exception'), findsNothing);
-    expect(find.textContaining('invalid:'), findsNothing);
-    // The sheet stays open so the user can pick another name.
-    expect(find.text('New channel'), findsOneWidget);
-  });
+      expect(
+        find.text('An open channel named "Launch" already exists'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Exception'), findsNothing);
+      expect(find.textContaining('invalid:'), findsNothing);
+      // The sheet stays open so the user can pick another name.
+      expect(find.text('New channel'), findsOneWidget);
+
+      // Retrying after the connection drops replaces the refusal.
+      actions.error = RelayNotConnectedError();
+      await tester.tap(find.byKey(const Key('create-channel-submit')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Couldn’t create channel. No connection.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('already exists'), findsNothing);
+      expect(find.textContaining('Bad state'), findsNothing);
+    },
+  );
 
   dmRecipientLayoutTests(
     (overrides) => buildTestable(
@@ -5427,7 +5453,7 @@ class _CreateSheetActions implements ChannelActions {
 class _RefusingCreateActions implements ChannelActions {
   _RefusingCreateActions(this.error);
 
-  final Object error;
+  Object error;
 
   @override
   Future<Channel> createChannel({
