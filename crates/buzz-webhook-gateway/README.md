@@ -316,6 +316,9 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 
 ## Limits
 
+- **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
+  channel memberships; reaching the limit prevents subscription sync.
+
 - **One identity signs every message.** `BUZZ_WEBHOOK_SIGNING_KEY` authors
   all messages, through the placeholder `GatewayKeySigner` in `src/signer.rs`.
 - **No federated identity.** A community that enforces NIP-FI refuses the

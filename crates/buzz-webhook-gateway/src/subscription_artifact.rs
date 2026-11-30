@@ -1,5 +1,5 @@
 //! The channel-owned webhook subscription record (NIP-AR kind 45010).
-use crate::filter::{compile_filter, compile_transform, Filter, Transform};
+use crate::filter::{compile_filter, compile_transform, CompileError, Filter, Transform};
 use nostr::{Event, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,19 +47,29 @@ pub(crate) struct Rule {
     _transform: Option<Transform>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RuleError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Compile(#[from] CompileError),
+}
+
 impl Rule {
-    pub(crate) fn compile(event: &Event, artifact: Uuid, channel: Uuid) -> Result<Self, String> {
-        let content: Content = serde_json::from_str(&event.content).map_err(|e| e.to_string())?;
+    pub(crate) fn compile(event: &Event, artifact: Uuid, channel: Uuid) -> Result<Self, RuleError> {
+        let content: Content =
+            serde_json::from_str(&event.content).map_err(|e| RuleError::Invalid(e.to_string()))?;
         if content.version != 1 {
-            return Err("unsupported subscription artifact version".into());
+            return Err(RuleError::Invalid(
+                "unsupported subscription artifact version".into(),
+            ));
         }
-        let filter = compile_filter(&content.filter).map_err(|e| e.to_string())?;
+        let filter = compile_filter(&content.filter)?;
         let transform = content
             .transform
             .as_deref()
             .map(compile_transform)
-            .transpose()
-            .map_err(|e| e.to_string())?;
+            .transpose()?;
         Ok(Self {
             id: artifact,
             channel,
