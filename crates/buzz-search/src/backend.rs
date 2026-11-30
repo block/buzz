@@ -12,11 +12,12 @@
 //! the other. It is read on every search, so a provider that changes values
 //! while the relay runs switches it without a restart.
 //!
-//! Searches the index cannot answer stay on Postgres at every setting:
-//! prefix mode, full-text search syntax (a `"phrase"`, a `-word` exclusion
-//! or `or`), and any search that names a kind outside
-//! [`buzz_db::search_outbox::SEARCHABLE_KINDS`] or names no kinds. That is
-//! a routing rule known before the search runs, not a fallback: an
+//! A search that names a kind outside
+//! [`buzz_db::search_outbox::SEARCHABLE_KINDS`], or names no kinds, stays on
+//! Postgres at every setting: the index would silently drop those results.
+//! So does a full-text search using syntax the index does not parse (a
+//! `"phrase"`, a `-word` exclusion or `or`). That is a routing rule known
+//! before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
 //!
 //! Metrics and the shadow log line never carry query text.
@@ -162,22 +163,21 @@ impl OpenSearchBackend {
         self.shadow_deadline = deadline;
     }
 
+    /// The index serving `query`, if the setting is OpenSearch and the
+    /// index can serve it.
+    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&SearchIndex> {
+        (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
+            .then_some(&self.index)
+    }
+
     /// Decide where `query` runs, starting the shadow search if it gets one.
     pub(crate) fn route(&self, query: &SearchQuery) -> Route<'_> {
         let setting = self.selection.setting();
         if setting == BackendSetting::Postgres {
             return Route::Postgres;
         }
-        if !index_holds_kinds(query) {
-            skipped(setting, "unindexed_kinds");
-            return Route::Postgres;
-        }
-        if query.mode != SearchMode::FullText {
-            skipped(setting, "unsupported_mode");
-            return Route::Postgres;
-        }
-        if uses_search_syntax(&query.q) {
-            skipped(setting, "unsupported_syntax");
+        if let Some(reason) = postgres_only(query) {
+            skipped(setting, reason);
             return Route::Postgres;
         }
         if setting == BackendSetting::OpenSearch {
@@ -204,12 +204,24 @@ impl OpenSearchBackend {
     }
 }
 
+/// Why `query` must run on Postgres whatever the setting, if it must.
+fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
+    if !index_holds_kinds(query) {
+        Some("unindexed_kinds")
+    } else if query.mode == SearchMode::FullText && uses_search_syntax(&query.q) {
+        Some("unsupported_syntax")
+    } else {
+        None
+    }
+}
+
 /// Whether `text` uses syntax that Postgres' `websearch_to_tsquery` reads
-/// and the index's plain word match does not: a `"` (a phrase), a word that
+/// and the index's word match does not: a `"` (a phrase), a word that
 /// starts with `-` (an exclusion), or a standalone `or`. The index would
 /// match the words of a phrase anywhere and require an excluded word, so
-/// these searches stay on Postgres. It errs toward Postgres: a `-` that
-/// Postgres reads as part of a word still counts.
+/// these full-text searches stay on Postgres. It errs toward Postgres: a
+/// `-` that Postgres reads as part of a word still counts. Prefix searches
+/// read no syntax on either backend.
 fn uses_search_syntax(text: &str) -> bool {
     text.contains('"')
         || text
