@@ -1324,7 +1324,7 @@ impl DeletionStore {
         .await?;
         if upload_columns != 1 {
             return Err(DbError::DeletionSafety(
-                "upload attribution column missing or incompatible; apply migration 0110".into(),
+                "upload attribution column missing or incompatible; apply migration 0111".into(),
             ));
         }
 

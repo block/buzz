@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0110).
-    for version in [106, 107, 110] {
+    // Tenant tables (0106, 0107) and upload lease attribution (0111).
+    for version in [106, 107, 111] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1057,7 +1057,9 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 110);
+        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations[110].version, 111);
+        assert!(migrations[110].sql.contains("ADD COLUMN actor_pubkey"));
         assert_eq!(migrations[109].version, 110);
         assert_eq!(migrations[108].version, 109);
         assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
@@ -2912,7 +2914,7 @@ mod postgres_tests {
                 .tables
                 .get(table)
                 .unwrap_or_else(|| panic!("schema.sql is missing deletion table {table}"));
-            // 0110 adds upload attribution. Compare the original surface here;
+            // 0111 adds upload attribution. Compare the original surface here;
             // live admin_schema_parity checks all new columns and constraints.
             let original_schema = if table == "community_serving_write_leases" {
                 let open = in_schema.find('(').expect("table body");
@@ -4533,7 +4535,7 @@ mod postgres_tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("migration 0110"));
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4622,7 +4624,7 @@ mod postgres_tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("migration 0110"));
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4648,18 +4650,18 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn upload_readiness_requires_migration_0110() {
+    async fn upload_readiness_requires_migration_0111() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 109).await.unwrap();
+        run_migrations_through(&pool, 110).await.unwrap();
         let store = crate::deletion::DeletionStore::new(pool.clone());
         assert!(store
             .validate_serving_catalog()
             .await
             .unwrap_err()
             .to_string()
-            .contains("migration 0110"));
-        run_migrations_through(&pool, 110).await.unwrap();
+            .contains("migration 0111"));
+        run_migrations_through(&pool, 111).await.unwrap();
         store.validate_serving_catalog().await.unwrap();
     }
 

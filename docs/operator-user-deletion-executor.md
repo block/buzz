@@ -428,7 +428,7 @@ retained for inspection; this scaffold has no automatic retention job.
 
 ### Uploads between the gate and media cleanup
 
-Apply migration 0110 before upgrading upload-serving relays. Each upgraded relay
+Apply migration 0111 before upgrading upload-serving relays. Each upgraded relay
 checks for the uploader column at startup. Once every upload server is upgraded,
 allow older tickets with unknown uploaders to finish or expire before starting
 deletions. An active ticket with an unknown uploader holds the workflow at the drain.
