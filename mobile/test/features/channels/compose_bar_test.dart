@@ -7122,6 +7122,9 @@ void main() {
         tester,
       ) async {
         final signer = nostr.Keys.generate();
+        // The sent message renders in the same app, so its providers stay live.
+        final sentView = ValueNotifier<Widget?>(null);
+        addTearDown(sentView.dispose);
         String? sentContent;
         List<String>? sentRecipients;
         List<List<String>>? sentTags;
@@ -7138,6 +7141,10 @@ void main() {
               ),
             ],
             searchPeople: (query) async => [maryJane],
+            wrapPage: (page) => ValueListenableBuilder<Widget?>(
+              valueListenable: sentView,
+              builder: (context, sent, _) => sent ?? page,
+            ),
             onSend:
                 (
                   content,
@@ -7167,19 +7174,12 @@ void main() {
             avatarUrl: 'https://example.org/mary.png',
           ),
         ]);
-        await tester.pumpWidget(
-          UncontrolledProviderScope(
-            container: container,
-            child: MaterialApp(
-              home: Scaffold(
-                body: AppMarkdownTheme(
-                  child: MessageContent(
-                    content: sentContent!,
-                    tags: sentTags!,
-                    bubble: true,
-                  ),
-                ),
-              ),
+        sentView.value = Scaffold(
+          body: AppMarkdownTheme(
+            child: MessageContent(
+              content: sentContent!,
+              tags: sentTags!,
+              bubble: true,
             ),
           ),
         );
