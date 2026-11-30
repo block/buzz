@@ -652,9 +652,12 @@ private struct LiveGIFGrid: View {
                   }
                 } label: {
                   NativeEmojiRemoteImage(url: url, fallbackColor: fallbackColor, maximumPixelSize: 300)
-                  .id(url)
-                  .frame(height: 136)
-                  .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .id(url)
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 136)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(staging)
