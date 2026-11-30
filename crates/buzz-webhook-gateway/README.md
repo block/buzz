@@ -160,10 +160,6 @@ default). Omitting `group_key_expr` posts each match as a new message.
 
 The worker currently routes via subscriptions and renders `message_expr`.
 Routing by `channel_expr` and rendering `message_data_expr` are still pending.
-When upgrading, drain workers that predate grouping before enabling grouped
-delivery. Those workers send queued messages as top-level posts. Upgrade all
-gateway instances before selecting `update_message_and_reply_in_thread` so
-every worker can read the new action.
 
 ### 7. Send a webhook
 
