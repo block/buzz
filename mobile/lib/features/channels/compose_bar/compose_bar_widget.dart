@@ -165,7 +165,7 @@ class ComposeBar extends HookConsumerWidget {
     final clipboardHasImage = useState(false);
     final hasAttachments = attachments.value.isNotEmpty;
     final customEmoji = ref.watch(customEmojiListProvider);
-    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final reducedMotion = _useComposerReducedMotion(context);
     final composerExpansionController = useAnimationController(
       initialValue: 0,
       upperBound: 1.05,

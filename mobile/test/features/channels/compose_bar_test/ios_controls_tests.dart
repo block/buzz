@@ -1035,6 +1035,59 @@ void iosControlsTests() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
+  testWidgets(
+    'keyboard metrics cap an existing draft with Reduce Motion enabled',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 500);
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(reduceMotion: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pumpWidget(
+        _buildComposeBar(
+          hintText: 'Message',
+          uploadService: _TrayPickerService(),
+          onSend: (_, _, {mediaTags = const []}) async {},
+        ),
+      );
+      await tester.tap(find.text('Message'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(TextField),
+        List.filled(12, 'Line').join('\n'),
+      );
+      await tester.pump();
+      final controls = find.byKey(const ValueKey('ios-composer-controls'));
+      expect(
+        find.descendant(of: controls, matching: find.byType(AnimatedSize)),
+        findsNothing,
+      );
+      await tester.pumpAndSettle();
+      final composer = find.byKey(const ValueKey('composer-surface'));
+      final before = tester.getSize(composer).height;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(composer).height, lessThan(before));
+      expect(tester.getSize(composer).height, lessThanOrEqualTo(130));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 180);
+      final input = tester.widget<TextField>(find.byType(TextField));
+      input.contentInsertionConfiguration!.onContentInserted(
+        KeyboardInsertedContent(
+          mimeType: 'image/png',
+          uri: 'content://clipboard/image.png',
+          data: _decodablePngBytes,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Remove attachment'), findsOneWidget);
+      expect(tester.getSize(composer).height, lessThanOrEqualTo(160));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   testWidgets('iOS text composer keeps its corners while editing', (
     tester,
   ) async {
@@ -1076,6 +1129,13 @@ void iosControlsTests() {
     final plus = find.byKey(const ValueKey('ios-composer-plus'));
     final composer = find.byKey(const ValueKey('composer-surface'));
     expect(find.descendant(of: composer, matching: plus), findsOneWidget);
+    for (final control in [
+      plus,
+      find.byTooltip('Emoji'),
+      find.byTooltip('Dictate'),
+    ]) {
+      expect(tester.getSize(control), const Size.square(40));
+    }
     final dictateCenter = tester.getCenter(find.byTooltip('Dictate'));
     expect(tester.getCenter(plus).dy, dictateCenter.dy);
     expect(tester.getCenter(find.byTooltip('Emoji')).dy, dictateCenter.dy);
