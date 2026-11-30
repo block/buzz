@@ -1028,32 +1028,26 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours: i64 = std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(72)
-        .min(24 * 366);
+    let discovery_lookback_hours =
+        discovery_repair_lookback_hours(std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"));
+    info!(
+        lookback_hours = discovery_lookback_hours,
+        enabled = discovery_lookback_hours > 0,
+        "missing channel discovery startup repair configured"
+    );
     if discovery_lookback_hours > 0 {
         let repair_state = Arc::clone(&state);
         tokio::spawn(async move {
-            match buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
-                &repair_state,
-                chrono::Duration::hours(discovery_lookback_hours),
-            )
-            .await
-            {
-                Ok(summary) if summary.repaired > 0 || summary.failed > 0 => info!(
-                    count = summary.repaired,
-                    failed = summary.failed,
-                    lookback_hours = discovery_lookback_hours,
-                    "missing channel discovery events republished on startup"
-                ),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "missing channel discovery startup repair failed")
-                }
-            }
+            let result =
+                buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
+                    &repair_state,
+                    chrono::Duration::hours(discovery_lookback_hours),
+                )
+                .await;
+            log_discovery_repair_result(discovery_lookback_hours, result);
         });
+    } else {
+        log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));
     }
 
     // Emit kind:39000/39002 discovery events for channels that exist in the DB
@@ -1716,6 +1710,46 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
+fn discovery_repair_lookback_hours(value: Result<String, std::env::VarError>) -> i64 {
+    let parsed = match value {
+        Ok(value) => value.parse::<i64>().ok(),
+        Err(std::env::VarError::NotPresent) => return 72,
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    };
+    if parsed.is_none() {
+        warn!(
+            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
+            fallback_hours = 72,
+            "invalid discovery repair lookback; using default"
+        );
+    }
+    parsed.unwrap_or(72).min(24 * 366)
+}
+
+fn log_discovery_repair_result(
+    lookback_hours: i64,
+    result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
+) {
+    match result {
+        Ok(summary) => info!(
+            count = summary.repaired,
+            failed = summary.failed,
+            lookback_hours,
+            status = if lookback_hours <= 0 {
+                "disabled"
+            } else {
+                "completed"
+            },
+            "missing channel discovery startup repair finished"
+        ),
+        Err(error) => warn!(
+            %error,
+            lookback_hours,
+            "missing channel discovery startup repair failed"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod env_filter_tests {
     use super::log_filter;
@@ -1749,6 +1783,52 @@ mod env_filter_tests {
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), emit);
         let bytes = captured.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn discovery_repair_logs_invalid_settings_and_every_result() {
+        for (raw, expected, warning) in [
+            (None, 72, false),
+            (Some("336"), 336, false),
+            (Some("0"), 0, false),
+            (Some("-1"), -1, false),
+            (Some("999999"), 24 * 366, false),
+            (Some("336h"), 72, true),
+            (Some(""), 72, true),
+            (Some(" 72"), 72, true),
+            (Some("9223372036854775808"), 72, true),
+        ] {
+            let logs = logged(log_filter(None), || {
+                let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
+                assert_eq!(super::discovery_repair_lookback_hours(value), expected);
+            });
+            assert_eq!(
+                logs.contains("invalid discovery repair lookback"),
+                warning,
+                "{raw:?}: {logs}"
+            );
+        }
+        for hours in [0, -1, 72, 336] {
+            let logs = logged(log_filter(None), || {
+                super::log_discovery_repair_result(hours, Ok(Default::default()));
+            });
+            assert!(
+                logs.contains("count=0") && logs.contains("failed=0"),
+                "{logs}"
+            );
+            assert!(logs.contains(&format!("lookback_hours={hours}")), "{logs}");
+            assert!(
+                logs.contains(if hours <= 0 { "disabled" } else { "completed" }),
+                "{logs}"
+            );
+        }
+        let logs = logged(log_filter(None), || {
+            super::log_discovery_repair_result(336, Err(anyhow::anyhow!("synthetic failure")));
+        });
+        assert!(
+            logs.contains("synthetic failure") && logs.contains("lookback_hours=336"),
+            "{logs}"
+        );
     }
 
     fn info_from_relay_and_datastore() {
