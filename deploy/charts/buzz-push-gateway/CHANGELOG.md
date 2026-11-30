@@ -1,5 +1,10 @@
 # Chart release notes
 
+## 0.5.0
+
+- Adds optional Android push: the `android` values enable Android Key Attestation enrollment and FCM wake delivery, with FCM credentials minted through AWS workload identity federation. Android stays off unless `android.enabled` is set, so existing values render unchanged.
+- Gateway behavior in this release also answers 429 when the delivery quota is exhausted, retries a delivery replayed while its first attempt is in flight, and keeps Android enrollment retryable across replay races and restarts.
+
 ## 0.4.0
 
 - Replace `profiles.dogfood` with `application` and use unprefixed application/APNs environment variables. Requires the matching buzz-push-v1 gateway image and fresh authority store.
