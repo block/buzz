@@ -372,6 +372,7 @@ async fn channel_created_unlisted_is_never_listed() {
                 unlisted: true,
                 admin_adds: false,
                 members: &[],
+                creation_policy_relay: None,
             },
             &event,
         )
