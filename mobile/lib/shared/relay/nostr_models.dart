@@ -146,6 +146,16 @@ class NostrEvent {
     );
   }
 
+  /// Older relays reject this frame before they can accept the event as an
+  /// unconditional replacement. Never fall back to EVENT on timeout.
+  List<dynamic> publishFrame() {
+    final conditional =
+        kind == EventKind.readState &&
+        getTagValue('d') == 'channel-workspaces' &&
+        getTagValue('expected-revision') != null;
+    return [conditional ? 'WORKSPACE_CAS' : 'EVENT', toJson()];
+  }
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'pubkey': pubkey,

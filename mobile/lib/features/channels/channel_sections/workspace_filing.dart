@@ -36,32 +36,43 @@ String workspaceFilingPayload(
       if (bytes[i ~/ 8] & (1 << (i % 8)) != 0) origins.add(before[i]);
     }
   }
+  final present = record._sections.map((s) => s.id).toSet();
+  final templates = {
+    if (data['legacyTemplates'] != null) ..._object(data['legacyTemplates']),
+  };
+  for (final section in layout.sections) {
+    if (present.contains(section.id)) continue;
+    sections.add({
+      'id': section.id,
+      'name': section.name,
+      'order': section.order,
+      if (section.icon != null) 'icon': section.icon,
+    });
+    final template = solo?.groups
+        .where((g) => g['id'] == section.id)
+        .firstOrNull?['defaultTemplateId'];
+    if (template is String && template.isNotEmpty) {
+      templates[section.id] = template;
+    }
+  }
+  if (templates.isNotEmpty) data['legacyTemplates'] = templates;
+  assignments.addAll(layout.assignments);
   final unfiled = {...record._unfiled};
   if (target == null) {
-    assignments.remove(channelId);
-    if (!record._legacyImportClosed) unfiled.add(channelId);
-  } else {
-    final section = layout.section(target);
-    if (section == null) {
-      throw StateError('This workspace is no longer available.');
+    final previous = assignments.remove(channelId);
+    final legacy = solo == null
+        ? null
+        : legacyWorkspaceLayout(team, solo).assignments[channelId];
+    if (!record._legacyImportClosed &&
+        ((previous != null &&
+                !origins.contains('a:$channelId') &&
+                !record._removedSections.contains(previous)) ||
+            (legacy != null && !record._removedSections.contains(legacy)))) {
+      unfiled.add(channelId);
     }
-    if (!record._sections.any((s) => s.id == target)) {
-      sections.add({
-        'id': target,
-        'name': section.name,
-        'order': section.order,
-        if (section.icon != null) 'icon': section.icon,
-      });
-      final template = solo?.groups
-          .where((g) => g['id'] == target)
-          .firstOrNull?['defaultTemplateId'];
-      if (template is String && template.isNotEmpty) {
-        data['legacyTemplates'] = {
-          if (data['legacyTemplates'] != null)
-            ..._object(data['legacyTemplates']),
-          target: template,
-        };
-      }
+  } else {
+    if (layout.section(target) == null) {
+      throw StateError('This workspace is no longer available.');
     }
     if (!record._legacyImportClosed &&
         !assignments.containsKey(channelId) &&
@@ -71,7 +82,10 @@ String workspaceFilingPayload(
         !team.assignments.containsKey(channelId)) {
       origins.add('a:$channelId');
     }
-    unfiled.remove(channelId);
+    if (solo?.assignments.containsKey(channelId) == true ||
+        team.assignments.containsKey(channelId)) {
+      origins.remove('a:$channelId');
+    }
     assignments[channelId] = target;
   }
   data['sections'] = sections;

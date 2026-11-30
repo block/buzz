@@ -84,7 +84,7 @@ impl ClientMessage {
         })?;
 
         match msg_type {
-            "EVENT" => {
+            "EVENT" | "WORKSPACE_CAS" => {
                 if arr.len() < 2 {
                     return Err(RelayError::InvalidMessage(
                         "EVENT requires event object".to_string(),
@@ -92,6 +92,13 @@ impl ClientMessage {
                 }
                 let event: Event = serde_json::from_value(arr[1].clone())
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid event: {e}")))?;
+                if msg_type == "WORKSPACE_CAS"
+                    && !crate::handlers::workspace_filing::is_conditional_workspace(&event)
+                {
+                    return Err(RelayError::InvalidMessage(
+                        "WORKSPACE_CAS requires a conditional workspace event".into(),
+                    ));
+                }
                 Ok(ClientMessage::Event(event))
             }
             "REQ" => {

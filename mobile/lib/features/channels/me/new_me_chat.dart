@@ -174,6 +174,7 @@ Future<Channel> _createMeChat(
       return groups.channels.contains(channelId) &&
           (group == null || groups.assignments[channelId] == group);
     },
+    // The chat is still created; only a filing desktop now owns is dropped.
     place: () async {
       bool mayFile() => ref.read(channelSectionsProvider).editable;
       try {
@@ -187,13 +188,6 @@ Future<Channel> _createMeChat(
           mayFile: mayFile,
           (current) => current.place(channelId, group: filing()),
         );
-      }
-    },
-    fileWorkspace: () async {
-      if (project != null && !ref.read(channelSectionsProvider).editable) {
-        await ref
-            .read(channelSectionsProvider.notifier)
-            .fileSoloChat(channelId, project);
       }
     },
   );

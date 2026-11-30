@@ -40,6 +40,7 @@ class SidebarRelay {
   final reqs = <List<dynamic>>[];
   final snapshotHosts = <String>[];
   final _liveSubIds = <String?, String>{};
+  NostrEvent? workspaceWriteBeforeNextMove;
   int historyFailures = 0;
   int writerFailures = 0;
   final writerQueries = <String>[];
@@ -117,8 +118,30 @@ class SidebarRelay {
       session.debugHandleMessage(['CLOSED', _liveSubIds[dTag], message]);
 
   void _onSend(List<dynamic> message) {
-    if (message.first == 'EVENT') {
+    if (message.first == 'EVENT' || message.first == 'WORKSPACE_CAS') {
       final event = NostrEvent.fromJson(message[1] as Map<String, dynamic>);
+      if (message.first == 'WORKSPACE_CAS') {
+        if (workspaceWriteBeforeNextMove case final concurrent?) {
+          stored.add(concurrent);
+        }
+        workspaceWriteBeforeNextMove = null;
+        final heads =
+            stored
+                .where((e) => e.getTagValue('d') == 'channel-workspaces')
+                .toList()
+              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        if (event.getTagValue('expected-revision') != heads.firstOrNull?.id) {
+          scheduleMicrotask(
+            () => _reply([
+              'OK',
+              event.id,
+              false,
+              'conflict: workspace revision changed',
+            ]),
+          );
+          return;
+        }
+      }
       published.add(event);
       publishedTo.add(session.relayUrl);
       final replace = replaceNextPublish;

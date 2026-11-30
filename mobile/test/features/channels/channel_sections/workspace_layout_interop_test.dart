@@ -57,7 +57,12 @@ void main() {
     'moving and unfiling preserve compact desktop metadata and legacy suppression',
     () {
       const team = ChannelSectionStore();
-      const solo = MeGroups(assignments: {'~chat': 'a'});
+      const solo = MeGroups(
+        groups: [
+          {'id': 'a', 'name': 'A'},
+        ],
+        assignments: {'~chat': 'a'},
+      );
       final wire = jsonEncode({
         'version': 1,
         'sections': [
@@ -87,6 +92,39 @@ void main() {
           removed,
         ).resolve(legacyWorkspaceLayout(team, solo)).assignments,
         {'z': 'a'},
+      );
+    },
+  );
+  test(
+    'a move materializes every imported workspace and preserves its order',
+    () {
+      const solo = MeGroups(
+        groups: [
+          {'id': 'first', 'name': 'First'},
+          {'id': 'last', 'name': 'Last'},
+        ],
+      );
+      const team = ChannelSectionStore();
+      final initial = jsonEncode({
+        'version': 1,
+        'sections': [],
+        'assignments': {},
+        'sectionOrder': [],
+      });
+      final moved = workspaceFilingPayload(initial, 'chat', 'last', team, solo);
+      expect(jsonDecode(moved)['sections'].map((s) => s['id']), [
+        'first',
+        'last',
+      ]);
+      final removed = workspaceFilingPayload(moved, 'chat', null, team, solo);
+      expect(jsonDecode(removed).containsKey('unfiled'), false);
+      final later = WorkspaceLayout.project(
+        [const WorkspaceSection(id: 'first', name: 'First', order: 0)],
+        {'chat': 'first'},
+      );
+      expect(
+        WorkspaceRecord.decode(removed).resolve(later).assignments['chat'],
+        'first',
       );
     },
   );

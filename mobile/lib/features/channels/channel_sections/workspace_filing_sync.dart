@@ -55,33 +55,43 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       return event;
     }
 
-    final base = await head();
-    WorkspaceLayout layout() => effectiveWorkspaceLayout(
-      unified: _workspace,
-      team: _confirmed,
-      solo: solo,
-    );
-    if (layout().assignments[channelId] == target) return;
-    final payload = workspaceFilingPayload(
-      _crypto.decrypt(base.content),
-      channelId,
-      target,
-      _confirmed,
-      solo,
-    );
-    await relay.submit(
-      kind: EventKind.readState,
-      content: _crypto.encrypt(payload),
-      tags: const [
-        ['d', workspaceCoordinate],
-        ['t', workspaceCoordinate],
-      ],
-      createdAt: max(currentUnixSeconds(), base.createdAt + 1),
-      mayPublish: () async => active() && _workspaceEventId == base.id,
-    );
-    await head();
-    if (layout().assignments[channelId] != target) {
-      throw StateError('Workspace change was not confirmed. Try again.');
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final base = await head();
+      WorkspaceLayout layout() => effectiveWorkspaceLayout(
+        unified: _workspace,
+        team: _confirmed,
+        solo: solo,
+      );
+      if (layout().assignments[channelId] == target) return;
+      final payload = workspaceFilingPayload(
+        _crypto.decrypt(base.content),
+        channelId,
+        target,
+        _confirmed,
+        solo,
+      );
+      try {
+        await relay.submit(
+          kind: EventKind.readState,
+          content: _crypto.encrypt(payload, maxBytes: 128 * 1024),
+          tags: [
+            ['d', workspaceCoordinate],
+            ['t', workspaceCoordinate],
+            ['expected-revision', base.id],
+          ],
+          createdAt: max(currentUnixSeconds(), base.createdAt + 1),
+          mayPublish: () async => active(),
+        );
+      } on RelayEventRejectedException catch (error) {
+        if (error.message == 'conflict: workspace revision changed') continue;
+        rethrow;
+      }
+      await head();
+      if (layout().assignments[channelId] != target) {
+        throw StateError('Workspace change was not confirmed. Try again.');
+      }
+      return;
     }
+    throw StateError('Workspaces are changing. Try the move again.');
   }
 }

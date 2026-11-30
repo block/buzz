@@ -516,6 +516,16 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
+    final base = relay.stored.firstWhere(
+      (e) => e.getTagValue('d') == 'channel-workspaces',
+    );
+    final concurrent = relay.decrypt(base) as Map;
+    concurrent['assignments']['design-crit'] = 'later';
+    relay.workspaceWriteBeforeNextMove = relay.event(
+      'channel-workspaces',
+      concurrent,
+      base.createdAt + 1,
+    );
     await tester.longPress(inList('solo-plan'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Change workspace'));
@@ -524,7 +534,7 @@ void main() {
     await tester.pumpAndSettle();
     final saved = relay.decrypt(relay.published.last) as Map;
     expect(saved['assignments'], {
-      'design-crit': 'launch',
+      'design-crit': 'later',
       'solo-plan': 'later',
     });
     expect(saved['legacyImportClosed'], true);

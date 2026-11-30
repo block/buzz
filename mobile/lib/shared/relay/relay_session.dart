@@ -487,7 +487,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
       callSite: callSite,
     );
 
-    _socket?.send(['EVENT', event.toJson()]);
+    _socket?.send(event.publishFrame());
     return completer.future;
   }
 

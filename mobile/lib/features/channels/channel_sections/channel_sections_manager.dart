@@ -30,7 +30,8 @@ class ChannelSectionsCrypto {
     return getConversationKey(privkeyHex, pubkey);
   }
 
-  String encrypt(String plaintext) => nip44Encrypt(_conversationKey, plaintext);
+  String encrypt(String plaintext, {int maxBytes = 65535}) =>
+      nip44Encrypt(_conversationKey, plaintext, maxBytes: maxBytes);
 
   String decrypt(String ciphertext) =>
       nip44Decrypt(_conversationKey, ciphertext);
