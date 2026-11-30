@@ -128,14 +128,18 @@ class AndroidExpandingMenuButton extends HookWidget {
                   unawaited(HapticFeedback.lightImpact());
                   open.value = true;
                   try {
+                    final pushed = navigator.push<int>(route);
                     if (blurBackground) {
                       await WidgetsBinding.instance.endOfFrame;
-                      if (!context.mounted || !navigator.mounted) return;
-                      route.snapshot = context
-                          .findAncestorRenderObjectOfType<_MenuSnapshotLayer>()
-                          ?.captureBlurred();
+                      if (context.mounted && route.isActive) {
+                        route.snapshot.value = context
+                            .findAncestorRenderObjectOfType<
+                              _MenuSnapshotLayer
+                            >()
+                            ?.captureBlurred();
+                      }
                     }
-                    final index = await navigator.push<int>(route);
+                    final index = await pushed;
                     await route.completed;
                     if (!context.mounted) return;
                     open.value = false;
@@ -184,10 +188,11 @@ class _CreateMenuRoute extends PopupRoute<int> {
     required this.reducedMotion,
     required this.dismissLabel,
   });
-  ui.Image? snapshot;
+  final snapshot = ValueNotifier<ui.Image?>(null);
   @override
   void dispose() {
-    snapshot?.dispose();
+    snapshot.value?.dispose();
+    snapshot.dispose();
     super.dispose();
   }
 
@@ -261,9 +266,10 @@ class _CreateMenuRoute extends PopupRoute<int> {
         : bottom - height;
     final destination = Rect.fromLTWH(left, top, width, height);
     return AnimatedBuilder(
-      animation: animation,
+      animation: Listenable.merge([animation, snapshot]),
       builder: (context, _) {
         final t = Curves.easeOutCubic.transform(animation.value);
+        final snapshot = this.snapshot.value;
         final rect = Rect.lerp(anchor, destination, t)!;
         final contentOpacity = ((t - .25) / .75).clamp(0.0, 1.0);
         return Stack(
