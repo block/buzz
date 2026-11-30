@@ -206,7 +206,7 @@ An event that arrives on the live subscription before the read ends counts as re
 2. An instruction was returned: the send is pending if the instruction holds a message, and cancelled by the author if it is a cancel.
 3. Neither was returned: the send is not pending and its outcome is unknown. The client MUST NOT show it as sent or as cancelled. It MAY drop a send that has stayed under this rule for `status_retention`.
 
-The relay MUST return every event that matches either request, without paging. [Retention](#retention) keeps request 1 within `max_limit`. The relay MUST answer each request from one consistent view of its storage, so that a replacement in progress cannot hide a pending send. Once a send has ended, the relay MUST NOT serve the instruction that holds its message until the send's status is readable.
+The relay MUST return every event that matches either request, without paging. [Retention](#retention) keeps request 1 within `max_limit`. The relay MUST answer each request from one consistent view of its storage, so that a replacement in progress cannot hide a pending send. Once a send has ended, the relay MUST NOT serve the instruction that holds its message unless the send's status is readable.
 
 ### Other reads
 
@@ -315,7 +315,7 @@ The relay advertises these in `limitation` ([Support](#support)). Times are in s
 |--------|-------|-------------|
 | `max_not_before_delta` | How far ahead `T` may be | 10368000 (120 days) |
 | `max_pending` | Pending sends for one author in a community, and ended instructions kept for that author | 100 |
-| `release_window` | How long after `T` the relay may still release. It MUST NOT exceed the relay's `created_at` tolerance for ordinary events | 900 |
+| `release_window` | How long after `T` the relay may still release. It MUST be at least 60 and MUST NOT exceed the relay's `created_at` tolerance for ordinary events | 900 |
 | `text_retention` | How long the instruction of a `failed` or `missed` send stays readable | 604800 (7 days) |
-| `status_retention` | How long a status stays readable. It MUST be at least `text_retention` | 2592000 (30 days) |
+| `status_retention` | How long a status stays readable. It MUST exceed `text_retention` | 2592000 (30 days) |
 | `max_content_len` | Maximum instruction `content`, in bytes | |

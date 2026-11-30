@@ -548,6 +548,10 @@ record **fences** an admission when all of these hold:
 - The admission's proven key or recorded owner is the record's target pubkey.
 - The record's scope covers the admitting assertion.
 - The admission happened at or before `recorded_at`, or before `until`.
+  (Already-stored pending actions were admitted before `recorded_at`, so this
+  holds for them without storing an admission time; across processes,
+  `recorded_at` and session admission times SHOULD use a shared clock or
+  account for clock skew.)
 
 When a command passes step 7 of `VerifyCommandJwt`, the relay MUST commit one
 atomic change to that storage before it closes a connection or answers `200`.
