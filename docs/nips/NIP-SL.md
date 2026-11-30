@@ -21,8 +21,6 @@ Recurring sends, forum posts and [NIP-17](17.md) gift wraps are out of scope. Th
 
 Both kinds are addressable, and only the author can read them. A **send** is one message waiting to be posted, and its address is `(author pubkey, 30360, d)`. A send is **pending** until it **ends** as sent, failed, missed or cancelled. Once it has ended it never becomes pending again.
 
-`kind:40006` is an older Buzz kind named for scheduled messages. It is an ordinary channel event that channel members can read, so implementations MUST NOT use it to send a message later.
-
 ## Instruction
 
 ```jsonc
@@ -97,7 +95,7 @@ The relay accepts an instruction wherever it authenticates the sender, such as a
 | 4 | The tags are those of an instruction or a cancel, and `content` is at most `max_content_len` bytes | `invalid: malformed not_before`, otherwise `invalid: malformed instruction` |
 | 5 | The address is not closed | `invalid: send ended` |
 | 6 | The generation and ordering rules hold, and a cancel names an existing send | `invalid: stale generation`, `invalid: stale replacement`, `invalid: no such send` |
-| 7 | A cancel is accepted here. The remaining checks apply only to an instruction that holds a message | |
+| 7 | A cancel that passes check 13 is accepted here. The remaining checks apply only to an instruction that holds a message | |
 | 8 | The relay is accepting instructions that hold a message: new sends and replacements | `restricted: send later disabled` |
 | 9 | `now - 60 <= T` and `T <= now + max_not_before_delta` | `invalid: not_before in the past`, `invalid: not_before too far` |
 | 10 | `exec` names a `current` or `standby` key, never a `retiring` or unlisted one, and `content` decrypts under it | `invalid: unknown executor key`, `invalid: undecryptable content` |
@@ -110,16 +108,18 @@ A relay MUST NOT refuse a cancel because check 8, a timeout or a lost permission
 
 The relay stores an accepted instruction, its generation and the state of the send in one atomic change, and checks 5, 6, 13 and 14 MUST run inside it. A refused instruction MUST change nothing. Once a generation is replaced, the relay MUST NOT release it or keep it readable.
 
+With each generation the relay MUST also store the owner it verified for the author at acceptance, if any. There is no request at release to take an owner from, so release, the `banned` cancel and the timeout check use the stored one. A NIP-OA `auth` tag on the message MUST be valid with its `created_at` condition evaluated against `T`, at acceptance and again at release.
+
 A relay that does not know whether it stored an instruction, as after a storage error, MUST answer `error:`. A client that gets `error:` or no `OK` MUST NOT assume either outcome, and sends the same event again. Only `OK true` settles an instruction as accepted. After any other answer the client makes a [complete read](#complete-read). Before it creates a new send to replace one that is not settled, it MUST check that the message is not readable in its channel.
 
 ### Release
 
 1. The relay MUST NOT store, deliver or return the message before its clock reads `T`.
-2. At release it MUST apply every check it would apply if the author posted the message at that moment on an authenticated session: membership, permission to post, channel state, bans, timeouts, attachments, content rules and the author's rate limit. It skips only the proof of a live session.
+2. At release it MUST apply every check it would apply if the author posted the message at that moment on an authenticated session: membership, permission to post, channel state, bans, timeouts, attachments, content rules and the author's rate limit. It skips only the proof of a live session, and takes the author's owner from the send.
 3. It MUST store the message and mark the send `sent` in one atomic change, and that change MUST apply only if the send is still pending at the generation being released. A replacement or a cancel therefore either commits first, and the old message is never posted, or is refused with `invalid: send ended`. A relay MUST NOT answer `OK true` to a cancel and then post the message.
 4. It then does everything it does for a message posted live: delivery, push, mentions, thread counters and search. The stored event is the author's signed event, unchanged.
 
-If a check refuses for good, the send ends as `failed`. If it may clear, as a rate limit does, the relay tries again. The relay MUST NOT release after `T + release_window`: a send that is still pending then ends as `missed`. If the message is already stored at release, the send ends as `sent` with that event's id.
+A refusal listed under `failed` in [Status](#status) ends the send at once, even one that would clear inside the window, as a timeout can. The relay tries again only after a rate limit or a transient error. The relay MUST NOT release after `T + release_window`: a send that is still pending then ends as `missed`. If the message is already stored at release, the send ends as `sent` with that event's id.
 
 A relay SHOULD release as soon after `T` as its checks allow. It MAY spread out sends that share one `T`, but SHOULD NOT use the rest of the window to delay a release it could make. Clients MUST NOT assume that a message posts at exactly `T`.
 
@@ -164,7 +164,7 @@ When a send ends, the relay publishes one status. The exception is the author's 
 | `cancelled` | `channel_deleted` | The channel is deleted |
 | `cancelled` | `withdrawn` | The relay operator ends the send before a version change that could not keep it |
 
-The relay cancels a send in the same atomic change that records the ban, the disconnect or the channel deletion. For a disconnect, that is before it answers the issuer. It MUST apply the `banned` and `channel_deleted` rows again at release, which catches an instruction that was being accepted while the ban or the deletion was recorded. An owner here is the owner of the author's key in that community (NIP-OA, and "Agent keys" in [NIP-FI](NIP-FI.md)).
+The relay cancels a send in the same atomic change that records the ban, the disconnect or the channel deletion. For a disconnect, that is before it answers the issuer. It MUST apply the `banned` and `channel_deleted` rows again at release, which catches an instruction that was being accepted while the ban or the deletion was recorded. An owner here is the owner stored with the send ([Acceptance checks](#acceptance-checks)).
 
 A cancelled send stays cancelled: lifting a ban or restoring access MUST NOT make it pending again. Deleting an account or a community removes its sends along with the other data, and the relay publishes no status for them.
 
@@ -293,7 +293,7 @@ That delivers a late message, but a reader that records a channel as read up to 
 
 ## Federated identity
 
-In a community that requires NIP-FI, a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation is an acceptance of the deferred action, so the relay records the admission that carried it. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 13 refuses an instruction. A relay MUST NOT enable send later in such a community unless it implements that section.
+In a community that requires NIP-FI, a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation is an acceptance of the deferred action, so the relay stores the admission that carried it. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 13 refuses an instruction. A relay MUST NOT enable send later in such a community unless it implements that section.
 
 Nothing else in NIP-FI ends an accepted send. At release the relay does not contact the issuer, require a recent assertion or evaluate the community's issuer policy again. An issuer that only stops issuing assertions does not stop a pending send.
 
@@ -315,7 +315,7 @@ The relay advertises these in `limitation` ([Support](#support)). Times are in s
 |--------|-------|-------------|
 | `max_not_before_delta` | How far ahead `T` may be | 10368000 (120 days) |
 | `max_pending` | Pending sends for one author in a community, and ended instructions kept for that author | 100 |
-| `release_window` | How long after `T` the relay may still release. It MUST be at least 60 and MUST NOT exceed the relay's `created_at` tolerance for ordinary events | 900 |
+| `release_window` | How long after `T` the relay may still release. It MUST exceed 60 and MUST NOT exceed the relay's `created_at` tolerance for ordinary events | 900 |
 | `text_retention` | How long the instruction of a `failed` or `missed` send stays readable | 604800 (7 days) |
 | `status_retention` | How long a status stays readable. It MUST exceed `text_retention` | 2592000 (30 days) |
 | `max_content_len` | Maximum instruction `content`, in bytes | |
