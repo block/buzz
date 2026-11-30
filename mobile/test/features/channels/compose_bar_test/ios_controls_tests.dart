@@ -1071,6 +1071,47 @@ void iosControlsTests() {
       await tester.pumpAndSettle();
       expect(tester.getSize(composer).height, greaterThan(190));
       expect(tester.widget<TextField>(find.byType(TextField)).maxLines, 10);
+
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 210);
+      await tester.pumpAndSettle();
+      void expectSendReachable() {
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.getRect(find.byTooltip('Send')).bottom,
+          lessThanOrEqualTo(180),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }
+
+      expectSendReachable();
+      final field = find.byType(TextField);
+      final insert = tester
+          .widget<TextField>(field)
+          .contentInsertionConfiguration!
+          .onContentInserted;
+      insert(
+        KeyboardInsertedContent(
+          mimeType: 'image/png',
+          uri: 'content://clipboard/image.png',
+          data: _pngBytes,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Remove attachment'), findsOneWidget);
+      insert(
+        const KeyboardInsertedContent(
+          mimeType: 'image/png',
+          uri: 'content://clipboard/missing.png',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Unable to read pasted image'), findsOneWidget);
+      expectSendReachable();
+      final limitedHeight = tester.getSize(field).height;
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(field).height, greaterThan(limitedHeight));
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );

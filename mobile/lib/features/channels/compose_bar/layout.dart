@@ -122,37 +122,43 @@ class _ComposeBarLayout extends HookWidget {
     final hasVoiceNoteAttachment = attachments.any(
       (attachment) => attachment.kind == _PendingAttachmentKind.voiceNote,
     );
-    final composerContent = Column(
-      key: ValueKey(
-        hasVoiceNoteAttachment
-            ? 'composer-voice-note-preview-content'
-            : 'composer-standard-content',
-      ),
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (attachments.isNotEmpty) ...[
-          _AttachmentStrip(
-            attachments: attachments,
-            onRemove: onRemoveAttachment,
-          ),
-          const SizedBox(height: Grid.xxs),
-        ],
-        if (uploadError case final error?) ...[
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              error,
-              style: messageCaptionTextStyle.copyWith(
-                color: context.colors.error,
-              ),
+    final contentKey = ValueKey(
+      hasVoiceNoteAttachment
+          ? 'composer-voice-note-preview-content'
+          : 'composer-standard-content',
+    );
+    final accessories = <Widget>[
+      if (attachments.isNotEmpty) ...[
+        _AttachmentStrip(
+          attachments: attachments,
+          onRemove: onRemoveAttachment,
+        ),
+        const SizedBox(height: Grid.xxs),
+      ],
+      if (uploadError case final error?) ...[
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(
+            error,
+            style: messageCaptionTextStyle.copyWith(
+              color: context.colors.error,
             ),
           ),
-          const SizedBox(height: Grid.xxs),
-        ],
-        // Keep the default state out of the focus system entirely so
-        // restored native focus cannot expand a newly opened channel.
+        ),
+        const SizedBox(height: Grid.xxs),
+      ],
+    ];
+    final composerContent = Column(
+      key: contentKey,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!(isExpanded && keyboardToolbar)) ...accessories,
+        // Keep the inactive state outside the focus system.
         if (isExpanded && keyboardToolbar)
-          Center(heightFactor: 1, child: _buildTextField(context))
+          _IosEditingContent(
+            accessories: accessories,
+            editor: _buildTextField(context),
+          )
         else if (isExpanded)
           resizeDuration == Duration.zero
               ? KeyedSubtree(
@@ -575,6 +581,75 @@ class _ComposeBarLayout extends HookWidget {
           vertical: keyboardToolbar && controller.text.isEmpty ? 0 : Grid.half,
         ),
         isDense: true,
+      ),
+    );
+  }
+}
+
+/// Size to the draft, allowing scrolling earlier when a landscape keyboard
+/// leaves too little room for the editor and its controls.
+class _IosEditingContent extends HookWidget {
+  const _IosEditingContent({required this.accessories, required this.editor});
+
+  final List<Widget> accessories;
+  final Widget editor;
+
+  @override
+  Widget build(BuildContext context) {
+    final view = View.of(context);
+    final keyboardInset = useState(
+      view.viewInsets.bottom / view.devicePixelRatio,
+    );
+    useEffect(() {
+      // Scaffold consumes the inherited IME inset before laying out its body.
+      final observer = _ComposerKeyboardMetricsObserver(
+        view: view,
+        onKeyboardShown: () {},
+        onKeyboardHidden: () {},
+        onKeyboardInsetChanged: (pixels) =>
+            keyboardInset.value = pixels / view.devicePixelRatio,
+      );
+      WidgetsBinding.instance.addObserver(observer);
+      return () {
+        WidgetsBinding.instance.removeObserver(observer);
+        observer.dispose();
+      };
+    }, [view]);
+    final size = MediaQuery.sizeOf(context);
+    final limited = size.width > size.height && keyboardInset.value > 0;
+    final safeTop = view.viewPadding.top / view.devicePixelRatio;
+    final gutter = MediaQuery.viewPaddingOf(context).bottom + Grid.xxs;
+    // The stacked controls take 32 points plus six points of surface inset
+    // on each edge. Keep the navigation bar clear when space permits.
+    final maxHeight = limited
+        ? math.max(
+            28.0,
+            size.height -
+                keyboardInset.value -
+                safeTop -
+                kToolbarHeight -
+                gutter -
+                44,
+          )
+        : double.infinity;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (accessories.isNotEmpty)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxHeight - 28),
+              child: SingleChildScrollView(
+                primary: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: accessories,
+                ),
+              ),
+            ),
+          Flexible(child: Center(heightFactor: 1, child: editor)),
+        ],
       ),
     );
   }
