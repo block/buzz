@@ -1927,11 +1927,11 @@ async fn purge_search_index(
                 "search index throttled community purge bulk delete",
             ));
         }
-        if !outcome.failed.is_empty() || outcome.rejected > 0 {
+        if !outcome.failed.is_empty() || !outcome.rejected.is_empty() {
             return Err(transient(format!(
                 "search index failed to delete {} documents ({} rejected) for community {} ({})",
                 outcome.failed.len(),
-                outcome.rejected,
+                outcome.rejected.len(),
                 community,
                 outcome.reason.as_deref().unwrap_or("unknown"),
             )));
