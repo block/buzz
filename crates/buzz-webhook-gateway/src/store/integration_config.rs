@@ -48,6 +48,8 @@ pub enum GroupKeyAction {
     ReplyInThread,
     /// Edit the original message.
     UpdateMessage,
+    /// Edit the original message, then post the same content in its thread.
+    UpdateMessageAndReplyInThread,
 }
 
 /// An integration's delivery settings and CEL expressions. Each field defaults so
@@ -110,6 +112,9 @@ impl IntegrationConfig {
         match self.group_key_action {
             GroupKeyAction::ReplyInThread => {}
             GroupKeyAction::UpdateMessage => hasher.update(b"update_message"),
+            GroupKeyAction::UpdateMessageAndReplyInThread => {
+                hasher.update(b"update_message_and_reply_in_thread")
+            }
         }
     }
 }
@@ -163,6 +168,10 @@ mod tests {
             },
             IntegrationConfig {
                 group_key_action: GroupKeyAction::UpdateMessage,
+                ..base.clone()
+            },
+            IntegrationConfig {
+                group_key_action: GroupKeyAction::UpdateMessageAndReplyInThread,
                 ..base.clone()
             },
         ];

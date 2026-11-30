@@ -36,10 +36,11 @@ fn builder(message: &ClaimedMessage) -> EventBuilder {
             EventBuilder::new(CHANNEL_MESSAGE_KIND, &message.content)
                 .tag(Tag::custom(TagKind::e(), [root.as_str(), "", "reply"]))
         }
-        Some((GroupKeyAction::UpdateMessage, root)) => {
-            EventBuilder::new(Kind::Custom(40003), &message.content)
-                .tag(Tag::custom(TagKind::e(), [root.as_str()]))
-        }
+        Some((
+            GroupKeyAction::UpdateMessage | GroupKeyAction::UpdateMessageAndReplyInThread,
+            root,
+        )) => EventBuilder::new(Kind::Custom(40003), &message.content)
+            .tag(Tag::custom(TagKind::e(), [root.as_str()])),
     };
     event
         .tag(Tag::custom(TagKind::h(), [message.channel_id.to_string()]))
