@@ -1,11 +1,5 @@
 use thiserror::Error;
 
-/// [`SearchError::Engine`] text for a request the client gave up on.
-pub(crate) const REQUEST_TIMED_OUT: &str = "request timed out";
-/// [`SearchError::Engine`] text for a search OpenSearch ended at its own
-/// timeout (`timed_out: true`).
-pub(crate) const SEARCH_TIMED_OUT: &str = "search timed out";
-
 /// Errors produced by the search service.
 #[derive(Debug, Error)]
 pub enum SearchError {
@@ -20,6 +14,11 @@ pub enum SearchError {
     /// it again fails the same way. The text is a fixed description.
     #[error("search engine rejected the request: {0}")]
     Rejected(String),
+    /// OpenSearch ran out of time: the client gave up on the request, or
+    /// OpenSearch ended the search at its own timeout (`timed_out: true`).
+    /// The text is a fixed description.
+    #[error("search engine timed out: {0}")]
+    Timeout(&'static str),
 }
 
 impl SearchError {
@@ -40,12 +39,7 @@ impl SearchError {
     /// statement timeout, the OpenSearch client timeout, or OpenSearch's own
     /// search timeout.
     pub fn is_timeout(&self) -> bool {
-        self.is_statement_cancelled()
-            || matches!(
-                self,
-                SearchError::Engine(description)
-                    if description == REQUEST_TIMED_OUT || description == SEARCH_TIMED_OUT
-            )
+        self.is_statement_cancelled() || matches!(self, SearchError::Timeout(_))
     }
 
     /// A fixed description of this error for log lines: never the message,
@@ -55,6 +49,7 @@ impl SearchError {
             SearchError::Db(e) => buzz_db::error::sqlx_error_kind(e),
             SearchError::Engine(description) => format!("opensearch: {description}"),
             SearchError::Rejected(description) => format!("opensearch rejected: {description}"),
+            SearchError::Timeout(description) => format!("opensearch: {description}"),
         }
     }
 }

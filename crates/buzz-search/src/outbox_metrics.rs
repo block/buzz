@@ -6,7 +6,8 @@
 //! - `buzz_search_outbox_depth`: queued rows, counted up to
 //!   [`DEPTH_COUNT_CAP`] so a long outage cannot make the count itself slow;
 //! - `buzz_search_index_lag_seconds`: age of the oldest queued row, `0` when
-//!   the queue is empty. Both reads use the queue's `created_at` index.
+//!   the queue is empty, read through the queue's `created_at` index. The
+//!   capped count reads up to [`DEPTH_COUNT_CAP`] rows in any order.
 
 use std::time::Duration;
 

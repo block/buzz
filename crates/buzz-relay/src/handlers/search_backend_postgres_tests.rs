@@ -627,18 +627,25 @@ async fn a_slow_or_failing_shadow_does_not_touch_the_response() {
     }
 }
 
-/// At 2, an OpenSearch failure or timeout fails the search through the
-/// usual CLOSED error: no silent fallback to Postgres. A timeout counts as
-/// one, apart from other errors.
+/// At 2, an OpenSearch failure or timeout fails the search: no silent
+/// fallback to Postgres. A timeout closes with the stable timeout reason, as
+/// a Postgres timeout does, and counts apart from other errors.
 /// Mutation: answer from Postgres when OpenSearch fails → RED. Count a
-/// timeout as an error → RED.
+/// timeout as an error → RED. Close a timeout as `search failed` → RED.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres and Redis"]
 async fn at_two_an_opensearch_failure_fails_the_search() {
     let recorder = DebuggingRecorder::new();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let mut recorded = Recorded::new(&recorder);
-    for (answer, outcome) in [(Answer::Error, "error"), (Answer::TimedOut, "timeout")] {
+    for (answer, outcome, closed) in [
+        (Answer::Error, "error", super::req::SEARCH_FAILED_CLOSED),
+        (
+            Answer::TimedOut,
+            "timeout",
+            super::req::QUERY_TIMED_OUT_CLOSED,
+        ),
+    ] {
         let cluster = FakeCluster::start(answer).await;
         let f = Fixture::new(cluster.index.clone(), Duration::from_secs(1)).await;
         let c = f.community().await;
@@ -648,7 +655,7 @@ async fn at_two_an_opensearch_failure_fails_the_search() {
 
         assert_eq!(
             f.search(&c, &c.owner, &needle).await,
-            Err(super::req::SEARCH_FAILED_CLOSED.to_owned()),
+            Err(closed.to_owned()),
             "{outcome}"
         );
         recorded.collect();
@@ -878,14 +885,16 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
     .await;
 }
 
-/// Prefix mode, which OpenSearch does not serve yet, stays on Postgres at
-/// every value and is counted: shadow skips the comparison, and 2 serves it
-/// from Postgres. Not a fallback: OpenSearch is never tried.
-/// Mutation: route prefix searches like word searches → RED (the cluster is
-/// contacted, and at 2 the search fails).
+/// Prefix mode and full-text search syntax (a phrase, an exclusion, `or`),
+/// which OpenSearch does not serve yet, stay on Postgres at every value and
+/// are counted: shadow skips the comparison, and 2 serves them from
+/// Postgres, so an exclusion still excludes. Not a fallback: OpenSearch is
+/// never tried.
+/// Mutation: route prefix searches like word searches → RED. Drop the syntax
+/// check → RED (the cluster is contacted, and at 2 the search fails).
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres and Redis"]
-async fn prefix_searches_stay_on_postgres_and_are_counted() {
+async fn searches_the_index_cannot_parse_stay_on_postgres() {
     let recorder = DebuggingRecorder::new();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let mut recorded = Recorded::new(&recorder);
@@ -893,10 +902,15 @@ async fn prefix_searches_stay_on_postgres_and_are_counted() {
     let f = Fixture::new(cluster.index.clone(), Duration::from_secs(1)).await;
     let c = f.community().await;
     let needle = word("prefixed");
+    let excluded = word("excluded");
     let message = f.post(&c, c.private, &needle).await;
-    let query = buzz_search::SearchQuery {
+    let other = f.post(&c, c.private, &format!("{needle} {excluded}")).await;
+    let mut both = vec![message.id.to_bytes(), other.id.to_bytes()];
+    both.sort();
+    let only = vec![message.id.to_bytes()];
+    let query = |q: String, mode: buzz_search::SearchMode| buzz_search::SearchQuery {
         community: c.tenant.community(),
-        q: needle[..12].to_owned(),
+        q,
         channel_scope: buzz_search::ChannelScope::Channels(vec![c.private]),
         kinds: Some(vec![9]),
         authors: None,
@@ -904,27 +918,41 @@ async fn prefix_searches_stay_on_postgres_and_are_counted() {
         until: None,
         page: 1,
         per_page: 10,
-        mode: buzz_search::SearchMode::Prefix,
+        mode,
         sort: buzz_search::SearchSort::Relevance,
     };
+    let prefix = buzz_search::SearchMode::Prefix;
+    let words = buzz_search::SearchMode::FullText;
+    let searches = [
+        (query(needle[..12].to_owned(), prefix), &both),
+        (query(format!("{needle} -{excluded}"), words), &only),
+        (query(format!("\"{needle}\" -{excluded}"), words), &only),
+        (
+            query(format!("-{excluded} {needle} OR missing"), words),
+            &only,
+        ),
+    ];
 
     for (value, setting) in [(1, "shadow"), (2, "opensearch")] {
         f.set_backend(value);
-        let hits = f.state.search.search(&query).await.expect("search");
-        assert_eq!(
-            hits.hits.iter().map(|hit| hit.event_id).collect::<Vec<_>>(),
-            vec![message.id.to_bytes()],
-            "{setting}"
-        );
+        for (query, expected) in &searches {
+            let hits = f.state.search.search(query).await.expect("search");
+            let mut ids: Vec<[u8; 32]> = hits.hits.iter().map(|hit| hit.event_id).collect();
+            ids.sort();
+            assert_eq!(&ids, *expected, "{setting} {}", query.q);
+        }
         recorded.collect();
-        assert_eq!(
-            recorded.counter(
-                "buzz_search_opensearch_skipped_total",
-                &[("setting", setting), ("reason", "unsupported_mode")]
-            ),
-            1,
-            "{setting}"
-        );
+        for (reason, count) in [("unsupported_mode", 1), ("unsupported_syntax", 3)] {
+            assert_eq!(
+                recorded.counter(
+                    "buzz_search_opensearch_skipped_total",
+                    &[("setting", setting), ("reason", reason)]
+                ),
+                count,
+                "{setting} {reason}"
+            );
+        }
+        recorded.counters.clear();
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(cluster.connections(), 0);

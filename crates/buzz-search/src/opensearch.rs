@@ -45,6 +45,11 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on a search that serves results, sent to OpenSearch too so it
+/// stops a search the relay gave up on. Below the Postgres search's 20
+/// second statement timeout and the desktop's 30 second request timeout, so
+/// the relay answers before its clients give up.
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a bulk write, which is slower than a search: the first writes
 /// into a new Serverless index took 20 seconds. A write that times out is
 /// sent again while the first may still be applied late.
@@ -471,7 +476,13 @@ impl SearchIndex {
     }
 
     /// Run a message search against the alias.
-    pub(crate) async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+    /// Search the index, bounded by `timeout` on both the client and the
+    /// cluster.
+    pub(crate) async fn search(
+        &self,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Result<SearchResult, SearchError> {
         let PageBounds {
             page,
             per_page,
@@ -492,14 +503,15 @@ impl SearchIndex {
         let response = self
             .client
             .search(SearchParts::Index(&[&self.alias]))
-            .body(search_body(query, &text, offset, per_page))
+            .request_timeout(timeout)
+            .body(search_body(query, &text, offset, per_page, timeout))
             .send()
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
         // A partly failed search is an error, not fewer hits.
         if body["timed_out"] == true {
-            return Err(SearchError::Engine(crate::error::SEARCH_TIMED_OUT.into()));
+            return Err(SearchError::Timeout("search timed out"));
         }
         if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
             return Err(SearchError::Engine("search shards failed".into()));
@@ -599,7 +611,13 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; the text must match every word.
-fn search_body(query: &SearchQuery, text: &str, offset: i64, per_page: u32) -> Value {
+fn search_body(
+    query: &SearchQuery,
+    text: &str,
+    offset: i64,
+    per_page: u32,
+    timeout: Duration,
+) -> Value {
     let mut filter =
         vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
     let channels = |ids: &[uuid::Uuid]| json!({ "terms": { "channel": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>() } });
@@ -650,6 +668,7 @@ fn search_body(query: &SearchQuery, text: &str, offset: i64, per_page: u32) -> V
         "size": per_page,
         "track_total_hits": false,
         "track_scores": true,
+        "timeout": format!("{}ms", timeout.as_millis()),
         "_source": ["event_id", "kind", "author", "channel", "created_at"],
         "query": { "bool": { "filter": filter, "must": [text_match] } },
         "sort": sort
@@ -704,7 +723,7 @@ async fn checked(response: Response) -> Result<Value, SearchError> {
 
 fn transport_error(error: opensearch::Error) -> SearchError {
     if error.is_timeout() {
-        SearchError::Engine(crate::error::REQUEST_TIMED_OUT.into())
+        SearchError::Timeout("request timed out")
     } else {
         SearchError::Engine("request failed".into())
     }

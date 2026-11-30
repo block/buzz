@@ -13,7 +13,8 @@
 //! while the relay runs switches it without a restart.
 //!
 //! Searches the index cannot answer stay on Postgres at every setting:
-//! prefix mode, and any search that names a kind outside
+//! prefix mode, full-text search syntax (a `"phrase"`, a `-word` exclusion
+//! or `or`), and any search that names a kind outside
 //! [`buzz_db::search_outbox::SEARCHABLE_KINDS`] or names no kinds. That is
 //! a routing rule known before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
@@ -175,6 +176,10 @@ impl OpenSearchBackend {
             skipped(setting, "unsupported_mode");
             return Route::Postgres;
         }
+        if uses_search_syntax(&query.q) {
+            skipped(setting, "unsupported_syntax");
+            return Route::Postgres;
+        }
         if setting == BackendSetting::OpenSearch {
             return Route::OpenSearch(&self.index);
         }
@@ -197,6 +202,19 @@ impl OpenSearchBackend {
         ));
         Route::Shadow(postgres_tx)
     }
+}
+
+/// Whether `text` uses syntax that Postgres' `websearch_to_tsquery` reads
+/// and the index's plain word match does not: a `"` (a phrase), a word that
+/// starts with `-` (an exclusion), or a standalone `or`. The index would
+/// match the words of a phrase anywhere and require an excluded word, so
+/// these searches stay on Postgres. It errs toward Postgres: a `-` that
+/// Postgres reads as part of a word still counts.
+fn uses_search_syntax(text: &str) -> bool {
+    text.contains('"')
+        || text
+            .split_whitespace()
+            .any(|word| word.starts_with('-') || word.eq_ignore_ascii_case("or"))
 }
 
 /// Whether the index holds every kind `query` can return: it names kinds,
@@ -235,7 +253,7 @@ async fn shadow(
     permit: OwnedSemaphorePermit,
 ) {
     let started = Instant::now();
-    let outcome = tokio::time::timeout(deadline, index.search(&query)).await;
+    let outcome = tokio::time::timeout(deadline, index.search(&query, deadline)).await;
     let elapsed = started.elapsed();
     // The slot bounds OpenSearch queries in flight, not Postgres: free it
     // before waiting for Postgres' hits.
