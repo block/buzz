@@ -84,6 +84,7 @@ class Harness {
             fetches++;
             final next = discovery;
             if (next is Exception) throw next;
+            if (next is Future<Object?>) return await next;
             return next;
           },
         ),
@@ -402,6 +403,7 @@ void main() {
     final old = Completer<Object?>();
     h.discovery = old.future;
     h.start([subjectA]);
+    expect(h.fetches, 1);
     h.relay.drop();
     h.settle(10);
     h.discovery = {

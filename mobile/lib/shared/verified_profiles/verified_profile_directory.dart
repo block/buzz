@@ -242,9 +242,9 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     _discoveryInFlight = true;
     final done = _discoveryDone = Completer<void>();
     try {
+      final base = Uri.parse(ref.read(relayConfigProvider).baseUrl);
       final document = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       if (generation != _generation) return;
-      final base = Uri.parse(ref.read(relayConfigProvider).baseUrl);
       ref.read(gifCapabilityProvider(base)).update(document);
       final result = parseVerifiedProfileDiscovery(document);
       _discoveryFresh = true;
