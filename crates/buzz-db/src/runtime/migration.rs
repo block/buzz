@@ -2919,11 +2919,7 @@ mod postgres_tests {
                 let close = find_matching_paren(in_schema, open).expect("table body end");
                 let elements: Vec<_> = split_top_level_csv(&in_schema[open + 1..close])
                     .into_iter()
-                    .filter(|element| {
-                        !["actor_pubkey ", "actor_owner_pubkey "]
-                            .iter()
-                            .any(|prefix| element.starts_with(prefix))
-                    })
+                    .filter(|element| !element.starts_with("actor_pubkey "))
                     .collect();
                 format!(
                     "{}({}){}",

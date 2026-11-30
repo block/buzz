@@ -37,6 +37,10 @@ user_deletion inspect "$REQUEST_ID" > "$OUT/inspect.json"
 jq '{id, status, execution, stages: [.stage_history[] | {stage, target_community_id, status}]}' "$OUT/inspect.json"
 ```
 
+If the run exits with code `3` at `wait_for_draining`, an upload is still active.
+The preview is paused. Once the ticket clears, repeat the `user_deletion run`
+command with the same request ID and row file, then continue with `inspect`.
+
 The report starts each invocation with an `attempt` record. Each selected row has its stage name and ID. A stage with zero selected rows still appears in `inspect`. To resume or use `--next-step`, pass the same path. Each invocation runs up to 100 handlers.
 
 

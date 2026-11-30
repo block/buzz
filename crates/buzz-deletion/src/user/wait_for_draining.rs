@@ -1,6 +1,6 @@
-//! Standalone media drain handler. Access gating is the caller's prerequisite.
+//! Read-only observation of current upload tickets.
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use buzz_db::{deletion::MediaUploadActivity, Db, DbConfig};
 
 /// Inspect media upload activity without waiting, polling, or deleting data.
@@ -9,9 +9,6 @@ pub struct Args {
     /// Human public key (hex or npub); includes community-scoped owned agents.
     #[arg(long, value_parser = buzz_db::user_deletion::normalize_user_deletion_pubkey)]
     pub pubkey: String,
-    /// Confirm all upload replicas track leases and reject new uploads for this user and agents.
-    #[arg(long, required = true)]
-    pub uploads_blocked: bool,
 }
 
 /// Evidence from this invocation only; never a substitute for persistent gating.
@@ -29,17 +26,6 @@ pub struct MediaDrainReport {
     pub activity: Vec<MediaUploadActivity>,
 }
 
-/// Observe once against the primary database. The caller must establish upload
-/// gating on every replica before passing `uploads_blocked`; a false prerequisite
-/// is rejected. No workflow stage is advanced and no access policy is changed.
-pub async fn inspect(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<MediaDrainReport> {
-    ensure!(
-        uploads_blocked,
-        "block new uploads on every replica before checking media drain"
-    );
-    observe(db, pubkey).await
-}
-
 pub(super) async fn observe(db: &Db, pubkey: &str) -> Result<MediaDrainReport> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
     let (activity, truncated) = db
@@ -55,21 +41,6 @@ pub(super) async fn observe(db: &Db, pubkey: &str) -> Result<MediaDrainReport> {
     })
 }
 
-/// Fail immediately if an upload is active or unattributed.
-pub async fn handle(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<MediaDrainReport> {
-    let report = inspect(db, pubkey, uploads_blocked).await?;
-    require_drained(&report)?;
-    Ok(report)
-}
-
-fn require_drained(report: &MediaDrainReport) -> Result<()> {
-    let active: i64 = report.activity.iter().map(|r| r.active).sum();
-    let unattributed: i64 = report.activity.iter().map(|r| r.unattributed).sum();
-    ensure!(report.drained,
-        "cannot continue: reported media uploads active={active}, unattributed={unattributed}; user must remain blocked; retry after uploads finish");
-    Ok(())
-}
-
 /// Run the read-only command. Busy returns a nonzero result with JSON evidence.
 pub async fn run(args: Args) -> Result<i32> {
     let db = Db::connect_cold_start(
@@ -83,10 +54,9 @@ pub async fn run(args: Args) -> Result<i32> {
         "user_media_drain",
     )
     .await?;
-    let report = inspect(&db, &args.pubkey, args.uploads_blocked).await?;
+    let report = observe(&db, &args.pubkey).await?;
     crate::print_json(&report)?;
-    require_drained(&report)?;
-    Ok(0)
+    Ok(i32::from(!report.drained))
 }
 
 #[cfg(test)]

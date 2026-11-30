@@ -18,28 +18,27 @@ async fn drain_counts_only_current_uploads_for_the_requested_user() {
         .unwrap();
     let alice = nostr::Keys::generate().public_key();
     let bob = nostr::Keys::generate().public_key();
-    assert!(handle(&db, &alice.to_hex(), false).await.is_err());
     let a = crate::acquire_media_upload(&db, community, &alice)
         .await
         .unwrap();
     let b = crate::acquire_media_upload(&db, community, &bob)
         .await
         .unwrap();
-    let error = tokio::time::timeout(
+    let report = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        handle(&db, &alice.to_hex(), true),
+        observe(&db, &alice.to_hex()),
     )
     .await
     .unwrap()
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("active=1"), "{error}");
+    .unwrap();
+    assert!(!report.drained);
+    assert_eq!(report.activity[0].active, 1);
     a.finish().await.unwrap();
-    assert!(handle(&db, &alice.to_hex(), true).await.unwrap().drained);
-    assert!(handle(&db, &bob.to_hex(), true).await.is_err());
+    assert!(observe(&db, &alice.to_hex()).await.unwrap().drained);
+    assert!(!observe(&db, &bob.to_hex()).await.unwrap().drained);
     sqlx::query("UPDATE community_serving_write_leases SET lease_until=now()-interval '1 second' WHERE id=$1")
         .bind(b.lease().id).execute(db.pool()).await.unwrap();
-    assert!(handle(&db, &bob.to_hex(), true).await.unwrap().drained);
+    assert!(observe(&db, &bob.to_hex()).await.unwrap().drained);
     b.finish().await.unwrap();
     let agent = nostr::Keys::generate().public_key();
     let other = CommunityId::from_uuid(Uuid::new_v4());
@@ -62,10 +61,10 @@ async fn drain_counts_only_current_uploads_for_the_requested_user() {
         .await
         .unwrap();
     assert_eq!(
-        inspect(&db, &alice.to_hex(), true).await.unwrap().activity[0].active,
+        observe(&db, &alice.to_hex()).await.unwrap().activity[0].active,
         1
     );
-    assert!(handle(&db, &bob.to_hex(), true).await.unwrap().drained);
+    assert!(observe(&db, &bob.to_hex()).await.unwrap().drained);
     sqlx::query("UPDATE users SET agent_owner_pubkey=$3 WHERE community_id=$1 AND pubkey=$2")
         .bind(community.as_uuid())
         .bind(agent.as_bytes().as_slice())
@@ -73,16 +72,16 @@ async fn drain_counts_only_current_uploads_for_the_requested_user() {
         .execute(db.pool())
         .await
         .unwrap();
-    assert!(handle(&db, &alice.to_hex(), true).await.unwrap().drained);
+    assert!(observe(&db, &alice.to_hex()).await.unwrap().drained);
     assert_eq!(
-        inspect(&db, &bob.to_hex(), true).await.unwrap().activity[0].active,
+        observe(&db, &bob.to_hex()).await.unwrap().activity[0].active,
         1
     );
     upload.finish().await.unwrap();
     let legacy = crate::acquire_serving_write(&db, community, "media_upload")
         .await
         .unwrap();
-    let report = inspect(&db, &alice.to_hex(), true).await.unwrap();
+    let report = observe(&db, &alice.to_hex()).await.unwrap();
     assert_eq!(report.activity[0].active, 0);
     assert_eq!(report.activity[0].unattributed, 1);
     legacy.finish().await.unwrap();

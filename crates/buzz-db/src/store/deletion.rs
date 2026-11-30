@@ -1317,14 +1317,14 @@ impl DeletionStore {
         let upload_columns: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_attribute
              WHERE attrelid = 'public.community_serving_write_leases'::regclass
-               AND attname IN ('actor_pubkey', 'actor_owner_pubkey')
+               AND attname = 'actor_pubkey'
                AND atttypid = 'bytea'::regtype AND NOT attisdropped",
         )
         .fetch_one(&mut *conn)
         .await?;
-        if upload_columns != 2 {
+        if upload_columns != 1 {
             return Err(DbError::DeletionSafety(
-                "upload attribution columns missing or incompatible; apply migration 0110".into(),
+                "upload attribution column missing or incompatible; apply migration 0110".into(),
             ));
         }
 

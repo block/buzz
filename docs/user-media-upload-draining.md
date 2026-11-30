@@ -1,25 +1,15 @@
-# Check ongoing uploads for a gated user
-
-After the caller has disconnected the user and blocked new uploads for the user
-and their agents, check the current upload tickets on the primary database:
+# Inspect active upload tickets
 
 ```sh
-buzz-admin user-deletions wait-for-draining --pubkey <hex-or-npub> --uploads-blocked
+buzz-admin user-deletions wait-for-draining --pubkey <hex-or-npub>
 ```
 
-The command reads once and reports counts by community. A current ticket for the
-user or their agent returns a nonzero exit. Rerun to see current activity.
-Expired and released tickets are excluded. The result describes the tickets at
-the time of the query. The deletion worker checks these tickets after the placeholder gate and before
-media cleanup. Active or unattributed tickets keep the current stage running with
-a saved waiting observation. The worker exits with code 3. Rerun the same request
-to check again. Once tickets clear, the workflow advances to `purge_media`.
-The placeholder gate itself does not block uploads.
+The command reads the primary database once and prints ticket counts by
+community. Exit 0 means the query found no blocking tickets at that moment.
+Active tickets from the user or their agents, and tickets with an unknown
+uploader, produce a nonzero exit. The report lists up to 1,000 communities
+and sets `truncated` when more matched. The command can run at any time and
+does not change access or advance a deletion request.
 
-Apply migration 0110 before upgrading upload servers. Older servers can create
-tickets without an uploader. The report counts these separately as unattributed
-and returns nonzero while any such ticket is active.
-The new relay checks for both attribution columns before reporting readiness.
-Upgrade every upload server and allow older tickets to finish or expire before
-starting deletions. If the report spans more than 1,000 communities, it lists
-the first 1,000 and sets `truncated` to true. The workflow still waits.
+See the [executor guide](operator-user-deletion-executor.md#uploads-between-the-gate-and-media-cleanup)
+for the rollout order, ownership rule, and workflow behavior.
