@@ -39,20 +39,22 @@ class PushWakeFixture {
 
   /// A store as another isolate or process would open it: its own instance
   /// over the same files.
-  ShownMessageStore openStore() =>
-      DirectoryShownMessageStore(directory, now: () => pushWakeClock);
+  ShownMessageStore openStore({DateTime? at}) =>
+      DirectoryShownMessageStore(directory, now: () => at ?? pushWakeClock);
 
+  /// A wake at [at], [pushWakeClock] by default.
   Future<PushWakeResult> wake({
+    DateTime? at,
     ShownMessageStore? store,
     PushWakeTimeouts timeouts = const PushWakeTimeouts(),
     Future<List<Community>> Function()? loadCommunities,
   }) => resolvePushWake(
-    store: store ?? openStore(),
+    store: store ?? openStore(at: at),
     loadCommunities:
         loadCommunities ?? () async => [for (final r in relays) r.community],
     httpClient: client,
     timeouts: timeouts,
-    now: () => pushWakeClock,
+    now: () => at ?? pushWakeClock,
   );
 }
 

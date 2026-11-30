@@ -202,6 +202,37 @@ void main() {
     });
   });
 
+  test('a future-dated DM fetched again does not hide an older one', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    // Sent from a phone whose clock runs 12 minutes fast.
+    final ahead = relay.message(
+      dm,
+      friend,
+      'from the future',
+      at: pushWakeClock.add(const Duration(minutes: 12)),
+    );
+    final later = pushWakeClock.add(const Duration(minutes: 6));
+
+    expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+      ahead.id,
+    ]);
+    expect((await fixture.wake(at: later)).notifications, isEmpty);
+    // Inside the first wake's window, but committed after the second read
+    // it, or on a page that read failed.
+    final unseen = relay.message(
+      dm,
+      friend,
+      'arrived late',
+      at: pushWakeClock.subtract(const Duration(minutes: 10)),
+    );
+
+    final result = await fixture.wake(at: later);
+    expect(result.notifications.map((n) => n.eventId), [unseen.id]);
+    expect((await fixture.wake(at: later)).notifications, isEmpty);
+  });
+
   test('a DM and a mention notify, and nothing else does', () async {
     final relay = fixture.addCommunity();
     final dm = relay.dmChannel();

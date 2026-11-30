@@ -103,4 +103,113 @@ void main() {
       isFalse,
     );
   });
+
+  group('a message claimed again', () {
+    DirectoryShownMessageStore at(Duration offset) =>
+        DirectoryShownMessageStore(directory, now: () => now.add(offset));
+    final ahead = now.add(const Duration(minutes: 12));
+    final unseen = now.subtract(const Duration(minutes: 10));
+
+    for (final replay in const [Duration(minutes: 6), Duration(minutes: 13)]) {
+      test('${replay.inMinutes} minutes later does not move the watermark '
+          'past an older message', () async {
+        expect(
+          await at(Duration.zero).claim('community', _id(1), ahead),
+          isTrue,
+        );
+        expect(await at(replay).claim('community', _id(1), ahead), isFalse);
+        expect(await at(replay).newestShown('community'), now);
+        expect(await at(replay).claim('community', _id(2), unseen), isTrue);
+      });
+    }
+
+    test(
+      'after the app recorded it does not move the watermark again',
+      () async {
+        await at(Duration.zero).recordShown('community', _id(1), ahead);
+        for (final replay in const [
+          Duration.zero,
+          Duration(minutes: 6),
+          Duration(minutes: 13),
+        ]) {
+          expect(await at(replay).claim('community', _id(1), ahead), isFalse);
+          expect(await at(replay).newestShown('community'), now);
+        }
+      },
+    );
+
+    test(
+      'leaves an ordinary message two files, as a won claim lists them',
+      () async {
+        const count = 20;
+        for (var n = 1; n <= count; n++) {
+          final sent = now.subtract(Duration(seconds: n));
+          expect(await open().claim('community', _id(n), sent), isTrue);
+          expect(await open().claim('community', _id(n), sent), isFalse);
+        }
+        final files = [
+          for (final entry in directory.listSync(recursive: true))
+            if (entry is File) entry,
+        ];
+        expect(files, hasLength(2 * count));
+      },
+    );
+  });
+
+  group('stale records', () {
+    final stale = now.subtract(const Duration(minutes: 30));
+    Iterable<String> files() => [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+    int left(Iterable<int> ids) =>
+        files().where((name) => ids.any((n) => name.endsWith(_id(n)))).length;
+
+    test('are pruned on the next wake when every claim lost', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      // Received in the app after the wake, long after it was sent.
+      await store.recordShown('community', _id(2), stale);
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isFalse,
+      );
+      expect(left([2]), 1);
+
+      await open().newestShown('community');
+      expect(left([2]), 0);
+    });
+
+    test('are pruned a bounded number at a time', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      final ids = [for (var n = 2; n < 302; n++) n];
+      for (final n in ids) {
+        await store.recordShown('community', _id(n), stale);
+      }
+
+      await open().newestShown('community');
+      expect(left(ids), 300 - DirectoryShownMessageStore.maxPrunedPerWake);
+      await open().newestShown('community');
+      expect(left(ids), 0);
+    });
+  });
 }
