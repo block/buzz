@@ -31,7 +31,7 @@ use tracing::info;
 use buzz_db::search_outbox::SEARCHABLE_KINDS;
 
 use crate::opensearch::SearchIndex;
-use crate::{SearchError, SearchQuery, SearchResult};
+use crate::{SearchError, SearchMode, SearchQuery, SearchResult};
 
 /// Integer flag choosing the search backend for the relay; see the module
 /// docs. Environment form: `BUZZ_FEATURE_FLAG_SEARCH_BACKEND`.
@@ -162,9 +162,9 @@ impl OpenSearchBackend {
     }
 
     /// The index serving `query`, if the setting is OpenSearch and the
-    /// index holds every kind it asks for.
+    /// index can serve it.
     pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&SearchIndex> {
-        (self.selection.setting() == BackendSetting::OpenSearch && index_holds_kinds(query))
+        (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
             .then_some(&self.index)
     }
 
@@ -174,8 +174,8 @@ impl OpenSearchBackend {
         if setting == BackendSetting::Postgres {
             return Route::Postgres;
         }
-        if !index_holds_kinds(query) {
-            skipped(setting, "unindexed_kinds");
+        if let Some(reason) = postgres_only(query) {
+            skipped(setting, reason);
             return Route::Postgres;
         }
         if setting == BackendSetting::OpenSearch {
@@ -200,6 +200,27 @@ impl OpenSearchBackend {
         ));
         Route::Shadow(postgres_tx)
     }
+}
+
+/// Why `query` must run on Postgres whatever the setting, if it must.
+fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
+    if !index_holds_kinds(query) {
+        Some("unindexed_kinds")
+    } else if query.mode == SearchMode::FullText && has_web_search_syntax(&query.q) {
+        Some("web_search_syntax")
+    } else {
+        None
+    }
+}
+
+/// Whether `q` may use the syntax Postgres' `websearch_to_tsquery` gives
+/// full-text search: a `"quoted phrase"`, a `-word` to exclude, or `or`
+/// between words. The OpenSearch query reads every piece as a word to match,
+/// so it would require nothing of a phrase and match an excluded word.
+fn has_web_search_syntax(q: &str) -> bool {
+    q.contains('"')
+        || q.split_whitespace()
+            .any(|word| word.len() > 1 && word.starts_with('-') || word.eq_ignore_ascii_case("or"))
 }
 
 /// Whether the index holds every kind `query` can return: it names kinds,

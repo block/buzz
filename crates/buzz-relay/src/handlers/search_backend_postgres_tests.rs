@@ -945,10 +945,11 @@ async fn prefix_searches_follow_the_flag() {
 /// The index holds only message kinds, so a search that names another kind
 /// (a people search for kind 0, in prefix mode as clients send it), mixes
 /// one in, or names no kinds stays on Postgres at 1 and 2, is not shadowed,
-/// and counts as skipped. A message-kind search at 2 still reaches the
-/// cluster.
-/// Mutation: drop the kind check from routing → RED (the cluster is
-/// contacted and fails the searches at 2).
+/// and counts as skipped. So does a full-text search with a phrase, an
+/// exclusion or `or`, which only Postgres reads as such. A message-kind
+/// search at 2 still reaches the cluster.
+/// Mutation: drop the kind or syntax check from routing → RED (the cluster
+/// is contacted and fails the searches at 2).
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres and Redis"]
 async fn searches_of_unindexed_kinds_stay_on_postgres() {
@@ -1009,6 +1010,18 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
     assert_eq!(found(query(None, prefix)).await, both);
     f.set_backend(1);
     assert_eq!(found(query(Some(vec![9, 0]), prefix)).await, both);
+    f.set_backend(2);
+    for q in [
+        format!("\"{needle}\""),
+        format!("{needle} -absent"),
+        format!("{needle} or absent"),
+    ] {
+        let syntax = buzz_search::SearchQuery {
+            q,
+            ..query(Some(vec![9]), buzz_search::SearchMode::FullText)
+        };
+        assert_eq!(found(syntax).await, vec![message.id.to_bytes()]);
+    }
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(cluster.connections(), 0, "OpenSearch was contacted");
@@ -1020,6 +1033,13 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         )
     };
     assert_eq!((skipped("opensearch"), skipped("shadow")), (3, 1));
+    assert_eq!(
+        recorded.counter(
+            "buzz_search_opensearch_skipped_total",
+            &[("setting", "opensearch"), ("reason", "web_search_syntax")],
+        ),
+        3
+    );
 
     f.set_backend(2);
     f.state

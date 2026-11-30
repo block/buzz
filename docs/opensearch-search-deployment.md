@@ -123,13 +123,17 @@ BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_SEARCH_BACKEND=1 just 
 ```
 
 Searches that name a kind other than a message kind (people search) or no
-kinds stay on Postgres at every value.
+kinds stay on Postgres at every value (`unindexed_kinds`), as do full-text
+searches with a `"quoted phrase"`, a `-word` to exclude or `or` between
+words (`web_search_syntax`), which OpenSearch does not read yet.
 
 The backends differ on edited messages: Postgres matches the text a message
 was stored with, and the index holds its latest edit. OpenSearch
-also matches words one or two typos away, when sorted by relevance. So shadow overlap drops for
-searches that touch edited messages or misspell a word, and moving to `2`
-changes their results. Prefix searches overlap less too: OpenSearch
+also matches words one or two typos away, and a query of three or more
+words needs only three quarters of them, when sorted by relevance. So
+shadow overlap drops for searches that touch edited messages, misspell a
+word or name more words than a message holds, and moving to `2` changes
+their results. Prefix searches overlap less too: OpenSearch
 completes a last word from 2 characters where Postgres needs 3 (a shorter
 one finds nothing there), and the two rank prefix matches differently.
 

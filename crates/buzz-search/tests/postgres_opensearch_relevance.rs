@@ -283,6 +283,8 @@ async fn a_short_exact_phrase_outranks_long_messages_repeating_the_words() {
 }
 
 /// Words are OR-ed with a minimum: most of the words is enough, one is not.
+/// Sorted by time, with no score to rank a partial match lower, every word
+/// is needed; in prefix mode the word being typed always is.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn most_query_words_are_enough() {
@@ -293,6 +295,23 @@ async fn most_query_words_are_enough() {
     let hits = words(&fx, c, "quarterly budget review meeting").await;
     assert!(hits.contains(&most), "three of four words match");
     assert!(!hits.contains(&one), "one of four words is not enough");
+    let newest = fx
+        .service()
+        .search(&query(
+            c,
+            "quarterly budget review meeting",
+            SearchMode::FullText,
+            SearchSort::Newest,
+        ))
+        .await
+        .expect("search");
+    assert!(newest.hits.is_empty(), "newest order needs every word");
+    let typed = |q: &'static str| ranked(&fx, c, q, SearchMode::Prefix);
+    assert_eq!(typed("quarterly budget rev").await, vec![most]);
+    assert!(
+        typed("quarterly budget meet").await.is_empty(),
+        "the word being typed is required"
+    );
     fx.teardown(pool).await;
 }
 
@@ -434,6 +453,14 @@ async fn prefix_mode_completes_the_last_word_but_not_long_tokens() {
         vec![variable],
         "part of an identifier too long for its own prefixes"
     );
+    let failure = post(&pool, c, "authentication_failure retry_budget", DAY).await;
+    post(&pool, c, "authentication works", DAY).await;
+    assert_eq!(
+        prefix("authentication_failure").await,
+        vec![failure],
+        "every part of an identifier longer than the longest prefix"
+    );
+    assert_eq!(prefix("retry_bud").await, vec![failure]);
     assert!(prefix("npub1qqq").await.is_empty(), "no prefixes of a key");
     assert!(
         prefix("a3f9b2c4a3").await.is_empty(),
