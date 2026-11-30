@@ -65,6 +65,11 @@ impl CommunityAuthority {
         }
     }
 
+    /// The member's role, or `None` for a pubkey with no roster row.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
     /// Whether the member is the community's owner or an admin.
     pub fn is_steward(&self) -> bool {
         matches!(self.role.as_deref(), Some("owner" | "admin"))

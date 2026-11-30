@@ -1,0 +1,303 @@
+//! Postgres-backed journey for community moderators: a member holding the
+//! moderator grant removes messages and times members out in their own
+//! community, every action is audited, and nobody else gains or loses power.
+
+use std::sync::Arc;
+
+use buzz_core::community::CommunityGrant;
+use buzz_core::TenantContext;
+use buzz_db::relay_members::GrantResult;
+use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+use uuid::Uuid;
+
+use crate::handlers::group_state_postgres_tests::{community, create_channel, http_auth, state};
+use crate::handlers::ingest::ingest_event;
+use crate::state::AppState;
+
+struct Community {
+    tenant: TenantContext,
+    channel: Uuid,
+    owner: String,
+}
+
+impl Community {
+    async fn new(
+        state: &Arc<AppState>,
+        label: &str,
+        owner: &Keys,
+        members: &[(&Keys, &str)],
+    ) -> Self {
+        let tenant = community(state, label).await;
+        let owner_hex = owner.public_key().to_hex();
+        let _ = state
+            .db
+            .add_relay_member(
+                tenant.community(),
+                &owner_hex,
+                "owner",
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .expect("add owner");
+        let mut channel_tags = Vec::new();
+        for (keys, role) in members {
+            let hex = keys.public_key().to_hex();
+            let _ = state
+                .db
+                .add_relay_member(
+                    tenant.community(),
+                    &hex,
+                    role,
+                    Some(&owner_hex),
+                    &state.relay_keypair,
+                )
+                .await
+                .expect("add member");
+            channel_tags.push(["p".to_string(), hex]);
+        }
+        let tag_refs: Vec<[&str; 2]> = channel_tags
+            .iter()
+            .map(|[k, v]| [k.as_str(), v.as_str()])
+            .collect();
+        let extra: Vec<&[&str]> = tag_refs.iter().map(|t| t.as_slice()).collect();
+        let channel = create_channel(state, &tenant, owner, &extra).await;
+        Self {
+            tenant,
+            channel,
+            owner: owner_hex,
+        }
+    }
+
+    async fn appoint_moderator(&self, state: &AppState, keys: &Keys) {
+        let write = state
+            .db
+            .set_relay_member_grant(
+                self.tenant.community(),
+                &self.owner,
+                &keys.public_key().to_hex(),
+                CommunityGrant::Moderator,
+                true,
+                &state.relay_keypair,
+            )
+            .await
+            .expect("appoint moderator");
+        assert_eq!(write.outcome, GrantResult::Changed);
+    }
+
+    async fn send(&self, state: &Arc<AppState>, keys: &Keys, event: Event) -> Result<(), String> {
+        match ingest_event(state, &self.tenant, event, http_auth(keys)).await {
+            Ok(result) if result.accepted => Ok(()),
+            Ok(result) => Err(result.message),
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    async fn post(&self, state: &Arc<AppState>, keys: &Keys) -> Result<Event, String> {
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .tags([Tag::parse(["h", &self.channel.to_string()]).unwrap()])
+            .sign_with_keys(keys)
+            .expect("sign message");
+        self.send(state, keys, event.clone()).await.map(|()| event)
+    }
+
+    async fn remove(
+        &self,
+        state: &Arc<AppState>,
+        keys: &Keys,
+        target: &Event,
+    ) -> Result<(), String> {
+        let event = EventBuilder::new(Kind::Custom(9005), "")
+            .tags([
+                Tag::parse(["e", &target.id.to_hex()]).unwrap(),
+                Tag::parse(["h", &self.channel.to_string()]).unwrap(),
+                Tag::parse(["public_reason", "spam"]).unwrap(),
+            ])
+            .sign_with_keys(keys)
+            .expect("sign removal");
+        self.send(state, keys, event).await
+    }
+
+    async fn command(
+        &self,
+        state: &Arc<AppState>,
+        keys: &Keys,
+        kind: u16,
+        target: &Keys,
+        extra: &[[&str; 2]],
+    ) -> Result<(), String> {
+        let mut tags = vec![Tag::parse(["p", &target.public_key().to_hex()]).unwrap()];
+        tags.extend(extra.iter().map(|tag| Tag::parse(*tag).unwrap()));
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags)
+            .sign_with_keys(keys)
+            .expect("sign command");
+        self.send(state, keys, event).await
+    }
+
+    async fn time_out(
+        &self,
+        state: &Arc<AppState>,
+        keys: &Keys,
+        target: &Keys,
+    ) -> Result<(), String> {
+        let until = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .timestamp()
+            .to_string();
+        self.command(
+            state,
+            keys,
+            9042,
+            target,
+            &[["expiration", &until], ["reason", "cool off"]],
+        )
+        .await
+    }
+
+    async fn audit(
+        &self,
+        state: &AppState,
+    ) -> Vec<(String, Vec<u8>, Option<Vec<u8>>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT action, actor_pubkey, target_pubkey, public_reason FROM moderation_actions \
+             WHERE community_id = $1 ORDER BY created_at",
+        )
+        .bind(self.tenant.community().as_uuid())
+        .fetch_all(state.db.pool())
+        .await
+        .expect("read audit rows")
+    }
+}
+
+fn key(keys: &Keys) -> Vec<u8> {
+    keys.public_key().to_bytes().to_vec()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn moderator_removes_messages_and_times_out_members_within_their_community() {
+    let state = state().await;
+    let (owner, admin, moderator, peer, member) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let members = [
+        (&admin, "admin"),
+        (&moderator, "member"),
+        (&peer, "member"),
+        (&member, "member"),
+    ];
+    let home = Community::new(&state, "moderator-home", &owner, &members).await;
+    let other = Community::new(&state, "moderator-other", &owner, &members).await;
+    home.appoint_moderator(&state, &moderator).await;
+    home.appoint_moderator(&state, &peer).await;
+
+    // Removal: another member's message goes, with an audited, attributed row.
+    let abuse = home.post(&state, &member).await.expect("member posts");
+    home.remove(&state, &moderator, &abuse)
+        .await
+        .expect("moderator removes a member's message");
+    let deleted: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(home.tenant.community().as_uuid())
+            .bind(abuse.id.as_bytes().as_slice())
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read target");
+    assert!(deleted.is_some(), "the removed message is soft-deleted");
+
+    // A moderator cannot remove an owner's, admin's or fellow moderator's message.
+    for author in [&owner, &admin, &peer] {
+        let message = home
+            .post(&state, author)
+            .await
+            .expect("privileged member posts");
+        assert!(home.remove(&state, &moderator, &message).await.is_err());
+    }
+    // An ordinary member still cannot remove someone else's message.
+    let moderator_message = home
+        .post(&state, &moderator)
+        .await
+        .expect("moderator posts");
+    assert!(home
+        .remove(&state, &member, &moderator_message)
+        .await
+        .is_err());
+
+    // Timeout: blocks the member's writes here only.
+    home.time_out(&state, &moderator, &member)
+        .await
+        .expect("moderator times out a member");
+    assert!(
+        home.post(&state, &member).await.is_err(),
+        "timed-out member cannot post"
+    );
+    other
+        .post(&state, &member)
+        .await
+        .expect("the timeout stays in its community");
+
+    // Guard rails and capability limits.
+    for target in [&owner, &admin, &peer] {
+        assert!(home.time_out(&state, &moderator, target).await.is_err());
+    }
+    assert!(home
+        .time_out(&state, &moderator, &Keys::generate())
+        .await
+        .is_err());
+    assert!(
+        home.command(&state, &moderator, 9040, &member, &[])
+            .await
+            .is_err(),
+        "no ban"
+    );
+    assert!(home.time_out(&state, &peer, &moderator).await.is_err());
+    assert!(
+        home.time_out(&state, &member, &peer).await.is_err(),
+        "members gain nothing"
+    );
+
+    // The grant is community-scoped: the same key has no power next door.
+    let next_door = other
+        .post(&state, &peer)
+        .await
+        .expect("peer posts next door");
+    assert!(other.remove(&state, &moderator, &next_door).await.is_err());
+    assert!(other.time_out(&state, &moderator, &peer).await.is_err());
+
+    home.command(&state, &moderator, 9043, &member, &[])
+        .await
+        .expect("moderator lifts the timeout");
+    home.post(&state, &member)
+        .await
+        .expect("member posts again");
+
+    assert_eq!(
+        home.audit(&state).await,
+        vec![
+            (
+                "delete_message".into(),
+                key(&moderator),
+                Some(key(&member)),
+                Some("spam".into()),
+            ),
+            (
+                "timeout".into(),
+                key(&moderator),
+                Some(key(&member)),
+                Some("cool off".into()),
+            ),
+            (
+                "untimeout".into(),
+                key(&moderator),
+                Some(key(&member)),
+                None
+            ),
+        ],
+        "every moderator action is attributed with its reason, and refusals write nothing"
+    );
+    assert!(other.audit(&state).await.is_empty());
+}
