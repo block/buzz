@@ -2139,3 +2139,89 @@ async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parke
 
     index.delete().await.expect("delete index");
 }
+
+/// A parked batch that hits a persistent transient failure (such as a 409
+/// version conflict) rotates its `parked_at` to `now()` so it cannot starve
+/// recoverable parked rows in other communities.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn transient_parked_retry_failure_rotates_behind_other_communities() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let stuck = search_suite::mk_community(db.pool(), "stuck-parked.example").await;
+    let recoverable = search_suite::mk_community(db.pool(), "recover-parked.example").await;
+    let keys = Keys::generate();
+    let stuck_msg = message_at(&keys, &format!("stuck {}", "s".repeat(3_000)), -20);
+    let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -10);
+    db.insert_event(stuck, &stuck_msg, None)
+        .await
+        .expect("insert stuck");
+    db.insert_event(recoverable, &rec_msg, None)
+        .await
+        .expect("insert recoverable");
+
+    // Park both rows behind a size limit, then backdate `parked_at` so both
+    // are eligible for retry with `stuck` oldest.
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let parked = indexer.drain().await.expect("drain parks both");
+    assert_eq!(parked.parked, 2);
+    sqlx::query(
+        "UPDATE search_outbox \
+         SET parked_at = CASE WHEN community_id = $1 THEN now() - interval '10 minutes' \
+                              ELSE now() - interval '5 minutes' END",
+    )
+    .bind(stuck.as_uuid())
+    .execute(db.pool())
+    .await
+    .expect("backdate parked_at");
+
+    // Plant a much higher external version for `stuck_msg` in OpenSearch so
+    // retrying `stuck` fails transiently with HTTP 409.
+    proxy.set(Bulk::Pass).await;
+    let future_doc = buzz_db::search_outbox::SearchDocument {
+        event_id: *stuck_msg.id.as_bytes(),
+        kind: i32::from(stuck_msg.kind.as_u16()),
+        pubkey: stuck_msg.pubkey.to_bytes(),
+        channel_id: None,
+        channel_type: None,
+        thread_root: None,
+        created_at: chrono::DateTime::from_timestamp(stuck_msg.created_at.as_secs() as i64, 0)
+            .expect("timestamp"),
+        content: stuck_msg.content.clone(),
+        author_is_agent: false,
+        mentions: Vec::new(),
+    };
+    let ahead = next_version(&db).await + 1_000;
+    let planted = index
+        .write(stuck, &[future_doc], &[], ahead)
+        .await
+        .expect("plant higher version");
+    assert!(planted.failed.is_empty() && planted.rejected.is_empty());
+
+    // First parked retry claims `stuck`, hits 409, and rotates `stuck` behind
+    // the cooldown.
+    let first = indexer.retry_parked().await;
+    assert!(first.is_err(), "409 conflict reports failure: {first:?}");
+
+    // Second parked retry immediately claims `recoverable` instead of starving
+    // on `stuck`, and indexes `rec_msg`.
+    let second = indexer
+        .retry_parked()
+        .await
+        .expect("recoverable community is not starved");
+    assert_eq!((second.written, second.failed, second.parked), (1, 0, 0));
+    assert!(indexed(&prefix, recoverable, &rec_msg).await);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        1
+    );
+
+    index.delete().await.expect("delete index");
+}

@@ -265,12 +265,19 @@ pub struct SearchOutboxBatch {
     /// outlasts this loses the batch: its rows stay queued and its
     /// partitions are free while the request may still be applied.
     pub idle_limit: Option<std::time::Duration>,
+    /// Whether this batch was claimed from the parked lane (`parked_at IS NOT NULL`).
+    parked: bool,
 }
 
 impl SearchOutboxBatch {
     /// The community every row in the batch belongs to.
     pub fn community(&self) -> CommunityId {
         self.tx.community()
+    }
+
+    /// Whether this batch was claimed from the parked lane.
+    pub fn is_parked(&self) -> bool {
+        self.parked
     }
 
     /// Delete the claimed rows and commit. Call once the index holds the
@@ -280,7 +287,11 @@ impl SearchOutboxBatch {
     }
 
     /// Finish a batch with per-event outcomes and commit:
-    /// - Events in `retry` stay untouched so a later batch claims them again.
+    /// - For an active batch, events in `retry` stay untouched (`parked_at IS NULL`)
+    ///   so a later batch claims them again immediately.
+    /// - For a parked batch, events in `retry` have `parked_at` refreshed to
+    ///   `now()`, rotating them behind the cooldown so a persistently failing
+    ///   parked batch cannot starve other communities.
     /// - Events in `park` (and not in `retry`) keep one row marked with
     ///   `parked_at = now()`, so normal claims and backfill skip them while
     ///   rate-limited parked retries still re-read them later.
@@ -297,10 +308,11 @@ impl SearchOutboxBatch {
         let mut settled_events = std::collections::BTreeSet::<[u8; 32]>::new();
 
         for (id, event) in &self.rows {
-            if retry.contains(event) {
+            let is_retry = retry.contains(event);
+            if is_retry && !self.parked {
                 continue;
             }
-            if park.contains(event) {
+            if is_retry || park.contains(event) {
                 if parked_events.insert(*event) {
                     park_rows.push(*id);
                 } else {
@@ -569,6 +581,7 @@ async fn claim_batch_inner(
             removed,
             version,
             idle_limit,
+            parked: matches!(mode, ClaimMode::Parked { .. }),
         }));
     }
     Ok(None)

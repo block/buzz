@@ -370,12 +370,21 @@ impl Indexer {
             Ok(outcome) => outcome,
             Err(error @ SearchError::Rejected(_)) => {
                 // A whole-request 400 usually reflects a cluster or request-level
-                // problem rather than bad documents. Leave rows queued (or
-                // parked, if already parked) and skip this community for the
-                // rest of the pass.
+                // problem rather than bad documents. Active rows stay queued;
+                // parked rows rotate to the back of the parked queue so they
+                // cannot starve other communities on retry.
                 warn!(%community, items = total_items, error = %error.kind(), "search index rejected a batch; its rows stay queued");
                 metrics::counter!("buzz_search_index_rejected_total", "community" => label)
                     .increment(total_items as u64);
+                if batch.is_parked() {
+                    let all: Vec<[u8; 32]> = batch
+                        .documents
+                        .iter()
+                        .map(|doc| doc.event_id)
+                        .chain(batch.removed.iter().copied())
+                        .collect();
+                    batch.complete_with(&all, &[]).await?;
+                }
                 return Ok(BatchOutcome::SkipCommunity);
             }
             Err(error) => return Err(error.into()),
