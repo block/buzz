@@ -199,7 +199,7 @@ fn is_moderation_kind(kind: u16) -> bool {
 
 /// Returns `true` for command kinds the relay executes on receipt, outside
 /// event storage and its event-ID deduplication: moderation (9040–9044),
-/// relay-admin (9030–9033), identity archive and unarchive requests
+/// relay-admin (9030–9034), identity archive and unarchive requests
 /// (9035–9036) and the NIP-43 leave request (28936). A blind re-send can
 /// repeat the mutation, so they get the non-idempotent retry policy.
 fn executes_without_dedup(kind: u16) -> bool {
@@ -1168,7 +1168,7 @@ impl BuzzClient {
     /// Submit a signed Nostr event via POST /events.
     ///
     /// For command kinds the relay executes without deduplication (moderation
-    /// 9040–9044, relay-admin 9030–9033, identity archive 9035–9036, NIP-43
+    /// 9040–9044, relay-admin 9030–9034, identity archive 9035–9036, NIP-43
     /// leave 28936), an ambiguous
     /// outcome (mid-request error, body loss, non-ingest 429, or 502/503/504)
     /// surfaces as `CliError::DeliveryUnknown` instead of being retried.  These

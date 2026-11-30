@@ -1737,6 +1737,10 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// Set for a user-signed edit: settings that take community authority,
+    /// such as `auto_join`, are then decided again from the actor's role and
+    /// grants, read under the row lock.
+    pub enforce_community_authority: bool,
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -1858,6 +1862,16 @@ pub(crate) async fn apply_channel_metadata_event(
             ));
         }
     }
+    if edit.enforce_community_authority && edit.columns.auto_join.is_some() {
+        let authority =
+            crate::relay_members::community_authority_on(locked.tx(), event.pubkey.as_bytes())
+                .await?;
+        if !authority.is_steward() {
+            return Err(DbError::AccessDenied(
+                "actor not authorized: community authority changed".to_string(),
+            ));
+        }
+    }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {
@@ -1867,6 +1881,7 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        enforce_community_authority: _,
     } = edit;
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {

@@ -822,35 +822,17 @@ pub async fn validate_admin_event(
 
             // `auto_join` is a community setting, not a channel one: the
             // relay joins every new community member into the channel. So it
-            // takes the actor's *relay* role (owner or admin), not a channel
-            // role, and the actor need not be a channel member. Only a
-            // stream channel can be a default channel; the open-and-
-            // unarchived requirement (just open, for `false`) is decided in
-            // the write, under the channel row lock, on the state the event
-            // leaves behind.
-            let mut sets_auto_join = false;
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "auto_join" {
-                    match t.content() {
-                        Some("true") | Some("false") => sets_auto_join = true,
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid auto_join value: {v} (must be \"true\" or \"false\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("auto_join tag must have a value"));
-                        }
-                    }
-                }
-            }
+            // takes the actor's community authority (owner or admin), not a
+            // channel role, and the actor need not be a channel member. Only
+            // a stream channel can be a default channel; the open-and-
+            // unarchived requirement (just open, for `false`) and the
+            // authority are decided again in the write, under the channel row
+            // lock, on the state the event leaves behind.
+            let sets_auto_join = bool_metadata_tag(event, "auto_join")?.is_some();
             if sets_auto_join {
-                let relay_role = state
-                    .db
-                    .get_relay_member(tenant.community(), &event.pubkey.to_hex())
-                    .await?
-                    .map(|m| m.role);
-                if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
+                let authority =
+                    community_authority(state, tenant.community(), &event.pubkey.to_hex()).await?;
+                if !authority.is_steward() {
                     return Err(anyhow::anyhow!(
                         "actor not authorized: auto_join requires a relay owner or admin"
                     ));
@@ -894,8 +876,8 @@ pub async fn validate_admin_event(
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted
             // require owner/admin; topic/purpose allow any member who may
-            // post; auto_join was decided above by relay role, so an event
-            // carrying only that tag needs neither.
+            // post; auto_join was decided above by community authority, so an
+            // event carrying only that tag needs neither.
             let has_member_tag = event
                 .tags
                 .iter()
@@ -1500,6 +1482,40 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 /// kind:9002 tags that a relay owner or admin may change, whatever their
 /// channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+
+/// The value of a kind:9002 `["<name>", "true"|"false"]` tag, refusing any
+/// other value. `None` when the event has no such tag.
+fn bool_metadata_tag(event: &Event, name: &str) -> anyhow::Result<Option<bool>> {
+    let mut value = None;
+    for t in event.tags.iter().filter(|t| t.kind().to_string() == name) {
+        value = Some(match t.content() {
+            Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(anyhow::anyhow!(
+                    "invalid {name} value: {v} (must be \"true\" or \"false\")"
+                ));
+            }
+            None => return Err(anyhow::anyhow!("{name} tag must have a value")),
+        });
+    }
+    Ok(value)
+}
+
+/// The community role and grants of `pubkey_hex` in `community`. A pubkey
+/// with no roster row has no authority.
+pub(crate) async fn community_authority(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey_hex: &str,
+) -> anyhow::Result<buzz_core::community::CommunityAuthority> {
+    Ok(state
+        .db
+        .get_relay_member(community, pubkey_hex)
+        .await?
+        .map(|member| member.authority())
+        .unwrap_or_default())
+}
 
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
@@ -2405,6 +2421,10 @@ pub(crate) async fn persist_edit_metadata(
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
+    // Settings that take community authority are decided again under the
+    // row lock, with the actor's role and grants read in the same
+    // transaction.
+    edit.enforce_community_authority = true;
 
     let now = chrono::Utc::now();
     let mut notices = Vec::new();
