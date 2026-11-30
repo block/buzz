@@ -11,10 +11,15 @@ class QueuedFollowUpRow extends StatelessWidget {
     super.key,
     required this.text,
     this.status,
+    this.departing = false,
+    this.surfaceKey,
     required this.remove,
     required this.edit,
     required this.send,
   });
+  static const transitionDuration = Duration(milliseconds: 120);
+  final bool departing;
+  final Key? surfaceKey;
   final String text;
   final String? status;
   final VoidCallback? remove, edit, send;
@@ -30,6 +35,9 @@ class QueuedFollowUpRow extends StatelessWidget {
     final controlFill = colors.brightness == Brightness.dark
         ? darkColorScheme.surfaceContainerHigh
         : lightColorScheme.surfaceContainerLow;
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : transitionDuration;
     final accent = ChatColors.of(context);
     Widget action(
       String label,
@@ -75,10 +83,12 @@ class QueuedFollowUpRow extends StatelessWidget {
           builder: (context, constraints) => ConstrainedBox(
             constraints: BoxConstraints(maxWidth: constraints.maxWidth * .85),
             child: CustomPaint(
-              foregroundPainter: _DashedOutline(stroke),
-              child: DecoratedBox(
+              key: surfaceKey,
+              foregroundPainter: departing ? null : _DashedOutline(stroke),
+              child: AnimatedContainer(
+                duration: duration,
                 decoration: BoxDecoration(
-                  color: background,
+                  color: departing ? accent.outgoing : background,
                   borderRadius: BorderRadius.circular(24),
                 ),
                 child: Padding(
@@ -101,7 +111,9 @@ class QueuedFollowUpRow extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                   style: Theme.of(context).textTheme.bodyMedium
                                       ?.copyWith(
-                                        color: colors.onSurfaceVariant,
+                                        color: departing
+                                            ? accent.foreground
+                                            : colors.onSurfaceVariant,
                                       ),
                                 ),
                                 if (status != null)
@@ -117,108 +129,131 @@ class QueuedFollowUpRow extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      if (defaultTargetPlatform == TargetPlatform.iOS)
-                        SizedBox(
-                          key: const ValueKey('queue-action-menu'),
-                          width: 44,
-                          height: 48,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              Container(
-                                width: 32,
-                                height: 32,
-                                decoration: BoxDecoration(
-                                  color: controlFill,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              IosMessageCreateButton(
-                                accessibilityLabel: 'Queued message options',
-                                icon: 'more',
-                                destructiveIndices: const {2},
-                                iconSize: 16,
+                      AnimatedOpacity(
+                        opacity: departing ? 0 : 1,
+                        duration: duration,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (defaultTargetPlatform == TargetPlatform.iOS)
+                              SizedBox(
+                                key: const ValueKey('queue-action-menu'),
                                 width: 44,
                                 height: 48,
-                                enabled: edit != null,
-                                eagerGestures: false,
-                                foregroundColor: colors.onSurfaceVariant,
-                                actions: [
-                                  (
-                                    label: 'Send now',
-                                    symbol: 'arrow.up',
-                                    onPressed: send,
-                                  ),
-                                  (
-                                    label: 'Edit',
-                                    symbol: 'tabler-pencil',
-                                    onPressed: edit,
-                                  ),
-                                  (
-                                    label: 'Cancel',
-                                    symbol: 'xmark',
-                                    onPressed: remove,
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        )
-                      else
-                        Builder(
-                          builder: (anchor) => action(
-                            'Queued message options',
-                            BuzzIcons.ellipsis,
-                            edit == null
-                                ? null
-                                : () async {
-                                    final items = [
-                                      ('Send now', BuzzIcons.arrowUp, send),
-                                      ('Edit', BuzzIcons.pencil, edit),
-                                      ('Cancel', BuzzIcons.x, remove),
-                                    ];
-                                    final selection =
-                                        await showAnchoredPopoverContent<int>(
-                                          context: anchor,
-                                          width: 216,
-                                          alignment:
-                                              AnchoredPopoverAlignment.end,
-                                          color: colors.surfaceContainerHigh,
-                                          items: [
-                                            for (final (index, item)
-                                                in items.indexed)
-                                              Builder(
-                                                builder: (menuContext) =>
-                                                    ListTile(
-                                                      dense: true,
-                                                      minTileHeight: 50,
-                                                      leading: Icon(
-                                                        item.$2,
-                                                        size: 24,
-                                                      ),
-                                                      title: Text(item.$1),
-                                                      enabled: item.$3 != null,
-                                                      onTap: item.$3 == null
-                                                          ? null
-                                                          : () => Navigator.pop(
-                                                              menuContext,
-                                                              index,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    Container(
+                                      width: 32,
+                                      height: 32,
+                                      decoration: BoxDecoration(
+                                        color: controlFill,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                    IosMessageCreateButton(
+                                      accessibilityLabel:
+                                          'Queued message options',
+                                      icon: 'more',
+                                      destructiveIndices: const {2},
+                                      iconSize: 16,
+                                      width: 44,
+                                      height: 48,
+                                      enabled: edit != null,
+                                      eagerGestures: false,
+                                      foregroundColor: colors.onSurfaceVariant,
+                                      actions: [
+                                        (
+                                          label: 'Send now',
+                                          symbol: 'arrow.up',
+                                          onPressed: send,
+                                        ),
+                                        (
+                                          label: 'Edit',
+                                          symbol: 'tabler-pencil',
+                                          onPressed: edit,
+                                        ),
+                                        (
+                                          label: 'Cancel',
+                                          symbol: 'xmark',
+                                          onPressed: remove,
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else
+                              Builder(
+                                builder: (anchor) => action(
+                                  'Queued message options',
+                                  BuzzIcons.ellipsis,
+                                  edit == null
+                                      ? null
+                                      : () async {
+                                          final items = [
+                                            (
+                                              'Send now',
+                                              BuzzIcons.arrowUp,
+                                              send,
+                                            ),
+                                            ('Edit', BuzzIcons.pencil, edit),
+                                            ('Cancel', BuzzIcons.x, remove),
+                                          ];
+                                          final selection =
+                                              await showAnchoredPopoverContent<
+                                                int
+                                              >(
+                                                context: anchor,
+                                                width: 216,
+                                                alignment:
+                                                    AnchoredPopoverAlignment
+                                                        .end,
+                                                color:
+                                                    colors.surfaceContainerHigh,
+                                                items: [
+                                                  for (final (index, item)
+                                                      in items.indexed)
+                                                    Builder(
+                                                      builder: (menuContext) =>
+                                                          ListTile(
+                                                            dense: true,
+                                                            minTileHeight: 50,
+                                                            leading: Icon(
+                                                              item.$2,
+                                                              size: 24,
                                                             ),
+                                                            title: Text(
+                                                              item.$1,
+                                                            ),
+                                                            enabled:
+                                                                item.$3 != null,
+                                                            onTap:
+                                                                item.$3 == null
+                                                                ? null
+                                                                : () => Navigator.pop(
+                                                                    menuContext,
+                                                                    index,
+                                                                  ),
+                                                          ),
                                                     ),
-                                              ),
-                                          ],
-                                        );
-                                    if (anchor.mounted && selection != null) {
-                                      items[selection].$3?.call();
-                                    }
-                                  },
-                          ),
+                                                ],
+                                              );
+                                          if (anchor.mounted &&
+                                              selection != null) {
+                                            items[selection].$3?.call();
+                                          }
+                                        },
+                                ),
+                              ),
+                            action(
+                              'Send now',
+                              BuzzIcons.arrowUp,
+                              send,
+                              prominent: true,
+                            ),
+                          ],
                         ),
-                      action(
-                        'Send now',
-                        BuzzIcons.arrowUp,
-                        send,
-                        prominent: true,
                       ),
                     ],
                   ),

@@ -9,6 +9,7 @@ import '../../shared/me/me_sync.dart';
 import '../../shared/crypto/nip44.dart';
 import 'agent_activity/observer_models.dart';
 import 'compose_bar.dart';
+import 'composer_send_origin.dart';
 import 'queued_follow_up_row.dart';
 import 'agent_activity/observer_subscription.dart';
 
@@ -59,7 +60,9 @@ class SoloFollowUps extends ConsumerStatefulWidget {
 
 class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
   late List<_Row> rows;
-  bool sending = false;
+  _Row? departing;
+  bool inserted = false;
+  bool get sending => departing != null;
   Timer? activityLease;
   (int, int) lastActivity = (0, 0);
 
@@ -171,23 +174,40 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
   Future<void> deliver(_Row row) async {
     if (sending || !widget.connected) return;
     setState(() {
-      sending = true;
+      departing = row;
+      inserted = false;
       error = null;
     });
     try {
       row['sending'] = true;
-      await save();
+      final key = GlobalObjectKey(row);
+      final origin = ComposerSendOrigin.capture(key);
+      final animate =
+          origin != null && !MediaQuery.disableAnimationsOf(context);
+      await Future.wait([
+        save(),
+        if (animate) Future<void>.delayed(QueuedFollowUpRow.transitionDuration),
+      ]);
       if (!mounted) return;
       final mentions = (row['mentions'] as List).cast<String>();
       if (mentions.isEmpty || mentions.contains(widget.agent)) {
         holdForActivity(typingGrace);
       }
-      await widget.send(
-        row['text'] as String,
-        mentions.isEmpty ? [row['agent'] as String] : mentions,
-        mediaTags: [
-          for (final tag in row['media'] as List) (tag as List).cast<String>(),
-        ],
+      await ComposerSendOrigin.run(
+        origin,
+        () => ComposerSendOrigin.uponLocalInsertion(
+          () {
+            if (mounted) setState(() => inserted = true);
+          },
+          () => widget.send(
+            row['text'] as String,
+            mentions.isEmpty ? [row['agent'] as String] : mentions,
+            mediaTags: [
+              for (final tag in row['media'] as List)
+                (tag as List).cast<String>(),
+            ],
+          ),
+        ),
       );
       if (!mounted) return;
       setState(() => rows.remove(row));
@@ -199,7 +219,7 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         );
       }
     } finally {
-      if (mounted) setState(() => sending = false);
+      if (mounted) setState(() => departing = null);
     }
   }
 
@@ -280,40 +300,42 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
                       ),
                     ),
                   for (final row in rows)
-                    QueuedFollowUpRow(
-                      key: ObjectKey(row),
-                      text: (row['text'] as String).isEmpty
-                          ? 'Attachment'
-                          : row['text'] as String,
-                      status: row['sending'] == true
-                          ? (sending
-                                ? 'Sending…'
-                                : 'Check the chat before retrying')
-                          : null,
-                      edit: sending || editing != null
-                          ? null
-                          : () async {
-                              setState(() {
-                                rows.remove(row);
-                                editing = row;
-                                error = null;
-                              });
-                              await save();
-                            },
-                      remove: sending
-                          ? null
-                          : () async {
-                              setState(() {
-                                rows.remove(row);
-                                error = null;
-                              });
-                              await save();
-                              scheduleDelivery();
-                            },
-                      send: sending || !widget.connected
-                          ? null
-                          : () => deliver(row),
-                    ),
+                    if (!identical(departing, row) || !inserted)
+                      QueuedFollowUpRow(
+                        key: ObjectKey(row),
+                        surfaceKey: GlobalObjectKey(row),
+                        departing: identical(departing, row),
+                        text: (row['text'] as String).isEmpty
+                            ? 'Attachment'
+                            : row['text'] as String,
+                        status:
+                            row['sending'] == true && !identical(departing, row)
+                            ? 'Check the chat before retrying'
+                            : null,
+                        edit: sending || editing != null
+                            ? null
+                            : () async {
+                                setState(() {
+                                  rows.remove(row);
+                                  editing = row;
+                                  error = null;
+                                });
+                                await save();
+                              },
+                        remove: sending
+                            ? null
+                            : () async {
+                                setState(() {
+                                  rows.remove(row);
+                                  error = null;
+                                });
+                                await save();
+                                scheduleDelivery();
+                              },
+                        send: sending || !widget.connected
+                            ? null
+                            : () => deliver(row),
+                      ),
                 ],
               ),
             ),

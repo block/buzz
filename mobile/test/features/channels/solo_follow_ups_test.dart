@@ -1,4 +1,6 @@
 import 'dart:typed_data';
+import 'package:buzz/features/channels/composer_send_origin.dart';
+import 'package:buzz/features/channels/queued_follow_up_row.dart';
 import 'package:buzz/features/channels/agent_activity/observer_models.dart';
 import 'package:buzz/features/channels/agent_activity/observer_subscription.dart';
 import 'package:buzz/features/channels/solo_follow_ups.dart';
@@ -55,6 +57,7 @@ void main() {
         ],
       );
       addTearDown(container.dispose);
+      final origins = <Rect?>[];
       final sent = <String>[];
       var number = 0;
       await tester.pumpWidget(
@@ -87,6 +90,8 @@ void main() {
                   ],
                 ),
                 send: (text, mentions, {mediaTags = const []}) async {
+                  origins.add(ComposerSendOrigin.current);
+                  ComposerSendOrigin.didInsertLocalMessage();
                   sent.add(text);
                 },
               ),
@@ -126,9 +131,22 @@ void main() {
       activity.complete('other', 1);
       await tester.pumpAndSettle();
       expect(sent, ['message 1']);
+      final pill = tester.widget<QueuedFollowUpRow>(
+        find.byType(QueuedFollowUpRow).first,
+      );
+      final expectedOrigin = tester.getRect(find.byKey(pill.surfaceKey!));
       activity.complete('chat', 2);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Sending…'), findsNothing);
+      final controls = find.descendant(
+        of: find.byType(QueuedFollowUpRow).first,
+        matching: find.byType(AnimatedOpacity),
+      );
+      expect(tester.widget<AnimatedOpacity>(controls).opacity, 0);
       await tester.pumpAndSettle();
       expect(sent, ['message 1', 'message 2']);
+      expect(origins.last, expectedOrigin);
       await tester.pump(const Duration(seconds: 8));
       await tester.pumpAndSettle();
       expect(sent, ['message 1', 'message 2', 'message 3']);
