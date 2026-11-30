@@ -1059,7 +1059,10 @@ mod postgres_tests {
 
         assert_eq!(migrations.len(), 111);
         assert_eq!(migrations[110].version, 111);
-        assert!(migrations[110].sql.contains("ADD COLUMN actor_pubkey"));
+        assert!(migrations[110]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN actor_pubkey"));
         assert_eq!(migrations[109].version, 110);
         assert_eq!(migrations[108].version, 109);
         assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
