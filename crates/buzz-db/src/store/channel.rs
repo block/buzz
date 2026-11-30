@@ -97,9 +97,23 @@ pub struct ChannelRecord {
     /// joins on their own, so `auto_join` has no effect. See
     /// [`buzz_core::channel::decide_member_put`].
     pub admin_adds: bool,
+    /// Whether owners, admins or maintainers marked the channel official.
+    /// Only effective while the channel is open, listed and unarchived; see
+    /// [`ChannelRecord::is_effectively_official`].
+    pub official: bool,
 }
 
 impl ChannelRecord {
+    /// Whether kind:39000 publishes the channel as official: set, open,
+    /// listed and unarchived, so every member who can find the channel can
+    /// read it.
+    pub fn is_effectively_official(&self) -> bool {
+        self.official
+            && self.visibility == ChannelVisibility::Open.as_str()
+            && !self.unlisted
+            && self.archived_at.is_none()
+    }
+
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
@@ -192,7 +206,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -256,7 +270,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -621,7 +635,7 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -710,7 +724,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -730,7 +744,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -771,7 +785,7 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, official
         FROM channels
         WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
@@ -882,8 +896,14 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
         admin_adds: row.try_get("admin_adds")?,
+        official: row.try_get("official")?,
     })
 }
+
+/// NIP-32 namespace of the relay's community labels on kind:39000.
+pub const OFFICIAL_LABEL_NAMESPACE: &str = "buzz.community";
+/// NIP-32 label value kind:39000 carries while a channel is official.
+pub const OFFICIAL_LABEL: &str = "official";
 
 /// Whether [`group_metadata_tags`] reads the member roster for `channel`:
 /// only a DM's kind:39000 lists its participants. The locked snapshot that
@@ -1080,6 +1100,10 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.auto_join && open && channel.archived_at.is_none() && !channel.admin_adds {
         tags.push(tag(&["auto_join"]));
     }
+    if channel.is_effectively_official() {
+        tags.push(tag(&["L", OFFICIAL_LABEL_NAMESPACE]));
+        tags.push(tag(&["l", OFFICIAL_LABEL, OFFICIAL_LABEL_NAMESPACE]));
+    }
     // Optional topic / purpose for richer client UX
     if let Some(topic) = channel.topic.as_deref().filter(|t| !t.is_empty()) {
         tags.push(tag(&["topic", topic]));
@@ -1263,6 +1287,11 @@ pub struct ChannelUpdate {
     /// Whether only owners and admins may add people, or `None` to leave
     /// unchanged. It decides admission, so it takes the membership lock.
     pub admin_adds: Option<bool>,
+    /// Whether the channel is official, or `None` to leave unchanged.
+    /// `apply_channel_metadata_event` refuses a value on a channel the event
+    /// does not leave open, and `Some(true)` on one it leaves unlisted or
+    /// archived.
+    pub official: Option<bool>,
 }
 
 impl ChannelUpdate {
@@ -1277,6 +1306,7 @@ impl ChannelUpdate {
             && self.unlisted.is_none()
             && self.auto_join.is_none()
             && self.admin_adds.is_none()
+            && self.official.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
@@ -1365,6 +1395,7 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     admin_adds: bool,
     name: String,
     channel_type: String,
+    unlisted: bool,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1395,6 +1426,11 @@ impl ChannelSettingsWriter<'_> {
     /// keeps them current until the transaction ends.
     pub(crate) fn name_and_type(&self) -> (&str, &str) {
         (&self.name, &self.channel_type)
+    }
+
+    /// The channel's stored `unlisted` flag when the lock was taken.
+    pub(crate) fn unlisted(&self) -> bool {
+        self.unlisted
     }
 
     /// The locked transaction, for writes that are not channel settings
@@ -1488,16 +1524,17 @@ async fn lock_channel_row(
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
     #[allow(clippy::type_complexity)]
-    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+    let (previous_visibility, archived, listed, unlisted, admin_adds, name, channel_type): (
         String,
+        bool,
         bool,
         bool,
         bool,
         String,
         String,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
-             name, channel_type::text \
+        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, unlisted, \
+             admin_adds, name, channel_type::text \
              FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
     )))
@@ -1517,6 +1554,7 @@ async fn lock_channel_row(
         admin_adds,
         name,
         channel_type,
+        unlisted,
     })
 }
 
@@ -1570,12 +1608,13 @@ async fn update_channel_on(
          unlisted = COALESCE($5, unlisted), \
          auto_join = COALESCE($6, auto_join), \
          admin_adds = COALESCE($7, admin_adds), \
-         ttl_seconds = CASE WHEN $8 THEN $9::int ELSE ttl_seconds END, \
-         ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
+         official = COALESCE($8, official), \
+         ttl_seconds = CASE WHEN $9 THEN $10::int ELSE ttl_seconds END, \
+         ttl_deadline = CASE WHEN $9 THEN NOW() + $10::int * INTERVAL '1 second' \
                              ELSE ttl_deadline END, \
-         labels = COALESCE($10::text[], labels), \
+         labels = COALESCE($11::text[], labels), \
          updated_at = NOW() \
-         WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
+         WHERE community_id = $12 AND id = $13 AND deleted_at IS NULL",
     )
     .bind(updates.name.as_deref())
     .bind(updates.description.as_deref())
@@ -1584,6 +1623,7 @@ async fn update_channel_on(
     .bind(updates.unlisted)
     .bind(updates.auto_join)
     .bind(updates.admin_adds)
+    .bind(updates.official)
     .bind(ttl_set)
     .bind(ttl_seconds)
     .bind(updates.labels.as_ref())
@@ -1976,6 +2016,24 @@ pub(crate) async fn apply_channel_metadata_event(
     ) {
         return Err(DbError::AccessDenied(refusal.into()));
     }
+    // Like `auto_join`, `official` is set by community authority that needs
+    // no channel membership, so either value needs the event to leave the
+    // channel open, and `true` also listed and unarchived: an official
+    // channel is one every member can find and read.
+    if let Some(official) = edit.columns.official {
+        let visibility = edit
+            .columns
+            .visibility
+            .as_deref()
+            .unwrap_or(locked.previous_visibility());
+        let unlisted = edit.columns.unlisted.unwrap_or(locked.unlisted());
+        let archived = edit.archived.unwrap_or(locked.archived());
+        if visibility != ChannelVisibility::Open.as_str() || (official && (unlisted || archived)) {
+            return Err(DbError::AccessDenied(
+                "official requires an open, listed, unarchived channel".to_string(),
+            ));
+        }
+    }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {
@@ -1988,6 +2046,7 @@ pub(crate) async fn apply_channel_metadata_event(
         community_authority_relay,
     } = edit;
     let needs_steward = columns.auto_join.is_some();
+    let needs_maintainer = columns.official.is_some();
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
         update_channel_on(&mut locked, columns, &actor).await?;
@@ -2015,14 +2074,16 @@ pub(crate) async fn apply_channel_metadata_event(
     // writer takes (a grant change locks roster rows, then the list; an
     // ownership transfer the community row, then owner rows, then the list),
     // so taking it here, last, cannot close a cycle with any of them.
-    if let Some(relay) = community_authority_relay.filter(|_| needs_steward) {
+    if let Some(relay) = community_authority_relay.filter(|_| needs_steward || needs_maintainer) {
         let authority = crate::relay_members::community_authority_at_commit(
             locked.tx(),
             relay.as_bytes(),
             event.pubkey.as_bytes(),
         )
         .await?;
-        if !authority.is_steward() {
+        if (needs_steward && !authority.is_steward())
+            || (needs_maintainer && !authority.may_maintain_channels())
+        {
             return Err(DbError::AccessDenied(
                 "actor not authorized: community authority changed".to_string(),
             ));
@@ -2734,6 +2795,7 @@ mod group_metadata_tag_tests {
             unlisted: false,
             admin_adds: false,
             auto_join: false,
+            official: false,
         }
     }
 
