@@ -116,7 +116,11 @@ async fn account_command_modes_cap_and_resume_use_real_database_engine() {
     let complete = cli(&url, community, TARGET, &["--delete"], 0).await;
     assert_eq!(complete.last().unwrap()["items"], 34);
     assert_eq!(complete.last().unwrap()["supported_scope_exhausted"], true);
-    assert_eq!(complete.last().unwrap()["account_erasure_complete"], false);
+    assert!(complete
+        .last()
+        .unwrap()
+        .get("account_erasure_complete")
+        .is_none());
     assert_eq!(
         cli(&url, community, TARGET, &["--delete"], 0)
             .await
@@ -246,7 +250,7 @@ async fn global_and_frozen_scope_commands_use_explicit_saved_inputs() {
     .unwrap();
     assert_eq!(last["record"], "account_scope_summary");
     assert_eq!(last["items"], 0);
-    assert_eq!(last["account_erasure_complete"], false);
+    assert!(last.get("account_erasure_complete").is_none());
     let global = invoke(vec![
         "account-batches".into(),
         "--pubkey".into(),
