@@ -313,7 +313,7 @@ class _QueueView {
             raw,
         ...mediaTags,
       ],
-      'agent': widget.agent,
+      'agent': row['agent'],
     };
     // Commit both sides of the edit in one index update.
     rows.add(replacement);
@@ -329,7 +329,10 @@ class _QueueView {
       store.changed();
       rethrow;
     }
-    if (immediate && mounted && rows.contains(replacement)) {
+    if (immediate &&
+        mounted &&
+        widget.agent == replacement['agent'] &&
+        rows.contains(replacement)) {
       await deliver(replacement);
     }
   }

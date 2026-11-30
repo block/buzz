@@ -280,11 +280,23 @@ void main() {
       await tester.pump(const Duration(seconds: 8));
       await tester.pumpAndSettle();
       expect(sent.last, 'message 9');
-      expect(find.text('message 8'), findsOneWidget);
+      await tester.tap(find.text('message 8'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(TextFormField),
+        'edited for first agent',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+      expect(sent.last, 'message 9');
+      expect(find.text('edited for first agent'), findsOneWidget);
       await showAgent('agent');
       activity.complete('chat', 10);
       await tester.pumpAndSettle();
-      expect(sent.last, 'message 8');
+      expect(sent.last, 'edited for first agent');
+      expect(destinations.last, 'agent');
       await prefs.setBool('solo-queue-follow-ups', false);
       container.invalidate(followUpBehavior);
       await tester.pumpAndSettle();
