@@ -39,11 +39,7 @@ class _IosComposerControls extends StatelessWidget {
         const trailing = 2 * buttonWidth + Grid.xxs + 2;
         final inlineWidth = math.max(
           0.0,
-          constraints.maxWidth -
-              2 * Grid.half -
-              leading -
-              trailing -
-              Grid.half * 2,
+          constraints.maxWidth - leading - trailing - Grid.half * 2,
         );
         return HookBuilder(
           builder: (context) {
@@ -57,10 +53,9 @@ class _IosComposerControls extends StatelessWidget {
               // Lay out at the destination width once. Animating the width
               // would rewrap the paragraph on every frame of a paste.
               padding: EdgeInsets.only(
-                left: Grid.half + (stacked ? 0 : leading),
-                right: Grid.half + (stacked ? 0 : trailing),
-                top: Grid.half,
-                bottom: Grid.half + (stacked ? buttonWidth : 0),
+                left: stacked ? 0 : leading,
+                right: stacked ? 0 : trailing,
+                bottom: stacked ? buttonWidth : 0,
               ),
               child: TweenAnimationBuilder<double>(
                 tween: Tween(end: stacked ? 0.0 : leading),
@@ -95,7 +90,7 @@ class _IosComposerControls extends StatelessWidget {
                     child: _AttachmentTrigger(
                       turns: dictationTurns,
                       key: const ValueKey('ios-composer-plus'),
-                      size: 40,
+                      size: buttonWidth,
                       enabled: enabled,
                       surface: attachmentSurface,
                       formattingOpen: false,
@@ -104,12 +99,12 @@ class _IosComposerControls extends StatelessWidget {
                   ),
                 ),
                 Positioned(
-                  right: 40,
+                  right: buttonWidth + Grid.xxs,
                   bottom: 0,
-                  width: 40,
+                  width: buttonWidth,
                   child: Center(
                     child: SizedBox.square(
-                      dimension: 40,
+                      dimension: buttonWidth,
                       child: IconButton(
                         tooltip: 'Emoji',
                         style: _composerIconStyle,
@@ -122,10 +117,10 @@ class _IosComposerControls extends StatelessWidget {
                 Positioned(
                   right: 0,
                   bottom: 0,
-                  width: 40,
+                  width: buttonWidth,
                   child: Center(
                     child: SizedBox.square(
-                      dimension: 40,
+                      dimension: buttonWidth,
                       child: AnimatedSwitcher(
                         duration: transitionDuration,
                         switchInCurve: Curves.easeOutCubic,
@@ -150,8 +145,8 @@ class _IosComposerControls extends StatelessWidget {
                             ? IosGlassNavigationButton(
                                 icon: IosGlassNavigationIcon.send,
                                 semanticLabel: 'Send',
-                                width: 40,
-                                height: 40,
+                                width: buttonWidth,
+                                height: buttonWidth,
                                 controlSize: 32,
                                 iconSize: 22,
                                 backgroundColor: context.colors.primary,

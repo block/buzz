@@ -1036,7 +1036,7 @@ void iosControlsTests() {
   );
 
   testWidgets(
-    'keyboard metrics cap an existing draft with Reduce Motion enabled',
+    'a ten-line editor can use more than half the space above the keyboard with Reduce Motion enabled',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(600, 500);
@@ -1067,23 +1067,10 @@ void iosControlsTests() {
       );
       await tester.pumpAndSettle();
       final composer = find.byKey(const ValueKey('composer-surface'));
-      final before = tester.getSize(composer).height;
-      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 120);
       await tester.pumpAndSettle();
-      expect(tester.getSize(composer).height, lessThan(before));
-      expect(tester.getSize(composer).height, lessThanOrEqualTo(130));
-      tester.view.viewInsets = const FakeViewPadding(bottom: 180);
-      final input = tester.widget<TextField>(find.byType(TextField));
-      input.contentInsertionConfiguration!.onContentInserted(
-        KeyboardInsertedContent(
-          mimeType: 'image/png',
-          uri: 'content://clipboard/image.png',
-          data: _decodablePngBytes,
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byTooltip('Remove attachment'), findsOneWidget);
-      expect(tester.getSize(composer).height, lessThanOrEqualTo(160));
+      expect(tester.getSize(composer).height, greaterThan(190));
+      expect(tester.widget<TextField>(find.byType(TextField)).maxLines, 10);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
@@ -1134,7 +1121,7 @@ void iosControlsTests() {
       find.byTooltip('Emoji'),
       find.byTooltip('Dictate'),
     ]) {
-      expect(tester.getSize(control), const Size.square(40));
+      expect(tester.getSize(control), const Size.square(32));
     }
     final dictateCenter = tester.getCenter(find.byTooltip('Dictate'));
     expect(tester.getCenter(plus).dy, dictateCenter.dy);

@@ -774,7 +774,6 @@ List<_PendingAttachment> _withoutAttachment(
 }
 
 class _AttachmentStrip extends StatelessWidget {
-  static const double height = 72;
   final List<_PendingAttachment> attachments;
   final ValueChanged<int> onRemove;
 
@@ -783,9 +782,10 @@ class _AttachmentStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final thumbWidth = 72.0;
+    final thumbHeight = 72.0;
 
     return SizedBox(
-      height: height,
+      height: thumbHeight,
       child: LayoutBuilder(
         builder: (context, constraints) => ListView.separated(
           scrollDirection: Axis.horizontal,
