@@ -146,6 +146,13 @@ impl UserDeletionStore {
                     if let Some((lease, id)) = stage {
                         validate_stage(&mut tx, lease, id, options).await?;
                     }
+                    if let Some(community) = options.community {
+                        crate::deletion::guard_community_write(
+                            &mut tx,
+                            crate::CommunityId::from_uuid(community),
+                        )
+                        .await?;
+                    }
                     ownership::recheck(&mut tx, options, true).await?;
                     if op.table == "relay_operators" {
                         crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;

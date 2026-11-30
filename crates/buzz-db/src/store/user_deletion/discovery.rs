@@ -27,6 +27,9 @@ struct Membership {
     host: String,
     owned: bool,
     via_agent: bool,
+    via_human: bool,
+    other_owners: i64,
+    other_members: i64,
 }
 
 impl UserDeletionStore {
@@ -56,7 +59,7 @@ pub(crate) async fn check_community_ownership(
     let (owned, isolation): (bool, String) = sqlx::query_as(concat!(
         "SELECT EXISTS(SELECT 1 FROM (",
         include_str!("community_owners.sql"),
-        ") owners WHERE community_id = $2), current_setting('transaction_isolation')"
+        ") owners WHERE community_id = $2 AND other_owners = 0), current_setting('transaction_isolation')"
     ))
     .bind(target)
     .bind(community)
@@ -96,11 +99,11 @@ impl UserDeletionStore {
         // rows. The parent will observe that child without submitting another.
         let changed: Option<Uuid> = sqlx::query_scalar(concat!(
             "WITH owners AS (", include_str!("community_owners.sql"), ")
-             SELECT community_id FROM owners WHERE NOT (community_id = ANY($2))
+             SELECT community_id FROM owners WHERE other_owners = 0 AND NOT (community_id = ANY($2))
              UNION ALL
              SELECT id FROM unnest($2::uuid[]) AS approved(id)
-             WHERE NOT EXISTS (SELECT 1 FROM owners WHERE community_id = approved.id)
-               AND NOT EXISTS (SELECT 1 FROM community_deletion_requests WHERE community_id = approved.id)
+             WHERE NOT EXISTS (SELECT 1 FROM owners WHERE community_id = approved.id AND other_owners = 0)
+               AND EXISTS (SELECT 1 FROM communities WHERE id = approved.id AND deletion_state = 'active')
              ORDER BY 1 LIMIT 1"
         ))
         .bind(target)
@@ -130,15 +133,26 @@ pub(super) async fn generate_inventory_on(
         include_str!("community_owners.sql"),
         "),
              matches AS (
-                 SELECT community_id, true AS owned, via_agent FROM owners
-                 UNION ALL SELECT community_id, false, false FROM relay_members WHERE pubkey = $1
-                 UNION ALL SELECT DISTINCT community_id, false, false FROM channel_members
-                      WHERE pubkey = decode($1, 'hex') AND removed_at IS NULL
+                 SELECT community_id FROM owners
+                 UNION SELECT community_id FROM relay_members WHERE pubkey = $1
+                 UNION SELECT community_id FROM channel_members WHERE pubkey = decode($1, 'hex') AND removed_at IS NULL
              )
-             SELECT c.id AS community_id, c.host, bool_or(m.owned) AS owned,
-                    bool_or(m.via_agent) AS via_agent
+             SELECT c.id AS community_id, c.host,
+                    COALESCE(o.other_owners = 0, false) AS owned,
+                    COALESCE(o.via_agent, false) AS via_agent,
+                    COALESCE(o.via_human, false) AS via_human,
+                    COALESCE(o.other_owners, 0) AS other_owners,
+                    CASE WHEN o.community_id IS NULL THEN 0 ELSE (
+                        SELECT count(*) FROM (
+                            SELECT pubkey FROM relay_members WHERE community_id=c.id
+                            UNION SELECT encode(pubkey,'hex') FROM channel_members
+                                  WHERE community_id=c.id AND removed_at IS NULL
+                        ) AS members WHERE members.pubkey <> $1 AND NOT EXISTS (
+                            SELECT 1 FROM users a WHERE a.community_id=c.id
+                            AND a.agent_owner_pubkey=decode($1,'hex') AND encode(a.pubkey,'hex')=members.pubkey)
+                    ) END AS other_members
              FROM matches m JOIN communities c ON c.id = m.community_id
-             GROUP BY c.id ORDER BY c.id LIMIT $2"
+             LEFT JOIN owners o ON o.community_id = c.id ORDER BY c.id LIMIT $2"
     ))
     .bind(&pubkey)
     .bind((MAX_COMMUNITIES + 1) as i64)
@@ -157,6 +171,11 @@ pub(super) async fn generate_inventory_on(
                 "label": row.host,
                 "relationship": if row.owned { "owner" } else { "participant" },
             });
+            if row.via_agent || row.via_human {
+                entry["owned_by_human"] = row.via_human.into();
+                entry["other_owner_count"] = row.other_owners.into();
+                entry["other_member_count"] = row.other_members.into();
+            }
             if row.via_agent {
                 entry["owned_by_agent"] = true.into();
             }

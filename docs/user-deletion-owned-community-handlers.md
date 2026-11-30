@@ -1,6 +1,6 @@
 # Owned-community deletion and request summaries
 
-The user-deletion worker submits one child request per owned community, records
+The user-deletion worker submits one child request per community owned exclusively by the user and their direct agents, records
 its observed status and continues through the approved inventory. The final
 review refreshes outstanding children on each explicit run. For the workflow
 and saved summary fields, see [the executor guide](operator-user-deletion-executor.md#starting-branching-and-finishing).
@@ -43,14 +43,12 @@ It supplies the full `delete_owned_community` stage row. The handler reloads the
 row through `start_stage`, validates its target/community against the approved
 parent inventory, and requires `relationship: "owner"`.
 
-1. **Lookup by community ID.** Call `DeletionStore::find_for_community`. If a request exists, read it without modifying
-   its inventory, approval, provenance, or execution state.
+1. **Read the community state.** A tombstone completes the stage. For a quiescing or fenced community, record a wait. Use the child request, when present, to explain what the operator needs to do. For an active community, look up the existing request by community ID and recheck ownership.
 2. **Submit only when missing.** Confirm current ownership and pin the approved community ID when submitting. Create an operator-origin
    request, prepare/freeze its inventory, and return its ID and current stage. Concurrent
    submissions converge on the existing community request. A child is never
    approved or executed by this handler.
-3. **Persist the observation on the existing user stage.** If child logical
-   deletion is complete (`retention_pending` with `completed_at`), save stage
+3. **Persist the observation on the existing user stage.** If the community has reached `communities.deletion_state = 'tombstone'`, save stage
    success. Otherwise return `OwnedCommunityOutcome::Waiting` and save
    `metadata_json.waiting`.
 
@@ -67,7 +65,7 @@ data for display; the handler never executes them.
 | Approved or executing | Waiting | Let community drain run it, or use the existing community `run` command |
 | Blocked | Waiting | Inspect and fix the cause, then use `deletions unblock` with operator identity and remediation reason |
 | Aborted | Waiting | Inspect, then explicitly submit a replacement if deletion should continue; the next handler invocation follows it |
-| Retention pending with completion time | Completed | Logical deletion is complete; retained-copy obligations remain visible in the saved result |
+| Community marked `tombstone` | Completed | Continue the parent. Inspect the child separately for cache cleanup, verification and retention. |
 
 Waiting currently means `status = 'running'` plus `metadata_json.waiting`.
 It does not increase retry counts, set an error, finish the row, or change
@@ -87,8 +85,8 @@ The user stage tracks the approved community ID, not a particular child request.
 If an operator aborts child A and submits child B for the same community, the next
 handler invocation updates the same stage row with B's ID and observed status.
 It neither changes nor approves B. The stage stays waiting until the current
-child completes logical deletion. A previously observed child disappearing
-without a replacement remains an error; the handler does not silently resubmit.
+community is marked tombstoned. A previously observed child disappearing
+without a replacement is reported for operator investigation; the handler does not silently resubmit.
 An old lease generation cannot overwrite the user's saved
 observation or result. Failures to record a retry also propagate.
 

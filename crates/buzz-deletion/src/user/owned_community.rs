@@ -54,8 +54,8 @@ async fn observe(
     media: &MediaStorage,
 ) -> Result<OwnedCommunityOutcome> {
     let request = store.get(lease.request_id).await?;
-    let (child, completed) = resolve_child(&request, row, community_store, media).await?;
-    let observation = observation(&child, completed);
+    let observation = resolve_child(&request, row, community_store, Some(media)).await?;
+    let completed = observed_complete(&observation);
     if completed {
         store.save_stage_success(lease, row.id, observation).await?;
         Ok(OwnedCommunityOutcome::Completed)
@@ -71,20 +71,13 @@ pub(super) async fn run_stage(
     communities: &DeletionStore,
     storage: &MediaStorage,
 ) -> Result<Value> {
-    let (child, completed) = resolve_child(request, row, communities, storage).await?;
-    Ok(delegated_observation(&child, completed))
+    resolve_child(request, row, communities, Some(storage)).await
 }
 
 const DELETION_COMPLETE: &str = "logical_deletion_complete";
 
 pub(super) fn observed_complete(result: &Value) -> bool {
     result["reason"] == DELETION_COMPLETE
-}
-
-fn delegated_observation(child: &DeletionRequest, completed: bool) -> Value {
-    let mut metadata = observation(child, completed);
-    metadata["delegated"] = true.into();
-    metadata
 }
 
 pub(super) fn approved_community(
@@ -120,19 +113,64 @@ async fn resolve_child(
     request: &EntityRequest,
     row: &EntityStage,
     community_store: &DeletionStore,
-    media: &MediaStorage,
-) -> Result<(DeletionRequest, bool)> {
+    media: Option<&MediaStorage>,
+) -> Result<Value> {
     let community = approved_community(request, row)?;
     anyhow::ensure!(
         !request.target.starts_with("read-only:"),
         "read-only requests cannot submit community deletions"
     );
-    let saved_child = row.metadata_json["waiting"]["child_request_id"].as_str();
+    let previous = row
+        .metadata_json
+        .get("waiting")
+        .or_else(|| row.metadata_json.get("result"));
+    let saved_id = previous.and_then(|value| value["child_request_id"].as_str());
+    let state = community_store.community_state(community).await?;
+    let mut status = json!({
+        "kind":"community_deletion", "delegated":true, "community_id":community.as_uuid(),
+        "community_host":row.metadata_json["inputs"]["community"]["label"], "community_state":state,
+        "child_request_id":saved_id, "observed_at":chrono::Utc::now(),
+    });
+    match state.as_str() {
+        "tombstone" => {
+            status["reason"] = DELETION_COMPLETE.into();
+            return Ok(status);
+        }
+        "quiescing" | "fenced" => {
+            if let Some(child) = community_store.find_for_community(community).await? {
+                let mut result = observation(&child);
+                result["community_state"] = state.into();
+                result["delegated"] = true.into();
+                return Ok(result);
+            }
+            status["reason"] = "community_execution_pending".into();
+            status["operator_action"] =
+                "Wait for the community to be marked deleted, then resume.".into();
+            return Ok(status);
+        }
+        "active" => {}
+        _ => bail!("unknown deletion state {state} for community {community}"),
+    }
     let child = match community_store.find_for_community(community).await? {
-        Some(child) => child,
-        None if saved_child.is_some() => bail!("previously observed community request is missing"),
+        Some(child) => {
+            community_store
+                .check_user_deletion_owner(community, &request.target)
+                .await?;
+            child
+        }
+        None if saved_id.is_some() || media.is_none() => {
+            status["reason"] = "submitted_request_missing".into();
+            status["operator_action"] =
+                "Investigate the missing community request before resuming user deletion.".into();
+            return Ok(status);
+        }
         None => {
-            let reason = format!("User deletion request {}; stage {}", request.id, row.id);
+            let impact = &row.metadata_json["inputs"]["community"];
+            let mut reason = format!("User deletion request {}; stage {}", request.id, row.id);
+            if let Some(count) = impact["other_member_count"].as_u64() {
+                reason.push_str(&format!(". At inventory: human owner {}, agent owner {}, other owners {}, other members {count}.",
+                    impact["owned_by_human"] == true, impact["owned_by_agent"] == true, impact["other_owner_count"]));
+            }
             let submission = community_store
                 .submit_for_user_deletion(
                     community,
@@ -141,20 +179,19 @@ async fn resolve_child(
                     &reason,
                 )
                 .await;
-            prepare_submission(community_store, media, None, Some(community), submission).await?
+            prepare_submission(
+                community_store,
+                media.context("missing storage for submission")?,
+                None,
+                Some(community),
+                submission,
+            )
+            .await?
         }
     };
-    // The stage tracks the approved community, not one deletion attempt. A
-    // replacement request returned by community-ID lookup becomes its current
-    // observation without changing or approving the child.
-    let completed = logically_deleted(&child);
-    Ok((child, completed))
-}
-
-fn logically_deleted(child: &DeletionRequest) -> bool {
-    child.stage == DeletionStage::RetentionPending
-        && child.completed_at.is_some()
-        && child.blocked_reason.is_none()
+    let mut result = observation(&child);
+    result["delegated"] = true.into();
+    Ok(result)
 }
 
 pub(super) async fn refresh(
@@ -162,36 +199,15 @@ pub(super) async fn refresh(
     row: &EntityStage,
     communities: &DeletionStore,
 ) -> Result<(Value, bool)> {
-    let community = approved_community(request, row)?;
-    let Some(child) = communities.find_for_community(community).await? else {
-        let previous = &row.metadata_json["result"];
-        let observation = json!({
-            "kind": "community_deletion",
-            "delegated": true,
-            "community_id": community.as_uuid(),
-            "community_host": previous["community_host"],
-            "child_request_id": previous["child_request_id"],
-            "child_stage": null,
-            "observed_at": chrono::Utc::now(),
-            "reason": "submitted_request_missing",
-            "operator_action": "Investigate the missing community request before resuming user deletion."
-        });
-        return Ok((observation, false));
-    };
-    let complete = logically_deleted(&child);
-    Ok((delegated_observation(&child, complete), complete))
+    let result = resolve_child(request, row, communities, None).await?;
+    let complete = observed_complete(&result);
+    Ok((result, complete))
 }
 
-fn observation(child: &DeletionRequest, completed: bool) -> Value {
+fn observation(child: &DeletionRequest) -> Value {
     let id = child.id.to_string();
     let inspect = json!(["buzz-admin", "deletions", "inspect", id]);
-    let (reason, action, commands) = if completed {
-        (
-            DELETION_COMPLETE,
-            "Community logical deletion is complete. Retained copies remain subject to community retention policy.",
-            vec![inspect],
-        )
-    } else if child.stage == DeletionStage::Aborted {
+    let (reason, action, commands) = if child.stage == DeletionStage::Aborted {
         (
             "operator_intervention",
             "Inspect the aborted child. To continue deletion, submit a replacement for this community; the user stage will follow it on the next invocation.",

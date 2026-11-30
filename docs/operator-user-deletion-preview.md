@@ -37,7 +37,8 @@ user_deletion inspect "$REQUEST_ID" > "$OUT/inspect.json"
 jq '{id, status, execution, stages: [.stage_history[] | {stage, target_community_id, status}]}' "$OUT/inspect.json"
 ```
 
-A single invocation creates one file. Each handler appends entries in execution order, one JSON object per line, tagged with the stage name and ID. A stage with zero entries still appears in `inspect`. Each invocation runs up to 100 handlers. If the request is still running, inspect its current stage and retry deadline, then resume the same request with a fresh output path. Keep every part to verify the full request. For a step-by-step preview, add `--next-step` to each run and use a fresh path per step.
+The report starts each invocation with an `attempt` record. Each selected row has its stage name and ID. A stage with zero selected rows still appears in `inspect`. To resume or use `--next-step`, pass the same path. Each invocation runs up to 100 handlers.
+
 
 ## 3. Verify the output
 
@@ -48,7 +49,7 @@ jq -en --slurpfile inspection "$OUT/inspect.json" '
   $inspection[0] as $i |
   ($i.stage_history | INDEX(.id)) as $stages |
   $i.status == "completed" and all($i.stage_history[]; .status == "completed") and
-  all(inputs; . as $r | $stages[$r.stage_id] as $s |
+  all(inputs | select(.record != "attempt"); . as $r | $stages[$r.stage_id] as $s |
     $s != null and $r.mode == "read-only" and $r.request_id == $i.id and
     $r.stage == $s.stage and $r.community == $s.target_community_id and
     (if $r.stage == "delete_owned_community" then
@@ -56,7 +57,7 @@ jq -en --slurpfile inspection "$OUT/inspect.json" '
        and ($r | has("child_request_id") | not)
      else true end))' "$OUT/rows.ndjson"
 
-jq -r '[.stage, (.community // "global"), .action] | @tsv' "$OUT/rows.ndjson" | sort | uniq -c
+jq -r 'select(.record != "attempt") | [.stage, (.community // "global"), .action] | @tsv' "$OUT/rows.ndjson" | sort | uniq -c
 jq '.stage_history[] | {stage, target_community_id, result: .metadata_json.result}' "$OUT/inspect.json"
 ```
 
@@ -65,8 +66,8 @@ Reconcile the counts with each handler's result. Content and account report sele
 If you have a verified reference file from the same fixture and bucket, set `EXPECTED_ROWS` to its path. You can concatenate verified per-step NDJSON files to produce that reference. Compare every entry, keeping duplicate counts and ignoring only the IDs generated for each run. An empty diff means the keys, proposed actions, communities, media versions, and stage names all match.
 
 ```bash
-jq -cS 'del(.request_id, .stage_id)' "$EXPECTED_ROWS" | LC_ALL=C sort > "$OUT/expected.sorted"
-jq -cS 'del(.request_id, .stage_id)' "$OUT/rows.ndjson" | LC_ALL=C sort > "$OUT/actual.sorted"
+jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$EXPECTED_ROWS" | LC_ALL=C sort > "$OUT/expected.sorted"
+jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$OUT/rows.ndjson" | LC_ALL=C sort > "$OUT/actual.sorted"
 diff -u "$OUT/expected.sorted" "$OUT/actual.sorted"
 ```
 

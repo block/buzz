@@ -1025,8 +1025,8 @@ impl DeletionStore {
                   AND deleted_at IS NULL
             ), inserted AS (
                 INSERT INTO community_deletion_requests
-                    (community_id, community_host, requested_by, reason)
-                SELECT id, host, $2, $3 FROM target
+                    (community_id, community_host, requested_by, reason, user_deletion_target)
+                SELECT id, host, $2, $3, $4 FROM target
                 ON CONFLICT (community_id) WHERE stage <> 'aborted' DO NOTHING
                 RETURNING *
             )
@@ -1044,6 +1044,7 @@ impl DeletionStore {
         .bind(target)
         .bind(requested_by)
         .bind(reason)
+        .bind(user_target)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1974,6 +1975,21 @@ impl DeletionStore {
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 lock_community_deletion(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
+                let target: Option<String> = sqlx::query_scalar(
+                    "SELECT user_deletion_target FROM community_deletion_requests WHERE id=$1",
+                )
+                .bind(token.request_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if let Some(target) = target {
+                    crate::user_deletion::check_community_ownership(
+                        &mut tx,
+                        &target,
+                        *token.community_id.as_uuid(),
+                        true,
+                    )
+                    .await?;
+                }
                 let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 sqlx::query(

@@ -102,7 +102,6 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
     // Keep this exemption narrow: other authored content still requires disposition.
     for (table, selector) in [
         ("api_tokens","owner_pubkey=ANY($2::bytea[])"),
-        ("workflows","owner_pubkey=ANY($2::bytea[])"),
         ("channel_members","pubkey=ANY($2::bytea[])"),
         ("relay_members","pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)"),
         ("events","pubkey=ANY($2::bytea[]) AND kind NOT IN (0,10100,30177,30179,9035,9036,30617,30618,40100)"),
@@ -111,6 +110,18 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
         let sql=format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE community_id=$1 AND ({selector}))");
         let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(scope.community).bind(&scope.bytes).fetch_one(&mut *conn).await?;
         if exists {blockers.push(format!("{table}: content/account cleanup or shared-reference disposition required"));}
+    }
+    // Report one actionable blocker at a time, including on the final recheck.
+    if let Some((id, name, owner)) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
+        "SELECT id, name, encode(owner_pubkey,'hex') FROM workflows WHERE community_id=$1
+         AND owner_pubkey=ANY($2::bytea[]) ORDER BY id LIMIT 1",
+    )
+    .bind(scope.community)
+    .bind(&scope.bytes)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        blockers.push(format!("Workflow {name:?} ({id}) in community {} belongs to {owner}. Transfer it to a continuing owner, then resume deletion.", scope.community));
     }
     // Avoid silently erasing an ownership link through the users self-FK.
     let rows=sqlx::query("SELECT encode(pubkey,'hex') AS pubkey FROM users WHERE community_id=$1 AND agent_owner_pubkey=ANY($2::bytea[]) AND NOT(pubkey=ANY($2::bytea[])) LIMIT 1")

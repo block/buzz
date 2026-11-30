@@ -5,27 +5,33 @@
 The workflow orders account gating, media cleanup, and per-community content,
 account and profile cleanup. Both modes record the account gate as unimplemented and continue.
 The gate does not prevent new writes by the user or their agents. Use read-only mode
-for live data while the gate is unimplemented. Both modes finish `global_cleanup` with
+for live data until the write gate blocks new writes by the user and their agents and waits for previously admitted writes to finish. Both modes finish `global_cleanup` with
 `implemented: false`. Final inspection lists the skipped steps under `skipped_unimplemented`. The parent can
 complete while global operator roles, listener registrations and feedback remain.
 The workflow enforces stage order. Standalone content, account, profile and media
 commands also support explicit deletion. Finish the prerequisite stages before
 calling a handler directly. Use a disposable database and versioned storage bucket for tests.
 
-For an owned community, read-only mode records the community ID and the proposed
+For a community owned exclusively by the user and their direct agents, read-only mode records the community ID and the proposed
 `would_submit` action. Delete mode submits or reuses a child request for separate approval. Its
 `delete_owned_community` stage stays `submitted` while the child is outstanding.
 The worker continues through the approved inventory so independent cleanup and
-other submissions can finish in the same run.
+other submissions can finish in the same run. Communities with another owner stay active.
+The approved inventory shows human and agent ownership plus other owner and member counts.
+The child request carries that impact in its reason and checks exclusive ownership again before quiescing.
+For each approved community the worker reads its lifecycle from `communities`. A tombstone
+completes the community work. A quiescing or fenced community waits until a rerun observes its tombstone.
+A run waiting on community deletion exits with code 3 and prints the outstanding actions. A full
+run that completes exits with code 0. Reaching the per-invocation stage limit exits with code 3 and asks the operator to resume. An interrupted run exits with code 130. An explicit `--next-step` may exit 0 after its requested step.
 
 Follow [Run and verify a read-only user deletion](operator-user-deletion-preview.md)
 for the inventory, approval, full-run, and verification commands.
 
-Both modes accept `--write-row-ids PATH`. Each invocation creates a new file.
+Both modes accept `--write-row-ids PATH`. A valid run creates a private report or appends to an existing report for the same request and mode.
 It records proposals from the stages that actually run, including compound row
 keys, file hashes and storage versions. A proposal can precede a failed batch.
 Media identifies target uploader cleanup by file hash. The file contains
-sensitive identifiers. Use a fresh path when resuming or stepping. The regular
+sensitive identifiers. Each invocation that acquires a worker lease writes an `attempt` record. A retry can select a row again. The regular
 `inspect` command reads the saved stage summaries. An ordinary deletion and a
 read-only run keep independent progress for the same subject.
 
@@ -45,7 +51,7 @@ snapshots (kind 30622) for the user and currently owned agents. A snapshot must 
 signed by that trusted relay, have no channel, and have exactly one canonical
 `d` tag and one `p` tag matching its stored viewer coordinate. Conflicting,
 malformed or untrusted snapshots are left outside the supported scope. Without
-the trusted relay key, these snapshots are not selected. Selected snapshots and
+the trusted relay key, a read-only result names this omission. The workflow refuses delete mode before claiming the request. The CLI uses `--relay-pubkey` first, then the saved signer, then the public key from `BUZZ_RELAY_PRIVATE_KEY`. Selected snapshots and
 their dependent delivery records are removed, including historical soft-deleted
 rows. DM conversations, other participants' preferences and encrypted message
 copies are not selected by this rule.
@@ -216,7 +222,7 @@ community request. While a child needs approval, execution or intervention, the
 parent stays `running` and releases its lease. Inspect the final stage's
 `metadata_json.waiting.summary.remaining` for each community, child request ID,
 state and next action. Running the same user request again refreshes those
-observations. Each child reaching logical deletion completes its existing owned
+observations. Each community reaching its tombstone completes its existing owned
 stage. Once all required stages finish, the final result contains an empty
 `summary.remaining` and lists skipped placeholders under `skipped_unimplemented`.
 Rerunning an older request that completed immediately after delegation restores
@@ -291,10 +297,10 @@ for `gate_user` and advances to `purge_media`.
 
 The routing requires saved gate success before media, and saved media success
 before community cleanup. When a stage fails, fix its reported error and rerun
-the same request after its retry deadline. Use a fresh filename for that attempt:
+the same request after its retry deadline. Reuse the same report path to append the next attempt.
 
 ```bash
-./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids retry-rows.ndjson
+./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids rows.ndjson
 ```
 
 The worker resumes the saved stage and skips handlers recorded as completed.

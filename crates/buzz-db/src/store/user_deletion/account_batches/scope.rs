@@ -139,7 +139,7 @@ impl UserDeletionStore {
             if mode == ExecutionMode::Delete {
                 self.preflight_memberships(row.community, &keys).await?;
             }
-            let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM relay_members WHERE community_id=$1 AND pubkey=ANY($2) AND role='owner')")
+            let owned: bool = sqlx::query_scalar("SELECT COALESCE(bool_and(pubkey=ANY($2)),false) FROM relay_members WHERE community_id=$1 AND role='owner'")
                 .bind(row.community).bind(&keys).fetch_one(&self.pool).await?;
             if owned {
                 return Err(invalid(

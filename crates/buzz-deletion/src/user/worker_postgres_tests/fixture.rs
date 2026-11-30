@@ -27,7 +27,7 @@ impl Fixture {
             media: Some(self.storage.clone()),
             row_ids: None,
             delete: true,
-            relay_pubkey: None,
+            relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
             batch_size: 100,
             max_items: 100_000,
             next_step: false,

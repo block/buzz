@@ -43,13 +43,19 @@ const RULES: &[Rule] = &[
     Rule {
         name: "purge_content",
         community_scope: true,
-        allowed: &[Decision::Stage("purge_account")],
+        allowed: &[
+            Decision::Stage("purge_account"),
+            Decision::CommunityComplete,
+        ],
         decide: after_purge_content,
     },
     Rule {
         name: "purge_account",
         community_scope: true,
-        allowed: &[Decision::Stage("purge_profile")],
+        allowed: &[
+            Decision::Stage("purge_profile"),
+            Decision::CommunityComplete,
+        ],
         decide: |_| Ok(Decision::Stage("purge_profile")),
     },
     Rule {
@@ -95,7 +101,11 @@ pub(super) fn decision(stage: &EntityStage) -> Result<Decision> {
         .metadata_json
         .get("result")
         .ok_or_else(|| invalid("completed stage has no saved result"))?;
-    let next = (rule.decide)(result)?;
+    let next = if rule.community_scope && result["community_state"] == "tombstone" {
+        Decision::CommunityComplete
+    } else {
+        (rule.decide)(result)?
+    };
     if !rule.allowed.contains(&next) {
         return Err(invalid("stage selected a disallowed transition"));
     }

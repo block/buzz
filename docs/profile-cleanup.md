@@ -103,3 +103,5 @@ shared archive snapshot. Complete content/account cleanup in the first community
    directory/name search and NIP-05. Test old-event replay and fresh admission
    under the full deletion procedure's write restrictions. Report any recreation;
    the standalone database result does not certify online enforcement.
+
+A surviving workflow owned by a selected identity blocks profile removal. Inspection names the workflow, its ID, owner and community. Transfer the workflow to a continuing owner and resume the same request. This preserves its run and approval history.

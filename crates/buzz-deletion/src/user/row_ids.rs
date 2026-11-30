@@ -3,19 +3,69 @@ use buzz_db::{entity_deletion::EntityStage, user_deletion::ExecutionMode};
 use serde_json::{json, Value};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-pub(super) fn create(path: &Path) -> io::Result<File> {
+pub(super) fn open_report(path: &Path, id: uuid::Uuid, delete: bool) -> anyhow::Result<File> {
+    use anyhow::ensure;
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let (mut file, new) = match options.create_new(true).open(path) {
+        Ok(file) => (file, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            (options.create_new(false).open(path)?, false)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "report must be a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o077 == 0 && meta.nlink() == 1,
+            "report must be private and have one link"
+        );
+    }
+    let mode = if delete { "delete" } else { "read-only" };
+    if !new {
+        // Older reports begin with a selected row. Both formats identify the request and mode.
+        let mut first = Vec::new();
+        BufReader::new((&file).take(65536)).read_until(b'\n', &mut first)?;
+        ensure!(
+            first.last() == Some(&b'\n'),
+            "existing report has no complete header or first row"
+        );
+        let record: Value = serde_json::from_slice(&first)?;
+        ensure!(
+            record["request_id"] == id.to_string() && record["mode"] == mode,
+            "existing report belongs to another request or execution mode"
+        );
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        ensure!(last == [b'\n'], "existing report ends in an incomplete row");
+    }
+    writeln!(
+        file,
+        "{}",
+        json!({"record":"attempt","request_id":id,"mode":mode,"started_at":chrono::Utc::now()})
+    )?;
+    Ok(file)
 }
 
 pub(super) struct RowIds<'a> {
@@ -103,7 +153,7 @@ impl Write for BatchOutput<'_> {
     }
 }
 
-impl super::worker::RunOptions {
+impl super::worker::HandlerOptions<'_> {
     pub(super) fn mode(&self) -> ExecutionMode {
         if self.delete {
             ExecutionMode::Delete
@@ -113,7 +163,7 @@ impl super::worker::RunOptions {
     }
 
     pub(super) fn ids<'a>(&'a self, stage: &'a EntityStage) -> Option<RowIds<'a>> {
-        self.row_ids
+        self.report
             .as_ref()
             .map(|f| RowIds::new(f, stage, self.mode()))
     }
@@ -123,5 +173,37 @@ impl super::worker::RunOptions {
             Some(ids) => Box::new(BatchOutput::new(ids)),
             None => Box::new(io::stderr()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_appends_only_to_a_complete_report_for_this_request_and_mode() {
+        let id = uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("buzz-report-{id}.ndjson"));
+        let mut first = open_report(&path, id, false).unwrap();
+        writeln!(
+            first,
+            "{}",
+            json!({"request_id": id, "mode":"read-only","key":42})
+        )
+        .unwrap();
+        assert!(open_report(&path, id, false).is_err());
+        drop(first);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(open_report(&path, id, true).is_err());
+        assert!(open_report(&path, uuid::Uuid::new_v4(), false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let mut resumed = open_report(&path, id, false).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(&before));
+        assert_eq!(after.lines().count(), 3);
+        resumed.write_all(b"{").unwrap();
+        drop(resumed);
+        assert!(open_report(&path, id, false).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

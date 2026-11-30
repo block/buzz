@@ -545,11 +545,15 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
         db: Db::from_pool(store.pool.clone()),
         media: None,
         row_ids: None,
-        relay_pubkey: None,
+        relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
         batch_size: 100,
         max_items: 1_000_000,
         delete: true,
         next_step: true,
+    };
+    let options = super::super::worker::HandlerOptions {
+        options: &options,
+        report: None,
     };
     super::super::handlers::dispatch(&store, &lease, &gate, &options)
         .await

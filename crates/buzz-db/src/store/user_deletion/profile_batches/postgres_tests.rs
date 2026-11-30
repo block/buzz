@@ -349,7 +349,7 @@ async fn owned_workflow_with_retained_history_blocks_profile_removal() {
         .is_err());
     assert!(String::from_utf8(output)
         .unwrap()
-        .contains("workflows: content/account cleanup"));
+        .contains("Transfer it to a continuing owner"));
     assert_eq!(before, export(&f.pool).await);
 }
 

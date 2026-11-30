@@ -3,6 +3,35 @@
 use super::*;
 
 impl DeletionStore {
+    /// Read lifecycle from the community itself, including tombstones.
+    pub async fn community_state(&self, community: CommunityId) -> Result<String> {
+        sqlx::query_scalar("SELECT deletion_state FROM communities WHERE id=$1")
+            .bind(community.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                DbError::DeletionSafety(format!("missing approved community {community}"))
+            })
+    }
+
+    /// Check current ownership before directing an operator to an existing active child.
+    pub async fn check_user_deletion_owner(
+        &self,
+        community: CommunityId,
+        target: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        crate::user_deletion::check_community_ownership(
+            &mut tx,
+            target,
+            *community.as_uuid(),
+            true,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Find the current request, including terminal requests. If only aborted
     /// requests exist, return the latest one; callers must not silently recreate it.
     pub async fn find_for_community(

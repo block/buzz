@@ -9,6 +9,7 @@ CREATE TABLE community_deletion_requests (
         'logically_verified', 'retention_pending', 'aborted'
     )),
     requested_by TEXT NOT NULL,
+    user_deletion_target TEXT,
     request_origin TEXT NOT NULL DEFAULT 'operator'
         CHECK (request_origin IN ('operator', 'owner')),
     owner_pubkey TEXT,

@@ -1,6 +1,6 @@
 //! Dispatch account cleanup handlers; transitions own routing.
 
-use super::worker::RunOptions;
+use super::worker::HandlerOptions;
 use crate::RETRY_DELAY;
 use anyhow::{bail, ensure, Context, Result};
 use buzz_db::entity_deletion::{EntityDeletionStore, EntityLease, EntityStage};
@@ -12,13 +12,14 @@ use buzz_db::user_deletion::{
 pub(super) enum HandlerProgress {
     Advance,
     Stop,
+    Waiting,
 }
 
 pub(super) async fn dispatch(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
     let row = store.start_stage(lease, row.id).await?;
     let outcome = execute_and_save(store, lease, &row, options).await;
@@ -37,16 +38,56 @@ async fn execute_and_save(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
+    if let Some(community) = row.target_community_id {
+        if row.stage != "delete_owned_community" || !options.delete {
+            let state = options
+                .db
+                .deletion_store()
+                .community_state(buzz_core::CommunityId::from_uuid(community))
+                .await?;
+            match state.as_str() {
+                "active" => {}
+                "tombstone" => {
+                    store
+                        .save_stage_success(
+                            lease,
+                            row.id,
+                            serde_json::json!({"community_state":"tombstone"}),
+                        )
+                        .await?;
+                    return Ok(HandlerProgress::Advance);
+                }
+                "quiescing" | "fenced" => {
+                    eprintln!("Waiting for community {community} ({state}) to be marked deleted.");
+                    store
+                        .save_stage_waiting(
+                            lease,
+                            row.id,
+                            serde_json::json!({"community_state":state}),
+                        )
+                        .await?;
+                    return Ok(HandlerProgress::Waiting);
+                }
+                _ => bail!("unknown deletion state {state} for community {community}"),
+            }
+        }
+    }
     let mut result = execute(store, lease, row, options).await?;
     if row.stage == "global_cleanup" {
         let summary = super::summary::final_review(store, lease, row, options, &result).await?;
         let waiting = !summary.remaining.is_empty();
+        for item in &summary.remaining {
+            eprintln!(
+                "Waiting for community {} (request {}). {}",
+                item["community_id"], item["child_request_id"], item["operator_action"]
+            );
+        }
         result["summary"] = serde_json::to_value(summary)?;
         if waiting {
             store.save_stage_waiting(lease, row.id, result).await?;
-            return Ok(HandlerProgress::Stop);
+            return Ok(HandlerProgress::Waiting);
         }
     }
     if row.stage == "delete_owned_community" && options.delete {
@@ -64,7 +105,7 @@ async fn execute(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
 ) -> Result<serde_json::Value> {
     let target = row.metadata_json["inputs"]["target"]
         .as_str()
@@ -123,7 +164,7 @@ async fn execute(
 
 async fn purge_media(
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
     subject: &str,
 ) -> Result<serde_json::Value> {
     let db = &options.db;
@@ -151,7 +192,7 @@ async fn purge_content(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
     subject: &str,
 ) -> Result<serde_json::Value> {
     let db = &options.db;
@@ -180,14 +221,19 @@ async fn purge_content(
             &mut options.batch_output(row),
         )
         .await?;
-    Ok(serde_json::json!({"content": summary}))
+    let mut result = serde_json::json!({"content": summary});
+    if options.relay_pubkey.is_none() {
+        result["excluded"] =
+            "Relay-signed hidden-DM preferences (30622): missing trusted relay public key.".into();
+    }
+    Ok(result)
 }
 
 async fn handle_remaining_stage(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     row: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
     subject: &str,
 ) -> Result<serde_json::Value> {
     match row.stage.as_str() {

@@ -33,3 +33,5 @@ For supported selectors and runnable commands, see [account cleanup](operator-us
 Never stop or restart a relay for user deletion, including rehearsals and production.
 Preview is read-only. A per-community invocation must not silently mutate
 deployment-global privileges or registrations.
+
+Shared canvas revision events (kind `40100`) retain their text and author public keys. The content result lists the count of retained revisions in `excluded_event_kinds` when present.

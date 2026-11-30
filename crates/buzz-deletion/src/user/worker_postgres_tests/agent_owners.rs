@@ -206,3 +206,38 @@ async fn loss_of_ownership_after_media_prevents_a_new_community_request() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn external_co_owner_keeps_the_community_out_of_whole_community_deletion() {
+    let f = media_fixture::fixture_with_roles(&["owner"]).await;
+    let community = Uuid::from_u128(11);
+    let alice = nostr::Keys::generate().public_key().to_hex();
+    add_agent_owner(&f, community, &alice).await;
+    let users = f.options().db.user_deletion_store();
+    let inventory = users.generate_inventory(&alice).await.unwrap();
+    let row = &inventory["communities"][0];
+    assert_eq!(row["relationship"], "participant");
+    assert_eq!(row["owned_by_agent"], true);
+    assert_eq!(row["owned_by_human"], false);
+    assert_eq!(row["other_owner_count"], 1);
+    assert_eq!(row["other_member_count"], 1);
+    let db = f.options().db;
+    let error = db
+        .deletion_store()
+        .submit_for_user_deletion(
+            buzz_core::CommunityId::from_uuid(community),
+            &alice,
+            "operator",
+            "account deletion",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("ownership"));
+    assert!(db
+        .deletion_store()
+        .find_for_community(buzz_core::CommunityId::from_uuid(community))
+        .await
+        .unwrap()
+        .is_none());
+}

@@ -214,7 +214,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options();
     options.delete = false;
-    options.row_ids = Some(super::super::row_ids::create(&path).unwrap());
+    options.row_ids = Some(path.clone());
     run(
         &f.store,
         preview.id,
@@ -288,4 +288,52 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     )
     .await
     .is_err());
+}
+
+async fn mark_community(pool: &sqlx::PgPool, id: Uuid, state: &str) {
+    sqlx::query("UPDATE communities SET deletion_state=$2, deleted_at=CASE WHEN $2='tombstone' THEN now() END WHERE id=$1")
+        .bind(id).bind(state).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn participant_cleanup_resumes_after_an_independently_deleted_community() {
+    let f = media_fixture::fixture().await;
+    let a = Uuid::from_u128(11);
+    let b = Uuid::from_u128(12);
+    let options = f.options();
+    let target = f.store.get(f.id).await.unwrap().target;
+    sqlx::query("DELETE FROM relay_members WHERE pubkey=$1")
+        .bind(&target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    mark_community(&f.pool, a, "quiescing").await;
+    let shutdown = CancellationToken::new();
+    assert_eq!(
+        run(&f.store, f.id, "first", &options, &shutdown)
+            .await
+            .unwrap(),
+        3
+    );
+    mark_community(&f.pool, a, "tombstone").await;
+    assert_eq!(
+        run(&f.store, f.id, "resume", &options, &shutdown)
+            .await
+            .unwrap(),
+        0
+    );
+    let saved = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(saved.request.status, "completed");
+    assert!(saved
+        .stage_history
+        .iter()
+        .any(|row| row.target_community_id == Some(a)
+            && row.metadata_json["result"]["community_state"] == "tombstone"));
+    assert!(saved
+        .stage_history
+        .iter()
+        .any(|row| row.target_community_id == Some(b)
+            && row.stage == "purge_profile"
+            && row.status == "completed"));
 }

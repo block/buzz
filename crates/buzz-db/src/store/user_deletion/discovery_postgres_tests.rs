@@ -124,7 +124,10 @@ async fn channel_memberships_discover_participants_deduplicate_and_preserve_owne
                 "participant"
             }
         );
-        assert_eq!(actual.as_object().unwrap().len(), 3);
+        if role == Some("owner") {
+            assert_eq!(actual["owned_by_human"], true);
+            assert_eq!(actual["other_owner_count"], 0);
+        }
     }
     let npub = nostr::PublicKey::parse(PUBKEY)
         .unwrap()
@@ -172,10 +175,16 @@ async fn current_inventory_includes_all_lifecycle_states_and_excludes_removed_me
         sqlx::query("UPDATE communities SET deletion_state = $2, archived_at = CASE WHEN $3 THEN '2026-01-01'::timestamptz END, deleted_at = CASE WHEN $2 = 'tombstone' THEN '2026-01-01'::timestamptz END WHERE id = $1")
             .bind(id).bind(state).bind(archived).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
-        expected.push(json!({
+        let mut item = json!({
             "community_id": id, "label": host,
             "relationship": if role == "owner" { "owner" } else { "participant" },
-        }));
+        });
+        if role == "owner" {
+            item["owned_by_human"] = true.into();
+            item["other_owner_count"] = 0.into();
+            item["other_member_count"] = 0.into();
+        }
+        expected.push(item);
     }
     let former = Uuid::new_v4();
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")

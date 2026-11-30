@@ -122,7 +122,7 @@ impl Fixture {
             media: None,
             row_ids: None,
             delete: true,
-            relay_pubkey: None,
+            relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
             batch_size: 2,
             max_items,
             next_step: true,
@@ -202,7 +202,7 @@ async fn real_account_cap_saves_failure_then_retry_saves_success() {
     let f = Fixture::new().await;
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options(1);
-    options.row_ids = Some(crate::user::row_ids::create(&path).unwrap());
+    options.row_ids = Some(path.clone());
     let error = tokio::time::timeout(
         Duration::from_secs(10),
         run(
@@ -223,7 +223,7 @@ async fn real_account_cap_saves_failure_then_retry_saves_success() {
     );
     let entries = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let row: serde_json::Value = serde_json::from_str(entries.trim()).unwrap();
+    let row: serde_json::Value = serde_json::from_str(entries.lines().last().unwrap()).unwrap();
     assert_eq!(row["stage_id"], f.stage.to_string());
     assert_eq!(row["mode"], "delete");
     assert_eq!(row["table"], "api_tokens");
@@ -315,7 +315,7 @@ async fn real_account_cap_saves_failure_then_retry_saves_success() {
         .bind(f.request).execute(&f.pool).await.unwrap();
     let mut options = f.options(100);
     let path = std::env::temp_dir().join(format!("profile-{}.ndjson", Uuid::new_v4()));
-    options.row_ids = Some(crate::user::row_ids::create(&path).unwrap());
+    options.row_ids = Some(path.clone());
     assert_eq!(
         run(
             &f.store,
@@ -342,6 +342,9 @@ async fn real_account_cap_saves_failure_then_retry_saves_success() {
     for line in output.lines() {
         let row: serde_json::Value = serde_json::from_str(line).unwrap();
         assert_eq!(row["mode"], "delete");
+        if row["record"] == "attempt" {
+            continue;
+        }
         assert_eq!(row["stage_id"], profile.id.to_string());
         assert_eq!(row["table"], "users");
         keys.push(row["key"]["pubkey"].as_str().unwrap().to_owned());
@@ -396,7 +399,7 @@ async fn real_account_cancellation_releases_lease_and_resumes_committed_batches(
     // Always release the barrier before asserting, including timeout paths.
     blocker.rollback().await.unwrap();
     committed.unwrap();
-    assert_eq!(stopped.unwrap().unwrap(), 0);
+    assert_eq!(stopped.unwrap().unwrap(), 130);
     assert_eq!(f.tokens().await, vec![Uuid::from_u128(3)]);
     let paused = f.inspect_released().await;
     assert_eq!(paused.request.status, "running");

@@ -16,11 +16,24 @@ pub(super) struct RunOptions {
     pub db: buzz_db::Db,
     pub media: Option<std::sync::Arc<buzz_media::MediaStorage>>,
     pub delete: bool,
-    pub row_ids: Option<std::fs::File>,
+    pub row_ids: Option<std::path::PathBuf>,
     pub relay_pubkey: Option<String>,
     pub batch_size: u16,
     pub max_items: u32,
     pub next_step: bool,
+}
+
+/// Resources opened only after validation and a successful claim.
+pub(super) struct HandlerOptions<'a> {
+    pub options: &'a RunOptions,
+    pub report: Option<std::fs::File>,
+}
+
+impl std::ops::Deref for HandlerOptions<'_> {
+    type Target = RunOptions;
+    fn deref(&self) -> &RunOptions {
+        self.options
+    }
 }
 
 pub(super) async fn run(
@@ -50,6 +63,8 @@ pub(super) async fn run(
     );
     anyhow::ensure!(options.delete != request.target.starts_with("read-only:"),
         "real workflow execution requires --delete for a deletion request or --read-only for a read-only request");
+    anyhow::ensure!(!options.delete || options.relay_pubkey.is_some(),
+        "delete requires a trusted relay signer for hidden-DM preferences; configure BUZZ_RELAY_PRIVATE_KEY or supply --relay-pubkey");
     if options.delete && matches!(request.status.as_str(), "completed" | "running") {
         store.resume_delegated_review(id).await?;
     }
@@ -86,6 +101,12 @@ async fn execute_claim(
     options: &RunOptions,
     shutdown: &CancellationToken,
 ) -> Result<i32> {
+    let report = options
+        .row_ids
+        .as_deref()
+        .map(|path| super::row_ids::open_report(path, lease.request_id, options.delete))
+        .transpose()?;
+    let options = &HandlerOptions { options, report };
     let transition = UserDeletionTransition::new(store);
     let mut previous_stage_id = None;
     let mut executed = 0;
@@ -93,7 +114,7 @@ async fn execute_claim(
     let handler_budget = if options.next_step { 1 } else { 100 };
     loop {
         if shutdown.is_cancelled() {
-            return Ok(0);
+            return Ok(130);
         }
         match transition.get_next_stage(lease, previous_stage_id).await? {
             NextStage::Finished => return Ok(0),
@@ -103,7 +124,14 @@ async fn execute_claim(
             }
             NextStage::Stage(row) => {
                 if executed >= handler_budget {
-                    return Ok(0);
+                    if options.next_step {
+                        return Ok(0);
+                    }
+                    eprintln!(
+                        "Request {} has more stages. Run it again to continue.",
+                        lease.request_id
+                    );
+                    return Ok(3);
                 }
                 match run_stage_with_heartbeat(
                     store,
@@ -116,7 +144,8 @@ async fn execute_claim(
                 .await?
                 {
                     HandlerProgress::Advance => {}
-                    HandlerProgress::Stop => return Ok(0),
+                    HandlerProgress::Stop => return Ok(130),
+                    HandlerProgress::Waiting => return Ok(3),
                 }
                 previous_stage_id = Some(row.id);
                 executed += 1;
@@ -129,7 +158,7 @@ async fn run_stage_with_heartbeat(
     store: &EntityDeletionStore,
     lease: &EntityLease,
     stage: &EntityStage,
-    options: &RunOptions,
+    options: &HandlerOptions<'_>,
     shutdown: &CancellationToken,
     heartbeat_period: Duration,
 ) -> Result<HandlerProgress> {

@@ -269,3 +269,21 @@ async fn cap_is_global_and_resumes_in_the_middle_of_an_operation() {
     assert!(rest.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn quiescing_community_preserves_generic_account_rows() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE communities SET deletion_state='quiescing' WHERE id=$1")
+        .bind(f.options.community)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before = f.snapshot().await;
+    let err = f
+        .run(ExecutionMode::Delete, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("quiescing"), "{err}");
+    assert_eq!(f.snapshot().await, before);
+}

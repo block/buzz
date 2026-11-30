@@ -64,10 +64,10 @@ pub enum Command {
         /// Run the same workflow and record progress without applying source deletions.
         #[arg(long, conflicts_with = "delete")]
         read_only: bool,
-        /// Write selected row keys and media identifiers as JSON lines to a new file.
+        /// Write selected row keys and media identifiers as JSON lines. Resume appends to the same request and mode.
         #[arg(long, value_name = "PATH")]
         write_row_ids: Option<std::path::PathBuf>,
-        /// Trusted relay signer for historical content attribution.
+        /// Trusted relay public key. Overrides the saved signer and configured relay identity.
         #[arg(long, value_parser=content_batches::parse_pubkey)]
         relay_pubkey: Option<String>,
         /// Maximum explicit row operations per batch.
@@ -221,7 +221,7 @@ pub async fn run(command: Command) -> Result<i32> {
                 &worker::RunOptions {
                     db: buzz_db::Db::from_pool(db.pool().clone()),
                     media: None,
-                    row_ids: write_row_ids.as_deref().map(row_ids::create).transpose()?,
+                    row_ids: write_row_ids,
                     delete,
                     relay_pubkey,
                     batch_size,
