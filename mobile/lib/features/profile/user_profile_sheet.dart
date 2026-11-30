@@ -75,7 +75,7 @@ Future<void> showUserProfileSheet(
       builder: (sheetContext) {
         final person = current;
         if (person != null && person.pubkey == null) {
-          return previewLeadContent(person, initiallyExpanded: expanded);
+          return leadProfileContent(person, initiallyExpanded: expanded);
         }
         return UserProfileSheet(
           pubkey: person?.pubkey ?? pubkey,
@@ -124,18 +124,7 @@ Future<void> showUserProfileSheet(
 Future<void> _openLead(BuildContext context, ProfileLead lead) =>
     lead.pubkey != null
     ? showUserProfileSheet(context, lead.pubkey!)
-    : showPreviewLead(context, lead);
-
-typedef ProfilePreview = ({
-  String name,
-  String username,
-  String? portrait,
-  ProfileDetails details,
-});
-
-final profilePreviewsProvider = Provider<Map<String, ProfilePreview>>(
-  (ref) => const {},
-);
+    : showLeadProfile(context, lead);
 
 class UserProfileSheet extends HookConsumerWidget {
   final String pubkey;
@@ -240,7 +229,6 @@ class UserProfileSheet extends HookConsumerWidget {
       ref.read(userCacheProvider.notifier).preload([pk]);
       return release;
     }, [pk]);
-    const preview = bool.fromEnvironment('BUZZ_PROFILE_PREVIEW');
     final photoOpen = useState(false);
     final hideHeaderPortrait = useState(false);
     final photoTransform = useTransformationController(keys: [photoOpen.value]);
@@ -249,28 +237,6 @@ class UserProfileSheet extends HookConsumerWidget {
     final portraitKey = useMemoized(GlobalKey.new);
 
     final isAgent = agentPresentation || profile?.isAgent == true;
-    final personalPreview = preview
-        ? ref.watch(profilePreviewsProvider)[pk]
-        : null;
-    final detailsToShow =
-        personalPreview?.details ??
-        (!preview
-            ? details
-            : ProfileDetails(
-                personal: const [(label: 'Email', value: 'viewer@example.org')],
-                team: const [(label: 'Team', value: 'Product design')],
-                tenure: const (
-                  label: String.fromEnvironment(
-                    'BUZZ_PROFILE_TENURE_LABEL',
-                    defaultValue: 'Time at organization',
-                  ),
-                  value: '2 years',
-                ),
-                lead: previewDesignLead,
-                city: 'London, United Kingdom',
-                timeZone: 'Europe/London',
-                coordinates: (latitude: 51.51, longitude: -0.13),
-              ));
     final copied = useState(false);
     final isOpeningDirectMessage = useState(false);
 
@@ -290,12 +256,11 @@ class UserProfileSheet extends HookConsumerWidget {
     );
     final titleName = agentPresentation
         ? displayName
-        : personalPreview?.name ?? verified?.fullName ?? displayName;
+        : verified?.fullName ?? displayName;
     final secondaryName = titleName != displayName && identityNames.hasName(pk)
         ? displayName
         : null;
-    final avatarUrl =
-        personalPreview?.portrait ?? profile?.avatarUrl ?? initialAvatarUrl;
+    final avatarUrl = profile?.avatarUrl ?? initialAvatarUrl;
     final nip05 = profile?.nip05Handle;
     final initial =
         profile?.initial ?? (pubkey.isNotEmpty ? pubkey[0].toUpperCase() : '?');
@@ -481,13 +446,12 @@ class UserProfileSheet extends HookConsumerWidget {
                 body: true,
                 textStyle: context.textTheme.bodyMedium,
               ),
-            if (!isAgent &&
-                (detailsToShow.city != null || detailsToShow.timeZone != null))
+            if (!isAgent && (details.city != null || details.timeZone != null))
               Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: ProfileHeaderClock(
-                  city: detailsToShow.city,
-                  zoneName: detailsToShow.timeZone,
+                  city: details.city,
+                  zoneName: details.timeZone,
                 ),
               ),
             SizedBox(height: edgeToEdgeRoster ? Grid.xs : Grid.xxs),
@@ -605,17 +569,10 @@ class UserProfileSheet extends HookConsumerWidget {
               ] else
                 ProfileDetailsCards(
                   horizontalInset: edgeToEdgeRoster ? 16 : 0,
-                  details: detailsToShow,
+                  details: details,
                   about: about,
-                  ldap:
-                      personalPreview?.username ??
-                      verified?.username ??
-                      (preview ? 'viewer' : null),
-                  username:
-                      personalPreview?.username ??
-                      verified?.username ??
-                      nip05 ??
-                      (preview ? 'viewer' : null),
+                  ldap: verified?.username,
+                  username: verified?.username ?? nip05,
                   avatarUrl: avatarUrl,
                   publicKey: npub == null ? 'Unavailable' : shortPubkey(npub),
                   onLead: onLead ?? (lead) => _openLead(context, lead),

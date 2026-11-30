@@ -35,13 +35,7 @@ final _profileBodyTextStyle = messageBodyTextStyle.copyWith(height: 22 / 17);
 typedef ProfileField = ({String label, String value});
 
 typedef ProfileLead = ({String name, String? avatarUrl, String? pubkey});
-const ProfileLead previewDesignLead = (
-  name: 'Alex Example',
-  pubkey: null,
-  avatarUrl: 'https://i.pravatar.cc/400?img=12',
-);
-
-Future<void> showPreviewLead(BuildContext context, ProfileLead lead) =>
+Future<void> showLeadProfile(BuildContext context, ProfileLead lead) =>
     showBuzzModalBottomSheet<void>(
       context: context,
       backgroundColor: utilitySurfaceThemeData(
@@ -52,10 +46,10 @@ Future<void> showPreviewLead(BuildContext context, ProfileLead lead) =>
       detentCorners: true,
       useSafeArea: true,
       isScrollControlled: true,
-      builder: (_) => previewLeadContent(lead),
+      builder: (_) => leadProfileContent(lead),
     );
 
-Widget previewLeadContent(
+Widget leadProfileContent(
   ProfileLead lead, {
   Widget? leading,
   bool initiallyExpanded = false,
@@ -81,21 +75,7 @@ Widget previewLeadContent(
       ),
     ],
   ),
-  body:
-      lead == previewDesignLead &&
-          const bool.fromEnvironment('BUZZ_PROFILE_PREVIEW')
-      ? const Padding(
-          padding: EdgeInsets.all(16),
-          child: ProfileDetailsCards(
-            details: ProfileDetails(
-              team: [(label: 'Team', value: 'Product design')],
-            ),
-            avatarUrl: null,
-            about: 'Design lead',
-            username: null,
-          ),
-        )
-      : const SizedBox.shrink(),
+  body: const SizedBox.shrink(),
 );
 
 class ProfileDetails {
