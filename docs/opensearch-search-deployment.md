@@ -180,6 +180,11 @@ across communities. After the fix, verify that the queue drains.
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
+  Similarly, if a timed-out indexer bulk request is applied by OpenSearch
+  after a community deletion's 90-second verification settle window, its
+  documents can remain in the index after deletion verifies empty (a
+  retention gap rather than exposure, since search queries filter by
+  communities the caller belongs to and a deleted community has no members).
 - **Removed text on disk.** A removed document can no longer be found, but
   its text stays in the index's files until OpenSearch merges them. The
   relay does not force that merge.
@@ -193,10 +198,10 @@ shown.
 When OpenSearch indexing is enabled, pass the same `BUZZ_OPENSEARCH_URL`
 (and basic-auth or AWS SigV4) environment variables to `buzz-admin deletions
 drain` / `run`. Community deletion fails closed if the database has a
-maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion, the executor scans and bulk-deletes the community's documents
-with monotonic versions, then verifies that zero documents remain after a
-settle window (60 seconds on self-hosted or managed clusters, 90 seconds on
-Serverless) and a second purge pass so any late in-flight bulk writes become
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion,
+the executor scans and bulk-deletes the community's documents with monotonic
+versions, then verifies that zero documents remain after a 90-second settle
+window and a second purge pass so late in-flight bulk writes become
 searchable before counting. If any documents remain, the executor logs a
 warning, records the error on the deletion request, and retries.
 

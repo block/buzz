@@ -42,14 +42,12 @@ const SWEEP_UNKNOWN_KEY_SAMPLE: usize = 100;
 const LIST_PAGE_SIZE: usize = 1000;
 /// Documents deleted per OpenSearch scan/bulk page during community purge.
 const SEARCH_PURGE_PAGE_SIZE: usize = 500;
-/// Settle window on self-hosted and managed OpenSearch clusters before
-/// accepting a zero count: covers a timed-out or lost-lease indexer bulk write
-/// still in flight on OpenSearch (`BULK_TIMEOUT` = 60s).
-const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(60);
-/// Settle window on OpenSearch Serverless (`aoss`), which has no `_refresh`:
-/// covers `VERIFICATION_SETTLE_DELAY` plus Serverless write-to-searchable
-/// visibility lag (measured 0.7-19s) before accepting a zero count.
-const SERVERLESS_VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
+/// Settle window before accepting a zero count during community purge
+/// verification: covers a timed-out or lost-lease indexer bulk write still in
+/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin (and Serverless
+/// write-to-searchable visibility lag, measured 0.7-19s, where `_refresh` is
+/// unavailable).
+const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -1984,17 +1982,12 @@ async fn verify_search_index_absence(
         return Ok(());
     }
     let community = token.community_id;
-    let default_settle_delay = if search.is_serverless() {
-        SERVERLESS_VERIFICATION_SETTLE_DELAY
-    } else {
-        VERIFICATION_SETTLE_DELAY
-    };
     #[cfg(test)]
     let settle_delay = services
         .search_verification_settle_delay_override
-        .unwrap_or(default_settle_delay);
+        .unwrap_or(VERIFICATION_SETTLE_DELAY);
     #[cfg(not(test))]
-    let settle_delay = default_settle_delay;
+    let settle_delay = VERIFICATION_SETTLE_DELAY;
 
     // Wait out any timed-out or lost-lease indexer bulk write still in flight
     // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
