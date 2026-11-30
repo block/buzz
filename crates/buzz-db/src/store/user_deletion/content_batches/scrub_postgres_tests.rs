@@ -282,6 +282,84 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     );
 }
 
+async fn agent_reply(
+    db: &Db,
+    community: CommunityId,
+    channel: Uuid,
+    author: &Keys,
+    name: &str,
+    root: &nostr::Event,
+) -> nostr::Event {
+    let e = EventBuilder::new(Kind::Custom(9), name)
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+            Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap(),
+            Tag::parse(["audience", "agents"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::now())
+        .sign_with_keys(author)
+        .unwrap();
+    let meta = ThreadMetadataParams {
+        event_id: e.id.as_bytes(),
+        event_created_at: timestamp(&e),
+        channel_id: channel,
+        parent_event_id: Some(root.id.as_bytes()),
+        parent_event_created_at: Some(timestamp(root)),
+        root_event_id: Some(root.id.as_bytes()),
+        root_event_created_at: Some(timestamp(root)),
+        depth: 1,
+        broadcast: false,
+    };
+    db.insert_event_with_thread_metadata(community, &e, Some(channel), Some(meta))
+        .await
+        .unwrap();
+    e
+}
+
+/// Bulk erasure lowers the agent-audience count with `descendant_count`, both
+/// for a removed agent reply and for one scrubbed because a reply survives it,
+/// so clients subtracting the two never hide the surviving human reply.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn erasure_decrements_agent_audience_counts_for_deleted_and_scrubbed_replies() {
+    let (db, c, ch, alice, bob) = setup().await;
+    let root = message(&db, c, ch, &bob, "root", None).await;
+    let _removed = agent_reply(&db, c, ch, &alice, "removed", &root).await;
+    let scrubbed = agent_reply(&db, c, ch, &alice, "scrubbed", &root).await;
+    let _survivor = message(&db, c, ch, &bob, "human", Some((&scrubbed, &root, 2))).await;
+    let summary = db
+        .get_thread_summary(c, root.id.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (summary.descendant_count, summary.agent_descendant_count),
+        (3, 2)
+    );
+
+    let result = db
+        .user_deletion_store()
+        .run_message_batches(
+            &options(c, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.scrubbed_events, 1);
+    let summary = db
+        .get_thread_summary(c, root.id.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (summary.descendant_count, summary.agent_descendant_count),
+        (1, 0)
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn stale_resolved_reply_cannot_commit_after_parent_erasure() {
