@@ -37,6 +37,10 @@ class ComposeBar extends HookConsumerWidget {
   /// The conversation's displayed messages, oldest first; prefills the agents
   /// the viewer's latest one notified. Null turns the prefill off.
   final List<TimelineMessage>? prefillScopeMessages;
+
+  /// The draft's text style. Null uses [chatBodyTextStyle], which matches chat
+  /// bubbles; Forum passes [messageBodyTextStyle] to match its published posts.
+  final TextStyle? textStyle;
   const ComposeBar({
     super.key,
     required this.channelId,
@@ -56,6 +60,7 @@ class ComposeBar extends HookConsumerWidget {
     this.onFocusRestorerChanged,
     this.onFocusRequested,
     this.prefillScopeMessages,
+    this.textStyle,
     required this.onSend,
   });
   @override
@@ -236,7 +241,6 @@ class ComposeBar extends HookConsumerWidget {
     final currentPubkey = ref.watch(currentPubkeyProvider);
     final userCache = ref.watch(userCacheProvider);
     final composeChannel = ref.watch(channelByIdProvider(channelId));
-    final isDmChannel = composeChannel?.isDm ?? false;
 
     // Preload profiles for channel members, mentionable agents, and their
     // owners so @mention suggestions show names ("managed by …" included).
@@ -444,7 +448,7 @@ class ComposeBar extends HookConsumerWidget {
     }, [emojiQuery.value, emojiIndex]);
 
     void selectEmoji(_EmojiChoice choice) =>
-        _selectEmojiSuggestion(controller, focusNode, emojiQuery, choice);
+        _selectComposerEmoji(controller, focusNode, emojiQuery, choice);
 
     void insertChannel(Channel channel) => _insertChannelSuggestion(
       controller,
@@ -981,7 +985,6 @@ class ComposeBar extends HookConsumerWidget {
             },
             userCache: userCache,
             currentPubkey: currentPubkey,
-            isDmChannel: isDmChannel,
             onChannelSelect: insertChannel,
             onMentionSelect: insertMention,
           );
@@ -1134,6 +1137,7 @@ class ComposeBar extends HookConsumerWidget {
                     interactionLocked || (draftMembers != null && sending),
                 child: _ComposeBarLayout(
                   surfaceKey: sendSurfaceKey,
+                  textStyle: textStyle ?? chatBodyTextStyle,
                   voiceNoteRecorder: voiceNote.recorder,
                   keyboardToolbar: defaultTargetPlatform == TargetPlatform.iOS,
                   onTextTap: () {
