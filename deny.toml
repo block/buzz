@@ -79,6 +79,12 @@ ignore = [
     # Cargo.toml), so the affected connector isn't compiled in. Remove on the
     # kube bump to >=4.2.1.
     { id = "RUSTSEC-2026-0600", reason = "kube-client 2.0.1 via buzz-backend-kubernetes; built with rustls-tls only, the affected openssl-tls connector is not compiled in" },
+    # curve25519-dalek's AVX-512 backend miscomputes scalar multiplication on an
+    # attacker-chosen point. 5.x is on the patched 5.1.0. 4.1.3 remains through
+    # mesh-llm's crypto_box 0.9.1; 4.x selects that backend only on nightly,
+    # and the workspace pins stable (rust-toolchain.toml). Remove when mesh-llm
+    # moves off crypto_box 0.9.
+    { id = "RUSTSEC-2026-0620", reason = "only curve25519-dalek 4.1.3 remains, via mesh-llm crypto_box 0.9.1; its AVX-512 backend needs nightly and the workspace builds on stable" },
     # webpki-roots 0.26.11 bundles no certificates: it re-exports webpki-roots 1,
     # which the lockfile pins at the patched 1.0.10. tokio-tungstenite 0.28/0.29
     # (via axum and nostr-sdk) still require ^0.26, and no patched 0.26 release
