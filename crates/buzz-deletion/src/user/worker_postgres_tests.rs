@@ -359,3 +359,64 @@ async fn participant_cleanup_resumes_after_an_independently_deleted_community() 
             && row.stage == "purge_profile"
             && row.status == "completed"));
 }
+
+// An unapproved preview must never run destructively, even before its first stage.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_fresh_preview_never_runs_destructively() {
+    let f = media_fixture::fixture_with_roles(&["member", "member", "owner"]).await;
+    let preview = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .create_preview(f.id)
+        .await
+        .unwrap();
+    let uploaders = f.uploader_count().await;
+    let options = f.options();
+    assert!(options.delete);
+    let result = run(
+        &f.store,
+        preview.id,
+        "deleter",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await;
+    let after = f.store.inspect(preview.id).await.unwrap();
+    assert!(result.is_err());
+    assert!(after.stage_history.is_empty());
+    assert!(!f.deleted.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(f.uploader_count().await, uploaders);
+}
+
+// An unapproved preview that meets a quiescing community waits instead of failing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_unapproved_preview_waits_on_a_quiescing_community() {
+    let f = media_fixture::fixture_with_roles(&["member", "member", "owner"]).await;
+    let preview = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .create_preview(f.id)
+        .await
+        .unwrap();
+    mark_community(&f.pool, Uuid::from_u128(11), "quiescing").await;
+    let mut options = f.options();
+    options.delete = false;
+    let code = run(
+        &f.store,
+        preview.id,
+        "reader",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 3);
+    let after = f.store.inspect(preview.id).await.unwrap();
+    assert!(after.approvals.is_empty());
+    let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
+    assert_eq!(current.target_community_id, Some(Uuid::from_u128(11)));
+    assert_eq!(
+        current.metadata_json["waiting"]["community_state"],
+        "quiescing"
+    );
+}

@@ -16,16 +16,20 @@ Previously the operator submitted a read-only request, then submitted the same u
 
 For example, suppose Alice belongs to Studio and owns Garden. Submission saves those communities and her relationship to each. If the preview selects ten Studio messages, its row file identifies those messages and its stage history records the handler result. Inspecting the original immediately afterward still shows zero deletion stages. The digest covers the saved inventory. Each run selects matching rows from the data present when its handlers run, so later writes can change which messages appear in the next report.
 
+The old `submit --read-only` option remains available for existing scripts and is hidden from help. It performs its own discovery. Existing read-only requests can run without approval. For new work use the original ID so each preview uses the same inventory.
+
 ## Choose where to run the CLI
 
-Use Bash and local `jq`. Set `USER_PUBKEY` to the verified hex key or npub and `REQUESTED_BY` to your operator identity. Create a private directory on your workstation for this run. For live data, set `CASE_DIR` to your restricted evidence location. A disposable test can use the default temporary directory. Reports contain row keys and storage identifiers.
+Start a fresh interactive Bash shell and use local `jq`. Set `USER_PUBKEY` to the verified hex key or npub and `REQUESTED_BY` to your operator identity. Create a private directory on your workstation for this run. For live data, set `CASE_DIR` to your restricted evidence location. A disposable test can use the default temporary directory. Reports contain row keys and storage identifiers.
 
 ```bash
-set -euo pipefail
+set -o pipefail
 umask 077
 OUT=$(mktemp -d "${CASE_DIR:-${TMPDIR:-/tmp}}/user-deletion.XXXXXXXX")
-echo "Operator reports in $OUT"
+test -n "$OUT" && printf 'Operator reports in %s\n' "$OUT"
 ```
+
+If directory creation fails, fix the path or permissions and repeat setup before continuing. Run each numbered step after the previous one succeeds.
 
 **Configured shell.** Load the intended `DATABASE_URL`, `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET`, region, storage credentials and trusted relay signer. The preview writes workflow history and reads source data. Use the same signer during verification and deletion.
 
@@ -48,16 +52,24 @@ ROW_DIR=$(relay mktemp -d /tmp/user-deletion.XXXXXXXX)
 printf 'Pod %s, remote report directory %s\n' "$POD" "$ROW_DIR"
 ```
 
-The CLI uses the relay container's database, signer and storage configuration. Keep this shell open. For recovery from another shell, save the context, namespace, release, pod name, `ROW_DIR` and local `OUT` in the restricted case record.
+Check that `ud run --help` includes “Original request UUID, or the preview UUID to resume a read-only run.” If it is missing, select a pod with the updated relay image. Confirm `ROW_DIR` names a private directory before starting.
+
+This command shares the serving relay container's memory limit. Pod replacement interrupts it and can remove its local files. PostgreSQL keeps the request and stage history. The community drain uses a separate [Kubernetes Job](operator-community-deletion.md). Keep the relay online. Keep this shell open. For recovery from another shell, save the context, namespace, release, pod name, `ROW_DIR` and local `OUT` in the restricted case record.
 
 ## 1. Submit once and preview the original
 
 ```bash
-ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" > "$OUT/original.json"
-DELETE_ID=$(jq -er .id "$OUT/original.json")
-preview_rc=0
-ud run "$DELETE_ID" --read-only --write-row-ids "$ROW_DIR/preview.ndjson" \
-    > "$OUT/preview-run.json" 2> "$OUT/preview.stderr" || preview_rc=$?
+start_preview() {
+    [[ -d "$OUT" && -n "$ROW_DIR" ]] || { echo "Repeat report directory setup."; return 1; }
+    ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" > "$OUT/original.json" || return 1
+    DELETE_ID=$(jq -ers 'first.id | strings | select(length > 0)' "$OUT/original.json") || return 1
+    printf 'Original request %s\n' "$DELETE_ID"
+    preview_rc=0
+    ud run "$DELETE_ID" --read-only --write-row-ids "$ROW_DIR/preview.ndjson" \
+        > "$OUT/preview-run.json" 2> "$OUT/preview.stderr" || preview_rc=$?
+    printf 'Preview exit code %s. See %s/preview.stderr for errors.\n' "$preview_rc" "$OUT"
+}
+start_preview || echo "Submission failed. Inspect the error before continuing."
 ```
 
 Repeating an identical submission returns the saved original. A different requester or reason for that target yields a conflict with the existing ID. Inspect that ID before proceeding. For another preview of the saved inventory, run from the original with a fresh report path.
@@ -67,43 +79,63 @@ Repeating an identical submission returns the saved original. A different reques
 **Retrieve a pod report.** Standard output and stderr are already in local `OUT`. The row file lives in the pod. After the worker stops, copy it from the same pod, then compare checksums before using it as evidence. The example uses `sha256sum` in the pod and `shasum` locally (or use local `sha256sum`). A configured shell with `ROW_DIR=$OUT` already has the report.
 
 ```bash
-relay cat "$ROW_DIR/preview.ndjson" > "$OUT/preview.ndjson.partial"
-remote_sha=$(relay sha256sum "$ROW_DIR/preview.ndjson" | awk '{print $1}')
-local_sha=$(shasum -a 256 "$OUT/preview.ndjson.partial" | awk '{print $1}')
-test "$remote_sha" = "$local_sha"
-mv "$OUT/preview.ndjson.partial" "$OUT/preview.ndjson"
+copy_report() {
+    local file=$1 remote_sha local_sha
+    relay cat "$ROW_DIR/$file" > "$OUT/$file.partial" || return 1
+    remote_sha=$(relay sha256sum "$ROW_DIR/$file" | awk '{print $1}') || return 1
+    local_sha=$(shasum -a 256 "$OUT/$file.partial" | awk '{print $1}') || return 1
+    [[ -n "$remote_sha" && "$remote_sha" == "$local_sha" ]] || return 1
+    mv "$OUT/$file.partial" "$OUT/$file"
+}
+copy_report preview.ndjson || echo "Transfer failed. Keep the partial file and retry before verification."
 ```
 
 If the report never opened, skip the transfer and check `preview.stderr` for the preview ID. If the pod disappeared, record which evidence was lost. PostgreSQL retains the stage history. A fresh preview from the original produces a separate report of current selections.
 
 ## 2. Inspect the preview
 
-On completion or exit 3, the result JSON contains the preview ID in `.id`. If the command failed before returning JSON, set `PREVIEW` to the UUID from the error in `$OUT/preview.stderr` and start with the `ud inspect` line below. An error before preview creation has no new ID.
+On completion or exit 3, read the preview ID from the result. If the result is empty, the error may carry the ID instead. If neither file identifies a preview, read the error before starting another run.
 
 ```bash
-PREVIEW=$(jq -er .id "$OUT/preview-run.json")
-ud inspect "$PREVIEW" > "$OUT/preview.json"
-jq '{target, status, inventory_manifest, stages: [.stage_history[] |
+PREVIEW=$(jq -ers 'first.id | strings | select(length > 0)' "$OUT/preview-run.json") ||
+    PREVIEW=$(sed -nE 's/^.*preview request ([0-9a-f-]{36}):.*$/\1/p' "$OUT/preview.stderr" | head -n 1)
+if [[ -n "$PREVIEW" ]] && ud inspect "$PREVIEW" > "$OUT/preview.json"; then
+    jq '{target, status, inventory_manifest, stages: [.stage_history[] |
     {stage, target_community_id, status, last_error, result: .metadata_json.result}]}' "$OUT/preview.json"
-echo "Preview exit code: $preview_rc"
+else
+    echo "Could not inspect the preview. Read $OUT/preview.stderr and recover the preview ID."
+fi
 ```
 
-On exit 3, inspect the current stage. If the invocation reached its 100-handler limit, resume the preview and inspect again. If a community is already quiescing or fenced, wait for its deletion to progress before resuming. For a failure, inspect `execution.last_error` and the stage error, fix the cause and observe `next_attempt_at` before retrying. To resume, run `ud run "$PREVIEW" --read-only --write-row-ids "$ROW_DIR/preview.ndjson"` and inspect `"$PREVIEW"` again. Preserve a file ending in a partial line and use a new path for subsequent attempts. After a pod retry, retrieve the updated report and keep the earlier copy with its attempt.
+On exit 3, inspect the current stage. If the invocation reached its 100-handler limit, resume the preview and inspect again. If a community is already quiescing or fenced, wait for its deletion to progress before resuming. For a failure, inspect `execution.last_error` and the stage error, fix the cause and observe `next_attempt_at` before retrying. If the report never opened, fix the path and resume the same preview. If it contains complete lines from this preview, resume using the same file so the worker can append to it. Run `ud run "$PREVIEW" --read-only --write-row-ids "$ROW_DIR/preview.ndjson"`, then refresh the saved inspection with `ud inspect "$PREVIEW" > "$OUT/preview.json"`. For a pod, copy and verify the updated report again.
+
+If you lost the earlier report after a stage ran, or it ends in a partial line, preserve the available evidence. Start a fresh preview from the original in fresh report directories before seeking approval. A resumed preview visits only the remaining work and cannot reconstruct the earlier rows.
 
 ## 3. Verify the preview for this user
 
 ```bash
-jq -e '.status == "completed" and all(.stage_history[]; .status == "completed")' "$OUT/preview.json"
 counts() { jq -r 'select(.record != "attempt") |
     [.stage, (.community // "global"), .action] | @tsv' "$@" | LC_ALL=C sort | uniq -c; }
-test "$(head -n 1 "$OUT/preview.ndjson" | jq -er .request_id)" = "$PREVIEW"
-jq -e --slurpfile original "$OUT/original.json" '
-    .inventory_digest == $original[0].inventory_digest and
-    .inventory_manifest == $original[0].inventory_manifest' "$OUT/preview.json"
-counts "$OUT/preview.ndjson"
+verify_preview() {
+    local report_id
+    report_id=$(head -n 1 "$OUT/preview.ndjson" | jq -ers 'first | select(.mode == "read-only") | .request_id | strings') || return 1
+    [[ -n "$PREVIEW" && "$report_id" == "$PREVIEW" && ! -e "$OUT/preview.ndjson.partial" ]] || return 1
+    jq -es --arg preview "$PREVIEW" --arg id "$DELETE_ID" --slurpfile original "$OUT/original.json" '
+        first as $p | $original[0] as $o |
+        $o.id == $id and $p.id == $preview and
+        $p.target == ("read-only:" + $id + "/" + $preview + "/" + $o.target) and
+        $p.status == "completed" and ($p.stage_history | length > 0) and
+        all($p.stage_history[]; .status == "completed") and
+        ($o.inventory_digest | type == "string") and $p.inventory_digest == $o.inventory_digest and
+        $p.inventory_manifest == $o.inventory_manifest' "$OUT/preview.json" &&
+        counts "$OUT/preview.ndjson"
+}
+verify_preview || echo "Preview verification failed. Stop here and inspect the IDs, stages and report."
 ```
 
 Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Check a sample of selected event keys and storage versions against the source and confirm they still exist. Review any unexpected selection, omission, or shared-file decision before continuing. See the [SQL and storage verification commands](operator-user-deletion-preview.md).
+
+The preview copies the original requester. Record who actually ran each preview and who received its report in the restricted case record, using your deployment’s authenticated access logs where available.
 
 For a live preview, record the environment, original and preview IDs, inventory digest, verified findings and restricted evidence location in the case. Keep raw row keys in restricted storage. Manual command output is in the captured files. Use `inspect` for durable progress and errors. A community drain job has its own pod logs and request history. Remove temporary pod copies after verifying the transfer and follow your deployment’s evidence retention policy. Stop here for live data.
 
@@ -112,7 +144,7 @@ For a live preview, record the environment, original and preview IDs, inventory 
 **Requesting operator — stop after preview verification and hand off to a different person.** Give the approver the environment, target, original request ID, preview ID, reviewed inventory digest, and your verification findings through a private channel. Print the IDs and digest from the verified preview.
 
 ```bash
-jq --arg original "$DELETE_ID" '{target, original_id: $original, preview_id: .id, inventory_digest}' "$OUT/preview.json"
+verify_preview && jq --arg original "$DELETE_ID" '{target, original_id: $original, preview_id: .id, inventory_digest}' "$OUT/preview.json"
 ```
 
 Wait for the other person to record their decision. The CLI takes the approver name from a command-line argument. The operators are responsible for making this a two-person review.
@@ -133,18 +165,24 @@ ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST
 **Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity.
 
 ```bash
-ud inspect "$DELETE_ID" > "$OUT/delete-before.json"
-jq '.approvals[] | {approved_by, approved_at, inventory_digest}' "$OUT/delete-before.json"
-DIGEST=$(jq -er .inventory_digest "$OUT/preview.json")
-jq -e --arg digest "$DIGEST" '.status == "approved" and .inventory_digest == $digest and
-    (.requested_by as $requester | any(.approvals[]; .inventory_digest == $digest and .approved_by != $requester))' "$OUT/delete-before.json"
-```
-
-Once you have confirmed the independent approval, run deletion. To resume an approved deletion already in progress, repeat this run command with its existing report.
-
-```bash
-delete_rc=0
-ud run "$DELETE_ID" --delete --write-row-ids "$ROW_DIR/delete.ndjson" > "$OUT/delete-run.json" || delete_rc=$?
+DELETE_REPORT=delete.ndjson
+read -rp 'Identity of the person who confirmed approval: ' EXPECTED_APPROVER
+run_approved_deletion() {
+    local digest
+    verify_preview > /dev/null || { echo "Preview verification failed."; return 1; }
+    digest=$(jq -ers 'first.inventory_digest | strings' "$OUT/preview.json") || return 1
+    ud inspect "$DELETE_ID" > "$OUT/delete-before.json" || return 1
+    jq -es --arg id "$DELETE_ID" --arg digest "$digest" --arg who "$EXPECTED_APPROVER" '
+        first | .id == $id and .inventory_digest == $digest and
+        (.status | IN("approved", "running", "retry_wait", "completed")) and
+        ($who != "" and $who != .requested_by) and
+        any(.approvals[]; .approved_by == $who and .inventory_digest == $digest)
+    ' "$OUT/delete-before.json" || { echo "Independent approval check failed. Stop here."; return 1; }
+    delete_rc=0
+    ud run "$DELETE_ID" --delete --write-row-ids "$ROW_DIR/$DELETE_REPORT" > "$OUT/delete-run.json" || delete_rc=$?
+    printf 'Deletion exit code %s. Inspect this request in step 5.\n' "$delete_rc"
+}
+run_approved_deletion
 ```
 
 ## 5. Inspect deletion, including pending communities
@@ -156,14 +194,14 @@ jq '{status, execution, stages: [.stage_history[] | {stage, target_community_id,
 echo "Deletion exit code: $delete_rc"
 ```
 
-Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `global_cleanup` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat the **run and inspect** commands for the same `DELETE_ID` and report path. For a stage limit or failure, use the recovery steps in step 2.
+Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `global_cleanup` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat `run_approved_deletion` and the **inspect** command for the same `DELETE_ID` and report path. For a stage limit or failure, inspect the current stage and retry time as in step 2. Keep the same deletion request and report when resuming. If its row file is incomplete or lost, keep any evidence you have, set `DELETE_REPORT` to a fresh filename and record the gap in the case. The new file covers subsequent work only.
 
 ## 6. Verify what finished and tell the user what remains
 
-For a disposable Kubernetes deployment, retrieve `delete.ndjson` using the step 1 copy and checksum procedure with the deletion filename.
+For a disposable Kubernetes deployment, retrieve `delete.ndjson` with `copy_report "$DELETE_REPORT"`. Continue after the checksum matches.
 
 ```bash
-counts "$OUT/delete.ndjson"
+counts "$OUT/$DELETE_REPORT"
 jq '.stage_history[] | select(.stage == "global_cleanup") |
     (.metadata_json.waiting.summary // .metadata_json.result.summary)' "$OUT/delete.json"
 ```

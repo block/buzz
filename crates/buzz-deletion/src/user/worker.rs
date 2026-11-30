@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use buzz_db::entity_deletion::{EntityDeletionStore, EntityLease, EntityStage, NextStage};
+use buzz_db::user_deletion::ExecutionMode;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,6 +22,16 @@ pub(super) struct RunOptions {
     pub batch_size: u16,
     pub max_items: u32,
     pub next_step: bool,
+}
+
+impl RunOptions {
+    pub(super) fn mode(&self) -> ExecutionMode {
+        if self.delete {
+            ExecutionMode::Delete
+        } else {
+            ExecutionMode::ReadOnly
+        }
+    }
 }
 
 /// Resources opened only after validation and a successful claim.
@@ -71,7 +82,10 @@ pub(super) async fn run(
     }
     anyhow::ensure!(!options.delete || options.relay_pubkey.is_some(),
         "delete requires a trusted relay signer for hidden-DM preferences; configure BUZZ_RELAY_PRIVATE_KEY or supply --relay-pubkey");
-    let Some(lease) = store.claim(id, owner, DEFAULT_LEASE_DURATION).await? else {
+    let Some(lease) = store
+        .claim_for_mode(id, owner, DEFAULT_LEASE_DURATION, options.mode())
+        .await?
+    else {
         if store.get(id).await?.status == "completed" {
             return Ok(0);
         }

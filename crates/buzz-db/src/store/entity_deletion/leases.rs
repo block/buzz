@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::user_deletion::ExecutionMode;
+
 use super::requests::REQUEST_COLUMNS;
 use super::*;
 
@@ -51,7 +53,7 @@ pub(super) async fn read_execution(tx: &mut Tx<'_>, id: Uuid) -> Result<EntityEx
 }
 
 impl EntityDeletionStore {
-    /// Claim one due deletion or preview. A destructive request requires approval.
+    /// Claim one due, approved deletion.
     ///
     /// Expired running requests resume their current row with a new generation.
     /// A completed, ineligible, not-yet-due, or already-owned request returns `None`.
@@ -60,6 +62,18 @@ impl EntityDeletionStore {
         id: Uuid,
         owner: &str,
         lease_duration: Duration,
+    ) -> Result<Option<EntityLease>> {
+        self.claim_for_mode(id, owner, lease_duration, ExecutionMode::Delete)
+            .await
+    }
+
+    /// Match the caller's intended operation to the locked request before granting ownership.
+    pub async fn claim_for_mode(
+        &self,
+        id: Uuid,
+        owner: &str,
+        lease_duration: Duration,
+        mode: ExecutionMode,
     ) -> Result<Option<EntityLease>> {
         validate_operator(owner)?;
         let millis = duration_millis(lease_duration)?;
@@ -78,6 +92,11 @@ impl EntityDeletionStore {
         let Some(request) = request else {
             return Ok(None);
         };
+        if request.is_user_preview() != (mode == ExecutionMode::ReadOnly) {
+            return Err(DbError::DeletionSafety(
+                "execution mode differs from request".into(),
+            ));
+        }
         if request.status == "inventoried" && !request.can_initialize() {
             return Ok(None);
         }
@@ -190,8 +209,8 @@ pub(in crate::store) async fn lock_owned(
     Ok(request)
 }
 
-// Stage bookkeeping also runs for previews. Destructive handlers continue to
-// call validate_approved_inventory at their mutation boundary.
+// Previews advance stage history against the saved inventory without approval.
+// Every destructive claim validates the approval before any handler starts.
 pub(super) async fn validate_workflow_inventory(
     tx: &mut sqlx::PgConnection,
     request: &EntityRequest,

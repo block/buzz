@@ -116,6 +116,23 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
         failed_preview["inventory_digest"],
         approved["inventory_digest"]
     );
+    // A preview ID resumes that preview instead of creating another.
+    let resumed = workflow_cli(
+        url,
+        &[
+            "run",
+            failed_id,
+            "--read-only",
+            "--next-step",
+            "--write-row-ids",
+            report,
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(resumed["id"], failed_id);
+    assert_eq!(resumed["stage_history"][0]["status"], "completed");
+    std::fs::remove_file(&path).unwrap();
     assert_eq!(workflow_cli(url, &["inspect", id], true).await, approved);
     let signer = nostr::Keys::generate().public_key().to_hex();
     let stepped = workflow_cli(
