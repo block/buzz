@@ -2689,7 +2689,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_agent_reply_counts,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2751,7 +2751,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_agent_reply_counts,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
