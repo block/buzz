@@ -3683,6 +3683,112 @@ mod external_infra {
         serving.finish().await.unwrap();
     }
 
+    /// With no floor to bound it, a manage grant can be unbounded. A direct
+    /// member's change that membership permits is still credited to
+    /// membership; only a change that needs the grant is credited to it.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn an_unbounded_grant_is_credited_only_where_it_is_needed() {
+        use super::super::super::land::Verdict;
+        use buzz_core::governance::GrantAction::Manage;
+        let f = Fixture::new().await;
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        f.state
+            .db
+            .add_member(
+                f.tenant.community(),
+                f.channel,
+                agent.public_key().as_bytes(),
+                MemberRole::Member,
+                Some(f.owner.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                f.tenant.community(),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        let _ = f.snapshot().await;
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let before = f
+            .state
+            .db
+            .git_repo_manifest(f.tenant.community(), &repo)
+            .await
+            .unwrap();
+        let unbounded = buzz_core::governance::GitGrant {
+            owner: f.owner.public_key(),
+            repo: Some(repo.clone()),
+            level: Manage,
+            after: None,
+            before: None,
+        };
+        for (needs, credited) in [(MemberRole::Member, "member"), (MemberRole::Admin, "admin")] {
+            let serving = buzz_deletion::acquire_serving_write(
+                &f.state.db,
+                f.tenant.community(),
+                "unbounded",
+            )
+            .await
+            .unwrap();
+            let verdict = super::super::super::land::land(
+                &f.state,
+                serving.lease(),
+                super::super::super::land::Change {
+                    kind: "push",
+                    repo: &repo,
+                    actor: agent.public_key().as_bytes(),
+                    grant: Some(&unbounded),
+                    seen: before.as_deref(),
+                    new: before.as_deref().unwrap(),
+                    updates: &[],
+                    brought: Some(&[]),
+                },
+                async |_tx, authority| {
+                    assert_eq!(authority.valid_until, None, "no deadline to fence");
+                    let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                    Ok(super::super::super::gate::Decision {
+                        verdict: if permitted {
+                            Ok(())
+                        } else {
+                            Err(vec![buzz_core::git_perms::Denial {
+                                ref_name: "HEAD".into(),
+                                reason: "role required".into(),
+                            }])
+                        },
+                        counted: Default::default(),
+                        heads: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(verdict, Verdict::Landed, "{credited}, unbounded grant");
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                role.as_deref(),
+                Some(credited),
+                "direct member, unbounded manage grant, needs {needs:?}"
+            );
+            serving.finish().await.unwrap();
+        }
+    }
+
     /// Seeds scan-tip-only, scan-governed-only and evidence-shows-quarantine,
     /// through the land: a secret in a commit below the tip of an ungoverned
     /// branch refuses the push, moves nothing, and upload-pack serves

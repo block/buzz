@@ -105,7 +105,7 @@ pub(super) enum Verdict {
 /// Land `change` if `decide` allows it under the authority read in the land.
 /// Every verdict commits a receipt; an error commits nothing.
 /// `decide` must only read: it may run twice to determine whether acceptance
-/// depends on a grant that expires.
+/// depends on a grant.
 pub(super) async fn land(
     state: &AppState,
     lease: &buzz_db::deletion::ServingWriteLease,
@@ -128,17 +128,17 @@ pub(super) async fn land(
             (Verdict::Refused(denials), None, None)
         }
         Judged::Held(mut authority, version) => {
-            // If direct membership permits this exact change, its acceptance
-            // must survive expiry of an unrelated or weaker grant. Evaluate
-            // the same rules under the same locks without delegation first.
-            let decision = if authority.valid_until.is_some() {
+            // When a grant raises the role, direct membership is tried first
+            // under the same locks: if it permits this exact change, the land
+            // credits it and survives the grant's expiry, bounded or not.
+            let direct_role = admitted_role(
+                &authority.facts,
+                !state.config.require_relay_membership,
+                None,
+            );
+            let decision = if authority.role != direct_role {
                 let grant = authority.grant.take();
-                let delegated_role = authority.role;
-                authority.role = admitted_role(
-                    &authority.facts,
-                    !state.config.require_relay_membership,
-                    None,
-                );
+                let delegated_role = std::mem::replace(&mut authority.role, direct_role);
                 let direct = decide.clone()(&mut tx, &authority).await?;
                 if direct.verdict.is_ok() {
                     // The receipt names the authority used: the direct role,
