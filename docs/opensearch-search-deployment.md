@@ -145,10 +145,17 @@ Serverless. Postgres finds it as soon as it is stored.
 
 The index name carries its mapping version (`buzz-messages-v2`), and a relay
 never writes into an index of another version: if the alias `buzz-messages`
-points elsewhere, every indexing pass fails and the outbox grows. To move to
-a new version, keep `search.backend` at `0` and delete the old index. The
-relay creates the new index, clears the backfill progress and backfills
-every community again.
+points elsewhere, every indexing pass fails, searches through OpenSearch
+fail, and the outbox grows. To move to a new version:
+
+1. Set `search.backend` to `0`.
+2. Upgrade every relay. A relay still on the old version that holds the
+   indexer lease would recreate the old index behind the alias, and every
+   upgraded relay would then fail its indexing passes.
+3. Delete the old index. The relay creates the new index, clears the
+   backfill progress and backfills every community again.
+4. Wait until `buzz_search_backfill_complete` is `1` for every community and
+   `search_outbox` is empty, then move to `1` and later `2`.
 
 If `buzz_search_index_rejected_total` rises, investigate the rejection and
 fix the cause. The relay retries rejected rows automatically. A sustained

@@ -133,6 +133,20 @@ async fn wait_until_indexed(db: &Db, index: &SearchIndex) {
 }
 
 async fn find(service: &SearchService, community: CommunityId, q: &str) -> Vec<[u8; 32]> {
+    search(service, community, q)
+        .await
+        .expect("search")
+        .hits
+        .into_iter()
+        .map(|hit| hit.event_id)
+        .collect()
+}
+
+async fn search(
+    service: &SearchService,
+    community: CommunityId,
+    q: &str,
+) -> Result<buzz_search::SearchResult, buzz_search::SearchError> {
     service
         .search(&SearchQuery {
             community,
@@ -149,11 +163,6 @@ async fn find(service: &SearchService, community: CommunityId, q: &str) -> Vec<[
             sort: SearchSort::Newest,
         })
         .await
-        .expect("search")
-        .hits
-        .into_iter()
-        .map(|hit| hit.event_id)
-        .collect()
 }
 
 /// An admitted message becomes searchable once the lease-holding indexer
@@ -414,10 +423,11 @@ async fn writes_never_create_an_index() {
     index.delete().await.expect("delete index");
 }
 
-/// A relay on a newer mapping version neither adopts nor writes into an
-/// older version's index behind the alias: `ensure`, which the indexer runs
-/// before every pass, refuses it and names the fix. Once that index is
-/// deleted, `ensure` creates this version's and indexing resumes.
+/// A relay on a newer mapping version neither adopts, writes into nor
+/// searches an older version's index behind the alias: `ensure`, which the
+/// indexer runs before every pass, refuses it and names the fix, and a
+/// search fails. Once that index is deleted, `ensure` creates this
+/// version's and indexing resumes.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_older_mapping_version_behind_the_alias_is_refused() {
@@ -428,7 +438,14 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
         .indices()
         .create(IndicesCreateParts::Index(&older))
         .body(serde_json::json!({
-            "mappings": { "properties": { "content": { "type": "text" } } },
+            // Fields a search reads, as an older index had them.
+            "mappings": { "properties": {
+                "content": { "type": "text" },
+                "community": { "type": "keyword" },
+                "event_id": { "type": "keyword" },
+                "kind": { "type": "integer" },
+                "created_at": { "type": "date", "format": "epoch_second" }
+            } },
             "aliases": { format!("{prefix}messages"): {} }
         }))
         .send()
@@ -445,6 +462,11 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
 
     let refused = index.ensure().await.expect_err("an older index is refused");
     assert!(refused.to_string().contains(&older), "{refused}");
+    let community = search_suite::mk_community(db.pool(), "versioned.example").await;
+    let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
+    search(&service, community, "versioned")
+        .await
+        .expect_err("a search does not read an older index");
 
     raw_client()
         .indices()
@@ -453,7 +475,6 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
         .await
         .expect("delete older index");
     index.ensure().await.expect("create this version's index");
-    let community = search_suite::mk_community(db.pool(), "versioned.example").await;
     db.insert_event(community, &message(&Keys::generate(), "versioned"), None)
         .await
         .expect("insert");
@@ -462,7 +483,6 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
         .await
         .expect("drain");
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     assert_eq!(find(&service, community, "versioned").await.len(), 1);
     index.delete().await.expect("delete index");
 }

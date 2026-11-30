@@ -41,8 +41,10 @@ use crate::{
 };
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
-/// whenever the mapping or analysis changes. Until reindexing exists, an
-/// index of an older version is deleted, recreated and backfilled again.
+/// whenever the mapping or analysis changes. Until reindexing exists, a
+/// relay refuses an alias that points at an older version's index, and the
+/// operator deletes that index; the relay then creates this version's and
+/// backfills it (see `docs/opensearch-search-deployment.md`).
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
 pub const MAPPING_VERSION: u32 = 2;
@@ -565,7 +567,10 @@ impl SearchIndex {
         let now = chrono::Utc::now().timestamp();
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            // This version's index, not the alias: if the alias still points
+            // at an older index, whose fields differ, the search fails
+            // instead of quietly matching less.
+            .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
             .body(search_body(query, text, offset, size, now, timeout))
             .send()
