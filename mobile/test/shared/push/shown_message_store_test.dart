@@ -255,6 +255,45 @@ void main() {
       ));
     });
 
+    group(
+      'restarted while the clock ran a few seconds fast, then corrected',
+      () {
+        Future<void> restartAhead() =>
+            DirectoryShownMessageStore(
+              directory,
+              now: () => now.add(const Duration(seconds: 3)),
+            ).recordBaseline(
+              'community',
+              now.add(const Duration(seconds: 3)),
+              restart: true,
+            );
+
+        test('does not bring back the earlier baseline', () async {
+          await open().recordBaseline(
+            'community',
+            now.subtract(const Duration(days: 2)),
+          );
+          await restartAhead();
+          expect(await open().newestShown('community'), isNull);
+        });
+
+        test('falls back to what was shown', () async {
+          final shown = now.subtract(const Duration(days: 2, minutes: 5));
+          expect(await open().claim('community', _id(1), shown), isTrue);
+          await open().recordBaseline(
+            'community',
+            now.subtract(const Duration(days: 2)),
+            restart: true,
+          );
+          await restartAhead();
+          expect(await open().newestShown('community'), (
+            at: shown,
+            baseline: false,
+          ));
+        });
+      },
+    );
+
     test('concurrent with claims never loses a claim or the record', () async {
       final enrolled = now.subtract(const Duration(hours: 2));
       final shown = now.subtract(const Duration(minutes: 1));

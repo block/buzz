@@ -1069,6 +1069,45 @@ void main() {
       expect((await fixture.wake()).notifications, isEmpty);
     });
 
+    test('turned back on a few seconds fast does not bring back the earlier '
+        'opt-in', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      // Push was set up two days ago and nothing has been shown since.
+      await fixture.openStore().recordBaseline(
+        relay.communityId,
+        pushWakeClock.subtract(const Duration(days: 2)),
+      );
+      // Sent while push was off.
+      final whileOff = relay.message(
+        dm,
+        friend,
+        'while off',
+        age: const Duration(minutes: 40),
+      );
+      // Turned back on with the clock 3 seconds fast; it has since been
+      // corrected.
+      final ahead = pushWakeClock.add(const Duration(seconds: 3));
+      await DirectoryShownMessageStore(
+        fixture.directory,
+        now: () => ahead,
+      ).recordBaseline(relay.communityId, ahead, restart: true);
+      final fresh = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [fresh.id]);
+      expect(
+        result.notifications.map((n) => n.eventId),
+        isNot(contains(whileOff.id)),
+      );
+    });
+
     test('does not outrank a message shown after the correction', () async {
       final relay = fixture.addCommunity();
       final dm = relay.dmChannel();

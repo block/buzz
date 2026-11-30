@@ -145,7 +145,6 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// since.
   Future<List<_Marker>> _markers(Directory directory) async {
     if (!await directory.exists()) return const [];
-    final now = _seconds(_now());
     final markers = <_Marker>[];
     await for (final entry in directory.list()) {
       if (entry is! File) continue;
@@ -157,7 +156,11 @@ class DirectoryShownMessageStore implements ShownMessageStore {
         id: match.group(3)!,
         file: entry,
       );
-      if (!marker.claim && marker.id == _baselineId && marker.seconds > now) {
+      // Read the clock after listing the file: its writer read the clock
+      // before creating it, so a valid baseline is never later than this.
+      if (!marker.claim &&
+          marker.id == _baselineId &&
+          marker.seconds > _seconds(_now())) {
         try {
           await entry.delete();
         } on PathNotFoundException {
@@ -204,13 +207,29 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   }) async {
     final directory = _directory(community);
     await directory.create(recursive: true);
-    if (!restart && _newest(await _markers(directory)) != null) return;
+    final existing = await _markers(directory);
+    if (!restart && _newest(existing) != null) return;
     // A watermark is the whole baseline: it is the newest time, capped at the
     // present like a claim's, and it is pruned like one once messages pass it.
     // Two baselines, or a claim written between the check and here, only add
     // markers, and the newest is their maximum, so none of them loses a record.
     // A restart leaves the claims in place: the next claim prunes those below
     // the new window, which no fetch from it reaches.
+    //
+    // A restart retires the earlier baselines first, so if the new one is
+    // later dropped as future-dated, the record falls back to its claims, or
+    // to none, and never to the baseline of an earlier opt-in. Deleting
+    // first means a failed write leaves no baseline rather than two.
+    if (restart) {
+      for (final marker in existing) {
+        if (marker.claim || marker.id != _baselineId) continue;
+        try {
+          await marker.file.delete();
+        } on PathNotFoundException {
+          // Another scan deleted it first.
+        }
+      }
+    }
     final seconds = _seconds(at);
     final now = _seconds(_now());
     await File(
