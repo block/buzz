@@ -973,11 +973,42 @@ async fn connect_read_pool_is_lazy_and_independently_sized() {
 fn reader_min_connections_is_a_fifth_of_max_with_a_floor_of_one() {
     for (max, min) in [(1, 1), (4, 1), (5, 1), (9, 1), (10, 2), (50, 10), (100, 20)] {
         assert_eq!(
-            Db::reader_min_connections(max),
+            Db::reader_min_connections(max, None),
             min,
             "max_connections={max}"
         );
     }
+}
+
+/// A configured reader floor replaces the fifth, never zero, and never
+/// above the ceiling.
+#[test]
+fn configured_reader_min_connections_is_capped_at_the_ceiling() {
+    for (max, configured, min) in [(40, 30, 30), (40, 40, 40), (40, 90, 40), (40, 0, 1)] {
+        assert_eq!(
+            Db::reader_min_connections(max, Some(configured)),
+            min,
+            "max_connections={max} configured={configured}"
+        );
+    }
+}
+
+/// The relay's reader pool applies the configured floor and lifetime
+/// ceiling (the production `connect_read_pool` seam, not a helper).
+#[tokio::test]
+async fn read_pool_applies_configured_floor_and_lifetime() {
+    let config = DbConfig {
+        read_min_connections: Some(12),
+        max_lifetime_secs: 900,
+        ..DbConfig::default()
+    };
+    let pool = Db::connect_read_pool(&config, "postgres://u@127.0.0.1:1/db", 40)
+        .expect("lazy reader pool");
+    assert_eq!(pool.options().get_min_connections(), 12);
+    assert_eq!(
+        pool.options().get_max_lifetime(),
+        Some(std::time::Duration::from_secs(900))
+    );
 }
 
 /// Channel window: head fetch (no cursor) reads the WRITER; cursor pages

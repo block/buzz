@@ -79,7 +79,7 @@ fn release_closes(snapshotter: &Snapshotter) -> std::collections::HashMap<String
 async fn reader_boot_ping_warms_pool_to_min_connections() {
     let (db, _scratch) = same_db_reader("warm_r", 15).await;
     let read_pool = db.read_pool.clone().expect("reader pool configured");
-    let target = Db::reader_min_connections(15);
+    let target = Db::reader_min_connections(15, None);
     assert_eq!(
         target, 3,
         "fixture needs a floor above the ping's one connection"
@@ -112,7 +112,7 @@ async fn reader_boot_ping_warms_pool_to_max_in_background() {
     // test host miss; this test is about the warm pass reaching the ceiling,
     // so give each dial room.
     db.read_pool = Some(
-        Db::read_pool_options(max)
+        Db::default_read_pool_options(max)
             .acquire_timeout(Duration::from_secs(5))
             .connect_lazy_with(Db::reader_connect_options(
                 scratch.url().parse().expect("parse scratch url"),
@@ -120,7 +120,7 @@ async fn reader_boot_ping_warms_pool_to_max_in_background() {
     );
     let read_pool = db.read_pool.clone().expect("reader pool configured");
     assert!(
-        Db::reader_min_connections(max) < max,
+        Db::reader_min_connections(max, None) < max,
         "fixture needs a floor below the ceiling"
     );
 
@@ -216,7 +216,7 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
     let (db, scratch) = same_db_reader("proof_to", 5).await;
     let read_pool = db.read_pool.clone().expect("reader pool configured");
     db.read_pool_boot_ping_for_tests().await;
-    await_idle_floor(&read_pool, Db::reader_min_connections(5)).await;
+    await_idle_floor(&read_pool, Db::reader_min_connections(5, None)).await;
 
     let mut locker = sqlx::PgConnection::connect(scratch.url())
         .await
@@ -339,7 +339,7 @@ async fn proof_timeout_mid_begin_leaves_no_reader_transaction_open() {
         writer_options.get_port(),
     )
     .await;
-    let read_pool = Db::read_pool_options(5).connect_lazy_with(Db::reader_connect_options(
+    let read_pool = Db::default_read_pool_options(5).connect_lazy_with(Db::reader_connect_options(
         (*writer_options).clone().host("127.0.0.1").port(proxy.port),
     ));
     let mut db = Db::from_pools(writer.clone(), read_pool.clone());
@@ -419,7 +419,7 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
     )
     .await;
     // Floor 1, ceiling 2: both slots end up on stalled sessions.
-    let read_pool = Db::read_pool_options(2).connect_lazy_with(Db::reader_connect_options(
+    let read_pool = Db::default_read_pool_options(2).connect_lazy_with(Db::reader_connect_options(
         (*writer_options).clone().host("127.0.0.1").port(proxy.port),
     ));
     let mut db = Db::from_pools(writer.clone(), read_pool.clone());

@@ -1,5 +1,6 @@
 mod admitted_tx;
 mod cold_start;
+mod connection_lifetime;
 mod connection_observability;
 mod history_reads;
 pub mod migration;
@@ -690,10 +691,24 @@ pub struct DbConfig {
     pub read_max_connections: Option<u32>,
     /// Minimum number of idle connections to maintain.
     pub min_connections: u32,
+    /// Warm floor of the read-replica pool (env `BUZZ_DB_READ_POOL_MIN`).
+    /// `None` keeps one fifth of the reader ceiling (see
+    /// [`Db::reader_min_connections`]). Clamped to the reader ceiling.
+    pub read_min_connections: Option<u32>,
     /// Seconds to wait when acquiring a connection before timing out.
     pub acquire_timeout_secs: u64,
-    /// Maximum connection lifetime in seconds before recycling.
+    /// Maximum connection lifetime in seconds before recycling (env
+    /// `BUZZ_DB_MAX_LIFETIME_SECS`). A hard ceiling for writer and reader
+    /// connections; see [`Self::max_lifetime_jitter_secs`].
     pub max_lifetime_secs: u64,
+    /// Width in seconds of the window before [`Self::max_lifetime_secs`] in
+    /// which writer and reader connections retire (env
+    /// `BUZZ_DB_MAX_LIFETIME_JITTER_SECS`). Each connection retires the first
+    /// time it is released after its own point in the window, so connections
+    /// opened together in a burst do not all close, and get re-dialed, in the
+    /// same moment. `0` retires every connection at exactly
+    /// `max_lifetime_secs`. Clamped to `max_lifetime_secs`.
+    pub max_lifetime_jitter_secs: u64,
     /// Seconds a connection may sit idle before being closed.
     pub idle_timeout_secs: u64,
     /// Replica read budget `B` in milliseconds (bounded arm, env
@@ -742,8 +757,10 @@ impl Default for DbConfig {
             max_connections: 20,
             read_max_connections: None,
             min_connections: 2,
+            read_min_connections: None,
             acquire_timeout_secs: 3,
             max_lifetime_secs: 300,
+            max_lifetime_jitter_secs: 60,
             idle_timeout_secs: 600,
             replica_read_max_age_ms: 0,
             replica_fence_probe_interval_ms: 0,
@@ -779,6 +796,15 @@ impl DbConfig {
             0 => MAX_STATEMENT_TIMEOUT_MS,
             ms => ms.min(MAX_STATEMENT_TIMEOUT_MS),
         }
+    }
+
+    /// Writer and reader retirement policy from [`Self::max_lifetime_secs`]
+    /// and [`Self::max_lifetime_jitter_secs`].
+    fn connection_lifetime(&self) -> connection_lifetime::ConnectionLifetime {
+        connection_lifetime::ConnectionLifetime::new(
+            self.max_lifetime_secs,
+            self.max_lifetime_jitter_secs,
+        )
     }
 
     /// Overlay writer session timeouts from the shared `BUZZ_DB_*_TIMEOUT_MS`
@@ -895,12 +921,17 @@ impl Db {
             );
         }
         let default_transaction_read_only = config.default_transaction_read_only;
+        let lifetime = config.connection_lifetime();
         let options = PgPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .acquire_timeout(Duration::from_secs(config.acquire_timeout_secs))
-            .max_lifetime(Duration::from_secs(config.max_lifetime_secs))
+            .max_lifetime(lifetime.max())
             .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
+            .after_release(move |_conn, meta| {
+                let keep = !lifetime.retire_on_release(meta.age, DbPoolRole::Writer);
+                Box::pin(async move { Ok::<_, sqlx::Error>(keep) })
+            })
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
                     // SQLx 0.9 exposes no callback immediately before each raw
@@ -1027,8 +1058,14 @@ impl Db {
     /// surplus until `idle_timeout` reaps it: size the reader's
     /// `max_connections` for the ceiling times the number of relay
     /// processes, counting old and new pods that overlap in a rolling deploy.
-    fn reader_min_connections(max_connections: u32) -> u32 {
-        (max_connections / 5).max(1).min(max_connections)
+    ///
+    /// `configured` (`BUZZ_DB_READ_POOL_MIN`) replaces the fifth, still
+    /// capped at the ceiling.
+    fn reader_min_connections(max_connections: u32, configured: Option<u32>) -> u32 {
+        configured
+            .unwrap_or(max_connections / 5)
+            .max(1)
+            .min(max_connections)
     }
 
     /// Connect the read-replica pool **lazily** — no connection is
@@ -1060,10 +1097,15 @@ impl Db {
     /// unbounded; per-call `SET LOCAL` caps still apply on top.
     fn connect_read_pool(config: &DbConfig, url: &str, max_connections: u32) -> Result<PgPool> {
         let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        Ok(Self::read_pool_options(max_connections)
-            .max_lifetime(Duration::from_secs(config.max_lifetime_secs))
-            .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
-            .connect_lazy_with(Self::reader_connect_options(options)))
+        let lifetime = config.connection_lifetime();
+        Ok(Self::read_pool_options(
+            max_connections,
+            Self::reader_min_connections(max_connections, config.read_min_connections),
+            lifetime,
+        )
+        .max_lifetime(lifetime.max())
+        .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
+        .connect_lazy_with(Self::reader_connect_options(options)))
     }
 
     /// Reader session options: pins `default_transaction_isolation` to
@@ -1102,16 +1144,42 @@ impl Db {
     /// (see [`Db::proved_reader`]) and reader sessions default to `READ
     /// COMMITTED` (see [`Db::reader_connect_options`]), so an isolation level
     /// other than the session default means a transaction is still open.
-    pub(crate) fn read_pool_options(max_connections: u32) -> PgPoolOptions {
+    ///
+    /// A connection past its retirement point under `lifetime` closes before
+    /// the check runs (see [`connection_lifetime`]).
+    pub(crate) fn read_pool_options(
+        max_connections: u32,
+        min_connections: u32,
+        lifetime: connection_lifetime::ConnectionLifetime,
+    ) -> PgPoolOptions {
         PgPoolOptions::new()
             .max_connections(max_connections)
-            .min_connections(Self::reader_min_connections(max_connections))
+            .min_connections(min_connections)
             .test_before_acquire(false)
             .acquire_timeout(Self::READER_ACQUIRE_TIMEOUT)
             .after_connect(|conn, _meta| {
                 Box::pin(crate::event::tighten_session_read_statement_timeout(conn))
             })
-            .after_release(|conn, _meta| Box::pin(Self::reader_release_check(conn)))
+            .after_release(move |conn, meta| {
+                let retire = lifetime.retire_on_release(meta.age, DbPoolRole::Reader);
+                Box::pin(async move {
+                    if retire {
+                        return Ok(false);
+                    }
+                    Self::reader_release_check(conn).await
+                })
+            })
+    }
+
+    /// [`Db::read_pool_options`] with the production floor and lifetime
+    /// defaults, for tests that build a reader pool by hand.
+    #[cfg(test)]
+    pub(crate) fn default_read_pool_options(max_connections: u32) -> PgPoolOptions {
+        Self::read_pool_options(
+            max_connections,
+            Self::reader_min_connections(max_connections, None),
+            DbConfig::default().connection_lifetime(),
+        )
     }
 
     /// The reader pool's release check (see [`Db::read_pool_options`]):
@@ -2059,7 +2127,7 @@ mod reader_warm_tests {
         });
         let url = format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable");
         let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parse url");
-        Db::read_pool_options(max_connections).connect_lazy_with(options)
+        Db::default_read_pool_options(max_connections).connect_lazy_with(options)
     }
 
     /// Table test for the wave sizing: the remaining shortfall, capped at the

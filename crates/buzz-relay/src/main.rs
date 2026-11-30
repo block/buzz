@@ -373,6 +373,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Before the database: a provider misconfiguration fails startup at once.
     let feature_flags = Arc::new(buzz_relay::feature_flags::FeatureFlags::from_env().await?);
 
+    let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
         database_url: config.database_url.clone(),
@@ -381,7 +382,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
-        ..DbConfig::default()
+        read_min_connections: config.db_read_pool_min,
+        max_lifetime_secs: config
+            .db_max_lifetime_secs
+            .unwrap_or(db_defaults.max_lifetime_secs),
+        max_lifetime_jitter_secs: config
+            .db_max_lifetime_jitter_secs
+            .unwrap_or(db_defaults.max_lifetime_jitter_secs),
+        ..db_defaults
     }
     .with_session_timeouts_from_env();
     let step = StepTimer::start(StartupStep::DbConnect);
