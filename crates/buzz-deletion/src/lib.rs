@@ -42,10 +42,13 @@ const SWEEP_UNKNOWN_KEY_SAMPLE: usize = 100;
 const LIST_PAGE_SIZE: usize = 1000;
 /// Documents deleted per OpenSearch scan/bulk page during community purge.
 const SEARCH_PURGE_PAGE_SIZE: usize = 500;
+/// Settle window on self-hosted and managed OpenSearch clusters before
+/// accepting a zero count: covers a timed-out or lost-lease indexer bulk write
+/// still in flight on OpenSearch (`BULK_TIMEOUT` = 60s).
+const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(60);
 /// Settle window on OpenSearch Serverless (`aoss`), which has no `_refresh`:
-/// covers a lost-lease bulk write still in flight (`BULK_TIMEOUT` = 60s) plus
-/// Serverless write-to-searchable visibility lag (measured 0.7-19s) before
-/// accepting a zero count.
+/// covers `VERIFICATION_SETTLE_DELAY` plus Serverless write-to-searchable
+/// visibility lag (measured 0.7-19s) before accepting a zero count.
 const SERVERLESS_VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -351,6 +354,8 @@ struct Services {
     media: Arc<MediaStorage>,
     redis: RedisConnection,
     search: Option<SearchIndex>,
+    #[cfg(test)]
+    search_verification_settle_delay_override: Option<Duration>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -632,6 +637,8 @@ async fn connect_services_with_store(store: DeletionStore) -> Result<Services> {
         media,
         redis,
         search,
+        #[cfg(test)]
+        search_verification_settle_delay_override: None,
     })
 }
 
@@ -1976,31 +1983,27 @@ async fn verify_search_index_absence(
         return Ok(());
     }
     let community = token.community_id;
-    if search.is_serverless() {
-        // Serverless has no `_refresh`: an in-flight indexer batch or late bulk
-        // write can become searchable well after `PostgresPurged` scanned. Wait
-        // out the settle window, purge again, and retry if anything was found
-        // so a zero count is only accepted after a full quiet window.
-        sleep_while_leased(SERVERLESS_VERIFICATION_SETTLE_DELAY, heartbeat_lost).await?;
-        let stragglers = purge_search_index(
-            services,
-            search,
-            token,
-            DeletionStage::CachePurged,
-            heartbeat_lost,
-        )
-        .await?;
-        if stragglers > 0 {
-            tracing::warn!(
-                %community,
-                deleted = stragglers,
-                "search index verification purged straggler documents on Serverless; retrying after settle window"
-            );
-            return Err(transient(format!(
-                "logical verification purged {stragglers} late search documents for community {community}"
-            )));
-        }
+    let default_settle_delay = if search.is_serverless() {
+        SERVERLESS_VERIFICATION_SETTLE_DELAY
     } else {
+        VERIFICATION_SETTLE_DELAY
+    };
+    #[cfg(test)]
+    let settle_delay = services
+        .search_verification_settle_delay_override
+        .unwrap_or(default_settle_delay);
+    #[cfg(not(test))]
+    let settle_delay = default_settle_delay;
+
+    // Wait out any timed-out or lost-lease indexer bulk write still in flight
+    // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
+    // is unavailable), then refresh if supported and re-purge. If any
+    // stragglers appear, retry so a zero count is only accepted after a full
+    // quiet settle window.
+    if !settle_delay.is_zero() {
+        sleep_while_leased(settle_delay, heartbeat_lost).await?;
+    }
+    if !search.is_serverless() {
         run_guarded_external_step(
             services,
             token,
@@ -2009,6 +2012,24 @@ async fn verify_search_index_absence(
             || async { search.refresh().await.map_err(anyhow::Error::from) },
         )
         .await?;
+    }
+    let stragglers = purge_search_index(
+        services,
+        search,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+    )
+    .await?;
+    if stragglers > 0 {
+        tracing::warn!(
+            %community,
+            deleted = stragglers,
+            "search index verification purged straggler documents after settle window; retrying"
+        );
+        return Err(transient(format!(
+            "logical verification purged {stragglers} late search documents for community {community}"
+        )));
     }
     let remaining = run_guarded_external_step(
         services,
@@ -2329,6 +2350,7 @@ mod postgres_tests {
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
             search: None,
+            search_verification_settle_delay_override: Some(Duration::ZERO),
         };
         (db, services, claim)
     }
@@ -2400,6 +2422,7 @@ mod postgres_tests {
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
             search: None,
+            search_verification_settle_delay_override: Some(Duration::ZERO),
         };
         (db, services, *request, inventory)
     }

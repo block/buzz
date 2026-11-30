@@ -193,11 +193,11 @@ shown.
 When OpenSearch indexing is enabled, pass the same `BUZZ_OPENSEARCH_URL`
 (and basic-auth or AWS SigV4) environment variables to `buzz-admin deletions
 drain` / `run`. Community deletion fails closed if the database has a
-maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion,
-the executor scans and bulk-deletes the community's documents with monotonic
-versions, then verifies that zero documents remain (on Serverless, after a
-90-second settle window and a second purge pass so late writes become
-searchable before counting). If any documents remain, the executor logs a
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion, the executor scans and bulk-deletes the community's documents
+with monotonic versions, then verifies that zero documents remain after a
+settle window (60 seconds on self-hosted or managed clusters, 90 seconds on
+Serverless) and a second purge pass so any late in-flight bulk writes become
+searchable before counting. If any documents remain, the executor logs a
 warning, records the error on the deletion request, and retries.
 
 ## Local run

@@ -138,8 +138,11 @@ bounded Job lifetime/history, `concurrencyPolicy: Forbid`, `backoffLimit: 0`,
 and no relay HTTP call. Postgres deletion requests, leases, retries, and
 checkpoints remain the execution authority.
 
-The pod receives only `DATABASE_URL`, `REDIS_URL`, and required S3
-configuration/credential variables. It does not receive the relay private key,
+The pod receives only `DATABASE_URL`, `REDIS_URL`, required S3
+configuration/credential variables, and optional OpenSearch settings from the
+Secret (`BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
+`BUZZ_OPENSEARCH_AWS_REGION`). It does not receive the relay private key,
 git-hook secret, relay URL, service links, or a generic environment registry.
 The chart disables the ordinary Kubernetes API service-account token mount;
 platform workload-identity admission may still inject its own projected token
