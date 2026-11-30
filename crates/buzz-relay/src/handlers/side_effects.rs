@@ -2186,9 +2186,12 @@ pub(crate) async fn persist_put_user(
         .db
         .put_members_with_event(
             Scope::Channel(tenant.community(), channel_id),
-            event,
-            &puts,
-            thread_meta,
+            buzz_db::channel_members::MemberPutCommand {
+                event,
+                targets: &puts,
+                thread_meta,
+                creation_policy_relay: Some(state.relay_keypair.public_key()),
+            },
         )
         .await?
     {

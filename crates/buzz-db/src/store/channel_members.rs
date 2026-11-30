@@ -839,6 +839,21 @@ async fn put_first_member_with_pending(
     }
 }
 
+/// A signed kind:9000 command for [`Db::put_members_with_event`].
+pub struct MemberPutCommand<'a> {
+    /// The signed event; its author is the actor.
+    pub event: &'a nostr::Event,
+    /// The people to write, each at most once.
+    pub targets: &'a [MemberPut<'a>],
+    /// Thread metadata stored with the event.
+    pub thread_meta: Option<crate::event::ThreadMetadataParams<'a>>,
+    /// The relay's pubkey, set when an add that turns a personal channel into
+    /// a shared one is decided by the community's channel creation policy,
+    /// with the actor's authority read at commit under this relay's
+    /// membership-list lock.
+    pub creation_policy_relay: Option<nostr::PublicKey>,
+}
+
 /// The result of [`Db::put_members_with_event`].
 pub enum MemberPutEventWrite {
     /// The event was stored and at least one person was written. One result
@@ -867,10 +882,14 @@ pub(crate) async fn put_members_with_event(
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
-    event: &nostr::Event,
-    targets: &[MemberPut<'_>],
-    thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+    command: MemberPutCommand<'_>,
 ) -> Result<MemberPutEventWrite> {
+    let MemberPutCommand {
+        event,
+        targets,
+        thread_meta,
+        creation_policy_relay,
+    } = command;
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -880,6 +899,13 @@ pub(crate) async fn put_members_with_event(
     .await?;
     tx.set_push_enqueue(push_enqueue);
     lock_channel_for_member_put(&mut tx, channel_id).await?;
+    let shared_under_policy = match creation_policy_relay {
+        Some(relay) if would_make_shared(&mut tx, channel_id, targets).await? => Some((
+            relay,
+            crate::relay_members::channel_creation_policy_on(&mut tx).await?,
+        )),
+        _ => None,
+    };
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
     let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
@@ -903,8 +929,56 @@ pub(crate) async fn put_members_with_event(
             results.into_iter().filter_map(Result::err).collect(),
         ));
     }
+    // Last, so the membership-list lock is the final lock this write takes.
+    if let Some((relay, policy)) = shared_under_policy {
+        crate::relay_members::require_shared_creation_at_commit(
+            &mut tx,
+            policy,
+            relay.as_bytes(),
+            &actor,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
+}
+
+/// Whether adding `targets` turns a personal channel into a shared one: the
+/// channel is private, not a DM, has only ever held its creator and the
+/// creator's own agents, and a target is someone else. Runs under the
+/// membership lock, so the member set it reads stays the same until commit.
+async fn would_make_shared(
+    tx: &mut AdmittedTx,
+    channel_id: Uuid,
+    targets: &[MemberPut<'_>],
+) -> Result<bool> {
+    let community_id = tx.community();
+    let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
+    if channel.visibility != "private"
+        || channel.channel_type == "dm"
+        || crate::channel::has_member_besides_person_and_agents(tx, channel_id, &channel.created_by)
+            .await?
+    {
+        return Ok(false);
+    }
+    let outsiders: Vec<Vec<u8>> = targets
+        .iter()
+        .filter(|t| t.pubkey != channel.created_by.as_slice())
+        .map(|t| t.pubkey.to_vec())
+        .collect();
+    if outsiders.is_empty() {
+        return Ok(false);
+    }
+    let own_agents: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey = $3",
+    )
+    .bind(community_id.as_uuid())
+    .bind(&outsiders)
+    .bind(&channel.created_by)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(own_agents < outsiders.len() as i64)
 }
 
 /// Take the locks of a [`put_members`] write on `tx`, in the channel lock
@@ -2606,9 +2680,7 @@ impl Db {
     pub async fn put_members_with_event(
         &self,
         scope: Scope,
-        event: &nostr::Event,
-        targets: &[MemberPut<'_>],
-        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+        command: MemberPutCommand<'_>,
     ) -> Result<MemberPutEventWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
         put_members_with_event(
@@ -2616,9 +2688,7 @@ impl Db {
             self.push_enqueue.clone(),
             community_id,
             channel_id,
-            event,
-            targets,
-            thread_meta,
+            command,
         )
         .await
     }
@@ -3188,6 +3258,15 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    fn command<'a>(event: &'a nostr::Event, targets: &'a [MemberPut<'a>]) -> MemberPutCommand<'a> {
+        MemberPutCommand {
+            event,
+            targets,
+            thread_meta: None,
+            creation_policy_relay: None,
+        }
     }
 
     #[tokio::test]
@@ -4525,10 +4604,15 @@ mod postgres_tests {
 
         // A non-member may not add anyone to a private channel.
         let refused = event(&outsider);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &refused, &targets, None)
-                .await
-                .expect("refused write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&refused, &targets),
+        )
+        .await
+        .expect("refused write");
         assert!(
             matches!(&write, MemberPutEventWrite::Refused(errors)
                 if matches!(errors.as_slice(), [DbError::AccessDenied(_)])),
@@ -4543,10 +4627,15 @@ mod postgres_tests {
         );
 
         let added = event(&owner);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("applied write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
+        )
+        .await
+        .expect("applied write");
         let MemberPutEventWrite::Applied { results, .. } = write else {
             panic!("expected the event to apply");
         };
@@ -4558,10 +4647,15 @@ mod postgres_tests {
         remove_member(&pool, community, channel.id, &person, &owner_pk)
             .await
             .expect("remove person");
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("duplicate write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
+        )
+        .await
+        .expect("duplicate write");
         assert!(matches!(write, MemberPutEventWrite::Duplicate(_)));
         assert_eq!(
             get_member_role(&pool, community, channel.id, &person)
@@ -4907,8 +5001,14 @@ mod postgres_tests {
                     pubkey: &invitee,
                     requested: None,
                 }];
-                put_members_with_event(&add_pool, None, community, channel_id, &add, &targets, None)
-                    .await
+                put_members_with_event(
+                    &add_pool,
+                    None,
+                    community,
+                    channel_id,
+                    command(&add, &targets),
+                )
+                .await
             }
         });
         crate::test_support::wait_for_lock_wait(&pool, "put-members-event-archive-race").await;

@@ -45,6 +45,46 @@ impl FromStr for CommunityGrant {
     }
 }
 
+/// Who may create shared channels in a community.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelCreationPolicy {
+    /// Every member. The default, and the behavior before the setting existed.
+    #[default]
+    Members,
+    /// Only owners, admins and maintainers.
+    Maintainers,
+}
+
+impl ChannelCreationPolicy {
+    /// Canonical string representation (matches the DB column, the kind:9037
+    /// tag and NIP-11).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Maintainers => "maintainers",
+        }
+    }
+
+    /// Parse a stored value for an authorization decision. An unknown value
+    /// is treated as [`ChannelCreationPolicy::Maintainers`], so it can never
+    /// widen who may create.
+    pub fn parse_fail_closed(value: &str) -> Self {
+        value.parse().unwrap_or(Self::Maintainers)
+    }
+}
+
+impl FromStr for ChannelCreationPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "members" => Ok(Self::Members),
+            "maintainers" => Ok(Self::Maintainers),
+            other => Err(format!("unknown channel creation policy: {other}")),
+        }
+    }
+}
+
 /// A community member's authority: their role and grants.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommunityAuthority {
@@ -77,6 +117,14 @@ impl CommunityAuthority {
     pub fn may_maintain_channels(&self) -> bool {
         self.is_steward() || self.has_grant(CommunityGrant::Maintainer)
     }
+
+    /// Whether the member may create a shared channel under `policy`.
+    pub fn may_create_shared_channel(&self, policy: ChannelCreationPolicy) -> bool {
+        match policy {
+            ChannelCreationPolicy::Members => true,
+            ChannelCreationPolicy::Maintainers => self.may_maintain_channels(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +137,39 @@ mod tests {
             assert_eq!(grant.as_str().parse::<CommunityGrant>(), Ok(grant));
         }
         assert!("admin".parse::<CommunityGrant>().is_err());
+    }
+
+    #[test]
+    fn unknown_policy_fails_closed() {
+        assert_eq!(
+            ChannelCreationPolicy::parse_fail_closed("members"),
+            ChannelCreationPolicy::Members
+        );
+        assert_eq!(
+            ChannelCreationPolicy::parse_fail_closed("everyone"),
+            ChannelCreationPolicy::Maintainers
+        );
+    }
+
+    #[test]
+    fn creation_authority_by_role_and_grant() {
+        let restricted = ChannelCreationPolicy::Maintainers;
+        let grants = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let member = CommunityAuthority::new(Some("member"), &[]);
+        let moderator = CommunityAuthority::new(Some("member"), &grants(&["moderator"]));
+        let maintainer = CommunityAuthority::new(Some("member"), &grants(&["maintainer"]));
+        let stranger = CommunityAuthority::new(None, &[]);
+        for steward in ["owner", "admin"] {
+            assert!(
+                CommunityAuthority::new(Some(steward), &[]).may_create_shared_channel(restricted)
+            );
+        }
+        assert!(maintainer.may_create_shared_channel(restricted));
+        assert!(!member.may_create_shared_channel(restricted));
+        assert!(!moderator.may_create_shared_channel(restricted));
+        assert!(!stranger.may_create_shared_channel(restricted));
+        assert!(member.may_create_shared_channel(ChannelCreationPolicy::Members));
+        assert!(!maintainer.is_steward());
     }
 
     #[test]

@@ -541,6 +541,49 @@ pub(crate) async fn community_authority_at_commit(
     })
 }
 
+/// The community's channel creation policy, read on `tx` under the shared
+/// policy lock that kind:9037 takes exclusively, so it stays the same until
+/// `tx` commits. Whether the actor may create under it is decided at commit
+/// with [`community_authority_at_commit`].
+pub(crate) async fn channel_creation_policy_on(
+    tx: &mut crate::AdmittedTx,
+) -> Result<buzz_core::community::ChannelCreationPolicy> {
+    let community_id = tx.community();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(crate::community::channel_creation_lock_key(community_id))
+        .execute(tx.conn())
+        .await?;
+    let policy: Option<String> =
+        sqlx::query_scalar("SELECT channel_creation FROM communities WHERE id = $1")
+            .bind(community_id.as_uuid())
+            .fetch_optional(tx.conn())
+            .await?;
+    Ok(policy
+        .map(|value| buzz_core::community::ChannelCreationPolicy::parse_fail_closed(&value))
+        .unwrap_or_default())
+}
+
+/// Refuses a shared-channel creation on `tx` that `policy` does not allow
+/// `actor`, deciding the actor's authority under the membership-list lock. Call
+/// it last, just before commit (see [`community_authority_at_commit`]).
+pub(crate) async fn require_shared_creation_at_commit(
+    tx: &mut crate::AdmittedTx,
+    policy: buzz_core::community::ChannelCreationPolicy,
+    relay_pubkey: &[u8],
+    actor: &[u8],
+) -> Result<()> {
+    if policy == buzz_core::community::ChannelCreationPolicy::Members
+        || community_authority_at_commit(tx, relay_pubkey, actor)
+            .await?
+            .may_create_shared_channel(policy)
+    {
+        return Ok(());
+    }
+    Err(DbError::AccessDenied(
+        crate::channel::SHARED_CREATION_REFUSAL.to_string(),
+    ))
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {

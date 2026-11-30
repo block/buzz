@@ -239,6 +239,7 @@ pub async fn create_channel_with_id(
             labels,
             unlisted: false,
             members: &[],
+            creation_policy_relay: None,
         },
     )
     .await?;
@@ -286,6 +287,13 @@ pub struct NewChannel<'a> {
     /// 32-byte pubkeys added as ordinary members invited by the creator. The
     /// caller has authorized each addition.
     pub members: &'a [Vec<u8>],
+    /// The relay's pubkey, set for a user-signed create: the community's
+    /// channel creation policy then decides whether the creator may make a
+    /// shared channel, with the creator's authority read at commit under this
+    /// relay's membership-list lock. A DM, or a private channel whose members
+    /// are only the creator and the creator's own agents, is never shared.
+    /// Trusted provisioning leaves it unset.
+    pub creation_policy_relay: Option<nostr::PublicKey>,
 }
 
 /// What [`Db::create_channel_with_event`] did.
@@ -318,6 +326,17 @@ pub(crate) async fn create_channel_with_event(
     .await?;
     tx.set_push_enqueue(push_enqueue);
 
+    let creator = channel.created_by;
+    let shared_under_policy = match channel.creation_policy_relay {
+        Some(relay)
+            if channel.channel_type != ChannelType::Dm
+                && (channel.visibility == ChannelVisibility::Open
+                    || !all_agents_of(&mut tx, channel.members, creator).await?) =>
+        {
+            Some(relay)
+        }
+        _ => None,
+    };
     if !insert_channel_rows(&mut tx, channel_id, channel).await? {
         let seconds = i64::try_from(event.created_at.as_secs())
             .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
@@ -345,8 +364,50 @@ pub(crate) async fn create_channel_with_event(
     if inserted {
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
     }
+    // Decided after the insert, so a resend of a committed create still finds
+    // its channel and gets its receipt, and last, so the membership-list lock
+    // is the final lock; a refusal rolls the insert back.
+    if let Some(relay) = shared_under_policy {
+        let policy = crate::relay_members::channel_creation_policy_on(&mut tx).await?;
+        crate::relay_members::require_shared_creation_at_commit(
+            &mut tx,
+            policy,
+            relay.as_bytes(),
+            creator,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(ChannelCreate::Created(Box::new(stored)))
+}
+
+/// Whether every one of `pubkeys` other than `owner` is an agent whose
+/// recorded NIP-OA owner is `owner`. The owner record never changes once
+/// set, so the answer cannot go stale.
+async fn all_agents_of(
+    tx: &mut crate::AdmittedTx,
+    pubkeys: &[Vec<u8>],
+    owner: &[u8],
+) -> Result<bool> {
+    let others: Vec<&[u8]> = pubkeys
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|pubkey| *pubkey != owner)
+        .collect();
+    if others.is_empty() {
+        return Ok(true);
+    }
+    let community_id = tx.community();
+    let agents: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT pubkey) FROM users \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey = $3",
+    )
+    .bind(community_id.as_uuid())
+    .bind(&others)
+    .bind(owner)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(agents == others.len() as i64)
 }
 
 /// Inserts the channel row, its owner and its initial members on `tx`.
@@ -366,6 +427,7 @@ async fn insert_channel_rows(
         labels,
         unlisted,
         members,
+        creation_policy_relay: _,
     } = channel;
     let community_id = tx.community();
     if created_by.len() != 32 {
@@ -1740,7 +1802,9 @@ pub struct ChannelMetadataEdit {
     /// The relay's pubkey, set for a user-signed edit: settings that take
     /// community authority, such as `auto_join`, are then decided again at
     /// commit from the actor's role and grants, read under this relay's
-    /// membership-list lock.
+    /// membership-list lock. Opening a private channel, which makes it
+    /// shared, is then also decided by the community's channel creation
+    /// policy.
     pub community_authority_relay: Option<nostr::PublicKey>,
 }
 
@@ -1755,6 +1819,11 @@ pub struct ChannelMetadataWrite {
     pub previous_visibility: String,
 }
 
+/// The refusal of an operation that would make a shared channel, from a
+/// member the community's channel creation policy does not allow to.
+pub const SHARED_CREATION_REFUSAL: &str =
+    "only community owners, admins and maintainers may create shared channels";
+
 /// The refusal of a private-to-open change on a channel that holds, or once
 /// held, someone besides the sender and the sender's own agents.
 const PRIVATE_TO_OPEN_REFUSAL: &str =
@@ -1768,7 +1837,17 @@ async fn has_member_besides_sender_and_agents(
     sender: &[u8],
 ) -> Result<bool> {
     let channel_id = w.channel_id;
-    let tx = w.tx();
+    has_member_besides_person_and_agents(w.tx(), channel_id, sender).await
+}
+
+/// Whether `channel_id` has a member, current or removed, that is neither
+/// `person` nor an agent whose NIP-OA owner is `person`. The caller holds the
+/// channel's membership lock, so the answer stays true until commit.
+pub(crate) async fn has_member_besides_person_and_agents(
+    tx: &mut crate::AdmittedTx,
+    channel_id: Uuid,
+    person: &[u8],
+) -> Result<bool> {
     let community_id = tx.community();
     Ok(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM channel_members m \
@@ -1778,7 +1857,7 @@ async fn has_member_besides_sender_and_agents(
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
-    .bind(sender)
+    .bind(person)
     .fetch_one(tx.conn())
     .await?)
 }
@@ -1863,6 +1942,17 @@ pub(crate) async fn apply_channel_metadata_event(
             ));
         }
     }
+    // Read now, under the policy lock; the actor's authority is decided at
+    // commit with the other community-authority checks.
+    let creation_policy = match edit.community_authority_relay {
+        Some(_)
+            if locked.previous_visibility() != ChannelVisibility::Open.as_str()
+                && edit.columns.visibility.as_deref() == Some(ChannelVisibility::Open.as_str()) =>
+        {
+            crate::relay_members::channel_creation_policy_on(locked.tx()).await?
+        }
+        _ => buzz_core::community::ChannelCreationPolicy::Members,
+    };
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {
@@ -1902,14 +1992,19 @@ pub(crate) async fn apply_channel_metadata_event(
     // writer takes (a grant change locks roster rows, then the list; an
     // ownership transfer the community row, then owner rows, then the list),
     // so taking it here, last, cannot close a cycle with any of them.
-    if let Some(relay) = community_authority_relay.filter(|_| needs_steward) {
+    let needs_authority =
+        needs_steward || creation_policy != buzz_core::community::ChannelCreationPolicy::Members;
+    if let Some(relay) = community_authority_relay.filter(|_| needs_authority) {
         let authority = crate::relay_members::community_authority_at_commit(
             locked.tx(),
             relay.as_bytes(),
             event.pubkey.as_bytes(),
         )
         .await?;
-        if !authority.is_steward() {
+        if !authority.may_create_shared_channel(creation_policy) {
+            return Err(DbError::AccessDenied(SHARED_CREATION_REFUSAL.to_string()));
+        }
+        if needs_steward && !authority.is_steward() {
             return Err(DbError::AccessDenied(
                 "actor not authorized: community authority changed".to_string(),
             ));
@@ -3258,6 +3353,7 @@ mod postgres_tests {
             labels: &[],
             unlisted: false,
             members,
+            creation_policy_relay: None,
         }
     }
 

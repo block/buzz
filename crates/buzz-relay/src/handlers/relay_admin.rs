@@ -1,5 +1,5 @@
 //! NIP-43 relay membership and Buzz community admin command handler (kinds
-//! 9030–9034).
+//! 9030–9034, 9037).
 //!
 //! These events are processed directly — they mutate the `relay_members` table
 //! and return without being stored as regular Nostr events.
@@ -13,6 +13,7 @@
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
 //! | 9034 | Set grant (such as maintainer) | owner for an admin or member target; admin for a member target |
+//! | 9037 | Set community settings (channel creation) | admin or owner |
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -20,10 +21,10 @@ use std::sync::Arc;
 use nostr::Event;
 use tracing::{info, warn};
 
-use buzz_core::community::CommunityGrant;
+use buzz_core::community::{ChannelCreationPolicy, CommunityGrant};
 use buzz_core::kind::{
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_COMMUNITY_SETTINGS, RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_db::relay_members::{GrantResult, RemoveResult};
@@ -339,6 +340,25 @@ async fn execute_relay_admin_command(
             .map_err(|e| format!("failed to store workspace icon: {e}"))?;
 
         info!(sender = %sender_hex, icon_len = icon.len(), "workspace profile updated");
+        return Ok(());
+    }
+
+    // kind:9037 — Set community settings. Like 9033 it targets the community,
+    // not a member, but it needs a roster steward on every relay: there is
+    // no rosterless exception for a setting that restricts other members.
+    if kind == RELAY_ADMIN_SET_COMMUNITY_SETTINGS {
+        if sender_role != "admin" && sender_role != "owner" {
+            return Err("actor not authorized: must be admin or owner".to_string());
+        }
+        let policy = extract_tag_value(event, "channel_creation")
+            .ok_or_else(|| "kind:9037 requires a channel_creation tag".to_string())?
+            .parse::<ChannelCreationPolicy>()?;
+        state
+            .db
+            .set_channel_creation_policy(tenant.community(), policy, &event.pubkey.to_bytes())
+            .await
+            .map_err(|e| format!("failed to store community settings: {e}"))?;
+        info!(sender = %sender_hex, channel_creation = policy.as_str(), "community settings updated");
         return Ok(());
     }
 
