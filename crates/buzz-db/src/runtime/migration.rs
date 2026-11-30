@@ -1062,15 +1062,17 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 111);
-        assert_eq!(migrations[110].version, 111);
-        assert!(strip_sql_comments(migrations[110].sql.as_str())
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, 112);
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
             .contains("ADD COLUMN authority_version BIGINT NOT NULL DEFAULT 0"));
-        assert_eq!(migrations[109].version, 110);
-        assert!(migrations[109]
+        assert_eq!(migrations[110].version, 111);
+        assert!(migrations[110]
             .sql
             .as_str()
             .contains("idx_audit_governance_head"));
+        assert_eq!(migrations[109].version, 110);
+        assert!(strip_sql_comments(migrations[109].sql.as_str()).contains("parked_at"));
         assert_eq!(migrations[108].version, 109);
         assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
         assert_eq!(migrations[107].version, 108);
