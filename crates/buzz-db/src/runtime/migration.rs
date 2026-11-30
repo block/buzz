@@ -4660,7 +4660,7 @@ mod postgres_tests {
     async fn upload_readiness_requires_migration_0110() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        MIGRATOR.run_to(109, &pool).await.unwrap();
+        run_migrations_through(&pool, 109).await.unwrap();
         let store = crate::deletion::DeletionStore::new(pool.clone());
         assert!(store
             .validate_serving_catalog()
@@ -4668,7 +4668,7 @@ mod postgres_tests {
             .unwrap_err()
             .to_string()
             .contains("migration 0110"));
-        MIGRATOR.run_to(110, &pool).await.unwrap();
+        run_migrations_through(&pool, 110).await.unwrap();
         store.validate_serving_catalog().await.unwrap();
     }
 
