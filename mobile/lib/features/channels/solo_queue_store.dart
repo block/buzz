@@ -14,7 +14,14 @@ typedef QueueRow = Map<String, dynamic>;
 final queueDatabasePath = Provider<String?>((ref) => null);
 final queueDatabase = Provider<Database>((ref) {
   final path = ref.watch(queueDatabasePath);
+  final db = _openQueueDatabase(path);
+  ref.onDispose(db.close);
+  return db;
+});
+
+Database _openQueueDatabase(String? path) {
   final db = path == null ? sqlite3.openInMemory() : sqlite3.open(path);
+  db.execute('PRAGMA busy_timeout=10000');
   db.execute('PRAGMA synchronous=FULL');
   db.execute(
     'CREATE TABLE IF NOT EXISTS queue_records (scope TEXT, id TEXT, chunks TEXT NOT NULL, PRIMARY KEY(scope,id))',
@@ -22,9 +29,8 @@ final queueDatabase = Provider<Database>((ref) {
   db.execute(
     'CREATE TABLE IF NOT EXISTS queue_order (scope TEXT PRIMARY KEY, ids TEXT NOT NULL)',
   );
-  ref.onDispose(db.close);
   return db;
-});
+}
 
 final soloQueueStore = Provider.family<SoloQueueStore, String>((ref, scope) {
   final sync = ref.read(meSyncProvider);
@@ -32,7 +38,7 @@ final soloQueueStore = Provider.family<SoloQueueStore, String>((ref, scope) {
     scope,
     ref.watch(savedPrefsProvider),
     () => sync.key,
-    ref.watch(queueDatabase),
+    ref.watch(queueDatabasePath) == null ? ref.watch(queueDatabase) : null,
     path: ref.watch(queueDatabasePath),
   );
   ref.onDispose(store.dispose);
@@ -41,42 +47,44 @@ final soloQueueStore = Provider.family<SoloQueueStore, String>((ref, scope) {
 
 class SoloQueueStore extends ChangeNotifier {
   SoloQueueStore(this.scope, this.prefs, this.key, this.db, {this.path}) {
-    final index = db.select('SELECT ids FROM queue_order WHERE scope=?', [
-      scope,
-    ]);
-    if (index.isNotEmpty) {
-      final entries = {
-        for (final record in db.select(
-          'SELECT id,chunks FROM queue_records WHERE scope=?',
-          [scope],
-        ))
-          record['id']: record['chunks'],
-      };
-      for (final id in jsonDecode(index.single['ids'] as String) as List) {
-        final chunks = jsonDecode(entries[id] as String) as List;
-        final data = chunks.map((c) => nip44Decrypt(key(), c as String)).join();
-        final json = utf8.decode(base64Decode(data));
-        records[json] = id as String;
-        final entry = jsonDecode(json);
-        if (entry['edit'] == true) {
-          editing = entry['row'] as QueueRow;
-        } else {
-          rows.add(entry['row'] as QueueRow);
-        }
-      }
+    final location = path;
+    final legacy = prefs.getString(oldKey);
+    if (location == null) {
+      _apply(_load(db!, scope, key, legacy));
     } else {
-      final legacy = prefs.getString(oldKey);
-      if (legacy != null) {
-        final data = jsonDecode(nip44Decrypt(key(), legacy));
-        rows.addAll(
-          ((data is List ? data : data['rows']) as List).cast<QueueRow>(),
-        );
-        editing = data is Map ? data['draft'] as QueueRow? : null;
-      }
+      ready = _restore(location, legacy);
+      // A submitter also observes this failure when it awaits initialization.
+      ready.catchError((Object _) {});
     }
   }
+  Future<void> ready = Future.value();
+  bool _disposed = false;
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  Future<void> _restore(String location, String? legacy) async {
+    try {
+      final data = await _loadOnDisk(location, scope, key(), legacy);
+      _apply(data);
+      if (rows.isNotEmpty || editing != null) changed();
+    } catch (_) {
+      error = 'Couldn’t load queued follow-ups. Restart the app to retry.';
+      changed();
+      rethrow;
+    }
+  }
+
+  void _apply(_QueueData data) {
+    rows.addAll(data.rows);
+    editing = data.editing;
+    records.addAll(data.records);
+  }
+
   final String? path;
-  final Database db;
+  final Database? db;
   final String scope;
   final SharedPreferences prefs;
   final Uint8List Function() key;
@@ -87,7 +95,9 @@ class SoloQueueStore extends ChangeNotifier {
   String? error;
   final records = <String, String>{};
   Future<void> pending = Future.value();
-  void changed() => notifyListeners();
+  void changed() {
+    if (!_disposed) notifyListeners();
+  }
 
   Future<void> save() {
     final snapshot = [
@@ -102,7 +112,7 @@ class SoloQueueStore extends ChangeNotifier {
   Future<void> _write(List<String> snapshot) async {
     final location = path;
     final next = location == null
-        ? _commit(db, scope, key(), snapshot, records)
+        ? _commit(db!, scope, key(), snapshot, records)
         : await _commitOnDisk(location, scope, key(), snapshot, records);
     records
       ..clear()
@@ -176,4 +186,63 @@ Map<String, String> _commit(
     rethrow;
   }
   return next;
+}
+
+typedef _QueueData = ({
+  List<QueueRow> rows,
+  QueueRow? editing,
+  Map<String, String> records,
+});
+Future<_QueueData> _loadOnDisk(
+  String path,
+  String scope,
+  Uint8List key,
+  String? legacy,
+) => Isolate.run(() {
+  final db = _openQueueDatabase(path);
+  try {
+    db.execute('BEGIN');
+    return _load(db, scope, () => key, legacy);
+  } finally {
+    db.close();
+  }
+});
+_QueueData _load(
+  Database db,
+  String scope,
+  Uint8List Function() key,
+  String? legacy,
+) {
+  final rows = <QueueRow>[];
+  QueueRow? editing;
+  final records = <String, String>{};
+  final index = db.select('SELECT ids FROM queue_order WHERE scope=?', [scope]);
+  if (index.isNotEmpty) {
+    final entries = {
+      for (final record in db.select(
+        'SELECT id,chunks FROM queue_records WHERE scope=?',
+        [scope],
+      ))
+        record['id']: record['chunks'],
+    };
+    for (final id in jsonDecode(index.single['ids'] as String) as List) {
+      final chunks = jsonDecode(entries[id] as String) as List;
+      final data = chunks.map((c) => nip44Decrypt(key(), c as String)).join();
+      final json = utf8.decode(base64Decode(data));
+      records[json] = id as String;
+      final entry = jsonDecode(json);
+      if (entry['edit'] == true) {
+        editing = entry['row'] as QueueRow;
+      } else {
+        rows.add(entry['row'] as QueueRow);
+      }
+    }
+  } else if (legacy != null) {
+    final data = jsonDecode(nip44Decrypt(key(), legacy));
+    rows.addAll(
+      ((data is List ? data : data['rows']) as List).cast<QueueRow>(),
+    );
+    editing = data is Map ? data['draft'] as QueueRow? : null;
+  }
+  return (rows: rows, editing: editing, records: records);
 }

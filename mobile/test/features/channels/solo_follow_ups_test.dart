@@ -1,3 +1,4 @@
+import 'package:buzz/shared/settings/follow_up_behavior.dart';
 import 'dart:typed_data';
 import 'dart:convert';
 import 'dart:io';
@@ -71,6 +72,7 @@ void main() {
       addTearDown(container.dispose);
       final db = container.read(queueDatabase);
       final store = SoloQueueStore(scope, prefs, () => key, db, path: path);
+      await store.ready;
       expect(store.rows.single, legacy);
       store.editing = {...legacy, 'text': '😀' * 20000};
       await store.save();
@@ -111,6 +113,7 @@ void main() {
       addTearDown(container.dispose);
       final origins = <Rect?>[];
       final sent = <String>[];
+      final destinations = <String>[];
       var number = 0;
       Future<void> showAgent(String agent) => tester.pumpWidget(
         UncontrolledProviderScope(
@@ -145,6 +148,7 @@ void main() {
                   origins.add(ComposerSendOrigin.current);
                   ComposerSendOrigin.didInsertLocalMessage();
                   sent.add(text);
+                  destinations.add(agent);
                 },
               ),
             ),
@@ -281,6 +285,17 @@ void main() {
       activity.complete('chat', 10);
       await tester.pumpAndSettle();
       expect(sent.last, 'message 8');
+      await prefs.setBool('solo-queue-follow-ups', false);
+      container.invalidate(followUpBehavior);
+      await tester.pumpAndSettle();
+      final pendingSubmit = tester
+          .widget<TextButton>(find.widgetWithText(TextButton, 'Submit'))
+          .onPressed!;
+      await showAgent('second');
+      pendingSubmit();
+      await tester.pumpAndSettle();
+      expect(sent.last, 'message 10');
+      expect(destinations.last, 'agent');
     },
   );
 }

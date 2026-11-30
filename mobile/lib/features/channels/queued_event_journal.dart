@@ -12,3 +12,5 @@ class QueuedEventJournal {
   Future<void> run(Future<void> Function() send) =>
       runZoned(send, zoneValues: {QueuedEventJournal: this});
 }
+
+class QueuedDeliveryUnconfirmed implements Exception {}

@@ -42,6 +42,12 @@ void main() {
       expect(second.event.toJson(), first.event.toJson());
       second.accept();
       await retried;
+      final expired = _PendingPublishRelaySession();
+      final uncertain = attempt(expired);
+      await expired.published;
+      expired.reject('invalid: event timestamp too far from server time');
+      await expectLater(uncertain, throwsA(isA<QueuedDeliveryUnconfirmed>()));
+      expect(expired.event.id, saved!.id);
     },
   );
 
@@ -318,5 +324,11 @@ class _PendingPublishRelaySession extends RelaySessionNotifier {
 
   void accept() => _result.complete(event);
 
-  void reject() => _result.completeError(Exception('relay rejected event'));
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => [];
+  void reject([String reason = 'relay rejected event']) =>
+      _result.completeError(Exception(reason));
 }

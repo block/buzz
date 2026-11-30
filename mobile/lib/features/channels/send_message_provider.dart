@@ -180,10 +180,7 @@ class SendMessage {
           }
           _ensureDeliveryValid();
           if (!await _signedEventRelay.containsEvent(saved)) {
-            _ensureDeliveryValid();
-            validateDelivery?.call();
-            _removeLocalMessage(channelId, saved.id);
-            await signAndSend();
+            throw QueuedDeliveryUnconfirmed();
           }
         }
       }

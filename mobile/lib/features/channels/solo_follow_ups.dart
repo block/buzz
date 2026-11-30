@@ -58,9 +58,19 @@ class _QueueView {
   _QueueView(this.context, this.ref, this.store, this.widget) {
     store.views.add(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) store.changed();
+      if (mounted && store.views.length > 1 && editing != null) store.changed();
     });
-    if (rows.isNotEmpty) holdForActivity(typingGrace);
+    if (rows.isNotEmpty) {
+      holdForActivity(typingGrace);
+    } else if (store.path != null) {
+      unawaited(
+        store.ready.then((_) {
+          if (mounted && rows.isNotEmpty && lastActivity == (0, 0)) {
+            holdForActivity(typingGrace);
+          }
+        }, onError: (Object _) {}),
+      );
+    }
   }
   final BuildContext context;
   final WidgetRef ref;
@@ -129,6 +139,7 @@ class _QueueView {
           ModalRoute.of(context)?.isCurrent == false ||
           sending ||
           next == null ||
+          next['unconfirmed'] == true ||
           error != null ||
           widget.busy ||
           !widget.connected ||
@@ -155,18 +166,24 @@ class _QueueView {
   }
 
   Future<void> submit(
+    SoloFollowUps destination,
     String content,
     List<String> mentions, {
     List<List<String>> mediaTags = const [],
   }) async {
+    if (ref.read(followUpBehavior)) await store.ready;
     if (!ref.read(followUpBehavior) ||
-        (!widget.busy && activityLease == null && nextForAgent == null) ||
-        widget.agent == null) {
-      if (widget.agent != null &&
-          (mentions.isEmpty || mentions.contains(widget.agent))) {
+        (!(destination.agent == widget.agent
+                ? widget.busy
+                : destination.busy) &&
+            activityLease == null &&
+            !rows.any((r) => r['agent'] == destination.agent)) ||
+        destination.agent == null) {
+      if (destination.agent != null &&
+          (mentions.isEmpty || mentions.contains(destination.agent))) {
         holdForActivity(typingGrace);
       }
-      await widget.send(content, mentions, mediaTags: mediaTags);
+      await destination.send(content, mentions, mediaTags: mediaTags);
       return;
     }
     final row = <String, dynamic>{
@@ -174,7 +191,7 @@ class _QueueView {
       'text': content,
       'mentions': mentions,
       'media': mediaTags,
-      'agent': widget.agent,
+      'agent': destination.agent,
     };
     setState(() => rows.add(row));
     try {
@@ -210,6 +227,7 @@ class _QueueView {
         if (animate) Future<void>.delayed(QueuedFollowUpRow.transitionDuration),
       ]);
       if (!mounted ||
+          ((row['mentions'] as List).isEmpty && widget.agent != row['agent']) ||
           (automatic &&
               (widget.busy ||
                   activityLease != null ||
@@ -217,11 +235,12 @@ class _QueueView {
         return;
       }
       final journal = QueuedEventJournal(
-        row['signed'] == null
+        row['signed'] == null || (!automatic && row['unconfirmed'] == true)
             ? null
             : NostrEvent.fromJson(row['signed'] as Map<String, dynamic>),
         (event) async {
           row['signed'] = event.toJson();
+          row.remove('unconfirmed');
           await save();
         },
       );
@@ -255,6 +274,9 @@ class _QueueView {
         rows.insert(index, row);
         rethrow;
       }
+    } on QueuedDeliveryUnconfirmed {
+      row['unconfirmed'] = true;
+      await save();
     } catch (_) {
       error = 'Couldn’t send follow-up. Tap Send now to retry.';
     } finally {
@@ -388,9 +410,12 @@ class _QueueView {
                         text: (row['text'] as String).isEmpty
                             ? 'Attachment'
                             : row['text'] as String,
-                        status:
-                            (row['sending'] == true || row['signed'] != null) &&
-                                !identical(departing, row)
+                        sendAgain: row['unconfirmed'] == true,
+                        status: row['unconfirmed'] == true
+                            ? 'Possibly sent. Check the chat before sending again.'
+                            : (row['sending'] == true ||
+                                      row['signed'] != null) &&
+                                  !identical(departing, row)
                             ? 'Check the chat before retrying'
                             : null,
                         edit:
@@ -428,13 +453,19 @@ class _QueueView {
               ),
             ),
           );
+    final destination = widget;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (rows.isEmpty && error != null) Text(error!),
         Offstage(
           offstage: editing != null,
-          child: widget.composer(submit, null, editing == null ? queue : null),
+          child: widget.composer(
+            (content, mentions, {mediaTags = const []}) =>
+                submit(destination, content, mentions, mediaTags: mediaTags),
+            null,
+            editing == null ? queue : null,
+          ),
         ),
         if (editing case final row?
             when identical(store.views.lastOrNull, this))

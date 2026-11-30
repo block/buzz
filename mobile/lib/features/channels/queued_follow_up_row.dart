@@ -11,6 +11,7 @@ class QueuedFollowUpRow extends StatelessWidget {
     super.key,
     required this.text,
     this.status,
+    this.sendAgain = false,
     this.departing = false,
     this.surfaceKey,
     required this.remove,
@@ -18,7 +19,7 @@ class QueuedFollowUpRow extends StatelessWidget {
     required this.send,
   });
   static const transitionDuration = Duration(milliseconds: 120);
-  final bool departing;
+  final bool departing, sendAgain;
   final Key? surfaceKey;
   final String text;
   final String? status;
@@ -26,6 +27,7 @@ class QueuedFollowUpRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final sendLabel = sendAgain ? 'Send again' : 'Send now';
     final hasActions = send != null || edit != null || remove != null;
     final colors = Theme.of(context).colorScheme;
     final background = Theme.of(context).scaffoldBackgroundColor;
@@ -165,7 +167,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                       foregroundColor: colors.onSurfaceVariant,
                                       actions: [
                                         (
-                                          label: 'Send now',
+                                          label: sendLabel,
                                           symbol: 'arrow.up',
                                           onPressed: send,
                                         ),
@@ -194,7 +196,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                       : () async {
                                           final items = [
                                             (
-                                              'Send now',
+                                              sendLabel,
                                               BuzzIcons.arrowUp,
                                               send,
                                             ),
@@ -248,7 +250,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                 ),
                               ),
                             action(
-                              'Send now',
+                              sendLabel,
                               BuzzIcons.arrowUp,
                               send,
                               prominent: true,
