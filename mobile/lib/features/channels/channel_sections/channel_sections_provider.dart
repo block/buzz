@@ -123,6 +123,16 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
   void assignChannel(String channelId, String sectionId) =>
       _edit((m) => m.assignChannel(channelId, sectionId));
 
+  Future<void> fileSoloChat(String channelId, String? target) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.fileSoloChat(
+      channelId,
+      target,
+      ref.read(meGroupsProvider).value,
+    );
+  }
+
   void unassignChannel(String channelId) =>
       _edit((m) => m.unassignChannel(channelId));
 

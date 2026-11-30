@@ -125,6 +125,7 @@ class MeChatCreation {
     required Future<void> Function() addAgent,
     required Future<bool> Function() isPlaced,
     required Future<void> Function() place,
+    Future<void> Function()? fileWorkspace,
   }) async {
     await save(sync);
     var record = sync.prefs!.getString(storageKey(sync))!;
@@ -144,6 +145,8 @@ class MeChatCreation {
     if (!placed || sync.prefs?.getString(sync.pendingKey) != null) {
       await place();
     }
+    sync.check();
+    await fileWorkspace?.call();
     sync.check();
     if (initialMessage != null) {
       record = await _deliverInitialMessage(sync, record);

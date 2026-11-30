@@ -53,6 +53,43 @@ void main() {
     });
   }
 
+  test(
+    'moving and unfiling preserve compact desktop metadata and legacy suppression',
+    () {
+      const team = ChannelSectionStore();
+      const solo = MeGroups(assignments: {'~chat': 'a'});
+      final wire = jsonEncode({
+        'version': 1,
+        'sections': [
+          {'id': 'a', 'name': 'A', 'order': 0},
+          {'id': 'b', 'name': 'B', 'order': 1},
+        ],
+        'sectionOrder': ['group:b', 'group:a'],
+        'filings': {
+          'a': ['~~chat', 'z'],
+        },
+        'unifiedOnly': 'CA',
+        'legacyTemplates': {'a': 'template'},
+      });
+      final moved = workspaceFilingPayload(wire, '~chat', 'b', team, solo);
+      expect(jsonDecode(moved)['filings'], {
+        'a': ['z'],
+        'b': ['~~chat'],
+      });
+      final removed = workspaceFilingPayload(moved, '~chat', null, team, solo);
+      final value = jsonDecode(removed);
+      expect(value['unfiled'], ['~chat']);
+      expect(value['legacyTemplates'], {'a': 'template'});
+      expect(value['sectionOrder'], ['group:b', 'group:a']);
+      expect(value.containsKey('unifiedOnly'), false);
+      expect(
+        WorkspaceRecord.decode(
+          removed,
+        ).resolve(legacyWorkspaceLayout(team, solo)).assignments,
+        {'z': 'a'},
+      );
+    },
+  );
   for (final raw in fixture['invalid'] as List) {
     final c = raw as Map<String, dynamic>;
     test('rejects what desktop rejects: ${c['name']}', () {

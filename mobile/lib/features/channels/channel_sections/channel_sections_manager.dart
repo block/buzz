@@ -13,6 +13,9 @@ import '../../../shared/relay/relay.dart';
 import '../../../shared/read_state/read_state_time.dart';
 import 'channel_sections_storage.dart';
 import 'workspace_layout.dart';
+import '../../../shared/me/me_groups.dart';
+
+part 'workspace_filing_sync.dart';
 
 const _uuid = Uuid();
 
@@ -52,6 +55,7 @@ class ChannelSectionsManager {
 
   /// Desktop's unified layout head. Once one exists, desktop no longer reads
   /// `channel-sections` edits, so this manager stops making them.
+  bool _filingChat = false;
   WorkspaceRecord? _workspace;
   int _workspaceCreatedAt = 0;
   String _workspaceEventId = '';

@@ -54,8 +54,10 @@ void main() {
         'chat',
         'Plan my trip',
         agent,
+        project: 'trips',
         initialMessage: message,
       );
+      var workspaceAvailable = false;
       Future<String> send(MeChatCreation intent) => intent.complete(
         service(),
         findChannel: () async => 'chat',
@@ -64,8 +66,18 @@ void main() {
         addAgent: () async => throw StateError('already joined'),
         isPlaced: () async => true,
         place: () async => throw StateError('already placed'),
+        fileWorkspace: () async {
+          expect(intent.project, 'trips');
+          if (!workspaceAvailable) throw StateError('Workspace unavailable');
+        },
       );
       await expectLater(send(intent), throwsStateError);
+      expect(relay.attempts, isEmpty);
+      workspaceAvailable = true;
+      await expectLater(
+        send(MeChatCreation.pending(service())!),
+        throwsStateError,
+      );
       await prefs.reload();
       final pending = MeChatCreation.pending(service())!;
       expect(pending.initialMessage?.toJson(), message.toJson());

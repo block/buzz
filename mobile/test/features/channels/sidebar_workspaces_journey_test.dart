@@ -31,9 +31,7 @@ import 'sidebar_sync_fixture.dart';
 /// order, its filings across team and Solo rows, and no edits mobile can't
 /// save.
 void main() {
-  testWidgets('Home follows desktop workspaces and keeps them read-only', (
-    tester,
-  ) async {
+  testWidgets('Home renders workspaces and files Solo chats', (tester) async {
     tester.view.physicalSize = const Size(1170, 6000);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -61,6 +59,7 @@ void main() {
       }, now - 60),
     );
 
+    late ValueNotifier<VoidCallback?> newChat;
     await tester.pumpWidget(
       ProviderScope(
         retry: (_, _) => null,
@@ -105,7 +104,7 @@ void main() {
             openBestieConversation: (_, _, _) async {},
             mePageBuilder: (_, chat, project) => MePage(
               sliver: true,
-              newChatAction: chat,
+              newChatAction: newChat = chat,
               newWorkspaceAction: project,
             ),
           ),
@@ -504,6 +503,31 @@ void main() {
     final rendered = labels.keys.toList()
       ..sort((a, b) => top(labels[a]!).compareTo(top(labels[b]!)));
     expect(rendered, visibleOrder);
+    newChat.value!();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Choose workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithText(CheckedPopupMenuItem<String>, 'Later'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Workspace: Later'), findsOneWidget);
+    expect(relay.published, isEmpty);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.longPress(inList('solo-plan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Change workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Later').last);
+    await tester.pumpAndSettle();
+    final saved = relay.decrypt(relay.published.last) as Map;
+    expect(saved['assignments'], {
+      'design-crit': 'launch',
+      'solo-plan': 'later',
+    });
+    expect(saved['legacyImportClosed'], true);
     await tester.pumpWidget(const SizedBox());
   });
 }

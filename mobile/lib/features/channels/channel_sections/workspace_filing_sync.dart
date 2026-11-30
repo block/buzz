@@ -1,0 +1,87 @@
+part of 'channel_sections_manager.dart';
+
+extension WorkspaceFilingSync on ChannelSectionsManager {
+  Future<void> fileSoloChat(
+    String channelId,
+    String? target,
+    MeGroups? solo,
+  ) async {
+    if (_filingChat) {
+      throw StateError('Another workspace change is still saving. Try again.');
+    }
+    _filingChat = true;
+    try {
+      await _saveFiling(channelId, target, solo);
+    } finally {
+      _filingChat = false;
+    }
+  }
+
+  Future<void> _saveFiling(
+    String channelId,
+    String? target,
+    MeGroups? solo,
+  ) async {
+    final relay = _signedEventRelay;
+    final session = _relaySession;
+    bool active() => !_disposed && _remoteEnabled && _servesThisCommunity;
+    if (!active() || relay == null || session == null) {
+      throw StateError('Connect to your community to change workspaces.');
+    }
+    Future<NostrEvent> head() async {
+      final events = await session.queryRelay([
+        NostrFilter(
+          kinds: const [EventKind.readState],
+          authors: [pubkey],
+          tags: const {
+            '#d': [workspaceCoordinate],
+          },
+          limit: 1,
+          extensions: const {'consistency': 'strong'},
+        ),
+      ]);
+      final event = events.singleOrNull;
+      if (!active() ||
+          event == null ||
+          event.getTagValue('d') != workspaceCoordinate ||
+          !isAuthenticReadStateEvent(event, viewer: pubkey)) {
+        throw StateError('Could not verify your saved workspaces.');
+      }
+      _mergeWorkspace(event);
+      if (_workspaceEventId != event.id) {
+        throw StateError('Workspaces changed. Try again.');
+      }
+      _onChanged();
+      return event;
+    }
+
+    final base = await head();
+    WorkspaceLayout layout() => effectiveWorkspaceLayout(
+      unified: _workspace,
+      team: _confirmed,
+      solo: solo,
+    );
+    if (layout().assignments[channelId] == target) return;
+    final payload = workspaceFilingPayload(
+      _crypto.decrypt(base.content),
+      channelId,
+      target,
+      _confirmed,
+      solo,
+    );
+    await relay.submit(
+      kind: EventKind.readState,
+      content: _crypto.encrypt(payload),
+      tags: const [
+        ['d', workspaceCoordinate],
+        ['t', workspaceCoordinate],
+      ],
+      createdAt: max(currentUnixSeconds(), base.createdAt + 1),
+      mayPublish: () async => active() && _workspaceEventId == base.id,
+    );
+    await head();
+    if (layout().assignments[channelId] != target) {
+      throw StateError('Workspace change was not confirmed. Try again.');
+    }
+  }
+}
