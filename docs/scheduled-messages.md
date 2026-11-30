@@ -17,7 +17,7 @@ the worker does not run and NIP-11 omits `buzz-scheduled-messages-v1`.
 1. Deploy the [deletion compatibility release](https://github.com/block/buzz/pull/9744)
    to every relay, deletion executor and operator CLI. This release establishes
    the rollback floor once the scheduling table exists.
-2. Apply migration 0109, or the matching desired-state table and indexes. The
+2. Apply migration 0110, or the matching desired-state table and indexes. The
    migration creates a table and indexes with a five-second lock timeout and a
    30-second statement timeout.
 3. Restart relay processes that receive NIP-FI disconnect commands after applying

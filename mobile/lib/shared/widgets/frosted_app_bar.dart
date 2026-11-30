@@ -4,7 +4,7 @@ import 'package:duo_kit/duo_kit.dart';
 
 import 'duo_toolbar.dart';
 
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart' show CupertinoTheme;
@@ -19,20 +19,12 @@ import 'ios_glass_navigation_button.dart';
 import 'ios_glass_navigation_action.dart';
 import 'ios_navigation_bar.dart';
 import 'navigation_backdrop.dart';
+export 'buzz_navigation_metrics.dart' show androidNavigationButtonStyle;
 export 'ios_navigation_bar.dart' show IosNavigationAction;
 
 /// Space below the Android conversation toolbar controls.
 double conversationNavigationBottomPadding(BuildContext context) =>
     Theme.of(context).platform == TargetPlatform.android ? Grid.xxs : 0;
-
-/// Round Material action containers shared by Android navigation headers.
-ButtonStyle androidNavigationButtonStyle(BuildContext context) =>
-    IconButton.styleFrom(
-      backgroundColor: context.colors.surfaceContainerHighest,
-      foregroundColor: context.colors.onSurface,
-      shape: const CircleBorder(),
-      minimumSize: const Size.square(48),
-    );
 
 /// Minimum height of the frosted app bar content area below the safe area.
 const _kBarContentMinHeight = buzzNavigationRowHeight;
@@ -98,6 +90,15 @@ double _nativeCompactHeight(BuildContext context, [double titleHeight = 0]) {
             duoHeaderTopClearance;
 }
 
+bool hasIosPortraitHeader(BuildContext context) {
+  if (defaultTargetPlatform != TargetPlatform.iOS) return false;
+  final view = View.of(context);
+  return IosNavigationMetrics.of(
+        context,
+      ).portraitHeaderFor(view.physicalSize / view.devicePixelRatio) !=
+      null;
+}
+
 /// Returns the total height of the [FrostedAppBar] including safe area padding.
 ///
 /// Use this to add top spacing to body content so it starts below the bar.
@@ -118,8 +119,11 @@ double frostedAppBarHeight(
           View.of(context).physicalSize / View.of(context).devicePixelRatio,
         )
       : null;
-  if (portraitHeader != null && useNativeNavigation && !nativeLargeTitle) {
+  if (portraitHeader != null && useNativeNavigation) {
     return max(MediaQuery.paddingOf(context).top, portraitHeader.bottom) +
+        (nativeLargeTitle
+            ? IosNavigationMetrics.of(context).largeTitleHeight
+            : 0) +
         bottomHeight;
   }
   if (portraitHeader != null) {
@@ -181,7 +185,7 @@ class FrostedAppBar extends StatelessWidget {
   final List<Widget> actions;
 
   /// Horizontal inset for the app bar's leading, title, and actions.
-  final double horizontalInset;
+  final double? horizontalInset;
 
   /// Color applied to icons in the app bar.
   final Color? iconColor;
@@ -291,7 +295,7 @@ class FrostedAppBar extends StatelessWidget {
     this.bottom,
     this.bottomHeight = 0,
     this.actions = const [],
-    this.horizontalInset = Grid.xxs,
+    this.horizontalInset,
     this.iconColor,
     this.frosted = true,
     this.alwaysFrosted = false,
@@ -310,6 +314,11 @@ class FrostedAppBar extends StatelessWidget {
   }
 
   Widget _build(BuildContext context, bool nativeSuppressed) {
+    final horizontalInset =
+        this.horizontalInset ??
+        (Theme.of(context).platform == TargetPlatform.android
+            ? Grid.gutter
+            : Grid.xxs);
     final railInsets = duoContentInsetsOf(context);
     if (useNativeNavigation &&
         defaultTargetPlatform == TargetPlatform.iOS &&
@@ -366,7 +375,28 @@ class FrostedAppBar extends StatelessWidget {
       final offset = IosNavigationScrollScope.maybeOf(context);
       // The bar reads the scroll offset itself, so scrolling rebuilds only
       // the frame around it, not its native payload.
-      final centerExpandedTitle = centerLargeTitleBelowActions && strip == null;
+      final view = View.of(context);
+      final portraitHeader = alignWithStatusRegion
+          ? IosNavigationMetrics.of(
+              context,
+            ).portraitHeaderFor(view.physicalSize / view.devicePixelRatio)
+          : null;
+      final portraitTitleRow = nativeLargeTitleWithActions
+          ? portraitHeader
+          : null;
+      final splitMessages =
+          nativeLargeTitleWithActions &&
+          nativeLargeTitle &&
+          strip != null &&
+          usesConversationPanes(
+            context,
+            strip: strip,
+            windowSize: view.physicalSize / view.devicePixelRatio,
+          );
+      final centerExpandedTitle =
+          splitMessages ||
+          (centerLargeTitleBelowActions && strip == null) ||
+          (nativeLargeTitleWithActions && portraitHeader != null);
       var actionsTop =
           MediaQuery.paddingOf(context).top +
           (_barContentHeight(context, titleStyle, titleContentHeight) - 44) / 2;
@@ -388,14 +418,35 @@ class FrostedAppBar extends StatelessWidget {
             .firstOrNull;
         actionsTop = (camera?.center.dy ?? 47.8) - 22;
       }
+      if (splitMessages) {
+        // Match the gap from the portrait controls to the large-title area.
+        actionsTop =
+            MediaQuery.paddingOf(context).top +
+            _nativeCompactHeight(context, titleContentHeight) -
+            buzzNavigationActionSize -
+            Grid.twelve;
+      }
+      if (portraitHeader != null) actionsTop = portraitHeader.center.dy - 22;
       final nativeBar = IosNavigationBar(
         externalExpandedTitle: centerExpandedTitle,
         key: ConversationPaneScope.nativeHeaderKeyOf(context),
-        centerTitleInPane: strip != null && !nativeLargeTitle,
-        titleInsets: nativeTitleInsets == EdgeInsets.zero
+        centerTitleInPane:
+            (portraitTitleRow != null || strip != null) && !nativeLargeTitle,
+        titleInsets: portraitTitleRow != null
+            ? EdgeInsets.only(
+                left: portraitTitleRow.left + nativeTitleInsets.left,
+                right:
+                    max(
+                      0,
+                      MediaQuery.sizeOf(context).width - portraitTitleRow.right,
+                    ) +
+                    nativeTitleInsets.right,
+              )
+            : nativeTitleInsets == EdgeInsets.zero
             ? railInsets
             : nativeTitleInsets,
         alignCollapsedTitleToLeading:
+            portraitTitleRow == null &&
             strip != null &&
             (leadingInlineTitleOnDuo ||
                 (nativeLargeTitle &&
@@ -423,7 +474,9 @@ class FrostedAppBar extends StatelessWidget {
         largeTitle: nativeLargeTitle,
         alwaysFrosted: alwaysFrosted || strip != null,
         foregroundColor: iconColor,
-        leading: strip == null || (leadingAction?.keepInHeaderOnDuo ?? false)
+        leading: portraitTitleRow != null && leading != null
+            ? null
+            : strip == null || (leadingAction?.keepInHeaderOnDuo ?? false)
             ? leadingAction
             : null,
         onBack: strip == null ? onBack : null,
@@ -445,17 +498,12 @@ class FrostedAppBar extends StatelessWidget {
         final extra = nativeLargeTitle
             ? (largeTitleHeight - scrollOffset).clamp(0.0, largeTitleHeight)
             : 0.0;
-        final portraitHeader = alignWithStatusRegion && !nativeLargeTitle
-            ? IosNavigationMetrics.of(context).portraitHeaderFor(
-                View.of(context).physicalSize /
-                    View.of(context).devicePixelRatio,
-              )
-            : null;
         final barHeight = portraitHeader == null
             ? MediaQuery.paddingOf(context).top +
                   _nativeCompactHeight(context, titleContentHeight) +
                   extra
-            : max(MediaQuery.paddingOf(context).top, portraitHeader.bottom);
+            : max(MediaQuery.paddingOf(context).top, portraitHeader.bottom) +
+                  extra;
         return AnimatedPositioned(
           duration: layoutDuration,
           curve: Curves.easeInOutCubic,
@@ -482,15 +530,19 @@ class FrostedAppBar extends StatelessWidget {
                                 : Grid.xxs) *
                             (extra / largeTitleHeight)
                       : 0,
-                  left: nativeLargeTitleWithActions ? railInsets.left : 0,
-                  right: nativeLargeTitleWithActions ? railInsets.right : 0,
+                  left: nativeLargeTitleWithActions && portraitTitleRow == null
+                      ? railInsets.left
+                      : 0,
+                  right: nativeLargeTitleWithActions && portraitTitleRow == null
+                      ? railInsets.right
+                      : 0,
                   height: barHeight,
                   child: nativeBar,
                 ),
                 if (centerExpandedTitle && extra > 0)
-                  PositionedDirectional(
-                    start: Grid.xs,
-                    end: Grid.xs,
+                  Positioned(
+                    left: Grid.xs + (splitMessages ? railInsets.left : 0),
+                    right: Grid.xs + (splitMessages ? railInsets.right : 0),
                     top: actionsTop + buzzNavigationActionSize,
                     bottom: 0,
                     child: IgnorePointer(
@@ -533,7 +585,15 @@ class FrostedAppBar extends StatelessWidget {
                 if (nativeLargeTitleWithActions)
                   PositionedDirectional(
                     top: actionsTop,
-                    end: horizontalInset + railInsets.right,
+                    end:
+                        horizontalInset +
+                        (portraitHeader == null
+                            ? railInsets.right
+                            : max(
+                                0.0,
+                                MediaQuery.sizeOf(context).width -
+                                    portraitHeader.right,
+                              )),
                     height: 44,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -626,6 +686,7 @@ class FrostedAppBar extends StatelessWidget {
                     )
             : null);
 
+    final isPortraitHeading = portraitHeader != null && !useNativeNavigation;
     final titleRow = SizedBox(
       height: barContentHeight,
       child: Padding(
@@ -643,38 +704,50 @@ class FrostedAppBar extends StatelessWidget {
         child: IconTheme.merge(
           data: IconThemeData(color: effectiveIconColor),
           child: _CenteredNavigationLayout(
+            centerOffset:
+                portraitHeader != null &&
+                    centerTitle &&
+                    (effectiveLeading == null || actions.isEmpty)
+                ? (MediaQuery.sizeOf(context).width - portraitHeader.right) / 2
+                : 0,
             leading: effectiveLeading,
             topAlignedActions: nativeTitleAvatars.isNotEmpty,
             title: title == null
                 ? null
-                : DefaultTextStyle.merge(
-                    style: effectiveTitleStyle,
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                    textAlign: centerTitle ? TextAlign.center : TextAlign.start,
-                    child: centerTitle
-                        ? title!
-                        : Padding(
-                            padding: EdgeInsets.only(
-                              left: effectiveLeading != null
-                                  ? usesAutomaticIosGlassBackButton
-                                        ? iosGlassChannelHeaderTitleSpacing
-                                        : defaultTargetPlatform ==
-                                                  TargetPlatform.android &&
-                                              nativeTitleAvatars.isNotEmpty
-                                        ? 16
-                                        : 0
-                                  : horizontalInset < Grid.gutter
-                                  ? Grid.gutter - horizontalInset
-                                  : 0,
-                              right:
-                                  actions.isEmpty &&
-                                      horizontalInset < Grid.gutter
-                                  ? Grid.gutter - horizontalInset
-                                  : 0,
+                : Semantics(
+                    header: isPortraitHeading ? true : null,
+                    headingLevel: isPortraitHeading ? 1 : null,
+                    child: DefaultTextStyle.merge(
+                      style: effectiveTitleStyle,
+                      overflow: TextOverflow.ellipsis,
+                      maxLines: 1,
+                      textAlign: centerTitle
+                          ? TextAlign.center
+                          : TextAlign.start,
+                      child: centerTitle
+                          ? title!
+                          : Padding(
+                              padding: EdgeInsets.only(
+                                left: effectiveLeading != null
+                                    ? usesAutomaticIosGlassBackButton
+                                          ? iosGlassChannelHeaderTitleSpacing
+                                          : defaultTargetPlatform ==
+                                                    TargetPlatform.android &&
+                                                nativeTitleAvatars.isNotEmpty
+                                          ? 16
+                                          : 0
+                                    : horizontalInset < Grid.gutter
+                                    ? Grid.gutter - horizontalInset
+                                    : 0,
+                                right:
+                                    actions.isEmpty &&
+                                        horizontalInset < Grid.gutter
+                                    ? Grid.gutter - horizontalInset
+                                    : 0,
+                              ),
+                              child: title!,
                             ),
-                            child: title!,
-                          ),
+                    ),
                   ),
             actions: actions.isEmpty
                 ? null
@@ -770,6 +843,7 @@ class _CenteredNavigationLayout extends StatelessWidget {
     this.title,
     this.actions,
     required this.centered,
+    this.centerOffset = 0,
     this.topAlignedActions = false,
   });
 
@@ -777,6 +851,7 @@ class _CenteredNavigationLayout extends StatelessWidget {
   final Widget? title;
   final Widget? actions;
   final bool centered;
+  final double centerOffset;
   final bool topAlignedActions;
 
   @override
@@ -791,7 +866,10 @@ class _CenteredNavigationLayout extends StatelessWidget {
       );
     }
     return CustomMultiChildLayout(
-      delegate: _CenteredNavigationLayoutDelegate(topAlignedActions),
+      delegate: _CenteredNavigationLayoutDelegate(
+        topAlignedActions,
+        centerOffset,
+      ),
       children: [
         if (leading != null)
           LayoutId(id: _NavigationSlot.leading, child: leading!),
@@ -804,7 +882,8 @@ class _CenteredNavigationLayout extends StatelessWidget {
 }
 
 class _CenteredNavigationLayoutDelegate extends MultiChildLayoutDelegate {
-  _CenteredNavigationLayoutDelegate(this.topAlignedActions);
+  _CenteredNavigationLayoutDelegate(this.topAlignedActions, this.centerOffset);
+  final double centerOffset;
   final bool topAlignedActions;
   @override
   void performLayout(Size size) {
@@ -853,7 +932,16 @@ class _CenteredNavigationLayoutDelegate extends MultiChildLayoutDelegate {
       positionChild(
         _NavigationSlot.title,
         Offset(
-          (size.width - titleSize.width) / 2,
+          (size.width - titleSize.width) / 2 +
+              min(
+                centerOffset,
+                max(
+                  0.0,
+                  (size.width - titleSize.width) / 2 -
+                      actionsSize.width -
+                      Grid.xs,
+                ),
+              ),
           (size.height - titleSize.height) / 2,
         ),
       );
@@ -863,7 +951,9 @@ class _CenteredNavigationLayoutDelegate extends MultiChildLayoutDelegate {
   @override
   bool shouldRelayout(
     covariant _CenteredNavigationLayoutDelegate oldDelegate,
-  ) => topAlignedActions != oldDelegate.topAlignedActions;
+  ) =>
+      topAlignedActions != oldDelegate.topAlignedActions ||
+      centerOffset != oldDelegate.centerOffset;
 }
 
 IosNavigationAction? _nativeAction(Widget? widget) {

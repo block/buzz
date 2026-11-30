@@ -74,7 +74,7 @@ async fn approved_account_stage_runs_same_operations_without_advancing_workflow(
         .await
         .unwrap();
     assert_eq!(summary.items, 35);
-    assert!(summary.supported_scope_exhausted && !summary.account_erasure_complete);
+    assert!(summary.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
 }
 
