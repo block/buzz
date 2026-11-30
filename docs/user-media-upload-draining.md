@@ -19,3 +19,7 @@ The placeholder gate itself does not block uploads.
 Apply migration 0110 before upgrading upload servers. Older servers can create
 tickets without an uploader. The report counts these separately as unattributed
 and returns nonzero while any such ticket is active.
+The new relay checks for both attribution columns before reporting readiness.
+Upgrade every upload server and allow older tickets to finish or expire before
+starting deletions. If the report spans more than 1,000 communities, it lists
+the first 1,000 and sets `truncated` to true. The workflow still waits.

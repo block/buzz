@@ -53,7 +53,7 @@ impl DeletionStore {
     pub async fn user_media_upload_activity(
         &self,
         pubkey: &str,
-    ) -> Result<Vec<MediaUploadActivity>> {
+    ) -> Result<(Vec<MediaUploadActivity>, bool)> {
         let pubkey = crate::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
         let actor = hex::decode(pubkey).map_err(|e| DbError::InvalidData(e.to_string()))?;
         self.bounded_serving_lease_sql(super::SERVING_WRITE_LEASE_SQL_TIMEOUT, async |conn| {
@@ -66,7 +66,7 @@ impl DeletionStore {
                     "media drain requires the primary database".into(),
                 ));
             }
-            let rows = sqlx::query_as::<_, MediaUploadActivity>(
+            let mut rows = sqlx::query_as::<_, MediaUploadActivity>(
                 "SELECT l.community_id,
                     count(*) FILTER (WHERE l.actor_pubkey IS NOT NULL) AS active,
                     count(*) FILTER (WHERE l.actor_pubkey IS NULL) AS unattributed
@@ -80,13 +80,10 @@ impl DeletionStore {
             .bind(actor)
             .fetch_all(&mut *tx)
             .await?;
-            if rows.len() > 1000 {
-                return Err(DbError::DeletionSafety(
-                    "media drain exceeds community limit; no partial success".into(),
-                ));
-            }
+            let truncated = rows.len() > 1000;
+            rows.truncate(1000);
             tx.commit().await?;
-            Ok(rows)
+            Ok((rows, truncated))
         })
         .await
     }

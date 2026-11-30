@@ -1314,6 +1314,20 @@ impl DeletionStore {
             )));
         }
 
+        let upload_columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_attribute
+             WHERE attrelid = 'public.community_serving_write_leases'::regclass
+               AND attname IN ('actor_pubkey', 'actor_owner_pubkey')
+               AND atttypid = 'bytea'::regtype AND NOT attisdropped",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if upload_columns != 2 {
+            return Err(DbError::DeletionSafety(
+                "upload attribution columns missing or incompatible; apply migration 0110".into(),
+            ));
+        }
+
         // The five single-table guards and the deletion lock key are
         // application-owned, so serving needs no trigger or SQL function.
         Ok(())
@@ -3160,9 +3174,10 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until) \
+             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey, actor_owner_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
-                    now() + make_interval(secs => $4) \
+                    now() + make_interval(secs => $4), $5, COALESCE($6, \
+                    (SELECT agent_owner_pubkey FROM users WHERE community_id=$1 AND pubkey=$5)) \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
@@ -3171,6 +3186,8 @@ impl DeletionStore {
             .bind(operation)
             .bind(owner)
             .bind(lease_seconds)
+            .bind(actor)
+            .bind(verified_owner)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -3185,19 +3202,6 @@ impl DeletionStore {
                 fence_generation: row.try_get("fence_generation")?,
                 lease_until: row.try_get("lease_until")?,
             };
-            if let Some(actor) = actor {
-                sqlx::query(
-                    "UPDATE community_serving_write_leases SET actor_pubkey=$2,
-                    actor_owner_pubkey=COALESCE($3, (SELECT agent_owner_pubkey FROM users
-                    WHERE community_id=$4 AND pubkey=$2)) WHERE id=$1",
-                )
-                .bind(lease.id)
-                .bind(actor)
-                .bind(verified_owner)
-                .bind(community.as_uuid())
-                .execute(&mut *tx)
-                .await?;
-            }
             tx.commit().await?;
             Ok(lease)
         })

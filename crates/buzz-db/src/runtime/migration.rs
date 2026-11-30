@@ -3644,6 +3644,7 @@ mod postgres_tests {
         for table in [
             "communities",
             "community_auth_upgrades",
+            "community_serving_write_leases",
             "entity_deletion_requests",
             "entity_deletion_stage_history",
             "user_deletion_fences",
@@ -4536,10 +4537,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         let store = crate::deletion::DeletionStore::new(pool.clone());
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new runtime must accept pre-retirement catalog");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0110"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4623,10 +4626,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         assert_eq!(present(&pool).await, (true, true));
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new code must boot before the drop");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0110"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4648,6 +4653,23 @@ mod postgres_tests {
             .validate_catalog()
             .await
             .expect("deletion must accept the catalog after the drop");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn upload_readiness_requires_migration_0110() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        MIGRATOR.run_to(109, &pool).await.unwrap();
+        let store = crate::deletion::DeletionStore::new(pool.clone());
+        assert!(store
+            .validate_serving_catalog()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0110"));
+        MIGRATOR.run_to(110, &pool).await.unwrap();
+        store.validate_serving_catalog().await.unwrap();
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

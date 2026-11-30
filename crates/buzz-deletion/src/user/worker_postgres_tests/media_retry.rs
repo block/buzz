@@ -222,3 +222,37 @@ async fn workflow_media_retry_refetches_agent_ownership_before_deleting() {
     assert!(!fixture.deleted.load(Ordering::SeqCst));
     assert_eq!(fixture.uploader_count().await, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn oversized_drain_report_keeps_request_waiting() {
+    let fixture = fixture().await;
+    sqlx::query(
+        "INSERT INTO community_serving_write_leases
+         (community_id, operation, owner, fence_generation, lease_until)
+         SELECT gen_random_uuid(), 'media_upload', 'legacy', 0, now() + interval '1 hour'
+         FROM generate_series(1, 1001)",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let code = run(
+        &fixture.store,
+        fixture.id,
+        "worker",
+        &fixture.options(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 3);
+    let request = fixture.store.inspect(fixture.id).await.unwrap();
+    let drain = request.stage_history.last().unwrap();
+    assert_eq!(drain.stage, "wait_for_draining");
+    let waiting = &drain.metadata_json["waiting"];
+    assert_eq!(waiting["truncated"], true);
+    assert_eq!(waiting["activity"].as_array().unwrap().len(), 1000);
+    assert_eq!(request.execution.retry_count, 0);
+    assert!(request.execution.lease_owner.is_none());
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+}

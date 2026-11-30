@@ -23,6 +23,8 @@ pub struct MediaDrainReport {
     pub scope: &'static str,
     /// No active or unattributed uploads were observed.
     pub drained: bool,
+    /// Additional communities with blocking tickets were omitted.
+    pub truncated: bool,
     /// Per-community counts; unrelated attributed uploads are excluded.
     pub activity: Vec<MediaUploadActivity>,
 }
@@ -40,7 +42,7 @@ pub async fn inspect(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<Med
 
 pub(super) async fn observe(db: &Db, pubkey: &str) -> Result<MediaDrainReport> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
-    let activity = db
+    let (activity, truncated) = db
         .deletion_store()
         .user_media_upload_activity(&pubkey)
         .await?;
@@ -49,6 +51,7 @@ pub(super) async fn observe(db: &Db, pubkey: &str) -> Result<MediaDrainReport> {
         scope: "media_upload",
         drained: activity.is_empty(),
         activity,
+        truncated,
     })
 }
 
@@ -63,7 +66,7 @@ fn require_drained(report: &MediaDrainReport) -> Result<()> {
     let active: i64 = report.activity.iter().map(|r| r.active).sum();
     let unattributed: i64 = report.activity.iter().map(|r| r.unattributed).sum();
     ensure!(report.drained,
-        "cannot continue: media uploads active={active}, unattributed={unattributed}; user must remain blocked; retry after uploads finish");
+        "cannot continue: reported media uploads active={active}, unattributed={unattributed}; user must remain blocked; retry after uploads finish");
     Ok(())
 }
 
