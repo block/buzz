@@ -66,6 +66,8 @@ struct MessageGroup {
 
 #[derive(Default)]
 struct MemoryState {
+    proofs: HashMap<nostr::EventId, DateTime<Utc>>,
+    bindings: HashMap<nostr::PublicKey, Uuid>,
     groups: HashMap<String, MessageGroup>,
     integrations: HashMap<Uuid, Integration>,
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
@@ -124,6 +126,16 @@ fn verifying_from(
 
 #[async_trait]
 impl Store for MemoryStore {
+    async fn consume_proof(
+        &self,
+        id: nostr::EventId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        s.proofs
+            .retain(|_, seen| *seen >= now - Duration::minutes(5));
+        Ok(s.proofs.insert(id, now).is_none())
+    }
     async fn ready(&self) -> Result<(), StoreError> {
         self.0
             .lock()
@@ -184,6 +196,21 @@ impl Store for MemoryStore {
             .cloned()
             .unwrap_or_default();
         let integration = s.integrations.get(&operation.integration_id).cloned();
+        let binding = match &operation.mutation {
+            super::Mutation::PutIntegration {
+                registration: Some(r),
+                ..
+            } => {
+                if s.bindings
+                    .get(&r.agent)
+                    .map_or(integration.is_some(), |id| *id != operation.integration_id)
+                {
+                    return Ok(ApplyOutcome::BindingConflict);
+                }
+                Some(r.agent)
+            }
+            _ => None,
+        };
         let next = match transition(integration, &mut secrets, &operation, now) {
             Ok(next) => next,
             Err(outcome) => return Ok(outcome),
@@ -203,6 +230,9 @@ impl Store for MemoryStore {
             response,
             applied_at: now,
         };
+        if let Some(agent) = binding {
+            s.bindings.insert(agent, next.id);
+        }
         s.integrations.insert(next.id, next);
         s.secrets.insert(operation.integration_id, secrets);
         s.operations.insert(operation.operation_id, applied.clone());
