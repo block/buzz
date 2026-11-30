@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -29,10 +30,12 @@ class VoiceNoteComposerRecorder extends HookConsumerWidget {
     required this.onCancel,
     required this.onRecorded,
     this.isDictation = false,
+    this.cancelTurns,
     this.onStopping,
     this.onStopFailed,
   });
 
+  final Animation<double>? cancelTurns;
   final bool isDictation;
   final VoidCallback? onStopping;
   final VoidCallback? onStopFailed;
@@ -157,17 +160,36 @@ class VoiceNoteComposerRecorder extends HookConsumerWidget {
     }, [recorder]);
 
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final inlineDictation =
+        isDictation && defaultTargetPlatform == TargetPlatform.iOS;
     return Row(
       key: const ValueKey('voice-note-recorder'),
       children: [
-        _RecorderButton(
-          key: const ValueKey('voice-note-recorder-close'),
-          tooltip: 'Discard voice note',
-          icon: BuzzIcons.x,
-          foreground: context.colors.onSurfaceVariant,
-          background: context.colors.surface,
-          onPressed: isStopping.value ? null : onCancel,
-        ),
+        if (inlineDictation)
+          SizedBox.square(
+            key: const ValueKey('voice-note-recorder-close'),
+            dimension: 32,
+            child: IconButton(
+              tooltip: 'Discard voice note',
+              padding: EdgeInsets.zero,
+              style: IconButton.styleFrom(overlayColor: Colors.transparent),
+              onPressed: isStopping.value ? null : onCancel,
+              icon: RotationTransition(
+                turns: cancelTurns ?? const AlwaysStoppedAnimation(-0.125),
+                child: const Icon(BuzzIcons.plus, size: 22),
+              ),
+            ),
+          )
+        else
+          _RecorderButton(
+            key: const ValueKey('voice-note-recorder-close'),
+            dimension: 36,
+            tooltip: 'Discard voice note',
+            icon: BuzzIcons.x,
+            foreground: context.colors.onSurfaceVariant,
+            background: context.colors.surface,
+            onPressed: isStopping.value ? null : onCancel,
+          ),
         const SizedBox(width: Grid.half),
         if (error.value case final message?)
           Expanded(
@@ -238,8 +260,9 @@ class VoiceNoteComposerRecorder extends HookConsumerWidget {
         const SizedBox(width: Grid.half),
         _RecorderButton(
           key: const ValueKey('voice-note-recorder-stop'),
+          dimension: inlineDictation ? 32 : 36,
           tooltip: 'Stop recording',
-          icon: BuzzIcons.square,
+          icon: inlineDictation ? Icons.stop_rounded : BuzzIcons.square,
           foreground: isDictation ? context.colors.onPrimary : Colors.white,
           background: isDictation
               ? context.colors.primary
@@ -266,6 +289,7 @@ Future<void> deleteDroppedVoiceNoteRecording(String path) async {
 class _RecorderButton extends StatelessWidget {
   const _RecorderButton({
     super.key,
+    required this.dimension,
     required this.tooltip,
     required this.icon,
     required this.foreground,
@@ -273,6 +297,7 @@ class _RecorderButton extends StatelessWidget {
     required this.onPressed,
   });
 
+  final double dimension;
   final String tooltip;
   final IconData icon;
   final Color foreground;
@@ -281,7 +306,7 @@ class _RecorderButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SizedBox.square(
-    dimension: 36,
+    dimension: dimension,
     child: IconButton(
       tooltip: tooltip,
       onPressed: onPressed == null

@@ -8732,7 +8732,7 @@ Future<void> _tapComposerControl(
   if (native.evaluate().isNotEmpty) {
     tester.widget<IosGlassNavigationButton>(native.at(index)).onPressed?.call();
   } else {
-    await tester.tap(find.byTooltip(semanticLabel));
+    await tester.tap(find.byTooltip(semanticLabel).at(index));
   }
 }
 

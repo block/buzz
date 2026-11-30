@@ -1,5 +1,4 @@
 import 'message_author_visibility.dart';
-
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 
 import 'message_swipe_reply.dart';
@@ -47,6 +46,7 @@ import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'compose_bar.dart';
 import 'composer_dock_size_reporter.dart';
+import 'composer_geometry.dart';
 import 'date_formatters.dart';
 import 'dm_channel_labels.dart';
 import 'day_divider.dart';

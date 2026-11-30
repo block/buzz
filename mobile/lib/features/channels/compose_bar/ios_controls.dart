@@ -1,10 +1,13 @@
 part of '../compose_bar.dart';
 
-/// Separate attachment and send circles flank the iOS text capsule.
+/// Actions share the glass surface with the message field.
 class _IosComposerControls extends StatelessWidget {
   const _IosComposerControls({
+    required this.dictationTurns,
     required this.child,
     required this.showSend,
+    required this.draft,
+    required this.onEmoji,
     required this.isSending,
     required this.canSend,
     required this.enabled,
@@ -15,77 +18,155 @@ class _IosComposerControls extends StatelessWidget {
   });
   final _AttachmentSurface attachmentSurface;
   final Widget child;
+  final String draft;
+  final VoidCallback onEmoji;
+  final Animation<double> dictationTurns;
   final bool showSend, isSending, canSend, enabled;
   final ValueChanged<BuildContext> onAttachments;
   final VoidCallback onSend, onVoiceNote;
 
   @override
   Widget build(BuildContext context) => TextFieldTapRegion(
-    child: Row(
-      key: const ValueKey('ios-composer-controls'),
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        _AttachmentTrigger(
-          key: const ValueKey('ios-composer-plus'),
-          size: 40,
-          enabled: enabled,
-          surface: attachmentSurface,
-          formattingOpen: false,
-          onTap: onAttachments,
-        ),
-        const SizedBox(width: 8),
-        Expanded(child: child),
-        ...[
-          const SizedBox(width: 8),
-          IosGlassNavigationButton(
-            icon: showSend
-                ? IosGlassNavigationIcon.send
-                : IosGlassNavigationIcon.microphone,
-            semanticLabel: showSend ? 'Send' : 'Dictate',
-            width: 40,
-            height: 40,
-            controlSize: 40,
-            iconSize: showSend ? 18 : 20,
-            isBusy: isSending,
-            backgroundColor: showSend ? context.colors.primary : null,
-            foregroundColor: showSend
-                ? context.colors.onPrimary
-                : context.colors.onSurface,
-            onPressed: showSend
-                ? (canSend && !isSending ? onSend : null)
-                : (enabled ? onVoiceNote : null),
-          ),
-        ],
-      ],
-    ),
-  );
-}
-
-class _IosEmptyComposerActions extends StatelessWidget {
-  const _IosEmptyComposerActions({
-    required this.onEmoji,
-    required this.enabled,
-  });
-  final VoidCallback onEmoji;
-  final bool enabled;
-
-  @override
-  Widget build(BuildContext context) => TextFieldTapRegion(
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final action in [('Emoji', BuzzIcons.smilePlus, onEmoji)])
-          SizedBox(
-            width: 28,
-            height: 28,
-            child: IconButton(
-              tooltip: action.$1,
-              padding: EdgeInsets.zero,
-              icon: Icon(action.$2, size: 20),
-              onPressed: enabled ? action.$3 : null,
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final transitionDuration = MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 160);
+        const buttonWidth = 32.0;
+        const leading = buttonWidth + 2;
+        const trailing = 2 * buttonWidth + Grid.xxs + 2;
+        final inlineWidth = math.max(
+          0.0,
+          constraints.maxWidth - leading - trailing - Grid.half * 2,
+        );
+        final painter = TextPainter(
+          text: TextSpan(text: draft, style: messageBodyTextStyle),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        )..layout(maxWidth: inlineWidth);
+        final stacked = painter.didExceedMaxLines || draft.contains('\n');
+        painter.dispose();
+        return Stack(
+          key: const ValueKey('ios-composer-controls'),
+          children: [
+            AnimatedSize(
+              duration: transitionDuration,
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: Padding(
+                // Lay out at the destination width once. Animating the width
+                // would rewrap the paragraph on every frame of a paste.
+                padding: EdgeInsets.only(
+                  left: stacked ? 0 : leading,
+                  right: stacked ? 0 : trailing,
+                  bottom: stacked ? buttonWidth : 0,
+                ),
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween(end: stacked ? 0.0 : leading),
+                  duration: transitionDuration,
+                  curve: Curves.easeOutCubic,
+                  builder: (context, x, field) => Transform.translate(
+                    offset: Offset(x - (stacked ? 0 : leading), 0),
+                    child: field,
+                  ),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: buttonWidth),
+                    child: Align(alignment: Alignment.centerLeft, child: child),
+                  ),
+                ),
+              ),
             ),
-          ),
-      ],
+            Positioned(
+              left: 0,
+              bottom: 0,
+              child: Center(
+                child: _AttachmentTrigger(
+                  turns: dictationTurns,
+                  key: const ValueKey('ios-composer-plus'),
+                  size: buttonWidth,
+                  enabled: enabled,
+                  surface: attachmentSurface,
+                  formattingOpen: false,
+                  onTap: onAttachments,
+                ),
+              ),
+            ),
+            Positioned(
+              right: buttonWidth + Grid.xxs,
+              bottom: 0,
+              width: buttonWidth,
+              child: Center(
+                child: SizedBox.square(
+                  dimension: buttonWidth,
+                  child: IconButton(
+                    tooltip: 'Emoji',
+                    style: _composerIconStyle,
+                    icon: const Icon(BuzzIcons.smilePlus, size: 22),
+                    onPressed: enabled ? onEmoji : null,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 0,
+              bottom: 0,
+              width: buttonWidth,
+              child: Center(
+                child: SizedBox.square(
+                  dimension: buttonWidth,
+                  child: AnimatedSwitcher(
+                    duration: transitionDuration,
+                    switchInCurve: Curves.easeOutCubic,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: ScaleTransition(scale: animation, child: child),
+                    ),
+                    layoutBuilder: (current, previous) => Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        for (final outgoing in previous)
+                          ExcludeSemantics(
+                            child: IgnorePointer(child: outgoing),
+                          ),
+                        ?current,
+                      ],
+                    ),
+                    child: showSend
+                        ? IosGlassNavigationButton(
+                            icon: IosGlassNavigationIcon.send,
+                            semanticLabel: 'Send',
+                            width: buttonWidth,
+                            height: buttonWidth,
+                            controlSize: 32,
+                            iconSize: 22,
+                            backgroundColor: context.colors.primary,
+                            foregroundColor: context.colors.onPrimary,
+                            isBusy: isSending,
+                            onPressed: canSend && !isSending ? onSend : null,
+                          )
+                        : IconButton(
+                            tooltip: 'Dictate',
+                            style: _composerIconStyle,
+                            icon: const Icon(BuzzIcons.mic, size: 22),
+                            onPressed: enabled ? onVoiceNote : null,
+                          ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     ),
   );
 }
+
+const _composerIconStyle = ButtonStyle(
+  padding: WidgetStatePropertyAll(EdgeInsets.zero),
+  backgroundColor: WidgetStatePropertyAll(Colors.transparent),
+  overlayColor: WidgetStatePropertyAll(Colors.transparent),
+  shadowColor: WidgetStatePropertyAll(Colors.transparent),
+  side: WidgetStatePropertyAll(BorderSide.none),
+  splashFactory: NoSplash.splashFactory,
+);

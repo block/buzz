@@ -82,7 +82,7 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
       glassTintColorValue: (arguments?["glassTintColor"] as? NSNumber)?.uint32Value
     )
     applyInterfaceStyle(from: arguments?["brightness"])
-    applyCornerConfiguration(minimumRadius: minimumRadius, capsule: arguments?["capsule"] as? Bool == true)
+    applyCornerConfiguration(minimumRadius: minimumRadius, capsule: arguments?["capsule"] as? Bool == true, fixedRadius: arguments?["fixedRadius"] as? Bool == true)
 
     (rootView as? ConcentricSurfaceRootView)?.onLayout = { [weak self] in
       guard let self else { return }
@@ -136,7 +136,8 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
         let update = {
           self.applyCornerConfiguration(
             minimumRadius: minimumRadius.doubleValue,
-            capsule: arguments["capsule"] as? Bool == true
+            capsule: arguments["capsule"] as? Bool == true,
+            fixedRadius: arguments["fixedRadius"] as? Bool == true
           )
           self.surfaceView.layoutIfNeeded()
         }
@@ -177,8 +178,12 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
     rootView.backgroundColor = .clear
   }
 
-  private func applyCornerConfiguration(minimumRadius: CGFloat, capsule: Bool) {
+  private func applyCornerConfiguration(minimumRadius: CGFloat, capsule: Bool, fixedRadius: Bool) {
     if #available(iOS 26.0, *) {
+      if fixedRadius {
+        surfaceView.cornerConfiguration = .uniformCorners(radius: .fixed(minimumRadius))
+        return
+      }
       if capsule {
         surfaceView.cornerConfiguration = .capsule()
         return

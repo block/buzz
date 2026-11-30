@@ -517,7 +517,6 @@ class ComposeBar extends HookConsumerWidget {
         !isSending.value &&
         uploadingCount.value == 0;
 
-    // Send the message.
     Future<void> send() async {
       if (!canSend()) return;
       // A draft saved by an earlier Buzz yields to member names first.
@@ -1055,6 +1054,8 @@ class ComposeBar extends HookConsumerWidget {
         iosAttachmentPopover
             .present(
               sourceContext: triggerContext,
+              composerKey: sendSurfaceKey,
+              expandedWidth: context.size!.width - 2 * composerHorizontalGutter,
               onCapture: (image) => retainAndQueueImages([image]),
               onChoosePhotos: retainAndQueueImages,
               onAllPhotos: () => chooseAttachment(() async {
@@ -1085,7 +1086,7 @@ class ComposeBar extends HookConsumerWidget {
       isEmojiPickerOpen,
       insertEmoji,
     );
-
+    final turns = _useDictationTurns(voiceNote, reducedMotion);
     return _ComposerDockFrame(
       expansionAnimation: composerExpansionController,
       hasDraft: draftText.isNotEmpty,
@@ -1141,7 +1142,8 @@ class ComposeBar extends HookConsumerWidget {
                     interactionLocked || (draftMembers != null && sending),
                 child: _ComposeBarLayout(
                   surfaceKey: sendSurfaceKey,
-                  voiceNoteRecorder: voiceNote.recorder,
+                  voiceNoteRecorder: voiceNote.buildRecorder(turns: turns),
+                  dictationTurns: turns,
                   keyboardToolbar: defaultTargetPlatform == TargetPlatform.iOS,
                   onTextTap: () {
                     inputTool.value = null;

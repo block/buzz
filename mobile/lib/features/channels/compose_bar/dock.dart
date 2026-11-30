@@ -122,7 +122,9 @@ class _ComposerDockFrame extends HookWidget {
                     padding: EdgeInsets.symmetric(
                       horizontal: forceFullWidth
                           ? recordingGutterDelta * compactPositionProgress
-                          : 0,
+                          : hasDraft
+                          ? 0
+                          : closedComposerExtraInset * compactPositionProgress,
                     ),
                     child: FractionallySizedBox(
                       key: const ValueKey('composer-width-transition'),

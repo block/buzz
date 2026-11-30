@@ -8089,15 +8089,7 @@ void main() {
         );
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           final originalBottom = tester.getBottomLeft(latestMessage).dy;
-          tester
-              .widget<IosGlassNavigationButton>(
-                find.byWidgetPredicate(
-                  (widget) =>
-                      widget is IosGlassNavigationButton &&
-                      widget.semanticLabel == 'Add attachment',
-                ),
-              )
-              .onPressed!();
+          await tester.tap(find.byTooltip('Add attachment'));
           await tester.pump();
           for (var frame = 0; frame < 14; frame++) {
             await tester.pump(const Duration(milliseconds: 16));
@@ -16810,9 +16802,7 @@ void main() {
       expect(
         payload()['titleMaxWidth'],
         closeTo(
-          tester
-                  .getSize(find.byKey(const ValueKey('ios-composer-controls')))
-                  .width *
+          tester.getSize(find.byKey(const ValueKey('composer-surface'))).width *
               2 /
               3,
           0.5,
@@ -17047,9 +17037,7 @@ void main() {
           payload['titleMaxWidth'],
           closeTo(
             tester
-                    .getSize(
-                      find.byKey(const ValueKey('ios-composer-controls')),
-                    )
+                    .getSize(find.byKey(const ValueKey('composer-surface')))
                     .width *
                 2 /
                 3,
