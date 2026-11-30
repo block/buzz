@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use buzz_db::{search_backfill, search_outbox, Db, DbError};
 use tracing::{debug, error, info, warn};
 
-use crate::opensearch::SearchIndex;
+use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
 use crate::SearchError;
 use buzz_core::CommunityId;
 
@@ -91,6 +91,7 @@ pub struct Indexer {
     backfill_bound: i64,
     workers: usize,
     new_index_settle: Duration,
+    leading: Arc<AtomicBool>,
 }
 
 impl Indexer {
@@ -103,7 +104,14 @@ impl Indexer {
             backfill_bound: BACKFILL_OUTBOX_BOUND,
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
+            leading: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether [`Indexer::run`] holds the indexer lease right now. The flag
+    /// lags a lost lease by at most one pass.
+    pub fn leading(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.leading)
     }
 
     /// Leave a new index alone for `settle` after its creation instead of
@@ -265,7 +273,13 @@ impl Indexer {
             let community = batch.community();
             let outcome = match self
                 .index
-                .write(community, &batch.documents, &batch.removed, batch.version)
+                .write_within(
+                    community,
+                    &batch.documents,
+                    &batch.removed,
+                    batch.version,
+                    write_budget(batch.idle_limit),
+                )
                 .await
             {
                 Ok(outcome) => outcome,
@@ -420,6 +434,7 @@ impl Indexer {
                 if !guard.is_live().await {
                     warn!("search indexer lease session lost; re-electing");
                     leader = None;
+                    self.leading.store(false, Ordering::Relaxed);
                 }
             }
             if leader.is_none() {
@@ -427,6 +442,7 @@ impl Indexer {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
                         leader = Some(acquired);
+                        self.leading.store(true, Ordering::Relaxed);
                         settled = false;
                         failures = 0;
                         self.publish_backfill_progress().await;
@@ -467,6 +483,14 @@ impl Indexer {
     }
 }
 
+/// How long a batch's index write may take in all. The batch's transaction
+/// is idle meanwhile, so the write must end well before Postgres would end
+/// an idle transaction (`idle_limit`): past that the batch is lost with its
+/// request still in flight, and every retry is lost the same way.
+fn write_budget(idle_limit: Option<Duration>) -> Duration {
+    idle_limit.map_or(BULK_TIMEOUT, |limit| BULK_TIMEOUT.min(limit.mul_f64(0.75)))
+}
+
 /// The wait before the next attempt: the poll interval, doubled per
 /// consecutive failure up to [`MAX_BACKOFF`], scaled by a random factor
 /// between one half and one.
@@ -480,6 +504,19 @@ fn backoff(failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_budget_ends_well_before_the_idle_limit() {
+        assert_eq!(write_budget(None), Duration::from_secs(60));
+        assert_eq!(
+            write_budget(Some(Duration::from_secs(60))),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            write_budget(Some(Duration::from_secs(120))),
+            Duration::from_secs(60)
+        );
+    }
 
     #[test]
     fn backoff_grows_to_a_cap_with_jitter() {
