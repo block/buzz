@@ -1498,7 +1498,8 @@ fn filter_to_query_params(
     }
 }
 
-/// `#t` (channel type and labels) and `#P` (creator) values to match in SQL
+/// `#t` (channel type and labels), `#P` (creator) and `#l` (community labels
+/// such as `official`) values to match in SQL
 /// before `LIMIT`, when every filter kind is a relay-signed group-state kind
 /// (39000–39003). Without this, a page of the newest group-state events is
 /// read first and the tag match runs after it, so a selective
@@ -1515,6 +1516,7 @@ fn group_state_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
     [
         nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
         nostr::SingleLetterTag::uppercase(nostr::Alphabet::P),
+        nostr::SingleLetterTag::lowercase(nostr::Alphabet::L),
     ]
     .into_iter()
     .filter_map(|key| {

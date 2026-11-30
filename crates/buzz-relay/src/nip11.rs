@@ -34,6 +34,11 @@ pub struct RelayInfo {
     /// admins/owners via the kind:9033 command. Omitted when no icon is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Who may create shared channels in the community (`"members"` or
+    /// `"maintainers"`), set with kind:9037. Omitted on unresolved hosts or
+    /// when the lookup fails; the relay enforces the policy either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_creation: Option<String>,
     /// Host-bound atomic read-state snapshot capability; absent on unresolved hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_state_snapshot: Option<serde_json::Value>,
@@ -215,7 +220,7 @@ impl RelayInfo {
     /// `self`. Pass `Some` whenever the relay has a stable signing key.
     ///
     /// `icon` is the community's workspace icon (see
-    /// [`workspace_icon_for_tenant`]) — a host-scoped scalar, pre-fetched by
+    /// `Db::get_community_metadata`) — a host-scoped scalar, pre-fetched by
     /// the caller so `build` itself stays static-input.
     ///
     /// `advertise_nip43` controls whether NIP-43 (relay membership) is added
@@ -268,6 +273,9 @@ impl RelayInfo {
             "buzz-unlisted-channels".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
+            // kind:9034 community grants, kind:9037 channel creation policy
+            // and kind:9002 `official` (NOSTR.md, Community maintainers).
+            "buzz-community-maintainers".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -296,6 +304,7 @@ impl RelayInfo {
             name: "Buzz Relay".to_string(),
             description: "Buzz — private team communication relay".to_string(),
             icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            channel_creation: None,
             read_state_snapshot: None,
             membership_snapshot: None,
             membership_public: None,
@@ -460,10 +469,15 @@ pub(crate) async fn nip11_document(
     }
     let (relay_self, advertise_nip43) = nip11_facts(state);
     let tenant = policy.tenant(raw_host);
-    let icon = match tenant.as_ref() {
-        Some(tenant) => workspace_icon_for_tenant(state, tenant).await,
+    let metadata = match tenant.as_ref() {
+        Some(tenant) => state
+            .db
+            .get_community_metadata(tenant.community())
+            .await
+            .ok(),
         None => None,
     };
+    let icon = metadata.as_ref().and_then(|metadata| metadata.icon.clone());
     let admin_api = admin_api_advertisement(state.config.admin.as_ref());
     let advertise_fi = state.config.nip_fi.mode.evaluates() || policy.required;
     let mut info = RelayInfo::build(
@@ -482,6 +496,9 @@ pub(crate) async fn nip11_document(
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
     if let Some(tenant) = tenant.as_ref() {
+        info.channel_creation = metadata
+            .as_ref()
+            .map(|metadata| metadata.channel_creation.as_str().to_owned());
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {
                 fi["public_profile"] = profile;
@@ -543,20 +560,6 @@ pub(crate) async fn nip11_document(
         info.push = Some(push);
     }
     Ok(info)
-}
-
-/// Fetch the icon for the same immutable tenant that supplied NIP-11 policy.
-/// A decoration lookup failure omits the icon.
-async fn workspace_icon_for_tenant(
-    state: &crate::state::AppState,
-    tenant: &buzz_core::TenantContext,
-) -> Option<String> {
-    state
-        .db
-        .get_community_icon(tenant.community())
-        .await
-        .ok()
-        .flatten()
 }
 
 /// Derives the two NIP-11 facts that depend on runtime config:

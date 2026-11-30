@@ -745,7 +745,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join, official)"
                 ));
             }
 
@@ -820,44 +820,43 @@ pub async fn validate_admin_event(
                 }
             }
 
-            // `auto_join` is a community setting, not a channel one: the
-            // relay joins every new community member into the channel. So it
-            // takes the actor's *relay* role (owner or admin), not a channel
-            // role, and the actor need not be a channel member. Only a
-            // stream channel can be a default channel; the open-and-
-            // unarchived requirement (just open, for `false`) is decided in
-            // the write, under the channel row lock, on the state the event
-            // leaves behind.
-            let mut sets_auto_join = false;
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "auto_join" {
-                    match t.content() {
-                        Some("true") | Some("false") => sets_auto_join = true,
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid auto_join value: {v} (must be \"true\" or \"false\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("auto_join tag must have a value"));
-                        }
-                    }
-                }
-            }
-            if sets_auto_join {
-                let relay_role = state
-                    .db
-                    .get_relay_member(tenant.community(), &event.pubkey.to_hex())
-                    .await?
-                    .map(|m| m.role);
-                if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
+            // `auto_join` and `official` are community settings, not channel
+            // ones: `auto_join` joins every new community member into the
+            // channel, and `official` lists it to every member as one they can
+            // trust. So they take the actor's community authority (owner or
+            // admin; for `official` also maintainer), not a channel role, and
+            // the actor need not be a channel member. The open-and-unarchived
+            // (and, for `official`, listed) requirement is decided in the
+            // write, under the channel row lock, on the state the event leaves
+            // behind.
+            let sets_auto_join = bool_metadata_tag(event, "auto_join")?.is_some();
+            let sets_official = bool_metadata_tag(event, "official")?.is_some();
+            if sets_auto_join || sets_official {
+                let authority =
+                    community_authority(state, tenant.community(), &event.pubkey.to_hex()).await?;
+                if sets_auto_join && !authority.is_steward() {
                     return Err(anyhow::anyhow!(
                         "actor not authorized: auto_join requires a relay owner or admin"
                     ));
                 }
-                if channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str() {
+                if sets_official && !authority.may_maintain_channels() {
+                    return Err(anyhow::anyhow!(
+                        "actor not authorized: official requires a community owner, admin or maintainer"
+                    ));
+                }
+                if sets_auto_join
+                    && channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str()
+                {
                     return Err(anyhow::anyhow!(
                         "auto_join is only available on stream channels"
+                    ));
+                }
+                if sets_official
+                    && channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str()
+                    && channel.channel_type != buzz_db::channel::ChannelType::Forum.as_str()
+                {
+                    return Err(anyhow::anyhow!(
+                        "official is only available on stream and forum channels"
                     ));
                 }
             }
@@ -894,8 +893,8 @@ pub async fn validate_admin_event(
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted
             // require owner/admin; topic/purpose allow any member who may
-            // post; auto_join was decided above by relay role, so an event
-            // carrying only that tag needs neither.
+            // post; auto_join and official were decided above by community
+            // authority, so an event carrying only those tags needs neither.
             let has_member_tag = event
                 .tags
                 .iter()
@@ -949,7 +948,7 @@ pub async fn validate_admin_event(
                 } else {
                     Err(anyhow::anyhow!("only members can change topic or purpose"))
                 }
-            } else if sets_auto_join {
+            } else if sets_auto_join || sets_official {
                 Ok(())
             } else {
                 // Every recognized tag must be authorized by one of the arms
@@ -1499,7 +1498,57 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 
 /// kind:9002 tags that a relay owner or admin may change, whatever their
 /// channel role.
-const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join", "official"];
+
+/// The value of a kind:9002 `["<name>", "true"|"false"]` tag, refusing any
+/// other value. `None` when the event has no such tag.
+fn bool_metadata_tag(event: &Event, name: &str) -> anyhow::Result<Option<bool>> {
+    let mut value = None;
+    for t in event.tags.iter().filter(|t| t.kind().to_string() == name) {
+        value = Some(match t.content() {
+            Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(anyhow::anyhow!(
+                    "invalid {name} value: {v} (must be \"true\" or \"false\")"
+                ));
+            }
+            None => return Err(anyhow::anyhow!("{name} tag must have a value")),
+        });
+    }
+    Ok(value)
+}
+
+/// The community role and grants of `pubkey_hex` in `community`. A pubkey
+/// with no roster row has no authority.
+pub(crate) async fn community_authority(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey_hex: &str,
+) -> anyhow::Result<buzz_core::community::CommunityAuthority> {
+    Ok(state
+        .db
+        .get_relay_member(community, pubkey_hex)
+        .await?
+        .map(|member| member.authority())
+        .unwrap_or_default())
+}
+
+/// Whether the community's channel creation policy keeps `pubkey_hex` from
+/// creating shared channels.
+pub(crate) async fn shared_creation_restricted(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey_hex: &str,
+) -> anyhow::Result<bool> {
+    let policy = state.db.get_channel_creation_policy(community).await?;
+    if policy == buzz_core::community::ChannelCreationPolicy::Members {
+        return Ok(false);
+    }
+    Ok(!community_authority(state, community, pubkey_hex)
+        .await?
+        .may_create_shared_channel(policy))
+}
 
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
@@ -2114,7 +2163,14 @@ pub(crate) async fn persist_put_user(
         .collect();
     let (stored, results) = match state
         .db
-        .put_members_with_event(tenant.community(), channel_id, event, &puts, thread_meta)
+        .put_members_with_event(
+            tenant.community(),
+            channel_id,
+            event,
+            &puts,
+            thread_meta,
+            shared_creation_restricted(state, tenant.community(), &actor_hex).await?,
+        )
         .await?
     {
         buzz_db::channel_members::MemberPutEventWrite::Applied { stored, results } => {
@@ -2361,6 +2417,13 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid auto_join value: {val}")),
                 });
             }
+            "official" => {
+                edit.columns.official = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid official value: {val}")),
+                });
+            }
             "ttl" => {
                 // Empty string clears the TTL (permanent); otherwise it is a
                 // positive integer of seconds, validated during authorization.
@@ -2405,6 +2468,11 @@ pub(crate) async fn persist_edit_metadata(
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
+    // Opening a private channel can make it shared; the store decides that
+    // under the row lock, on the visibility the event leaves behind.
+    edit.shared_creation_restricted = edit.columns.visibility.as_deref()
+        == Some(buzz_db::channel::ChannelVisibility::Open.as_str())
+        && shared_creation_restricted(state, tenant.community(), &actor_hex).await?;
 
     let now = chrono::Utc::now();
     let mut notices = Vec::new();
@@ -2436,6 +2504,11 @@ pub(crate) async fn persist_edit_metadata(
     if let Some(auto_join) = edit.columns.auto_join {
         notices.push(serde_json::json!({
             "type": "auto_join_changed", "actor": actor_hex, "auto_join": auto_join
+        }));
+    }
+    if let Some(official) = edit.columns.official {
+        notices.push(serde_json::json!({
+            "type": "official_changed", "actor": actor_hex, "official": official
         }));
     }
     if let Some(ttl_seconds) = edit.columns.ttl_seconds {

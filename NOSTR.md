@@ -258,6 +258,63 @@ with a NIP-OA owner, a NIP-FI agent token, or a stored agent owner joins
 nothing. A membership write that fails leaves no row, so the next admission
 tries that channel again.
 
+### Community maintainers
+
+A community member has one role (`owner`, `admin` or `member`) and any number
+of **grants**. A grant adds one area of authority without the rest of an
+admin's, and never changes a channel role:
+
+- `maintainer` — may create shared channels when the community restricts
+  creation, and may mark channels official.
+- `moderator` — reserved for community moderation.
+
+Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
+`["grant", "maintainer"|"moderator", "true"|"false"]`. The target must already
+be a member of the community. An owner may change the grants of admins and
+members; an admin only of members; nobody changes an owner's. The relay
+decides the target's role under the roster row lock. The kind:13534 roster
+lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
+A relay older than this feature that rebuilds the roster leaves the `grant`
+tags out until the next change; the relay enforces grants from its own table
+either way.
+
+**Channel creation policy.** Owners and admins set it with **kind:9037**
+`["channel_creation", "members"|"maintainers"]`, and NIP-11 serves it as
+`channel_creation`. `members`, the default, keeps today's behavior. Under
+`maintainers`, only owners, admins and maintainers may make a **shared**
+channel: a stream, forum, system or workflow channel that is open, or private
+with a member who is neither its creator nor one of the creator's own NIP-OA
+agents. Guests count: a Viewing-only reader is a reader. Everyone else may
+still create DMs and **personal** channels (private, holding only the creator
+and the creator's agents), such as a Solo chat. The relay judges what an
+operation produces, never a label, and refuses with `restricted: only
+community owners, admins and maintainers may create shared channels`:
+
+- kind:9007 that would create a shared channel;
+- kind:9002 that would open a personal channel, decided under the channel row
+  lock on the visibility the event leaves behind;
+- kind:9000 that would add someone other than the creator's own agents to a
+  personal channel, decided under the channel membership lock.
+
+Channels that were already shared keep their edits, membership changes and
+owners. Relabelling a personal channel changes nothing about who can read it,
+so it stays allowed.
+
+**Official channels.** Owners, admins and maintainers mark an open stream or
+forum channel official with kind:9002 `["official", "true"|"false"]`. Like
+`auto_join`, it takes community authority, not a channel role, and the actor
+need not be a channel member; other tags in the same event still need their
+own authority. `true` needs a channel the event leaves open, listed and
+unarchived; either value needs it open. kind:39000 carries the NIP-32 labels
+`["L", "buzz.community"]` and `["l", "official", "buzz.community"]` only while
+the channel is official, open, listed and unarchived. Designation joins nobody
+and changes no access, posting rights or notifications; each change is
+announced by one kind:40099 `official_changed` system message. Clients find
+every official channel a member can read, joined or not, with
+`{"kinds":[39000], "#l":["official"]}`, which the relay matches in SQL before
+`limit`. Treat a complete result as the whole set and a result that reaches
+`limit` as partial.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -267,7 +324,7 @@ All discovery events include a `d` tag set to the channel UUID (NIP-29 addressab
 
 | Kind | Tags | Content |
 |------|------|---------|
-| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels only); `unlisted` (unlisted channels); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
+| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels only); `unlisted` (unlisted channels); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)); `L=buzz.community` and `l=official` (official channels, see [Community maintainers](#community-maintainers)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
 | **39001** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags with role label (`owner`, `admin`) | Admin list |
 | **39002** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags for all members | Member list |
 
@@ -542,6 +599,8 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9031 | Remove member | `["p", "<hex-pubkey>"]`, optional `["role", "member\|admin"]` |
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
+| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer\|moderator", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
+| 9037 | Set community settings | `["channel_creation", "members\|maintainers"]` |
 
 Example using `nak`:
 

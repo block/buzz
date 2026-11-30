@@ -14,6 +14,16 @@ pub(super) const SERVING_HOST_QUERY: &str = "SELECT id, host, requires_nip_fi, p
     FROM communities WHERE lower(host) = lower($1)
     AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'";
 
+/// A community's NIP-11 decoration, read together so discovery takes one
+/// checkout.
+#[derive(Debug, Clone, Default)]
+pub struct CommunityMetadata {
+    /// The workspace icon, if set.
+    pub icon: Option<String>,
+    /// Who may create shared channels.
+    pub channel_creation: buzz_core::community::ChannelCreationPolicy,
+}
+
 /// Community host-map row returned by [`Db::lookup_community_by_host`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityRecord {
@@ -456,22 +466,31 @@ impl Db {
     /// validated and size-capped at that write path.
     #[datastore_span(name = "get_community_icon", system = "postgresql")]
     pub async fn get_community_icon(&self, community_id: CommunityId) -> Result<Option<String>> {
-        let row = sqlx::query(
-            r#"
-            SELECT icon
-            FROM communities
-            WHERE id = $1
-            "#,
-        )
-        .bind(community_id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await?;
+        Ok(self.get_community_metadata(community_id).await?.icon)
+    }
 
-        Ok(row
-            .map(|row| row.try_get::<Option<String>, _>("icon"))
-            .transpose()?
-            .flatten()
-            .filter(|icon| !icon.is_empty()))
+    /// Returns the community's NIP-11 decoration. A missing community reads
+    /// as the default.
+    #[datastore_span(name = "get_community_metadata", system = "postgresql")]
+    pub async fn get_community_metadata(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<CommunityMetadata> {
+        let row = sqlx::query("SELECT icon, channel_creation FROM communities WHERE id = $1")
+            .bind(community_id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(CommunityMetadata::default());
+        };
+        let icon: Option<String> = row.try_get("icon")?;
+        let channel_creation: String = row.try_get("channel_creation")?;
+        Ok(CommunityMetadata {
+            icon: icon.filter(|icon| !icon.is_empty()),
+            channel_creation: buzz_core::community::ChannelCreationPolicy::parse_fail_closed(
+                &channel_creation,
+            ),
+        })
     }
 
     /// Sets or clears (`None`) the community's workspace icon.
@@ -495,6 +514,48 @@ impl Db {
         )
         .bind(community_id.as_uuid())
         .bind(icon)
+        .execute(&mut *connection)
+        .await?
+        .rows_affected();
+        if affected != 1 {
+            return Err(DbError::AccessDenied(format!(
+                "community {community_id} is missing or write-fenced"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns who may create shared channels in the community. A missing
+    /// community reads as the default.
+    #[datastore_span(name = "get_channel_creation_policy", system = "postgresql")]
+    pub async fn get_channel_creation_policy(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<buzz_core::community::ChannelCreationPolicy> {
+        Ok(self
+            .get_community_metadata(community_id)
+            .await?
+            .channel_creation)
+    }
+
+    /// Sets who may create shared channels in the community.
+    #[datastore_span(name = "set_channel_creation_policy", system = "postgresql")]
+    pub async fn set_channel_creation_policy(
+        &self,
+        community_id: CommunityId,
+        policy: buzz_core::community::ChannelCreationPolicy,
+    ) -> Result<()> {
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let affected = sqlx::query(
+            "UPDATE communities SET channel_creation = $2 \
+             WHERE id = $1 AND deletion_state = 'active' AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(policy.as_str())
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -1097,7 +1158,10 @@ mod postgres_tests {
             "list_communities_owned_by",
             "lookup_community_host",
             "get_community_icon",
+            "get_community_metadata",
             "set_community_icon",
+            "get_channel_creation_policy",
+            "set_channel_creation_policy",
             "ensure_configured_community",
             "create_community_with_owner",
             "archive_community_owned_by",
