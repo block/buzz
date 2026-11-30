@@ -127,36 +127,39 @@ class _ComposeBarLayout extends HookWidget {
           ? 'composer-voice-note-preview-content'
           : 'composer-standard-content',
     );
-    final accessories = <Widget>[
-      if (attachments.isNotEmpty) ...[
-        _AttachmentStrip(
-          attachments: attachments,
-          onRemove: onRemoveAttachment,
-        ),
-        const SizedBox(height: Grid.xxs),
-      ],
-      if (uploadError case final error?) ...[
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Text(
-            error,
+    final attachmentStrip = attachments.isEmpty
+        ? null
+        : _AttachmentStrip(
+            attachments: attachments,
+            onRemove: onRemoveAttachment,
+          );
+    final errorLabel = uploadError == null
+        ? null
+        : Text(
+            uploadError!,
             style: messageCaptionTextStyle.copyWith(
               color: context.colors.error,
             ),
-          ),
-        ),
-        const SizedBox(height: Grid.xxs),
-      ],
-    ];
+          );
     final composerContent = Column(
       key: contentKey,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (!(isExpanded && keyboardToolbar)) ...accessories,
+        if (!(isExpanded && keyboardToolbar)) ...[
+          if (attachmentStrip != null) ...[
+            attachmentStrip,
+            const SizedBox(height: Grid.xxs),
+          ],
+          if (errorLabel != null) ...[
+            Align(alignment: Alignment.centerLeft, child: errorLabel),
+            const SizedBox(height: Grid.xxs),
+          ],
+        ],
         // Keep the inactive state outside the focus system.
         if (isExpanded && keyboardToolbar)
           _IosEditingContent(
-            accessories: accessories,
+            attachmentStrip: attachmentStrip,
+            errorLabel: errorLabel,
             editor: _buildTextField(context),
           )
         else if (isExpanded)
@@ -636,9 +639,14 @@ class _ComposeBarLayout extends HookWidget {
 /// Size to the draft, allowing scrolling earlier when a landscape keyboard
 /// leaves too little room for the editor and its controls.
 class _IosEditingContent extends HookWidget {
-  const _IosEditingContent({required this.accessories, required this.editor});
+  const _IosEditingContent({
+    required this.attachmentStrip,
+    required this.errorLabel,
+    required this.editor,
+  });
 
-  final List<Widget> accessories;
+  final Widget? attachmentStrip;
+  final Widget? errorLabel;
   final Widget editor;
 
   @override
@@ -663,41 +671,77 @@ class _IosEditingContent extends HookWidget {
       };
     }, [view]);
     final size = MediaQuery.sizeOf(context);
-    final limited = size.width > size.height && keyboardInset.value > 0;
+    final landscape = size.width > size.height;
     final safeTop = view.viewPadding.top / view.devicePixelRatio;
     final gutter = MediaQuery.viewPaddingOf(context).bottom + Grid.xxs;
-    // The stacked controls take 32 points plus six points of surface inset
-    // on each edge. Keep the navigation bar clear when space permits.
-    final maxHeight = limited
-        ? math.max(
-            28.0,
-            size.height -
-                keyboardInset.value -
-                safeTop -
-                kToolbarHeight -
-                gutter -
-                44,
-          )
-        : double.infinity;
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (accessories.isNotEmpty)
-            ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight - 28),
-              child: SingleChildScrollView(
-                primary: false,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: accessories,
-                ),
+    final available = size.height - keyboardInset.value - safeTop - gutter;
+    // The stacked controls and glass consume 44 points outside the editor.
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final minEditor = useMemoized(() {
+      final line = TextPainter(
+        text: const TextSpan(text: 'M', style: messageBodyTextStyle),
+        textScaler: scaler,
+        textDirection: direction,
+      )..layout();
+      final height = line.height.ceilToDouble() + 2 * Grid.half + 2;
+      line.dispose();
+      return height;
+    }, [scaler, direction]);
+    final keyboardOpen = keyboardInset.value > 0;
+    final maxHeight = !keyboardOpen
+        ? double.infinity
+        : landscape
+        ? math.max(minEditor, available - 44)
+        : math.max(minEditor, available / 2 - 44);
+    final inlineAttachment =
+        keyboardOpen &&
+        attachmentStrip != null &&
+        (landscape || maxHeight < minEditor * 2 + 80);
+    final errorBudget = math.max(
+      0.0,
+      maxHeight -
+          minEditor -
+          (attachmentStrip != null && !inlineAttachment ? 80 : 0),
+    );
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!inlineAttachment && attachmentStrip != null) ...[
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: math.max(
+                0,
+                maxHeight -
+                    minEditor -
+                    Grid.xxs -
+                    (errorLabel == null ? 0 : minEditor),
               ),
             ),
-          Flexible(child: Center(heightFactor: 1, child: editor)),
+            child: attachmentStrip,
+          ),
+          const SizedBox(height: Grid.xxs),
         ],
-      ),
+        if (errorLabel != null)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: errorBudget),
+            child: SingleChildScrollView(primary: false, child: errorLabel),
+          ),
+        Flexible(child: Center(heightFactor: 1, child: editor)),
+      ],
+    );
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: inlineAttachment
+          ? Row(
+              children: [
+                SizedBox(width: 72, child: attachmentStrip),
+                const SizedBox(width: Grid.xxs),
+                Expanded(child: content),
+              ],
+            )
+          : content,
     );
   }
 }

@@ -1118,10 +1118,33 @@ void iosControlsTests() {
       await tester.pumpAndSettle();
       expect(find.text('Unable to read pasted image'), findsOneWidget);
       expectSendReachable();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 273);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Remove attachment').hitTestable(), findsOneWidget);
+      expect(
+        find.text('Unable to read pasted image').hitTestable(),
+        findsOneWidget,
+      );
+      await tester.enterText(field, List.filled(14, 'Another line').join('\n'));
+      await tester.pumpAndSettle();
+      final editable = tester
+          .state<EditableTextState>(find.byType(EditableText))
+          .renderEditable;
+      final value = tester.widget<TextField>(field).controller!.value;
+      final caret = editable.getLocalRectForCaret(value.selection.extent);
+      expect(caret.top, greaterThanOrEqualTo(-1));
+      expect(caret.bottom, lessThanOrEqualTo(editable.size.height + 1));
       final limitedHeight = tester.getSize(field).height;
       tester.view.physicalSize = const Size(390, 844);
       await tester.pumpAndSettle();
       expect(tester.getSize(field).height, greaterThan(limitedHeight));
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(composer).top, greaterThan(124 + 32));
+      expect(find.byTooltip('Remove attachment').hitTestable(), findsOneWidget);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
