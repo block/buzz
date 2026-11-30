@@ -177,6 +177,7 @@ class _ComposeBarLayout extends HookWidget {
                     button: true,
                     label: resolvedHint,
                     child: GestureDetector(
+                      key: const ValueKey('collapsed-composer-input'),
                       behavior: HitTestBehavior.opaque,
                       onTap: () => _runComposerAction(onExpand),
                       child: Padding(
@@ -200,7 +201,15 @@ class _ComposeBarLayout extends HookWidget {
                                   ),
                                   child: SingleChildScrollView(
                                     primary: false,
-                                    child: inactiveText,
+                                    child: controller.bindings.isEmpty
+                                        ? inactiveText
+                                        : Text.rich(
+                                            controller.buildTextSpan(
+                                              context: context,
+                                              style: inactiveText.style,
+                                              withComposing: false,
+                                            ),
+                                          ),
                                   ),
                                 )
                               : inactiveText,
