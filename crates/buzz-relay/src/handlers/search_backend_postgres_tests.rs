@@ -187,7 +187,7 @@ impl Fixture {
                 .expect("timestamp"),
             content: content.into(),
             channel_type: Some("stream".into()),
-            author_is_agent: false,
+            author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
         };

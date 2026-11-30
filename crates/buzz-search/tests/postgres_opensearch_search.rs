@@ -1471,7 +1471,7 @@ fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocument {
         created_at: signed_at(event),
         content: content.into(),
         channel_type: Some("stream".into()),
-        author_is_agent: false,
+        author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
     }
