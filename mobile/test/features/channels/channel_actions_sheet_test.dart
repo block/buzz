@@ -2,7 +2,6 @@ import 'package:buzz/shared/widgets/bottom_up_page_route.dart';
 import 'package:buzz/shared/huddle/huddle_session.dart';
 import 'package:buzz/features/channels/huddle_lifecycle_provider.dart';
 import 'package:buzz/features/channels/me/me_chat_settings.dart';
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -263,8 +262,9 @@ void main() {
             soloDetails: soloDetails,
             sectionOverrides: [
               relaySessionProvider.overrideWith(() => discovery),
-              huddleLifecycleProvider('channel-id')
-                  .overrideWith((ref) => Stream.value([])),
+              huddleLifecycleProvider(
+                'channel-id',
+              ).overrideWith((ref) => Stream.value([])),
               huddleSessionProvider.overrideWithBuild(
                 (ref, notifier) => session,
               ),
@@ -490,8 +490,9 @@ void main() {
         ProviderScope(
           overrides: [
             currentPubkeyProvider.overrideWith((ref) => _currentPubkey),
-            channelMembersProvider(channel.id)
-                .overrideWith((ref) async => const <ChannelMember>[]),
+            channelMembersProvider(
+              channel.id,
+            ).overrideWith((ref) async => const <ChannelMember>[]),
             agentOwnersProvider.overrideWithValue(
               const AsyncValue.data(<String, String>{}),
             ),
@@ -710,8 +711,9 @@ void main() {
       await tester.tap(find.text('Open actions'));
       await tester.pumpAndSettle();
       void lock() =>
-          (ProviderScope.containerOf(tester.element(find.text('Open actions')))
-                      .read(channelSectionsProvider.notifier)
+          (ProviderScope.containerOf(
+                    tester.element(find.text('Open actions')),
+                  ).read(channelSectionsProvider.notifier)
                   as _FakeChannelSectionsNotifier)
               .lock();
       await tester.tap(find.text('Move to section…'));

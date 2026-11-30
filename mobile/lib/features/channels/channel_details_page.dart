@@ -635,7 +635,8 @@ class ChannelDetailsPage extends HookConsumerWidget {
               context,
               ref,
               title: 'Convert to channel?',
-              body: 'This conversation will appear as a channel. Its messages, members and access settings are kept. Members of the community can discover it if its access is open.',
+              body:
+                  'This conversation will appear as a channel. Its messages, members and access settings are kept. Members of the community can discover it if its access is open.',
               confirmLabel: 'Convert',
               action: () => ref
                   .read(channelActionsProvider)

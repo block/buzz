@@ -458,8 +458,9 @@ class _InboxRow extends HookConsumerWidget {
                             channel: channel,
                             channelId: message.channelId!,
                             messageId: message.id,
-                            threadRootId: parseThreadReference(message.tags)
-                                .rootId,
+                            threadRootId: parseThreadReference(
+                              message.tags,
+                            ).rootId,
                             content: message.content,
                           ),
                         );

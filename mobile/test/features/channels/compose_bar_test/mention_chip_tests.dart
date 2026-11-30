@@ -990,8 +990,9 @@ void mentionChipTests() {
     // The directory no longer finds Quinn, so the chooser has nobody for
     // the space or the period to select: what follows is the history alone.
     directoryDown = true;
-    ProviderScope.containerOf(tester.element(find.byType(ComposeBar)))
-        .invalidate(mentionSearchCacheProvider);
+    ProviderScope.containerOf(
+      tester.element(find.byType(ComposeBar)),
+    ).invalidate(mentionSearchCacheProvider);
     await type('@Quinn');
     expect(personChip, findsNothing);
     expect(saved(), isEmpty);

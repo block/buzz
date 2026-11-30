@@ -1,16 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:duo_kit/duo_kit.dart';
-
 import '../../../shared/widgets/duo_toolbar.dart';
 import '../../../shared/widgets/adaptive_conversation_pane.dart';
 import '../../../shared/widgets/frosted_app_bar.dart';
 import '../../../shared/widgets/ios_navigation_metrics.dart';
-
 import 'package:flutter/foundation.dart';
-
 import '../../../shared/widgets/concentric_sheet_surface.dart';
 import '../../../shared/widgets/ios_glass_navigation_button.dart';
-
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -22,10 +18,8 @@ import '../channel.dart';
 import '../channels_page/filters.dart';
 import '../dm_channel_labels.dart';
 
-typedef SectionChatRowBuilder = Widget Function(
-  Channel channel, [
-  VoidCallback? onTap,
-]);
+typedef SectionChatRowBuilder =
+    Widget Function(Channel channel, [VoidCallback? onTap]);
 
 /// The inventory owns membership, ordering and row state. Keep its open route
 /// subscribed even when the preview shrinks enough to remove the See all row.

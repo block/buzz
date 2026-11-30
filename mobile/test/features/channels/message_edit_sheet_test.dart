@@ -169,8 +169,9 @@ Future<_RecordingActions> _openEditSheet(
         ),
         currentPubkeyProvider.overrideWith((ref) => 'self'),
         channelsProvider.overrideWith(_ChannelsNotifier.new),
-        channelMembersProvider(_channelId)
-            .overrideWith((ref) => members ?? Future.value(_members)),
+        channelMembersProvider(
+          _channelId,
+        ).overrideWith((ref) => members ?? Future.value(_members)),
         agentDirectoryProvider.overrideWith((ref) async => const []),
         agentOwnersProvider.overrideWith((ref) async => const {}),
         channelActionsProvider.overrideWithValue(actions),

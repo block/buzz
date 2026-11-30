@@ -744,8 +744,9 @@ Widget _buildNativePopoverOwnershipHarness({
       mediaUploadServiceProvider.overrideWithValue(uploadService),
       photoLibraryProvider.overrideWithValue(const _EmptyPhotoLibrary()),
       currentPubkeyProvider.overrideWith((ref) => null),
-      channelMembersProvider('channel-1')
-          .overrideWith((ref) => Future.value(const <ChannelMember>[])),
+      channelMembersProvider(
+        'channel-1',
+      ).overrideWith((ref) => Future.value(const <ChannelMember>[])),
       agentDirectoryProvider.overrideWith(
         (ref) async => const <AgentDirectoryEntry>[],
       ),
@@ -881,11 +882,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -957,11 +959,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           onFocusRequested: () => focusRequested = true,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -984,11 +987,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           focusNode: focusNode,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -1014,11 +1018,12 @@ void main() {
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           focusNode: focusNode,
           onFocusRestorerChanged: (callback) => restoreFocus = callback,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -1064,32 +1069,35 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           focusNode: focusNode,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -1104,11 +1112,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           onFocusRestorerChanged: callbacks.add,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       final registeredRestorer = callbacks.single;
@@ -1130,11 +1139,12 @@ void main() {
           composeBarKey: 'first-compose-bar',
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           onFocusRestorerChanged: callbacks.add,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       final oldRestorer = callbacks.single;
@@ -1143,11 +1153,12 @@ void main() {
           composeBarKey: 'second-compose-bar',
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           onFocusRestorerChanged: callbacks.add,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       expect(callbacks, hasLength(2));
@@ -1173,11 +1184,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         final widthFinder = find.byKey(
@@ -1216,11 +1228,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         final widthFinder = find.byKey(
@@ -1243,11 +1256,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await _expandComposer(tester);
@@ -1649,11 +1663,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) => fail(session),
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) => fail(session),
           ),
         );
         session = ProviderScope.containerOf(
@@ -1692,11 +1707,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -1733,11 +1749,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           disableAnimations: true,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -1758,11 +1775,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -1899,11 +1917,12 @@ void main() {
           relayConfig: () => _SwitchableRelayConfigNotifier(
             RelayConfig(baseUrl: relayUrl, nsec: keysA.nsec),
           ),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -2003,11 +2022,12 @@ void main() {
           customEmoji: const [
             CustomEmoji(shortcode: 'meow', url: 'https://example.com/meow.png'),
           ],
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -2060,11 +2080,12 @@ void main() {
                 url: 'https://example.com/blob.png',
               ),
             ],
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2152,11 +2173,12 @@ void main() {
               ),
             ],
             customEmoji: palette,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2262,11 +2284,12 @@ void main() {
                 Expanded(child: page),
               ],
             ),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2388,11 +2411,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2455,11 +2479,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2527,11 +2552,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2567,11 +2593,12 @@ void main() {
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
             supportsShowingSystemContextMenu: true,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await _expandComposer(tester);
@@ -2664,11 +2691,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await _expandComposer(tester);
@@ -2704,11 +2732,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           channels: [_makeChannel(name: 'general', channelType: 'stream')],
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await _expandComposer(tester);
@@ -2768,11 +2797,12 @@ void main() {
             ),
           ],
           channels: [_makeCurrentChannel()],
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -2938,7 +2968,8 @@ void main() {
         tester,
       ) async {
         const saba = UserProfile(
-          pubkey: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+          pubkey:
+              'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
           displayName: 'Saba Saba',
         );
         await pumpMembers(tester, [
@@ -2961,7 +2992,8 @@ void main() {
         tester,
       ) async {
         const saba = UserProfile(
-          pubkey: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+          pubkey:
+              'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
           displayName: 'Saba Saba',
         );
         var searches = 0;
@@ -3713,11 +3745,12 @@ void main() {
           currentPubkey: signer.public,
           relayAgents: [_testAgent('f' * 64)],
           channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -3762,11 +3795,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
       await _expandComposer(tester);
@@ -3820,11 +3854,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: uploadService,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -3866,11 +3901,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -3914,11 +3950,12 @@ void main() {
             _buildComposeBar(
               uploadService: _testUploadService(nostr.Keys.generate().nsec),
               voiceNoteRecorderFactory: () => recorder,
-              onSend: (
-                content,
-                mentionPubkeys, {
-                mediaTags = const <List<String>>[],
-              }) async {},
+              onSend:
+                  (
+                    content,
+                    mentionPubkeys, {
+                    mediaTags = const <List<String>>[],
+                  }) async {},
             ),
           );
 
@@ -3993,11 +4030,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -4041,11 +4079,12 @@ void main() {
           await tester.pumpWidget(
             _buildComposeBar(
               uploadService: _testUploadService(nostr.Keys.generate().nsec),
-              onSend: (
-                content,
-                mentionPubkeys, {
-                mediaTags = const <List<String>>[],
-              }) async {},
+              onSend:
+                  (
+                    content,
+                    mentionPubkeys, {
+                    mediaTags = const <List<String>>[],
+                  }) async {},
             ),
           );
 
@@ -4402,7 +4441,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/test.png',
-              'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'sha256':
+                  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
               'size': 16,
               'type': 'image/png',
               'uploaded': 1,
@@ -4548,7 +4588,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/photo-$requestNumber.png',
-              'sha256': '1111111111111111111111111111111111111111111111111111111111111111',
+              'sha256':
+                  '1111111111111111111111111111111111111111111111111111111111111111',
               'size': request.bodyBytes.length,
               'type': 'image/png',
               'uploaded': 1,
@@ -4567,11 +4608,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -4593,11 +4635,12 @@ void main() {
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           photoLibrary: photoLibrary,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -4673,11 +4716,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -4759,11 +4803,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -4798,11 +4843,12 @@ void main() {
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
             textScaler: const TextScaler.linear(4),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -4839,11 +4885,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         final compactComposerWidth = tester
@@ -4903,11 +4950,12 @@ void main() {
             RecentPhoto(id: 'three', thumbnailBytes: _gifBytes),
             RecentPhoto(id: 'four', thumbnailBytes: _gifBytes),
           ]),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -4984,7 +5032,8 @@ void main() {
         http.Response(
           jsonEncode({
             'url': 'https://relay.example/media/test.png',
-            'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            'sha256':
+                '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
             'size': 16,
             'type': 'image/png',
             'uploaded': 1,
@@ -5108,7 +5157,8 @@ void main() {
           http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/test.png',
-              'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'sha256':
+                  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
               'size': 16,
               'type': 'image/png',
               'uploaded': 1,
@@ -5318,7 +5368,8 @@ void main() {
           http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/test.png',
-              'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'sha256':
+                  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
               'size': 16,
               'type': 'image/png',
               'uploaded': 1,
@@ -5341,11 +5392,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -5905,11 +5957,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -5939,7 +5992,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/pasted.png',
-              'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'sha256':
+                  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
               'size': 16,
               'type': 'image/png',
               'uploaded': 1,
@@ -6039,7 +6093,8 @@ void main() {
             (request) async => http.Response(
               jsonEncode({
                 'url': 'https://relay.example/media/ios-native-paste.png',
-                'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                'sha256':
+                    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
                 'size': 16,
                 'type': 'image/png',
                 'uploaded': 1,
@@ -6055,11 +6110,12 @@ void main() {
           _buildComposeBar(
             uploadService: uploadService,
             supportsShowingSystemContextMenu: true,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -6113,11 +6169,12 @@ void main() {
           _buildComposeBar(
             uploadService: uploadService,
             supportsShowingSystemContextMenu: true,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
         await tester.pump();
@@ -6152,63 +6209,64 @@ void main() {
       }
     });
 
-    testWidgets(
-      'iOS adaptive Paste Image reads the clipboard into shared path',
-      (tester) async {
-        final previousPlatform = debugDefaultTargetPlatformOverride;
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        try {
-          final uploadService = MediaUploadService(
-            baseUrl: 'https://relay.example',
-            nsec: nostr.Keys.generate().nsec,
-            httpClient: http_testing.MockClient(
-              (request) async => http.Response(
-                jsonEncode({
-                  'url': 'https://relay.example/media/ios-paste.png',
-                  'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
-                  'size': 16,
-                  'type': 'image/png',
-                  'uploaded': 1,
-                }),
-                200,
-              ),
+    testWidgets('iOS adaptive Paste Image reads the clipboard into shared path', (
+      tester,
+    ) async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      try {
+        final uploadService = MediaUploadService(
+          baseUrl: 'https://relay.example',
+          nsec: nostr.Keys.generate().nsec,
+          httpClient: http_testing.MockClient(
+            (request) async => http.Response(
+              jsonEncode({
+                'url': 'https://relay.example/media/ios-paste.png',
+                'sha256':
+                    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                'size': 16,
+                'type': 'image/png',
+                'uploaded': 1,
+              }),
+              200,
             ),
-            pickGalleryVideo: () async => null,
-            pickGalleryImage: () async => null,
-            readClipboardImage: () async => _pngBytes,
-          );
-          await tester.pumpWidget(
-            _buildComposeBar(
-              uploadService: uploadService,
-              onSend: (
-                content,
-                mentionPubkeys, {
-                mediaTags = const <List<String>>[],
-              }) async {},
-            ),
-          );
+          ),
+          pickGalleryVideo: () async => null,
+          pickGalleryImage: () async => null,
+          readClipboardImage: () async => _pngBytes,
+        );
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: uploadService,
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
+          ),
+        );
 
-          await _expandComposer(tester);
-          final editableTextState = tester.state<EditableTextState>(
-            find.byType(EditableText),
-          );
-          editableTextState.showToolbar();
-          await tester.pumpAndSettle();
-          final menu = tester.widget<AdaptiveTextSelectionToolbar>(
-            find.byType(AdaptiveTextSelectionToolbar),
-          );
-          final pasteImage = menu.buttonItems!.singleWhere(
-            (item) => item.label == 'Paste Image',
-          );
-          pasteImage.onPressed!();
-          await tester.pumpAndSettle();
+        await _expandComposer(tester);
+        final editableTextState = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        editableTextState.showToolbar();
+        await tester.pumpAndSettle();
+        final menu = tester.widget<AdaptiveTextSelectionToolbar>(
+          find.byType(AdaptiveTextSelectionToolbar),
+        );
+        final pasteImage = menu.buttonItems!.singleWhere(
+          (item) => item.label == 'Paste Image',
+        );
+        pasteImage.onPressed!();
+        await tester.pumpAndSettle();
 
-          expect(find.byTooltip('Remove attachment'), findsOneWidget);
-        } finally {
-          debugDefaultTargetPlatformOverride = previousPlatform;
-        }
-      },
-    );
+        expect(find.byTooltip('Remove attachment'), findsOneWidget);
+      } finally {
+        debugDefaultTargetPlatformOverride = previousPlatform;
+      }
+    });
 
     testWidgets('shows an error when pasted image bytes are unavailable', (
       tester,
@@ -6222,11 +6280,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6263,11 +6322,12 @@ void main() {
             uploadService: uploadService,
             draftMembers: const [],
             onSendingChanged: (value) => busy = value,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -6305,11 +6365,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6341,7 +6402,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/test.png',
-              'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'sha256':
+                  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
               'size': 16,
               'type': 'image/png',
               'uploaded': 1,
@@ -6357,11 +6419,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6413,11 +6476,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6454,11 +6518,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6505,11 +6570,12 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: uploadService,
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -6537,7 +6603,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/animated.gif',
-              'sha256': '4444444444444444444444444444444444444444444444444444444444444444',
+              'sha256':
+                  '4444444444444444444444444444444444444444444444444444444444444444',
               'size': request.bodyBytes.length,
               'type': 'image/gif',
               'uploaded': 1,
@@ -6553,11 +6620,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -6731,11 +6799,12 @@ void main() {
             currentPubkey: signer.public,
             relayAgents: [_testAgent('f' * 64)],
             channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
-            onSend: (
-              content,
-              mentionPubkeys, {
-              mediaTags = const <List<String>>[],
-            }) async {},
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
           ),
         );
 
@@ -7212,8 +7281,9 @@ void main() {
 
         // The membership comes back, as after the relay's own retry.
         membersReady = true;
-        ProviderScope.containerOf(tester.element(find.byType(ComposeBar)))
-            .invalidate(channelMembersProvider('channel-1'));
+        ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        ).invalidate(channelMembersProvider('channel-1'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Retry'));
         await tester.pumpAndSettle();
@@ -7480,7 +7550,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'url': 'https://relay.example/media/animated.png',
-              'sha256': '5555555555555555555555555555555555555555555555555555555555555555',
+              'sha256':
+                  '5555555555555555555555555555555555555555555555555555555555555555',
               'size': request.bodyBytes.length,
               'type': 'image/png',
               'uploaded': 1,
@@ -7496,11 +7567,12 @@ void main() {
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: uploadService,
-          onSend: (
-            content,
-            mentionPubkeys, {
-            mediaTags = const <List<String>>[],
-          }) async {},
+          onSend:
+              (
+                content,
+                mentionPubkeys, {
+                mediaTags = const <List<String>>[],
+              }) async {},
         ),
       );
 
@@ -8144,8 +8216,9 @@ void main() {
         find.byKey(const ValueKey('voice-note-recorder')),
       );
       unawaited(
-        Navigator.of(context)
-            .push(MaterialPageRoute<void>(builder: (_) => const Scaffold())),
+        Navigator.of(
+          context,
+        ).push(MaterialPageRoute<void>(builder: (_) => const Scaffold())),
       );
       await tester.pumpAndSettle();
 

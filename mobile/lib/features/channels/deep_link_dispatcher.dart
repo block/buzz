@@ -1,5 +1,4 @@
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
-
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -26,10 +25,8 @@ import 'open_channel_routes.dart';
 /// the target [ChannelDetailPage] on the enclosing [Navigator]. Links are
 /// held (not dropped) while channels are still loading, so cold-start links
 /// dispatch as soon as the first channel fetch completes.
-typedef DeepLinkDestinationBuilder = Widget Function(
-  Channel channel,
-  BuzzDeepLink link,
-);
+typedef DeepLinkDestinationBuilder =
+    Widget Function(Channel channel, BuzzDeepLink link);
 
 class DeepLinkDispatcher extends ConsumerStatefulWidget {
   final Widget child;

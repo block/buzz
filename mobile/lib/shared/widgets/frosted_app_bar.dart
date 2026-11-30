@@ -1,6 +1,5 @@
 import 'adaptive_conversation_pane.dart';
 import 'bottom_up_page_route.dart';
-
 import 'package:duo_kit/duo_kit.dart';
 
 import 'duo_toolbar.dart';
@@ -51,8 +50,9 @@ double _barContentHeight(
   double titleContentHeight,
 ) {
   final style = _effectiveTitleStyle(context, titleStyle);
-  final scaledFontSize = MediaQuery.textScalerOf(context)
-      .scale(style.fontSize ?? 16);
+  final scaledFontSize = MediaQuery.textScalerOf(
+    context,
+  ).scale(style.fontSize ?? 16);
   final scaledTitleHeight = scaledFontSize * (style.height ?? 1);
   final effectiveTitleHeight = titleContentHeight > scaledTitleHeight
       ? titleContentHeight
@@ -78,8 +78,9 @@ double frostedAppBarLowerTitleHeight(
   TextStyle? titleStyle,
 }) {
   final style = _effectiveTitleStyle(context, titleStyle);
-  final scaledFontSize = MediaQuery.textScalerOf(context)
-      .scale(style.fontSize ?? 16);
+  final scaledFontSize = MediaQuery.textScalerOf(
+    context,
+  ).scale(style.fontSize ?? 16);
   final titleHeight = scaledFontSize * (style.height ?? 1);
   return titleHeight > 40 ? titleHeight : 40;
 }
@@ -100,8 +101,9 @@ double _nativeCompactHeight(BuildContext context, [double titleHeight = 0]) {
 bool hasIosPortraitHeader(BuildContext context) {
   if (defaultTargetPlatform != TargetPlatform.iOS) return false;
   final view = View.of(context);
-  return IosNavigationMetrics.of(context)
-          .portraitHeaderFor(view.physicalSize / view.devicePixelRatio) !=
+  return IosNavigationMetrics.of(
+        context,
+      ).portraitHeaderFor(view.physicalSize / view.devicePixelRatio) !=
       null;
 }
 
@@ -378,8 +380,9 @@ class FrostedAppBar extends StatelessWidget {
       // the frame around it, not its native payload.
       final view = View.of(context);
       final portraitHeader = alignWithStatusRegion
-          ? IosNavigationMetrics.of(context)
-                .portraitHeaderFor(view.physicalSize / view.devicePixelRatio)
+          ? IosNavigationMetrics.of(
+              context,
+            ).portraitHeaderFor(view.physicalSize / view.devicePixelRatio)
           : null;
       final portraitTitleRow = nativeLargeTitleWithActions
           ? portraitHeader
@@ -492,8 +495,9 @@ class FrostedAppBar extends StatelessWidget {
         final layoutDuration = nativeLargeTitle && scrollOffset > 0
             ? Duration.zero
             : nativeLayoutDuration;
-        final largeTitleHeight = IosNavigationMetrics.of(context)
-            .largeTitleHeight;
+        final largeTitleHeight = IosNavigationMetrics.of(
+          context,
+        ).largeTitleHeight;
         final extra = nativeLargeTitle
             ? (largeTitleHeight - scrollOffset).clamp(0.0, largeTitleHeight)
             : 0.0;

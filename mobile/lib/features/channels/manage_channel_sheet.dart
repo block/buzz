@@ -1,6 +1,5 @@
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -47,28 +46,28 @@ Future<bool?> showManageChannelSheet({
     while (canPresent()) {
       Map<String, dynamic>? result;
       try {
-        result = await bridge.invokeMapMethod<String, dynamic>(
-          'presentChannel',
-          {
-            'title': 'Edit conversation',
-            'initialValue': nameDraft,
-            'description': descriptionDraft,
-            'originalName': channel.name,
-            'originalDescription': channel.description,
-            'placeholder': 'Name',
-            'multiline': false,
-            'brightness': theme.brightness.name,
-            'pageBackgroundArgb': theme.colorScheme.surface.toARGB32(),
-            'containerBackgroundArgb': theme.colorScheme.surfaceContainerHighest
-                .toARGB32(),
-            'containerCornerRadius': Radii.container,
-            'allowUnchangedSubmission': retry,
-            'canEditDetails': canEditDetails,
-            'canEditCanvas': canEditCanvas,
-            'canvasContent': canvasContent,
-            'canvasLoaded': canvasLoaded,
-          },
-        );
+        result = await bridge
+            .invokeMapMethod<String, dynamic>('presentChannel', {
+              'title': 'Edit conversation',
+              'initialValue': nameDraft,
+              'description': descriptionDraft,
+              'originalName': channel.name,
+              'originalDescription': channel.description,
+              'placeholder': 'Name',
+              'multiline': false,
+              'brightness': theme.brightness.name,
+              'pageBackgroundArgb': theme.colorScheme.surface.toARGB32(),
+              'containerBackgroundArgb': theme
+                  .colorScheme
+                  .surfaceContainerHighest
+                  .toARGB32(),
+              'containerCornerRadius': Radii.container,
+              'allowUnchangedSubmission': retry,
+              'canEditDetails': canEditDetails,
+              'canEditCanvas': canEditCanvas,
+              'canvasContent': canvasContent,
+              'canvasLoaded': canvasLoaded,
+            });
       } on MissingPluginException {
         break;
       } on PlatformException {

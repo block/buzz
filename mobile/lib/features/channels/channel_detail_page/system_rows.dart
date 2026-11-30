@@ -614,8 +614,9 @@ class _MembershipSystemMessageContent extends StatelessWidget {
           ),
           child: Text(
             label,
-            style: _systemActionTextStyle(context)
-                ?.copyWith(fontWeight: FontWeight.w600),
+            style: _systemActionTextStyle(
+              context,
+            )?.copyWith(fontWeight: FontWeight.w600),
           ),
         ),
       ),

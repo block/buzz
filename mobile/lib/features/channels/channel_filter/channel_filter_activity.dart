@@ -1,5 +1,4 @@
 import 'package:hooks_riverpod/hooks_riverpod.dart';
-
 import '../channels_provider.dart';
 
 /// When anyone last posted in a channel, for the Active filter. Loading until

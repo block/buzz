@@ -74,10 +74,9 @@ void mentionSearchTests() {
             return [
               for (final person in [quinn, quill, joseMaria, aliceSmith, bobby])
                 if (words.every(
-                  (word) =>
-                      fold(person.displayName!)
-                          .split(' ')
-                          .any((name) => name.startsWith(word)),
+                  (word) => fold(
+                    person.displayName!,
+                  ).split(' ').any((name) => name.startsWith(word)),
                 ))
                   person,
             ];

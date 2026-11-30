@@ -73,8 +73,9 @@ class AppListRow extends StatelessWidget {
               children: [
                 Text(
                   title,
-                  style: AppListInset.titleStyleOf(context)
-                      ?.copyWith(color: titleColor),
+                  style: AppListInset.titleStyleOf(
+                    context,
+                  )?.copyWith(color: titleColor),
                 ),
                 if (subtitle != null) ...[
                   const SizedBox(height: Grid.quarter),

@@ -1,6 +1,5 @@
 import '../../shared/widgets/tabler_star_icon.dart';
 import '../../shared/widgets/native_conversation_menu.dart';
-
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 
 import 'dart:async';
@@ -489,7 +488,8 @@ class ChannelActionsSheet extends HookConsumerWidget {
                     context,
                     ref,
                     title: 'Delete #${currentChannel.name}?',
-                    body: 'This permanently deletes the conversation and cannot be undone.',
+                    body:
+                        'This permanently deletes the conversation and cannot be undone.',
                     confirmLabel: 'Delete',
                     action: () => ref
                         .read(channelActionsProvider)

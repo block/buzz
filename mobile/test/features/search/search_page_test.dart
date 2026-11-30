@@ -1004,8 +1004,9 @@ void main() {
             () => _FakeUserCacheNotifier(cachedProfile),
           ),
           knownAgentPubkeysProvider.overrideWith((ref) => const {}),
-          channelBotPubkeysProvider(channel.id)
-              .overrideWith((ref) async => {agentPubkey}),
+          channelBotPubkeysProvider(
+            channel.id,
+          ).overrideWith((ref) async => {agentPubkey}),
           agentDirectoryDisplayNamesProvider.overrideWith(
             (ref) => {agentPubkey: 'Helper Bot'},
           ),
