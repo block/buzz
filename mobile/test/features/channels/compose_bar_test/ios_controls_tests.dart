@@ -201,6 +201,10 @@ void iosControlsTests() {
       );
       await tester.pumpWidget(composer());
       await tester.pumpAndSettle();
+      final surface = find.byKey(
+        const ValueKey('composer-ios-concentric-surface'),
+      );
+      final restingWidth = tester.getSize(surface).width;
       await _tapComposerControl(tester, 'Dictate');
       await tester.pumpAndSettle();
       expect(captures, 0);
@@ -209,12 +213,19 @@ void iosControlsTests() {
         findsOneWidget,
       );
       speech.available = true;
+      await _expandComposer(tester);
+      await tester.enterText(find.byType(TextField), 'Already typed.');
+      tester.widget<TextField>(find.byType(TextField)).controller!.selection =
+          const TextSelection.collapsed(offset: 2);
+      await tester.pumpAndSettle();
       await _tapComposerControl(tester, 'Dictate');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('voice-note-recorder')), findsOneWidget);
+      expect(tester.getSize(surface).width, restingWidth);
       expect(find.byTooltip('Stop recording'), findsOneWidget);
       await tester.tap(find.byTooltip('Stop recording'));
       await tester.pump();
+      expect(tester.getSize(surface).width, restingWidth);
       expect(speech.started.isCompleted, isTrue);
       await tester.pump();
       await tester.pumpAndSettle();
@@ -227,7 +238,7 @@ void iosControlsTests() {
               find.byKey(const ValueKey('composer-ios-concentric-surface')),
             )
             .width,
-        closeTo(tester.getSize(status).width + 28, 1),
+        restingWidth,
       );
       speech.result.completeError(StateError('Speech service unavailable.'));
       await tester.pump();
@@ -264,7 +275,7 @@ void iosControlsTests() {
       expect(speech.started.isCompleted, isFalse);
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        'Meet me at ten.',
+        'Already typed. Meet me at ten.',
       );
       expect(find.byTooltip('Remove attachment'), findsNothing);
       expect(sends, 0);
@@ -411,7 +422,7 @@ void iosControlsTests() {
       speech.reset();
       await tester.pumpWidget(agentComposer());
       await tester.pumpAndSettle();
-      // The mic is offered only for an empty field: remove the prefill.
+      // Exercise recovery when the initial prefill was cleared.
       await tester.tap(find.text('@Scout '));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '');
@@ -434,17 +445,16 @@ void iosControlsTests() {
         const ValueKey('composer-ios-concentric-surface'),
       );
       final pillElement = tester.element(glass);
-      final pillWidth = tester.getSize(glass).width;
+
       speech.result.complete('Keep the exact recipient.');
       await tester.pump();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 130));
-      final openingWidth = tester.getSize(glass).width;
-      expect(openingWidth, greaterThan(pillWidth));
+
       expect(find.text('Transcribing'), findsOneWidget);
       await tester.pumpAndSettle();
       expect(tester.element(glass), same(pillElement));
-      expect(tester.getSize(glass).width, greaterThan(openingWidth));
+
       expect(find.text('Transcribing'), findsNothing);
       expect(agentDraft()?.text, '@Scout Keep the exact recipient.');
       expect(agentDraft()?.mentions.map((m) => (m.start, m.end, m.pubkey)), [
@@ -1177,36 +1187,26 @@ void iosControlsTests() {
     final emptyComposerSize = tester.getSize(composer);
     expect(tester.getRect(composer).left, 12);
     expect(tester.getRect(composer).right, 320 - 12);
-    await tester.enterText(find.byType(TextField), 'A draft');
+    await tester.enterText(find.byType(TextField), 'Hi');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
-    for (final label in ['Dictate', 'Send']) {
-      final scale = tester
-          .widget<ScaleTransition>(
-            find
-                .ancestor(
-                  of: find.byTooltip(label),
-                  matching: find.byType(ScaleTransition),
-                )
-                .first,
-          )
-          .scale
-          .value;
-      expect(scale, greaterThan(0));
-      expect(scale, lessThan(1));
-    }
-    await tester.pumpAndSettle();
-    expect(tester.widget<ConcentricSheetSurface>(surface).minimumRadius, 22);
-    expect(tester.getSize(composer).width, emptyComposerSize.width);
-    expect(tester.getCenter(find.byTooltip('Send')).dx, dictateCenter.dx);
     expect(
-      find.descendant(of: composer, matching: find.byTooltip('Send')),
-      findsOneWidget,
+      tester.getSize(composer).width,
+      inExclusiveRange(emptyComposerSize.width - 52, emptyComposerSize.width),
     );
-    expect(find.byTooltip('Send'), findsOneWidget);
-    expect(find.byTooltip('Emoji'), findsOneWidget);
-    expect(find.byTooltip('Dictate'), findsNothing);
+    expect(find.byTooltip('Dictate'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(composer).width, emptyComposerSize.width - 52);
+    expect(
+      tester.getRect(find.byTooltip('Send')).left,
+      tester.getRect(composer).right + 8,
+    );
+    expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Dictate').hitTestable(), findsOneWidget);
     final editor = find.byType(EditableText);
+    final send = find.byTooltip('Send');
+    expect(tester.getSize(send).height, tester.getSize(composer).height);
+    expect(tester.getRect(send).bottom, tester.getRect(composer).bottom);
     final inlineWidth = tester.getSize(editor).width;
     for (final draft in [
       'First line\nSecond line',
@@ -1228,6 +1228,8 @@ void iosControlsTests() {
         tester.getRect(editor).bottom,
         lessThanOrEqualTo(tester.getRect(plus).top),
       );
+      expect(tester.getRect(send).bottom, tester.getRect(composer).bottom);
+      expect(tester.getSize(send).height, emptyComposerSize.height);
       expect(midwayWidth, tester.getSize(editor).width);
       expect(
         midwayLeft,
@@ -1245,11 +1247,11 @@ void iosControlsTests() {
       );
       expect(tester.testTextInput.isVisible, isTrue);
     }
-    final fiveLines = List.filled(5, 'a line of text').join('\n');
+    final fiveLines = List.filled(5, 'Line').join('\n');
     await tester.enterText(find.byType(TextField), fiveLines);
     await tester.pumpAndSettle();
     final fiveLineHeight = tester.getSize(editor).height;
-    final longDraft = List.filled(10, 'a line of text').join('\n');
+    final longDraft = List.filled(10, 'Line').join('\n');
     await tester.enterText(find.byType(TextField), longDraft);
     await tester.pumpAndSettle();
     expect(tester.getSize(editor).height, greaterThan(fiveLineHeight));

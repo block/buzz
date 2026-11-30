@@ -1,20 +1,25 @@
 part of '../compose_bar.dart';
 
+/// Keeps text wrapped at its destination width while the glass resizes.
+class _IosSendSpace extends InheritedWidget {
+  const _IosSendSpace({required this.widthAdjustment, required super.child});
+  final double widthAdjustment;
+  @override
+  bool updateShouldNotify(_IosSendSpace oldWidget) =>
+      widthAdjustment != oldWidget.widthAdjustment;
+}
+
 /// Actions share the glass surface with the message field.
 class _IosComposerControls extends StatelessWidget {
   const _IosComposerControls({
     required this.dictationTurns,
     required this.reducedMotion,
     required this.child,
-    required this.showSend,
     required this.draft,
     required this.onEmoji,
-    required this.isSending,
-    required this.canSend,
     required this.enabled,
     required this.onAttachments,
     required this.attachmentSurface,
-    required this.onSend,
     required this.onVoiceNote,
   });
   final _AttachmentSurface attachmentSurface;
@@ -23,9 +28,9 @@ class _IosComposerControls extends StatelessWidget {
   final VoidCallback onEmoji;
   final Animation<double> dictationTurns;
   final bool reducedMotion;
-  final bool showSend, isSending, canSend, enabled;
+  final bool enabled;
   final ValueChanged<BuildContext> onAttachments;
-  final VoidCallback onSend, onVoiceNote;
+  final VoidCallback onVoiceNote;
 
   @override
   Widget build(BuildContext context) => TextFieldTapRegion(
@@ -37,9 +42,15 @@ class _IosComposerControls extends StatelessWidget {
         const buttonWidth = 32.0;
         const leading = buttonWidth + 2;
         const trailing = 2 * buttonWidth + Grid.xxs + 2;
+        final adjustment =
+            context
+                .dependOnInheritedWidgetOfExactType<_IosSendSpace>()
+                ?.widthAdjustment ??
+            0;
+        final fieldWidth = math.max(0.0, constraints.maxWidth + adjustment);
         final inlineWidth = math.max(
           0.0,
-          constraints.maxWidth - leading - trailing - Grid.half * 2,
+          fieldWidth - leading - trailing - Grid.half * 2,
         );
         return HookBuilder(
           builder: (context) {
@@ -74,15 +85,22 @@ class _IosComposerControls extends StatelessWidget {
             return Stack(
               key: const ValueKey('ios-composer-controls'),
               children: [
-                if (reducedMotion)
-                  field
-                else
-                  AnimatedSize(
-                    duration: transitionDuration,
-                    curve: Curves.easeOutCubic,
-                    alignment: Alignment.topCenter,
-                    child: field,
+                ClipRect(
+                  child: OverflowBox(
+                    fit: OverflowBoxFit.deferToChild,
+                    alignment: Alignment.topLeft,
+                    minWidth: fieldWidth,
+                    maxWidth: fieldWidth,
+                    child: reducedMotion
+                        ? field
+                        : AnimatedSize(
+                            duration: transitionDuration,
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment.topCenter,
+                            child: field,
+                          ),
                   ),
+                ),
                 Positioned(
                   left: 0,
                   bottom: 0,
@@ -121,47 +139,11 @@ class _IosComposerControls extends StatelessWidget {
                   child: Center(
                     child: SizedBox.square(
                       dimension: buttonWidth,
-                      child: AnimatedSwitcher(
-                        duration: transitionDuration,
-                        switchInCurve: Curves.easeOutCubic,
-                        transitionBuilder: (child, animation) => FadeTransition(
-                          opacity: animation,
-                          child: ScaleTransition(
-                            scale: animation,
-                            child: child,
-                          ),
-                        ),
-                        layoutBuilder: (current, previous) => Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            for (final outgoing in previous)
-                              ExcludeSemantics(
-                                child: IgnorePointer(child: outgoing),
-                              ),
-                            ?current,
-                          ],
-                        ),
-                        child: showSend
-                            ? IosGlassNavigationButton(
-                                icon: IosGlassNavigationIcon.send,
-                                semanticLabel: 'Send',
-                                width: buttonWidth,
-                                height: buttonWidth,
-                                controlSize: 32,
-                                iconSize: 22,
-                                backgroundColor: context.colors.primary,
-                                foregroundColor: context.colors.onPrimary,
-                                isBusy: isSending,
-                                onPressed: canSend && !isSending
-                                    ? onSend
-                                    : null,
-                              )
-                            : IconButton(
-                                tooltip: 'Dictate',
-                                style: _composerIconStyle,
-                                icon: const Icon(BuzzIcons.mic, size: 22),
-                                onPressed: enabled ? onVoiceNote : null,
-                              ),
+                      child: IconButton(
+                        tooltip: 'Dictate',
+                        style: _composerIconStyle,
+                        icon: const Icon(BuzzIcons.mic, size: 22),
+                        onPressed: enabled ? onVoiceNote : null,
                       ),
                     ),
                   ),

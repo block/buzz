@@ -1089,7 +1089,7 @@ class ComposeBar extends HookConsumerWidget {
     final turns = _useDictationTurns(voiceNote, reducedMotion);
     return _ComposerDockFrame(
       expansionAnimation: composerExpansionController,
-      hasDraft: draftText.isNotEmpty,
+      hasDraft: draftText.isNotEmpty && !voiceNote.usesInactiveWidth,
       forceFullWidth: _voiceNoteFullWidth(voiceNote, attachments.value),
       child: _ComposerInputTray(
         tool: inputTool,

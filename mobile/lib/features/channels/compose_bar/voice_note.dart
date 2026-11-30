@@ -32,6 +32,11 @@ class _ComposerVoiceNote {
   final ValueNotifier<bool> _isRecording;
   final ValueChanged<VoiceNoteRecording> _onRecorded;
 
+  bool get usesInactiveWidth =>
+      defaultTargetPlatform == TargetPlatform.iOS &&
+      (transcriptionPanel is ComposerTranscribingLabel ||
+          transcription.pendingStop.value ||
+          (isDictating && (isPreparing || isRecording)));
   bool get isPreparing => _isPreparing.value;
   bool get isRecording => _isRecording.value;
   Widget? get recorder => buildRecorder();
@@ -78,11 +83,7 @@ bool _voiceNoteFullWidth(
   _ComposerVoiceNote voiceNote,
   List<_PendingAttachment> attachments,
 ) {
-  if (defaultTargetPlatform == TargetPlatform.iOS &&
-      voiceNote.isDictating &&
-      (voiceNote.isPreparing || voiceNote.isRecording)) {
-    return false;
-  }
+  if (voiceNote.usesInactiveWidth) return false;
   return voiceNote.transcriptionPanel != null ||
       voiceNote.transcription.pendingStop.value ||
       voiceNote.isPreparing ||
@@ -193,7 +194,6 @@ _ComposerVoiceNote _useComposerVoiceNote({
     }
     if (!context.mounted || availabilityCheck.value != request) return;
     availabilityCheck.value = null;
-    if (controller.text.isNotEmpty) return;
     if (!available) {
       uploadError.value =
           'Dictation isn’t available on this device or language.';

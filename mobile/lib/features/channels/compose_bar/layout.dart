@@ -407,17 +407,9 @@ class _ComposeBarLayout extends HookWidget {
                     reducedMotion: resizeDuration == Duration.zero,
                     draft: controller.text,
                     onEmoji: onEmoji,
-                    showSend:
-                        controller.text.isNotEmpty ||
-                        attachments.isNotEmpty ||
-                        hasPendingUploads ||
-                        isSending,
-                    isSending: isSending,
-                    canSend: canSend && !hasPendingUploads && !readOnly,
                     enabled: !readOnly,
                     onAttachments: onAttachmentTap,
                     attachmentSurface: attachmentSurface,
-                    onSend: onSend,
                     onVoiceNote: onVoiceNote,
                     child: child!,
                   )
@@ -426,7 +418,7 @@ class _ComposeBarLayout extends HookWidget {
         );
         if (!usesIosConcentricSurface) return composer;
         final transcribing = voiceNoteRecorder is ComposerTranscribingLabel;
-        return LayoutBuilder(
+        final surface = LayoutBuilder(
           builder: (context, constraints) {
             return TweenAnimationBuilder<double>(
               tween: Tween(end: transcribing ? 1.0 : 0.0),
@@ -436,7 +428,6 @@ class _ComposeBarLayout extends HookWidget {
               curve: Curves.easeInOutCubic,
               child: transcribing ? null : composer,
               builder: (context, progress, editor) {
-                var width = constraints.maxWidth;
                 var labelHeight = 0.0;
                 if (progress > 0 || transcribing) {
                   final label = TextPainter(
@@ -447,19 +438,13 @@ class _ComposeBarLayout extends HookWidget {
                     textScaler: MediaQuery.textScalerOf(context),
                     textDirection: Directionality.of(context),
                   )..layout();
-                  final compactWidth = math.min(
-                    width,
-                    label.width.ceilToDouble() +
-                        2 * messageBubbleHorizontalInset,
-                  );
                   labelHeight = label.height + 2 * messageBubbleVerticalInset;
                   label.dispose();
-                  width += (compactWidth - width) * progress;
                 }
                 return Align(
                   heightFactor: 1,
                   child: SizedBox(
-                    width: width,
+                    width: constraints.maxWidth,
                     child: ConcentricSheetSurface(
                       key: const ValueKey('composer-ios-concentric-surface'),
                       animateGeometry: true,
@@ -521,6 +506,68 @@ class _ComposeBarLayout extends HookWidget {
               },
             );
           },
+        );
+        const sendSize = 44.0;
+        final showSend =
+            showIosControls &&
+            (hasDraft ||
+                attachments.isNotEmpty ||
+                hasPendingUploads ||
+                isSending);
+        return TweenAnimationBuilder<double>(
+          tween: Tween(end: showSend ? 1.0 : 0.0),
+          duration: resizeDuration == Duration.zero
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          child: surface,
+          builder: (context, fraction, glass) => Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: _IosSendSpace(
+                  widthAdjustment:
+                      (fraction - (showSend ? 1.0 : 0.0)) *
+                      (sendSize + Grid.xxs),
+                  child: glass!,
+                ),
+              ),
+              if (fraction > 0)
+                ClipRect(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    widthFactor: fraction,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: Grid.xxs),
+                      child: Transform.scale(
+                        scale: fraction,
+                        child: TextFieldTapRegion(
+                          child: IosGlassNavigationButton(
+                            icon: IosGlassNavigationIcon.send,
+                            semanticLabel: 'Send',
+                            width: sendSize,
+                            height: sendSize,
+                            controlSize: sendSize,
+                            iconSize: 22,
+                            backgroundColor: context.colors.primary,
+                            foregroundColor: context.colors.onPrimary,
+                            isBusy: isSending,
+                            onPressed:
+                                showSend &&
+                                    canSend &&
+                                    !isSending &&
+                                    !readOnly &&
+                                    !hasPendingUploads
+                                ? onSend
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         );
       },
     );
