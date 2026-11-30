@@ -585,13 +585,13 @@ pub fn transition(
 /// this attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedDelivery {
-    pub group_key_expr: Option<String>,
-    pub group_key_action: GroupKeyAction,
+    /// Source-agent bound by an owner registration.
+    pub source_agent: Option<nostr::PublicKey>,
+    /// Routing and rendering settings in the same snapshot as the claim.
+    pub config: IntegrationConfig,
     pub integration_id: Uuid,
     pub delivery_id: String,
     pub provider: Provider,
-    /// The integration's message expression when the delivery was claimed.
-    pub message_expr: Option<String>,
     pub event_type: String,
     pub body: Vec<u8>,
     pub received_at: DateTime<Utc>,
