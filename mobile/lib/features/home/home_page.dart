@@ -1,3 +1,4 @@
+import '../../shared/widgets/android_expanding_menu_button.dart';
 import '../../shared/widgets/native_route_controls.dart';
 import 'dart:ui' as ui;
 
@@ -358,7 +359,7 @@ class HomePage extends HookConsumerWidget {
         ),
       ],
     );
-    return DuoWorkspaceScaffold(
+    final workspace = DuoWorkspaceScaffold(
       navigationOverflow: 100,
       navigationBuilder: (context, placement) => _NativeControlsGate(
         builder: (_, nativeControlsVisible) =>
@@ -550,6 +551,9 @@ class HomePage extends HookConsumerWidget {
         ),
       ),
     );
+    return defaultTargetPlatform == TargetPlatform.android
+        ? MenuSnapshotBoundary(child: workspace)
+        : workspace;
   }
 }
 
