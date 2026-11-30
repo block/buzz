@@ -2372,9 +2372,6 @@ async fn finalize_push_inner(
     .await;
     let brought = match super::introducers::read(ctx.repo_handle.path(), &updates).await {
         Ok(brought) => brought,
-        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response();
-        }
         Err(e) => {
             warn!(error = %e, "could not attribute push");
             return (
@@ -2396,7 +2393,7 @@ async fn finalize_push_inner(
             seen: ctx.parent_state.parent_digest.as_deref(),
             new: prepared.digest(),
             updates: &updates,
-            brought: &brought,
+            brought: brought.as_deref(),
         },
         async |tx, authority| {
             super::gate::push(
@@ -2405,7 +2402,7 @@ async fn finalize_push_inner(
                 &repo,
                 &pusher,
                 &updates,
-                &brought,
+                brought.as_deref(),
                 scan,
                 !state.config.require_relay_membership,
             )

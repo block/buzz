@@ -1439,7 +1439,7 @@ mod postgres_tests {
                 seen: None,
                 new: "review-manifest",
                 updates: &[],
-                brought: &[],
+                brought: Some(&[]),
             },
             async |_tx, authority| {
                 assert_eq!(
@@ -1502,7 +1502,7 @@ mod postgres_tests {
                 seen: Some("review-manifest"),
                 new: "owner-left-manifest",
                 updates: &[],
-                brought: &[],
+                brought: Some(&[]),
             },
             async |_tx, authority| {
                 decided.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1872,7 +1872,7 @@ mod external_infra {
                     seen: parent.parent_digest.as_deref(),
                     new: prepared.digest(),
                     updates: &updates,
-                    brought: &brought,
+                    brought: brought.as_deref(),
                 },
                 async |tx, authority| {
                     super::super::super::gate::push(
@@ -1881,7 +1881,7 @@ mod external_infra {
                         &repo,
                         &pusher,
                         &updates,
-                        &brought,
+                        brought.as_deref(),
                         scan,
                         !self.state.config.require_relay_membership,
                     )
@@ -3270,7 +3270,7 @@ mod external_infra {
                 seen: before.as_deref(),
                 new: "expired-candidate",
                 updates: &[],
-                brought: &[],
+                brought: Some(&[]),
             },
             async |_tx, authority| {
                 assert!(
@@ -3350,7 +3350,7 @@ mod external_infra {
                 seen: before.as_deref(),
                 new: before.as_deref().unwrap(),
                 updates: &[],
-                brought: &[],
+                brought: Some(&[]),
             },
             async |_tx, authority| {
                 assert_eq!(authority.role, Some(MemberRole::Member));
@@ -4094,6 +4094,37 @@ mod external_infra {
         ));
         let reviewer = add_reviewer().await;
         approve(&reviewer, &x, &base).await;
+        assert_eq!(
+            f.land_push_as(&f.owner, None, &push, &parent).await,
+            Verdict::Landed
+        );
+        // Five new commits exceed the test walk budget even on promotion.
+        let (push, parent) = hydrate().await;
+        let mut tip = x.clone();
+        for _ in 0..5 {
+            tip = commit(push.path().into(), tip, "large promotion").await;
+        }
+        git(push.path(), &["update-ref", "refs/heads/large", &tip]).await;
+        assert_eq!(
+            f.land_push_as(&reviewer, None, &push, &parent).await,
+            Verdict::Landed
+        );
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT detail ? 'brought' FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert!(!recorded);
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;
+        // The member only pushed unrelated work. Both prior pushers are excluded.
+        for prior in [&reviewer, &f.member] {
+            approve(prior, &tip, &x).await;
+            assert!(matches!(
+                f.land_push_as(&f.owner, None, &push, &parent).await,
+                Verdict::Refused(_)
+            ));
+        }
+        approve(&add_reviewer().await, &tip, &x).await;
         assert_eq!(
             f.land_push_as(&f.owner, None, &push, &parent).await,
             Verdict::Landed

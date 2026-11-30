@@ -163,7 +163,7 @@ pub(super) async fn push(
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
-    brought: &[Vec<String>],
+    brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     open: bool,
 ) -> Result<Decision, axum::response::Response> {
@@ -211,7 +211,7 @@ pub(super) async fn decide(
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
-    brought: &[Vec<String>],
+    brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     open: bool,
 ) -> Result<Decision, DbError> {
@@ -239,17 +239,27 @@ pub(super) async fn decide(
         facts: &authority.facts,
         grant: authority.grant,
     };
-    if brought.len() != updates.len() {
-        return Err(DbError::InvalidData("missing ref attribution".into()));
-    }
-    let mut authors = Vec::with_capacity(updates.len());
-    for commits in brought {
-        authors.push(if approvers.is_empty() || commits.is_empty() {
+    let authors = if let Some(brought) = brought {
+        if brought.len() != updates.len() {
+            return Err(DbError::InvalidData("missing ref attribution".into()));
+        }
+        let mut authors = Vec::with_capacity(updates.len());
+        for commits in brought {
+            authors.push(if approvers.is_empty() || commits.is_empty() {
+                Vec::new()
+            } else {
+                git_land::introducers(tx, repo, Some(commits)).await?
+            });
+        }
+        authors
+    } else {
+        let prior = if approvers.is_empty() {
             Vec::new()
         } else {
-            git_land::introducers(tx, repo, commits).await?
-        });
-    }
+            git_land::introducers(tx, repo, None).await?
+        };
+        vec![prior; updates.len()]
+    };
     assemble(
         &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open,
     )

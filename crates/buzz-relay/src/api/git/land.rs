@@ -88,7 +88,7 @@ pub(super) struct Change<'a> {
     pub new: &'a str,
     /// The ref changes it makes.
     pub updates: &'a [RefUpdate],
-    pub brought: &'a [Vec<String>],
+    pub brought: Option<&'a [Vec<String>]>,
 }
 
 /// How a land ended.
@@ -190,7 +190,7 @@ pub(super) async fn land(
         Verdict::Superseded => vec![json!({"reason": "superseded"})],
         Verdict::Landed => vec![],
     };
-    let entry = buzz_audit::NewAuditEntry {
+    let mut entry = buzz_audit::NewAuditEntry {
         community_id: tx.community(),
         action: if verdict == Verdict::Landed {
             buzz_audit::AuditAction::GitLanded
@@ -202,7 +202,6 @@ pub(super) async fn land(
         detail: json!({
             "kind": change.kind,
             "stage": "land",
-            "brought": change.brought.iter().flatten().collect::<std::collections::BTreeSet<_>>(),
             "manifest": change.new,
             "parent": change.seen,
             "updates": change.updates.iter().map(|u| json!({
@@ -223,6 +222,12 @@ pub(super) async fn land(
             }))).collect::<serde_json::Map<_, _>>(),
         }),
     };
+    if let Some(brought) = change.brought {
+        entry.detail["brought"] = json!(brought
+            .iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>());
+    }
     buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
         .await
         .map_err(|e| {

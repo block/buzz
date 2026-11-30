@@ -8,9 +8,15 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+#[cfg(test)]
+const MAX_BROUGHT: usize = 4;
+#[cfg(not(test))]
 const MAX_BROUGHT: usize = 10_000;
 
-pub(super) async fn read(repo: &Path, updates: &[RefUpdate]) -> io::Result<Vec<Vec<String>>> {
+pub(super) async fn read(
+    repo: &Path,
+    updates: &[RefUpdate],
+) -> io::Result<Option<Vec<Vec<String>>>> {
     tokio::time::timeout(Duration::from_secs(300), async {
         let mut remaining = MAX_BROUGHT;
         let mut result = Vec::with_capacity(updates.len());
@@ -36,15 +42,13 @@ pub(super) async fn read(repo: &Path, updates: &[RefUpdate]) -> io::Result<Vec<V
             }
             let listed = String::from_utf8(out.stdout).map_err(io::Error::other)?;
             let commits: Vec<_> = listed.lines().map(str::to_owned).collect();
-            remaining = remaining.checked_sub(commits.len()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "push exceeds the 10000 commit attribution limit",
-                )
-            })?;
+            let Some(left) = remaining.checked_sub(commits.len()) else {
+                return Ok(None);
+            };
+            remaining = left;
             result.push(commits);
         }
-        Ok(result)
+        Ok(Some(result))
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "push attribution timed out"))?
