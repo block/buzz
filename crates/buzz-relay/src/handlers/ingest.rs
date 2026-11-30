@@ -3648,13 +3648,7 @@ async fn ingest_event_inner(
             labels: &create.labels,
             unlisted: create.unlisted,
             members: &create.members,
-            shared_creation_restricted: super::side_effects::shared_creation_restricted(
-                state,
-                tenant.community(),
-                &event.pubkey.to_hex(),
-            )
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {e}")))?,
+            enforce_creation_policy: true,
         };
         match state
             .db

@@ -839,6 +839,19 @@ async fn put_first_member_with_pending(
     }
 }
 
+/// A signed kind:9000 command for [`Db::put_members_with_event`].
+pub struct MemberPutCommand<'a> {
+    /// The signed event; its author is the actor.
+    pub event: &'a nostr::Event,
+    /// The people to write, each at most once.
+    pub targets: &'a [MemberPut<'a>],
+    /// Thread metadata stored with the event.
+    pub thread_meta: Option<crate::event::ThreadMetadataParams<'a>>,
+    /// Whether an add that turns a personal channel into a shared one is
+    /// decided by the community's channel creation policy.
+    pub enforce_creation_policy: bool,
+}
+
 /// The result of [`Db::put_members_with_event`].
 pub enum MemberPutEventWrite {
     /// The event was stored and at least one person was written. One result
@@ -867,11 +880,14 @@ pub(crate) async fn put_members_with_event(
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
-    event: &nostr::Event,
-    targets: &[MemberPut<'_>],
-    thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
-    shared_creation_restricted: bool,
+    command: MemberPutCommand<'_>,
 ) -> Result<MemberPutEventWrite> {
+    let MemberPutCommand {
+        event,
+        targets,
+        thread_meta,
+        enforce_creation_policy,
+    } = command;
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -881,7 +897,11 @@ pub(crate) async fn put_members_with_event(
     .await?;
     tx.set_push_enqueue(push_enqueue);
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    if shared_creation_restricted && would_make_shared(&mut tx, channel_id, targets).await? {
+    if enforce_creation_policy
+        && would_make_shared(&mut tx, channel_id, targets).await?
+        && !crate::relay_members::may_create_shared_channel_on(&mut tx, event.pubkey.as_bytes())
+            .await?
+    {
         return Err(DbError::AccessDenied(
             crate::channel::SHARED_CREATION_REFUSAL.to_string(),
         ));
@@ -2568,27 +2588,20 @@ impl Db {
 
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,
     /// with the event's author as the actor, in one transaction (see
-    /// [`put_members_with_event`]). With `shared_creation_restricted`, an add
-    /// that would turn a personal channel into a shared one is refused.
+    /// [`put_members_with_event`]).
     #[datastore_span(name = "put_members_with_event", system = "postgresql")]
     pub async fn put_members_with_event(
         &self,
         community_id: CommunityId,
         channel_id: Uuid,
-        event: &nostr::Event,
-        targets: &[MemberPut<'_>],
-        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
-        shared_creation_restricted: bool,
+        command: MemberPutCommand<'_>,
     ) -> Result<MemberPutEventWrite> {
         put_members_with_event(
             &self.pool,
             self.push_enqueue.clone(),
             community_id,
             channel_id,
-            event,
-            targets,
-            thread_meta,
-            shared_creation_restricted,
+            command,
         )
         .await
     }
@@ -3116,6 +3129,15 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    fn command<'a>(event: &'a nostr::Event, targets: &'a [MemberPut<'a>]) -> MemberPutCommand<'a> {
+        MemberPutCommand {
+            event,
+            targets,
+            thread_meta: None,
+            enforce_creation_policy: false,
+        }
     }
 
     #[tokio::test]
@@ -4454,7 +4476,11 @@ mod postgres_tests {
         // A non-member may not add anyone to a private channel.
         let refused = event(&outsider);
         let write = put_members_with_event(
-            &pool, None, community, channel.id, &refused, &targets, None, false,
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&refused, &targets),
         )
         .await
         .expect("refused write");
@@ -4473,7 +4499,11 @@ mod postgres_tests {
 
         let added = event(&owner);
         let write = put_members_with_event(
-            &pool, None, community, channel.id, &added, &targets, None, false,
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
         )
         .await
         .expect("applied write");
@@ -4489,7 +4519,11 @@ mod postgres_tests {
             .await
             .expect("remove person");
         let write = put_members_with_event(
-            &pool, None, community, channel.id, &added, &targets, None, false,
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
         )
         .await
         .expect("duplicate write");
@@ -4839,7 +4873,11 @@ mod postgres_tests {
                     requested: None,
                 }];
                 put_members_with_event(
-                    &add_pool, None, community, channel_id, &add, &targets, None, false,
+                    &add_pool,
+                    None,
+                    community,
+                    channel_id,
+                    command(&add, &targets),
                 )
                 .await
             }

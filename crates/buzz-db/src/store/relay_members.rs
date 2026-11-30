@@ -452,6 +452,62 @@ pub async fn update_relay_member_role(
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
+/// `actor`'s community role and grants, read on `tx` with their roster row
+/// locked `FOR SHARE`: a concurrent grant change, demotion or removal either
+/// commits first and is seen here, or waits until `tx` commits.
+pub(crate) async fn community_authority_on(
+    tx: &mut crate::AdmittedTx,
+    actor: &[u8],
+) -> Result<buzz_core::community::CommunityAuthority> {
+    let community_id = tx.community();
+    let row = sqlx::query(
+        "SELECT role, grants FROM relay_members \
+         WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(hex::encode(actor))
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(match row {
+        Some(row) => {
+            let role: String = row.try_get("role")?;
+            let grants: Vec<String> = row.try_get("grants")?;
+            buzz_core::community::CommunityAuthority::new(Some(&role), &grants)
+        }
+        None => buzz_core::community::CommunityAuthority::default(),
+    })
+}
+
+/// Whether `actor` may make a shared channel, decided on `tx` from the
+/// community's channel creation policy and the actor's authority. The policy
+/// is read under the shared policy lock that kind:9037 takes exclusively, and
+/// the authority under the actor's roster row lock, so the decision matches
+/// one committed state of both until `tx` commits.
+pub(crate) async fn may_create_shared_channel_on(
+    tx: &mut crate::AdmittedTx,
+    actor: &[u8],
+) -> Result<bool> {
+    let community_id = tx.community();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(crate::community::channel_creation_lock_key(community_id))
+        .execute(tx.conn())
+        .await?;
+    let policy: Option<String> =
+        sqlx::query_scalar("SELECT channel_creation FROM communities WHERE id = $1")
+            .bind(community_id.as_uuid())
+            .fetch_optional(tx.conn())
+            .await?;
+    let policy = policy
+        .map(|value| buzz_core::community::ChannelCreationPolicy::parse_fail_closed(&value))
+        .unwrap_or_default();
+    if policy == buzz_core::community::ChannelCreationPolicy::Members {
+        return Ok(true);
+    }
+    Ok(community_authority_on(tx, actor)
+        .await?
+        .may_create_shared_channel(policy))
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {
@@ -463,20 +519,34 @@ pub enum GrantResult {
     NotFound,
     /// The member's role is not one the actor may change grants for.
     RoleNotAllowed,
+    /// The actor is not an owner or admin of the community.
+    ActorNotAllowed,
 }
 
-/// Grants (`enabled`) or revokes `grant` for an existing member of
-/// `community` whose role is one of `target_roles`.
+/// The member roles whose grants a member with `actor_role` may change: an
+/// owner changes admins' and members', an admin only members'. Nobody changes
+/// an owner's.
+fn grant_target_roles(actor_role: Option<&str>) -> &'static [&'static str] {
+    match actor_role {
+        Some("owner") => &["admin", "member"],
+        Some("admin") => &["member"],
+        _ => &[],
+    }
+}
+
+/// `actor` (hex pubkey) grants (`enabled`) or revokes `grant` for `pubkey`,
+/// an existing member of `community`.
 ///
-/// The role check and the change happen under the member's row lock, so a
-/// concurrent promotion cannot let an admin change another admin's grants.
+/// Both roster rows are locked in pubkey order, and the actor's right to
+/// change the target's grants is decided from the locked roles, so a
+/// concurrent demotion, removal or promotion of either is seen or waits.
 pub async fn set_relay_member_grant(
     pool: &PgPool,
     community: CommunityId,
+    actor: &str,
     pubkey: &str,
     grant: buzz_core::community::CommunityGrant,
     enabled: bool,
-    target_roles: &[&str],
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<GrantResult>> {
     let mut tx = crate::begin_community_write_transaction(
@@ -485,19 +555,34 @@ pub async fn set_relay_member_grant(
         observability::WriterOperation::Authorization,
     )
     .await?;
-    let row = sqlx::query(
-        "SELECT role, grants FROM relay_members \
-         WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+    let rows = sqlx::query(
+        "SELECT pubkey, role, grants FROM relay_members \
+         WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR UPDATE",
     )
     .bind(community.as_uuid())
-    .bind(pubkey)
-    .fetch_optional(tx.conn())
+    .bind(vec![actor.to_owned(), pubkey.to_owned()])
+    .fetch_all(tx.conn())
     .await?;
-    let Some(row) = row else {
+    let mut actor_role = None;
+    let mut target = None;
+    for row in rows {
+        let row_pubkey: String = row.try_get("pubkey")?;
+        let role: String = row.try_get("role")?;
+        if row_pubkey == actor {
+            actor_role = Some(role.clone());
+        }
+        if row_pubkey == pubkey {
+            target = Some((role, row.try_get::<Vec<String>, _>("grants")?));
+        }
+    }
+    let target_roles = grant_target_roles(actor_role.as_deref());
+    if target_roles.is_empty() {
+        return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
+            .await;
+    }
+    let Some((role, grants)) = target else {
         return commit_membership_write(tx, GrantResult::NotFound, false, relay_keypair).await;
     };
-    let role: String = row.try_get("role")?;
-    let grants: Vec<String> = row.try_get("grants")?;
     if !target_roles.contains(&role.as_str()) {
         return commit_membership_write(tx, GrantResult::RoleNotAllowed, false, relay_keypair)
             .await;
@@ -1628,25 +1713,25 @@ impl Db {
         update_relay_member_role(&self.pool, community, pubkey, new_role, relay_keypair).await
     }
 
-    /// Grants or revokes `grant` for an existing member whose role is one of
-    /// `target_roles`. See [`set_relay_member_grant`].
+    /// `actor` grants or revokes `grant` for an existing member. See
+    /// [`set_relay_member_grant`].
     #[datastore_span(name = "set_relay_member_grant", system = "postgresql")]
     pub async fn set_relay_member_grant(
         &self,
         community: CommunityId,
+        actor: &str,
         pubkey: &str,
         grant: buzz_core::community::CommunityGrant,
         enabled: bool,
-        target_roles: &[&str],
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<GrantResult>> {
         set_relay_member_grant(
             &self.pool,
             community,
+            actor,
             pubkey,
             grant,
             enabled,
-            target_roles,
             relay_keypair,
         )
         .await

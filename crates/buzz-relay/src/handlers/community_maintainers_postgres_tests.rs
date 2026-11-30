@@ -39,6 +39,7 @@ async fn seed(state: &AppState, tenant: &TenantContext, keys: &Keys, role: &str)
             &state.relay_keypair,
         )
         .await
+        .map(|write| write.outcome)
         .expect("seed member");
     state
         .db
@@ -274,7 +275,7 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
 /// channels (alone, or with their own agents), but not an open channel or one
 /// that starts with another person, member or guest. Maintainers and admins
 /// may. The policy is per community.
-/// Mutation: drop `shared_creation_restricted` from the 9007 `NewChannel` →
+/// Mutation: drop the `creation_policy` check from `insert_channel_rows` →
 /// the member's open channel is created → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -614,4 +615,317 @@ async fn maintainers_designate_official_channels_members_can_find() {
             .await
             .is_err()
     );
+}
+
+/// A create that would make a shared channel reads the maintainer grant in
+/// its own transaction, with the roster row locked: while a revoke holds the
+/// row, the create waits, and once the revoke commits the create is refused.
+/// Mutation: read the authority without `FOR SHARE` (or before the write) →
+/// the create finishes while the revoke is held → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_racing_revoke_is_seen_by_the_create() {
+    let state = state().await;
+    let tenant = community(&state, "revoke-race").await;
+    let (owner, maintainer) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &maintainer, "member").await;
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut revoke = pool.begin().await.expect("begin revoke");
+    sqlx::query("SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
+        .bind(tenant.community().as_uuid())
+        .bind(maintainer.public_key().to_hex())
+        .execute(&mut *revoke)
+        .await
+        .expect("hold the roster row");
+
+    let create = tokio::spawn({
+        let (state, tenant, maintainer) = (state.clone(), tenant.clone(), maintainer.clone());
+        async move { create(&state, &tenant, &maintainer, &[]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !create.is_finished(),
+        "the create waits for the held revoke"
+    );
+
+    sqlx::query(
+        "UPDATE relay_members SET grants = array_remove(grants, 'maintainer') \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(maintainer.public_key().to_hex())
+    .execute(&mut *revoke)
+    .await
+    .expect("revoke");
+    revoke.commit().await.expect("commit revoke");
+
+    assert!(is_refusal(&create.await.expect("create task")));
+}
+
+/// The policy is read under the lock kind:9037 holds, in the same
+/// transaction as the grant. A maintainer stays entitled while the owner
+/// opens creation to members and then revokes the grant, so a create racing
+/// both changes succeeds; it never combines the old policy with the new
+/// grants.
+/// Mutation: drop the shared policy lock from `may_create_shared_channel_on`
+/// → the create reads `maintainers`, then waits on the roster row and sees no
+/// grant → refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_create_never_mixes_the_old_policy_with_new_grants() {
+    let state = state().await;
+    let tenant = community(&state, "policy-race").await;
+    let (owner, maintainer) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &maintainer, "member").await;
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut change = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_creation:{}", tenant.community().as_uuid()))
+        .execute(&mut *change)
+        .await
+        .expect("hold the policy lock");
+    sqlx::query("UPDATE communities SET channel_creation = 'members' WHERE id = $1")
+        .bind(tenant.community().as_uuid())
+        .execute(&mut *change)
+        .await
+        .expect("open creation");
+    sqlx::query(
+        "UPDATE relay_members SET grants = array_remove(grants, 'maintainer') \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(maintainer.public_key().to_hex())
+    .execute(&mut *change)
+    .await
+    .expect("revoke");
+
+    let create = tokio::spawn({
+        let (state, tenant, maintainer) = (state.clone(), tenant.clone(), maintainer.clone());
+        async move { create(&state, &tenant, &maintainer, &[]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !create.is_finished(),
+        "the create waits for the policy change"
+    );
+    change.commit().await.expect("commit");
+    create
+        .await
+        .expect("create task")
+        .expect("allowed under the new policy");
+}
+
+/// `official` authority is decided again under the channel row lock: an
+/// official-only edit racing a revoke waits for it and is then refused.
+/// Mutation: drop the authority recheck from `apply_channel_metadata_event`
+/// → the edit commits with the grant already revoked → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_official_edit_racing_a_revoke_is_refused() {
+    let state = state().await;
+    let tenant = community(&state, "official-race").await;
+    let (owner, maintainer, creator) = (Keys::generate(), Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &maintainer, "member").await;
+    seed(&state, &tenant, &creator, "member").await;
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    let channel_id = create(&state, &tenant, &creator, &[]).await.expect("open");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut revoke = pool.begin().await.expect("begin");
+    sqlx::query(
+        "UPDATE relay_members SET grants = array_remove(grants, 'maintainer') \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(maintainer.public_key().to_hex())
+    .execute(&mut *revoke)
+    .await
+    .expect("revoke");
+
+    let designate = tokio::spawn({
+        let (state, tenant, maintainer) = (state.clone(), tenant.clone(), maintainer.clone());
+        async move {
+            edit_channel(
+                &state,
+                &tenant,
+                &maintainer,
+                channel_id,
+                &[&["official", "true"]],
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!designate.is_finished(), "the edit waits for the revoke");
+    revoke.commit().await.expect("commit");
+    assert!(designate.await.expect("edit task").is_err());
+    assert!(
+        !state
+            .db
+            .get_channel_for_event_write(tenant.community(), channel_id)
+            .await
+            .expect("channel")
+            .official
+    );
+}
+
+/// A resend of a committed create gets its receipt even after the creator
+/// lost the right to create: authority is decided only for a create that
+/// inserts.
+/// Mutation: decide authority before the insert → the resend is refused →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_committed_create_resent_after_a_revoke_is_acknowledged() {
+    let state = state().await;
+    let tenant = community(&state, "resend").await;
+    let (owner, maintainer) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &maintainer, "member").await;
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+    let channel_id = Uuid::new_v4();
+    let event = sign(
+        &maintainer,
+        9007,
+        vec![
+            strs(&["h", &channel_id.to_string()]),
+            strs(&["name", &format!("c-{}", channel_id.simple())]),
+        ],
+    );
+    let first = ingest_event(&state, &tenant, event.clone(), http_auth(&maintainer))
+        .await
+        .expect("create");
+    assert!(first.accepted, "{}", first.message);
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", false)
+        .await
+        .expect("revoke");
+    let resent = ingest_event(&state, &tenant, event, http_auth(&maintainer))
+        .await
+        .expect("resend");
+    assert!(resent.accepted, "{}", resent.message);
+    assert!(is_refusal(&create(&state, &tenant, &maintainer, &[]).await));
+}
+
+/// kind:9037 decides the sender's role again inside its transaction: a
+/// demotion that commits while the command is in flight refuses it, and the
+/// policy keeps its prior value. A maintainer grant alone never suffices.
+/// Mutation: drop the roster read from `set_channel_creation_policy` → the
+/// demoted admin's change commits → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_demoted_admin_cannot_change_the_policy() {
+    let state = state().await;
+    let tenant = community(&state, "policy-demote").await;
+    let (owner, admin, maintainer) = (Keys::generate(), Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &admin, "admin").await;
+    seed(&state, &tenant, &maintainer, "member").await;
+    set_grant(&state, &tenant, &owner, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    assert!(set_creation(&state, &tenant, &maintainer, "maintainers")
+        .await
+        .is_err());
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut demote = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE relay_members SET role = 'member' WHERE community_id = $1 AND pubkey = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(admin.public_key().to_hex())
+        .execute(&mut *demote)
+        .await
+        .expect("demote");
+
+    let change = tokio::spawn({
+        let (state, tenant, admin) = (state.clone(), tenant.clone(), admin.clone());
+        async move { set_creation(&state, &tenant, &admin, "maintainers").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!change.is_finished(), "the change waits for the demotion");
+    demote.commit().await.expect("commit");
+    assert!(change.await.expect("change task").is_err());
+    assert_eq!(
+        state
+            .db
+            .get_channel_creation_policy(tenant.community())
+            .await
+            .expect("policy"),
+        buzz_core::community::ChannelCreationPolicy::Members
+    );
+}
+
+/// kind:9034 decides the signer's role again inside its transaction: a
+/// demotion that commits while a grant is in flight refuses it, and the
+/// target keeps their grants.
+/// Mutation: decide the target roles from the handler's earlier role read →
+/// the demoted admin's revoke commits → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_demoted_admin_cannot_change_grants() {
+    let state = state().await;
+    let tenant = community(&state, "grant-demote").await;
+    let (owner, admin, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &admin, "admin").await;
+    seed(&state, &tenant, &member, "member").await;
+    set_grant(&state, &tenant, &owner, &member, "maintainer", true)
+        .await
+        .expect("appoint");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut demote = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE relay_members SET role = 'member' WHERE community_id = $1 AND pubkey = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(admin.public_key().to_hex())
+        .execute(&mut *demote)
+        .await
+        .expect("demote");
+
+    let revoke = tokio::spawn({
+        let (state, tenant, admin, member) =
+            (state.clone(), tenant.clone(), admin.clone(), member.clone());
+        async move { set_grant(&state, &tenant, &admin, &member, "maintainer", false).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !revoke.is_finished(),
+        "the grant change waits for the demotion"
+    );
+    demote.commit().await.expect("commit");
+    assert!(revoke.await.expect("revoke task").is_err());
+    assert_eq!(grants(&state, &tenant, &member).await, vec!["maintainer"]);
 }

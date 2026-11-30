@@ -381,7 +381,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         labels: &[],
         unlisted: false,
         members: &[],
-        shared_creation_restricted: false,
+        enforce_creation_policy: false,
     };
     assert!(matches!(
         db.create_channel_with_event(a, channel_id, channel(), &event)

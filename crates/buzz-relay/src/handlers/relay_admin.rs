@@ -77,16 +77,6 @@ fn extract_grant_change(event: &Event) -> Result<(CommunityGrant, bool), String>
     }
 }
 
-/// The member roles whose grants `sender_role` may change: an owner changes
-/// admins' and members', an admin only members'. Nobody changes an owner's.
-fn grant_target_roles(sender_role: &str) -> &'static [&'static str] {
-    match sender_role {
-        "owner" => &["admin", "member"],
-        "admin" => &["member"],
-        _ => &[],
-    }
-}
-
 /// Extract the value of the first tag with the given name.
 fn extract_tag_value(event: &Event, name: &str) -> Option<String> {
     for tag in event.tags.iter() {
@@ -363,7 +353,7 @@ async fn execute_relay_admin_command(
             .parse::<ChannelCreationPolicy>()?;
         state
             .db
-            .set_channel_creation_policy(tenant.community(), policy)
+            .set_channel_creation_policy(tenant.community(), policy, &event.pubkey.to_bytes())
             .await
             .map_err(|e| format!("failed to store community settings: {e}"))?;
         info!(sender = %sender_hex, channel_creation = policy.as_str(), "community settings updated");
@@ -574,24 +564,26 @@ async fn execute_relay_admin_command(
         // kind:9034 — Grant or revoke a community grant on an existing member.
         k if k == RELAY_ADMIN_SET_GRANT => {
             let (grant, enabled) = extract_grant_change(event)?;
-            let target_roles = grant_target_roles(sender_role);
-            if target_roles.is_empty() {
+            if sender_role != "admin" && sender_role != "owner" {
                 return Err("actor not authorized: must be admin or owner".to_string());
             }
             let write = state
                 .db
                 .set_relay_member_grant(
                     tenant.community(),
+                    &sender_hex,
                     &target_hex,
                     grant,
                     enabled,
-                    target_roles,
                     &state.relay_keypair,
                 )
                 .await
                 .map_err(|e| format!("failed to set grant: {e}"))?;
             match write.outcome {
                 GrantResult::Changed | GrantResult::Unchanged => {}
+                GrantResult::ActorNotAllowed => {
+                    return Err("actor not authorized: must be admin or owner".to_string());
+                }
                 GrantResult::NotFound => {
                     return Err("target is not a member of this community".to_string());
                 }

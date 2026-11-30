@@ -1534,22 +1534,6 @@ pub(crate) async fn community_authority(
         .unwrap_or_default())
 }
 
-/// Whether the community's channel creation policy keeps `pubkey_hex` from
-/// creating shared channels.
-pub(crate) async fn shared_creation_restricted(
-    state: &AppState,
-    community: buzz_core::CommunityId,
-    pubkey_hex: &str,
-) -> anyhow::Result<bool> {
-    let policy = state.db.get_channel_creation_policy(community).await?;
-    if policy == buzz_core::community::ChannelCreationPolicy::Members {
-        return Ok(false);
-    }
-    Ok(!community_authority(state, community, pubkey_hex)
-        .await?
-        .may_create_shared_channel(policy))
-}
-
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
     PRIVILEGED_METADATA_TAGS.contains(&kind)
@@ -2166,10 +2150,12 @@ pub(crate) async fn persist_put_user(
         .put_members_with_event(
             tenant.community(),
             channel_id,
-            event,
-            &puts,
-            thread_meta,
-            shared_creation_restricted(state, tenant.community(), &actor_hex).await?,
+            buzz_db::channel_members::MemberPutCommand {
+                event,
+                targets: &puts,
+                thread_meta,
+                enforce_creation_policy: true,
+            },
         )
         .await?
     {
@@ -2468,11 +2454,11 @@ pub(crate) async fn persist_edit_metadata(
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
-    // Opening a private channel can make it shared; the store decides that
-    // under the row lock, on the visibility the event leaves behind.
-    edit.shared_creation_restricted = edit.columns.visibility.as_deref()
-        == Some(buzz_db::channel::ChannelVisibility::Open.as_str())
-        && shared_creation_restricted(state, tenant.community(), &actor_hex).await?;
+    // Opening a private channel can make it shared, and `official` and
+    // `auto_join` take community authority; the store decides all three
+    // again under the row lock, with the policy and the actor's authority
+    // read in the same transaction.
+    edit.enforce_community_authority = true;
 
     let now = chrono::Utc::now();
     let mut notices = Vec::new();

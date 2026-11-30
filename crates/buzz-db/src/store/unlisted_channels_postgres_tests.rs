@@ -372,7 +372,7 @@ async fn channel_created_unlisted_is_never_listed() {
                 labels: &[],
                 unlisted: true,
                 members: &[],
-                shared_creation_restricted: false,
+                enforce_creation_policy: false,
             },
             &event,
         )

@@ -280,7 +280,9 @@ either way.
 
 **Channel creation policy.** Owners and admins set it with **kind:9037**
 `["channel_creation", "members"|"maintainers"]`, and NIP-11 serves it as
-`channel_creation`. `members`, the default, keeps today's behavior. Under
+`channel_creation`. The sender's role is decided again inside the change,
+with their roster row locked, so a demotion or removal racing it either
+refuses it or waits for it. `members`, the default, keeps today's behavior. Under
 `maintainers`, only owners, admins and maintainers may make a **shared**
 channel: a stream, forum, system or workflow channel that is open, or private
 with a member who is neither its creator nor one of the creator's own NIP-OA
@@ -296,15 +298,21 @@ community owners, admins and maintainers may create shared channels`:
 - kind:9000 that would add someone other than the creator's own agents to a
   personal channel, decided under the channel membership lock.
 
-Channels that were already shared keep their edits, membership changes and
-owners. Relabelling a personal channel changes nothing about who can read it,
+The policy and the actor's role and grants are read in the same transaction:
+the policy under a lock kind:9037 holds while it changes, the role and grants
+with the actor's roster row locked. A concurrent policy change, revoke,
+demotion or removal either commits first and is seen, or waits for the
+operation to commit. Authority is decided only for a create that inserts, so
+a resend of a committed create still gets its receipt. Channels that were
+already shared keep their edits, membership changes and owners. Relabelling a personal channel changes nothing about who can read it,
 so it stays allowed.
 
 **Official channels.** Owners, admins and maintainers mark an open stream or
 forum channel official with kind:9002 `["official", "true"|"false"]`. Like
 `auto_join`, it takes community authority, not a channel role, and the actor
 need not be a channel member; other tags in the same event still need their
-own authority. `true` needs a channel the event leaves open, listed and
+own authority, and the authority is decided again under the channel row
+lock. `true` needs a channel the event leaves open, listed and
 unarchived; either value needs it open. kind:39000 carries the NIP-32 labels
 `["L", "buzz.community"]` and `["l", "official", "buzz.community"]` only while
 the channel is official, open, listed and unarchived. Designation joins nobody

@@ -253,7 +253,7 @@ pub async fn create_channel_with_id(
             labels,
             unlisted: false,
             members: &[],
-            shared_creation_restricted: false,
+            enforce_creation_policy: false,
         },
     )
     .await?;
@@ -301,11 +301,12 @@ pub struct NewChannel<'a> {
     /// 32-byte pubkeys added as ordinary members invited by the creator. The
     /// caller has authorized each addition.
     pub members: &'a [Vec<u8>],
-    /// Set when the community's channel creation policy keeps the creator
-    /// from creating shared channels. The create is then refused unless it
-    /// makes a DM, or a private channel whose members are only the creator
-    /// and the creator's own agents.
-    pub shared_creation_restricted: bool,
+    /// Set for a user-signed create: the community's channel creation policy
+    /// then decides whether the creator may make a shared channel (see
+    /// `relay_members::may_create_shared_channel_on`). A DM, or a private
+    /// channel whose members are only the creator and the creator's own
+    /// agents, is never shared. Trusted provisioning leaves it unset.
+    pub enforce_creation_policy: bool,
 }
 
 /// What [`Db::create_channel_with_event`] did.
@@ -415,7 +416,7 @@ async fn insert_channel_rows(
         labels,
         unlisted,
         members,
-        shared_creation_restricted,
+        enforce_creation_policy,
     } = channel;
     let community_id = tx.community();
     if created_by.len() != 32 {
@@ -434,14 +435,6 @@ async fn insert_channel_rows(
     let name = buzz_core::channel::canonical_channel_name(name);
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
-    }
-
-    if shared_creation_restricted
-        && channel_type != ChannelType::Dm
-        && (visibility == ChannelVisibility::Open
-            || !all_agents_of(tx, members, created_by).await?)
-    {
-        return Err(DbError::AccessDenied(SHARED_CREATION_REFUSAL.to_string()));
     }
 
     let rows_affected = sqlx::query(
@@ -468,6 +461,18 @@ async fn insert_channel_rows(
     .rows_affected();
 
     let was_created = rows_affected > 0;
+
+    // Decided after the insert, so a resend of a committed create still finds
+    // its channel and gets its receipt; a refusal rolls the insert back.
+    if was_created
+        && enforce_creation_policy
+        && channel_type != ChannelType::Dm
+        && (visibility == ChannelVisibility::Open
+            || !all_agents_of(tx, members, created_by).await?)
+        && !crate::relay_members::may_create_shared_channel_on(tx, created_by).await?
+    {
+        return Err(DbError::AccessDenied(SHARED_CREATION_REFUSAL.to_string()));
+    }
 
     if was_created {
         // Bootstrap the creator as owner.
@@ -1825,10 +1830,11 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
-    /// Set when the community restricts shared channel creation and the
-    /// actor may not create one. Opening a private channel then is refused:
-    /// it makes a channel only its creator could read into a shared one.
-    pub shared_creation_restricted: bool,
+    /// Set for a user-signed edit: opening a private channel, which makes it
+    /// shared, is then decided by the community's channel creation policy,
+    /// and `official` and `auto_join` by the actor's community authority, all
+    /// read under the row lock.
+    pub enforce_community_authority: bool,
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -1984,11 +1990,29 @@ pub(crate) async fn apply_channel_metadata_event(
             ));
         }
     }
-    if edit.shared_creation_restricted
+    // The policy decision first: it takes the policy lock before the roster
+    // row, the order every creation decision uses.
+    if edit.enforce_community_authority
         && leaves_open
         && locked.previous_visibility() != ChannelVisibility::Open.as_str()
+        && !crate::relay_members::may_create_shared_channel_on(locked.tx(), event.pubkey.as_bytes())
+            .await?
     {
         return Err(DbError::AccessDenied(SHARED_CREATION_REFUSAL.to_string()));
+    }
+    if edit.enforce_community_authority
+        && (edit.columns.official.is_some() || edit.columns.auto_join.is_some())
+    {
+        let authority =
+            crate::relay_members::community_authority_on(locked.tx(), event.pubkey.as_bytes())
+                .await?;
+        if (edit.columns.official.is_some() && !authority.may_maintain_channels())
+            || (edit.columns.auto_join.is_some() && !authority.is_steward())
+        {
+            return Err(DbError::AccessDenied(
+                "actor not authorized: community authority changed".to_string(),
+            ));
+        }
     }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
@@ -1999,7 +2023,7 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
-        shared_creation_restricted: _,
+        enforce_community_authority: _,
     } = edit;
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
@@ -3339,7 +3363,7 @@ mod postgres_tests {
             labels: &[],
             unlisted: false,
             members,
-            shared_creation_restricted: false,
+            enforce_creation_policy: false,
         }
     }
 

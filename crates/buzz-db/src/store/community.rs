@@ -125,6 +125,12 @@ pub enum UnarchiveCommunityResult {
     NotFound,
 }
 
+/// The advisory lock key that orders kind:9037 policy changes against the
+/// channel writes deciding under the policy.
+pub(crate) fn channel_creation_lock_key(community: CommunityId) -> String {
+    format!("channel_creation:{}", community.as_uuid())
+}
+
 impl Db {
     /// Returns the community mapped to a normalized request host, if one exists.
     ///
@@ -539,24 +545,64 @@ impl Db {
     }
 
     /// Sets who may create shared channels in the community.
+    /// Sets the policy if `actor` (32-byte pubkey) is the community's owner or
+    /// an admin. Holds the policy lock exclusively, so a channel write
+    /// deciding under the shared lock sees the policy either before or after
+    /// this change, and reads the actor's roster row `FOR SHARE`, so a
+    /// concurrent demotion or removal either commits first and refuses this
+    /// change, or waits for it.
     #[datastore_span(name = "set_channel_creation_policy", system = "postgresql")]
     pub async fn set_channel_creation_policy(
         &self,
         community_id: CommunityId,
         policy: buzz_core::community::ChannelCreationPolicy,
+        actor: &[u8],
     ) -> Result<()> {
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
+        let mut tx = sqlx::Connection::begin(&mut *connection).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(channel_creation_lock_key(community_id))
+            .execute(&mut *tx)
+            .await?;
+        // The community row before the roster row, the order ownership
+        // transfer takes them in.
+        let active = sqlx::query(
+            "SELECT 1 FROM communities \
+             WHERE id = $1 AND deletion_state = 'active' AND deleted_at IS NULL \
+             FOR NO KEY UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_none() {
+            return Err(DbError::AccessDenied(format!(
+                "community {community_id} is missing or write-fenced"
+            )));
+        }
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM relay_members \
+             WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(hex::encode(actor))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !buzz_core::community::CommunityAuthority::new(role.as_deref(), &[]).is_steward() {
+            return Err(DbError::AccessDenied(
+                "actor not authorized: must be admin or owner".to_string(),
+            ));
+        }
         let affected = sqlx::query(
             "UPDATE communities SET channel_creation = $2 \
              WHERE id = $1 AND deletion_state = 'active' AND deleted_at IS NULL",
         )
         .bind(community_id.as_uuid())
         .bind(policy.as_str())
-        .execute(&mut *connection)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if affected != 1 {
@@ -564,6 +610,7 @@ impl Db {
                 "community {community_id} is missing or write-fenced"
             )));
         }
+        tx.commit().await?;
         Ok(())
     }
 
