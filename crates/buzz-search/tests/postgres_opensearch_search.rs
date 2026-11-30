@@ -1237,14 +1237,39 @@ async fn a_slow_batch_write_ends_within_its_budget() {
         .map(|event| document_of(event, channel, &text))
         .collect();
 
-    // The first request ends well inside the budget; the second cannot.
-    proxy.set(Bulk::Delay(Duration::from_secs(2))).await;
-    let outcome = proxy
-        .index(&prefix)
-        .write_within(community, &documents, &[], 1, Duration::from_millis(3500))
-        .await
-        .expect("the first request was applied");
+    // The first request goes through undelayed; the second is held past
+    // whatever is left of the budget.
+    let budget = Duration::from_secs(10);
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived: arrived_tx,
+            release: release_rx,
+        })
+        .await;
+    let started = std::time::Instant::now();
+    let search_index = proxy.index(&prefix);
+    let write = search_index.write_within(community, &documents, &[], 1, budget);
+    tokio::pin!(write);
+    tokio::select! {
+        _ = &mut write => panic!("the write ended before its first request arrived"),
+        _ = arrived => {}
+    }
+    proxy.set(Bulk::Delay(Duration::from_secs(60))).await;
+    release.send(()).expect("release the first request");
+    let outcome = write.await.expect("the first request was applied");
+    let elapsed = started.elapsed();
+
     assert_eq!(outcome.failed, vec![events[1].id.to_bytes()]);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("opensearch: request timed out")
+    );
+    assert!(
+        elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+        "the write ends at its budget: {elapsed:?}"
+    );
     index.delete().await.expect("delete index");
 }
 

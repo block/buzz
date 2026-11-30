@@ -438,16 +438,29 @@ impl SearchIndex {
             .map(|document| document.event_id)
             .chain(removed.iter().copied())
             .collect();
-        let response = self
-            .client
-            .bulk(BulkParts::None)
-            .require_alias(true)
-            .request_timeout(timeout.min(BULK_TIMEOUT))
-            .body(operations)
-            .send()
+        let timeout = timeout.min(BULK_TIMEOUT);
+        let exchange = async {
+            let response = self
+                .client
+                .bulk(BulkParts::None)
+                .require_alias(true)
+                .request_timeout(timeout)
+                .body(operations)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if response.status_code().as_u16() == THROTTLED {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
+        };
+        // The request timeout starts only once the request is signed, and
+        // SigV4 signing can first wait on a credential refresh: bound the
+        // whole exchange too.
+        let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == THROTTLED {
+            .map_err(|_| SearchError::Engine("request timed out".into()))??
+        else {
             return Ok(BulkOutcome {
                 failed: events,
                 rejected: 0,
@@ -455,8 +468,7 @@ impl SearchIndex {
                 throttled: true,
                 reason: Some(format!("HTTP {THROTTLED}")),
             });
-        }
-        let body = checked(response).await?;
+        };
         if body["errors"] != true {
             return Ok(BulkOutcome::default());
         }
@@ -802,12 +814,29 @@ mod tests {
             )
             .await
             .expect("the first request was applied");
-        server.abort();
 
         // Mutation: propagate a later request's error → RED.
         assert_eq!(outcome.failed, [[2; 32], [3; 32]]);
         assert_eq!(outcome.rejected, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 2, "the rest is not sent");
+
+        // A batch with no time left fails without sending anything.
+        let timed_out = index
+            .write_within(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[],
+                1,
+                Duration::ZERO,
+            )
+            .await;
+        server.abort();
+        // Mutation: send without bounding the request by what is left → RED.
+        assert!(
+            matches!(&timed_out, Err(SearchError::Engine(reason)) if reason == "request timed out"),
+            "{timed_out:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
     #[test]
