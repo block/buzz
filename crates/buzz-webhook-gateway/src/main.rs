@@ -82,9 +82,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(),
     );
     let accepting = Arc::new(AtomicBool::new(true));
+    let user_management = if c.management_origins.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            buzz_webhook_gateway::management::user::UserManagement::new(
+                c.management_origins,
+                c.relay_scheme,
+                c.signing_keys.clone(),
+            )?,
+        ))
+    };
     let (public, private) = router_with_metrics(
         AppState {
             store,
+            user_management,
             secrets,
             relay_pubkeys: Arc::new(c.relay_pubkeys.clone()),
             intake: IntakeLimits {

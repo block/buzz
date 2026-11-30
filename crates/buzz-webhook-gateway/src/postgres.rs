@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 7] = [
+const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -23,6 +23,8 @@ const GATEWAY_TABLES: [&str; 7] = [
     "webhook_gateway_subscriptions",
     "webhook_gateway_messages",
     "webhook_gateway_message_groups",
+    "webhook_gateway_user_proofs",
+    "webhook_gateway_agent_bindings",
 ];
 
 pub struct PostgresStore {
@@ -90,6 +92,11 @@ impl PostgresStore {
         retention_days: i64,
     ) -> Result<u64, StoreError> {
         let cutoff = now - Duration::days(retention_days);
+        let proofs = sqlx::query("DELETE FROM webhook_gateway_user_proofs WHERE seen_at < $1")
+            .bind(now - Duration::minutes(5))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         let deliveries = sqlx::query(
             "DELETE FROM webhook_gateway_deliveries
              WHERE state <> 'queued' AND completed_at < $1",
@@ -138,7 +145,7 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(deliveries + messages + tombstones + operations + secrets + groups)
+        Ok(proofs + deliveries + messages + tombstones + operations + secrets + groups)
     }
 }
 
@@ -224,6 +231,16 @@ async fn load_verifying_secrets(
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn consume_proof(
+        &self,
+        id: nostr::EventId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query("INSERT INTO webhook_gateway_user_proofs (event_id, seen_at) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(id.to_hex()).bind(now).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Readiness: every gateway table is reachable with the runtime role.
     async fn ready(&self) -> Result<(), StoreError> {
         for table in GATEWAY_TABLES {
@@ -358,6 +375,24 @@ impl Store for PostgresStore {
         .await?
         .map(integration_from_row)
         .transpose()?;
+        if let Mutation::PutIntegration {
+            registration: Some(r),
+            ..
+        } = &operation.mutation
+        {
+            // The integration advisory lock covers legacy rows too. The unique agent key
+            // arbitrates concurrent creates for the same agent at different URLs.
+            let bound = if integration.is_some() {
+                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2")
+            } else {
+                sqlx::query("INSERT INTO webhook_gateway_agent_bindings (integration_id, agent_pubkey, owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+            }.bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
+             .execute(&mut *tx).await?;
+            if bound.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(ApplyOutcome::BindingConflict);
+            }
+        }
         let mut secrets = load_verifying_secrets(&mut tx, operation.integration_id, now).await?;
         let before: Vec<Uuid> = secrets.iter().map(|s| s.id).collect();
         let next = match transition(integration, &mut secrets, &operation, now) {
@@ -402,7 +437,11 @@ impl Store for PostgresStore {
         .bind(next.config.group_key_action)
         .execute(&mut *tx)
         .await?;
-        if let Mutation::PutSecret { grace, .. } = &operation.mutation {
+        if let Some(secret) = secrets.iter().find(|s| !before.contains(&s.id)) {
+            let grace = match &operation.mutation {
+                Mutation::PutSecret { grace, .. } => *grace,
+                _ => Duration::zero(),
+            };
             sqlx::query(
                 "UPDATE webhook_gateway_integration_secrets
                  SET retired_at = $2, grace_until = $3
@@ -410,23 +449,21 @@ impl Store for PostgresStore {
             )
             .bind(operation.integration_id)
             .bind(now)
-            .bind(now + *grace)
+            .bind(now + grace)
             .execute(&mut *tx)
             .await?;
-            for secret in secrets.iter().filter(|s| !before.contains(&s.id)) {
-                sqlx::query(
-                    "INSERT INTO webhook_gateway_integration_secrets
+            sqlx::query(
+                "INSERT INTO webhook_gateway_integration_secrets
                          (id, integration_id, key_id, secret_ciphertext, created_at)
                      VALUES ($1, $2, $3, $4, $5)",
-                )
-                .bind(secret.id)
-                .bind(secret.integration_id)
-                .bind(&secret.key_id)
-                .bind(&secret.ciphertext)
-                .bind(secret.created_at)
-                .execute(&mut *tx)
-                .await?;
-            }
+            )
+            .bind(secret.id)
+            .bind(secret.integration_id)
+            .bind(&secret.key_id)
+            .bind(&secret.ciphertext)
+            .bind(secret.created_at)
+            .execute(&mut *tx)
+            .await?;
         }
         let verifying: Vec<_> = secrets
             .iter()

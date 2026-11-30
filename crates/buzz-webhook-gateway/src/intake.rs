@@ -270,6 +270,7 @@ mod tests {
                     integration_id: id,
                     revision: 1,
                     mutation: Mutation::PutIntegration {
+                        registration: None,
                         community_host: HOST_NAME.into(),
                         provider: Provider::Github,
                         config: IntegrationConfig::default(),
@@ -282,6 +283,7 @@ mod tests {
         let state = AppState {
             store: store.clone(),
             secrets,
+            user_management: None,
             relay_pubkeys: Arc::new(Vec::new()),
             intake: IntakeLimits {
                 max_body_bytes: 1024,

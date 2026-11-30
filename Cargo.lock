@@ -2068,6 +2068,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "buzz-sdk",
  "cel",
  "chrono",
  "hex",
