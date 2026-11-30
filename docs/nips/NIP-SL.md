@@ -105,7 +105,7 @@ A relay MUST NOT refuse a cancel because check 8, a timeout or a lost permission
 
 The relay stores an accepted instruction, its generation and the state of the send in one atomic change, and checks 5, 6, 12 and 13 MUST run inside it. A refused instruction MUST change nothing. Once a generation is replaced, the relay MUST NOT release it or keep it readable.
 
-With each generation the relay MUST also store the owner it verified for the author at acceptance, if any. There is no request at release to take an owner from, so release, the `banned` cancel and the timeout check use the stored one. A NIP-OA `auth` tag on the message MUST be valid with its `created_at` condition evaluated against `T`, at acceptance and again at release.
+With each generation the relay MUST also store the owner it verified for the author at acceptance, if any. There is no request at release to take an owner from, so release, the `banned` cancel and the timeout check use the stored one. If a NIP-OA `auth` tag proved that owner, its `created_at` conditions MUST hold at `T`, so an owner's time bound on an agent also bounds what the agent schedules. An `auth` tag on the message MUST name the stored owner and MUST be valid with its `created_at` conditions evaluated against `T`, at acceptance and again at release.
 
 A relay that does not know whether it stored an instruction, as after a storage error, MUST answer `error:`. A client that gets `error:` or no `OK` MUST NOT assume either outcome, and sends the same event again. Only `OK true` settles an instruction as accepted. After any other answer the client makes a [complete read](#complete-read). Before it creates a new send to replace one that is not settled, it MUST check that the message is not readable in its channel.
 
@@ -169,7 +169,7 @@ A relay SHOULD include `reason` for `failed` and `cancelled`, and MUST omit it o
 
 A send has at most one status, and the relay MUST NOT revise it. A relay SHOULD store the status in the atomic change that ends the send. If it stores the status afterwards, it MUST record the outcome durably in that change, MUST sign the status when it stores it, and MUST keep trying until the status is stored.
 
-The relay signs a status with its [NIP-11](11.md) `self` key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is that key.
+The relay signs a status with its [NIP-11](11.md) `self` key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is that key. A client that gets a status signed with another key MUST read the NIP-11 document again, once for each such key, before it ignores the status.
 
 ## Reading
 
@@ -219,7 +219,7 @@ The relay deletes the instruction of a `sent` or relay-cancelled send without pu
 | `failed`, `missed` | Readable to the author for `text_retention` after the status is stored, then deleted | Readable for `status_retention` |
 | Cancelled by the author | The cancel replaces the instruction it cancels, which is deleted. The cancel is readable for `status_retention`, then deleted | none |
 
-Deleting an instruction means that the relay no longer stores the message it held in any form.
+Deleting an instruction means that the relay no longer stores the instruction's copy of the message in any form.
 
 A relay MUST keep at most `max_pending` ended instructions for one author in a community. Cancels and the instructions of `failed` and `missed` sends count together. When the end of a send would take the author past that number, the relay first deletes the ended instruction whose send ended earliest. Its address stays closed. If it held the text of a `failed` or `missed` send, the author loses that text early. If it was a cancel, a complete read then reports that send under rule 3.
 
@@ -255,11 +255,12 @@ Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11]
 | `kinds` | The kinds a message may have |
 | `limitation` | The limits in [Limits summary](#limits-summary), each a positive integer. A relay MUST enforce the limits it advertises |
 
-A relay that hosts several communities MUST serve the descriptor only for a community in which send later is enabled.
+A relay MUST NOT serve the descriptor without a NIP-11 `self` key, and MUST NOT change that key while a status signed with it is readable. A relay that hosts several communities MUST serve the descriptor only for a community in which send later is enabled.
 
 A client MUST treat the descriptor as absent in any of these cases:
 
 - `supported_extensions` does not contain `"buzz-send-later"`.
+- The NIP-11 document has no `self`, or `self` is not 64 lowercase hex characters.
 - `v` is not `1`.
 - `v`, `accepting`, `kinds`, `limitation` or a limit in [Limits summary](#limits-summary) is missing or has the wrong type.
 
