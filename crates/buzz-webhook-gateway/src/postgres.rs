@@ -153,6 +153,15 @@ fn integration_from_row(row: PgRow) -> Result<Integration, StoreError> {
     integration_from_row_ref(&row)
 }
 
+fn public_key_column(row: &PgRow, column: &str) -> Result<Option<nostr::PublicKey>, StoreError> {
+    row.try_get::<Option<String>, _>(column)?
+        .map(|key| {
+            nostr::PublicKey::from_hex(&key)
+                .map_err(|_| StoreError::Invalid("invalid source-agent public key"))
+        })
+        .transpose()
+}
+
 fn config_from_row(row: &PgRow) -> Result<IntegrationConfig, StoreError> {
     let delivery_mode: String = row.try_get("delivery_mode")?;
     Ok(IntegrationConfig {
@@ -244,9 +253,16 @@ impl Store for PostgresStore {
     /// Readiness: every gateway table is reachable with the runtime role.
     async fn ready(&self) -> Result<(), StoreError> {
         for table in GATEWAY_TABLES {
-            sqlx::raw_sql(AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 0")))
-                .execute(&self.pool)
-                .await?;
+            let columns = match table {
+                "webhook_gateway_deliveries" => "caller_due_at",
+                "webhook_gateway_messages" => "caller_due_at, source_agent",
+                _ => "1",
+            };
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "SELECT {columns} FROM {table} LIMIT 0"
+            )))
+            .execute(&self.pool)
+            .await?;
         }
         Ok(())
     }
@@ -512,8 +528,11 @@ impl Store for PostgresStore {
         let inserted = sqlx::query(
             "INSERT INTO webhook_gateway_deliveries
                  (integration_id, delivery_id, event_type, provider_timestamp, headers, body,
-                  state, next_attempt_at, received_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7)
+                  state, next_attempt_at, caller_due_at, received_at)
+             SELECT $1, $2, $3, $4, $5, $6, 'queued',
+                    CASE WHEN NOT direct THEN $7 END, CASE WHEN direct THEN $7 END, $7
+             FROM (SELECT EXISTS (SELECT 1 FROM webhook_gateway_integrations
+                                  WHERE id = $1 AND delivery_mode = 'caller_selects_channel') AS direct) routing
              ON CONFLICT (integration_id, delivery_id) DO NOTHING",
         )
         .bind(delivery.integration_id)
@@ -597,20 +616,22 @@ impl Store for PostgresStore {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         sqlx::query(
             "WITH due AS (
-                 SELECT d.integration_id, d.delivery_id
+                 SELECT d.integration_id, d.delivery_id, i.delivery_mode = 'caller_selects_channel' AS direct
                  FROM webhook_gateway_deliveries d
                  JOIN webhook_gateway_integrations i ON i.id = d.integration_id
-                 WHERE d.state = 'queued' AND d.next_attempt_at <= $1
+                 WHERE d.state = 'queued' AND COALESCE(d.next_attempt_at, d.caller_due_at) <= $1
                    AND (i.group_key_expr IS NULL OR NOT EXISTS (
                        SELECT 1 FROM webhook_gateway_deliveries older
                        WHERE older.integration_id = d.integration_id AND older.state = 'queued'
                          AND (older.received_at, older.delivery_id) < (d.received_at, d.delivery_id)))
-                 ORDER BY d.next_attempt_at
+                 ORDER BY COALESCE(d.next_attempt_at, d.caller_due_at)
                  LIMIT $3
                  FOR UPDATE OF d SKIP LOCKED
              ), claimed AS (
                  UPDATE webhook_gateway_deliveries d
-                 SET attempts = d.attempts + 1, next_attempt_at = $2
+                 SET attempts = d.attempts + 1,
+                     next_attempt_at = CASE WHEN NOT due.direct THEN $2 END,
+                     caller_due_at = CASE WHEN due.direct THEN $2 END
                  FROM due
                  WHERE d.integration_id = due.integration_id
                    AND d.delivery_id = due.delivery_id
@@ -618,9 +639,11 @@ impl Store for PostgresStore {
                            d.received_at, d.attempts
              )
              SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.received_at,
-                    c.attempts, i.provider, i.message_expr, i.group_key_expr, i.group_key_action
+                    c.attempts, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
+                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM claimed c
-             JOIN webhook_gateway_integrations i ON i.id = c.integration_id",
+             JOIN webhook_gateway_integrations i ON i.id = c.integration_id
+             LEFT JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id",
         )
         .bind(now)
         .bind(now + lease)
@@ -631,13 +654,12 @@ impl Store for PostgresStore {
         .map(|row| {
             let provider: String = row.try_get("provider")?;
             Ok(ClaimedDelivery {
-                group_key_expr: row.try_get("group_key_expr")?,
-                group_key_action: row.try_get("group_key_action")?,
+                source_agent: public_key_column(&row, "agent_pubkey")?,
+                config: config_from_row(&row)?,
                 integration_id: row.try_get("integration_id")?,
                 delivery_id: row.try_get("delivery_id")?,
                 provider: Provider::parse(&provider)
                     .ok_or(StoreError::Invalid("unknown provider stored"))?,
-                message_expr: row.try_get("message_expr")?,
                 event_type: row.try_get("event_type")?,
                 body: row.try_get("body")?,
                 received_at: row.try_get("received_at")?,

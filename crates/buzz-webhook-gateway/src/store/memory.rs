@@ -43,6 +43,7 @@ impl StoredDelivery {
 /// A message row as the memory store holds it; exposed for tests only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredMessage {
+    required_author: Option<nostr::PublicKey>,
     group: Option<(String, super::GroupKeyAction)>,
     position: i64,
     pub channel_id: Uuid,
@@ -327,18 +328,21 @@ impl Store for MemoryStore {
             let Some(integration) = s.integrations.get(&key.0).cloned() else {
                 continue;
             };
+            let source_agent = s
+                .bindings
+                .iter()
+                .find_map(|(agent, id)| (*id == key.0).then_some(*agent));
             let Some(row) = s.deliveries.get_mut(&key) else {
                 continue;
             };
             row.attempts += 1;
             row.next_attempt_at = Some(now + lease);
             claimed.push(ClaimedDelivery {
+                source_agent,
                 integration_id: key.0,
                 delivery_id: key.1.clone(),
                 provider: integration.provider,
-                message_expr: integration.config.message_expr,
-                group_key_expr: integration.config.group_key_expr,
-                group_key_action: integration.config.group_key_action,
+                config: integration.config,
                 event_type: row.delivery.event_type.clone(),
                 body: row.delivery.body.clone(),
                 received_at: row.delivery.received_at,
@@ -369,11 +373,11 @@ impl SubscriptionStore for MemoryStore {
             outcome => return Ok(outcome),
         };
         if !next.is_live() {
-            for (_, message) in s
-                .messages
-                .iter_mut()
-                .filter(|(k, m)| k.subscription_id == next.id && m.state == DeliveryState::Queued)
-            {
+            for (_, message) in s.messages.iter_mut().filter(|(k, m)| {
+                m.required_author.is_none()
+                    && k.subscription_id == next.id
+                    && m.state == DeliveryState::Queued
+            }) {
                 message.state = DeliveryState::Failed;
                 message.next_attempt_at = None;
                 message.completed_at = Some(now);
@@ -420,13 +424,17 @@ impl SubscriptionStore for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<FanoutCommit, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        let live: Vec<_> = s
-            .subscriptions
-            .values()
-            .filter(|sub| sub.integration_id == integration_id && sub.is_live())
-            .cloned()
-            .collect();
-        let live = Evaluated::of(&live);
+        let stale = if let FanoutOutcome::Fanned { evaluated, .. } = &outcome {
+            let live: Vec<_> = s
+                .subscriptions
+                .values()
+                .filter(|sub| sub.integration_id == integration_id && sub.is_live())
+                .cloned()
+                .collect();
+            *evaluated != Evaluated::of(&live)
+        } else {
+            false
+        };
         let Some(row) = s
             .deliveries
             .get_mut(&(integration_id, delivery_id.to_owned()))
@@ -434,7 +442,7 @@ impl SubscriptionStore for MemoryStore {
         else {
             return Ok(FanoutCommit::Lost);
         };
-        let messages = match outcome {
+        let (messages, required_author) = match outcome {
             FanoutOutcome::Failed(error) => {
                 row.state = DeliveryState::Failed;
                 row.completed_at = Some(now);
@@ -442,11 +450,12 @@ impl SubscriptionStore for MemoryStore {
                 row.last_error = Some(storable(&error));
                 return Ok(FanoutCommit::Settled);
             }
-            FanoutOutcome::Fanned { evaluated, .. } if evaluated != live => {
+            FanoutOutcome::Fanned { .. } if stale => {
                 row.next_attempt_at = Some(now);
                 return Ok(FanoutCommit::Stale);
             }
-            FanoutOutcome::Fanned { messages, .. } => messages,
+            FanoutOutcome::Fanned { messages, .. } => (messages, None),
+            FanoutOutcome::Directed { message, author } => (vec![message], Some(author)),
         };
         row.state = DeliveryState::Accepted;
         row.completed_at = Some(now);
@@ -471,6 +480,7 @@ impl SubscriptionStore for MemoryStore {
                 group.last_position
             });
             let stored = StoredMessage {
+                required_author,
                 group,
                 position,
                 channel_id: message.channel_id,
@@ -544,6 +554,7 @@ impl SubscriptionStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                required_author: row.required_author,
                 target,
                 community_host: host,
                 channel_id: row.channel_id,

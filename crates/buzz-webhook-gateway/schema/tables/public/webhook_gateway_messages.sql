@@ -15,9 +15,13 @@ CREATE TABLE webhook_gateway_messages (
     group_id TEXT,
     group_position BIGINT,
     group_key_action TEXT,
+    caller_due_at TIMESTAMPTZ,
+    source_agent TEXT,
+    CONSTRAINT webhook_direct_pending CHECK (caller_due_at IS NULL OR state = 'queued'),
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );
 CREATE INDEX webhook_gateway_messages_due ON webhook_gateway_messages (next_attempt_at) WHERE state = 'queued';
 CREATE INDEX webhook_gateway_messages_subscription ON webhook_gateway_messages (subscription_id) WHERE state = 'queued';
 CREATE INDEX webhook_gateway_messages_retention ON webhook_gateway_messages (completed_at) WHERE state <> 'queued';
 CREATE INDEX webhook_gateway_messages_group_pending ON webhook_gateway_messages (group_id, group_position) WHERE group_id IS NOT NULL AND state = 'queued';
+CREATE INDEX webhook_gateway_messages_routing_due ON webhook_gateway_messages (COALESCE(next_attempt_at, caller_due_at)) WHERE state = 'queued';

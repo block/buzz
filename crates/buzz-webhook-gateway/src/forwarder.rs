@@ -190,6 +190,18 @@ impl Sender {
             }
             Err(error @ SignerError::Unconfigured(_)) => return failed(None, error.to_string()),
         };
+        if let Some(required) = message.required_author {
+            match author.get_public_key().await {
+                Ok(key) if key != required => {
+                    return failed(
+                        None,
+                        "signer does not match the registered source-agent".into(),
+                    )
+                }
+                Err(error) => return self.retry_or_fail(message, None, error.to_string(), None),
+                Ok(_) => {}
+            }
+        }
         if (self.now)() - message.signed_at >= RESTAMP_AFTER {
             return self.recover(&query, &author, message).await;
         }
