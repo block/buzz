@@ -36,6 +36,8 @@ pub struct Config {
     pub relay_scheme: RelayScheme,
     /// Use channel-owned relay artifacts for subscription fan-out.
     pub channel_subscriptions: bool,
+    /// External management HTTPS origins mapped to trusted community relay hosts.
+    pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
     pub max_body_bytes: usize,
@@ -124,7 +126,24 @@ impl Config {
             (_, None) => relay_scheme,
         };
         let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
+        let management_origins: HashMap<String, String> = env
+            .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"))?
+            .unwrap_or_default();
+        for (origin, host) in &management_origins {
+            let parsed = nostr::Url::parse(origin)
+                .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"))?;
+            if parsed.scheme() != "https"
+                || parsed.origin().ascii_serialization() != *origin
+                || !crate::management::valid_community_host(host)
+            {
+                return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
+            }
+        }
         Ok(Self {
+            management_origins,
             listen_addr,
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),

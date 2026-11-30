@@ -1,0 +1,313 @@
+use super::*;
+use crate::{
+    http::IntakeLimits,
+    intake::RateLimiter,
+    postgres::PostgresStore,
+    secrets::{SecretKey, SecretKeyring},
+    store::{MemoryStore, Store},
+};
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
+use axum::{routing::post, Json};
+use nostr::EventBuilder;
+use std::sync::{atomic::AtomicBool, RwLock};
+use tower::ServiceExt;
+
+fn profile(owner: &Keys, agent: &Keys, conditions: &str) -> Event {
+    let json = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), conditions).unwrap();
+    let tag = buzz_sdk::nip_oa::parse_auth_tag(&json).unwrap();
+    EventBuilder::new(Kind::Metadata, "{}")
+        .tag(tag)
+        .tag(nostr::Tag::hashtag("buzz:integration-source"))
+        .tag(nostr::Tag::parse(["delivery_mode", "channel_subscriptions"]).unwrap())
+        .sign_with_keys(agent)
+        .unwrap()
+}
+
+#[test]
+fn profile_requires_both_signatures_and_current_conditions() {
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    let now = Timestamp::now();
+    let valid = profile(&owner, &agent, "kind=0");
+    assert_eq!(
+        individual_owner(&valid, agent.public_key(), now),
+        Some(owner.public_key())
+    );
+    assert_eq!(individual_owner(&valid, owner.public_key(), now), None);
+    let mut tampered = valid.clone();
+    tampered.content.push('x');
+    assert_eq!(individual_owner(&tampered, agent.public_key(), now), None);
+    let expired = profile(&owner, &agent, &format!("created_at<{}", now.as_secs() + 1));
+    assert_eq!(
+        individual_owner(
+            &expired,
+            agent.public_key(),
+            Timestamp::from_secs(now.as_secs() + 1)
+        ),
+        None
+    );
+    assert_eq!(
+        individual_owner(&profile(&owner, &agent, "kind=9"), agent.public_key(), now),
+        None
+    );
+}
+
+// Exercise the actual public router, live profile read and NIP-98 proof, including two
+// gateway instances sharing durable state. The relay fixture only serves its latest profile.
+async fn exercise(store: Arc<dyn Store>) {
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    let stranger = Keys::generate();
+    let profile = Arc::new(RwLock::new(vec![profile(&owner, &agent, "")]));
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = relay.local_addr().unwrap().to_string();
+    let reader = Keys::generate();
+    let reader_pub = reader.public_key();
+    let expected_agent = agent.public_key();
+    let url = Url::parse(&format!("http://{address}/query")).unwrap();
+    let latest = profile.clone();
+    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let relay = tokio::spawn(async move {
+        let router = Router::new().route(
+            "/query",
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                let signer = verify_auth_header(
+                    headers[AUTHORIZATION].to_str().unwrap(),
+                    &url,
+                    HttpMethod::POST,
+                    Timestamp::now(),
+                    Some(&body),
+                )
+                .unwrap();
+                assert_eq!(signer, reader_pub);
+                let proof = headers[AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("Nostr ")
+                    .unwrap();
+                let event = Event::from_json(STANDARD.decode(proof).unwrap()).unwrap();
+                assert!(
+                    seen.lock().unwrap().insert(event.id),
+                    "replayed relay query proof"
+                );
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!([{"authors":[expected_agent],"kinds":[0],"limit":1}])
+                );
+                Json(latest.read().unwrap().clone())
+            }),
+        );
+        axum::serve(relay, router).await.unwrap();
+    });
+    let origin = "https://gateway.example.org";
+    let state = AppState {
+        store: store.clone(),
+        secrets: Arc::new(
+            SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
+        ),
+        user_management: Some(Arc::new(
+            UserManagement::new(
+                HashMap::from([(origin.into(), address.clone())]),
+                RelayScheme::Http,
+                reader,
+            )
+            .unwrap(),
+        )),
+        relay_pubkeys: Arc::new(vec![]),
+        intake: IntakeLimits {
+            max_body_bytes: 1024,
+            timestamp_tolerance_seconds: 30,
+        },
+        rate_limiter: Arc::new(RateLimiter::new(100)),
+        now: chrono::Utc::now,
+        accepting: Arc::new(AtomicBool::new(true)),
+        public_scheme: RelayScheme::Https,
+    };
+    let (first, _) = crate::router(state.clone());
+    let (second, _) = crate::router(state);
+    let id = Uuid::new_v4();
+    let path = format!("/v1/integrations/{id}");
+    let mut config = serde_json::json!({"operation_id":Uuid::new_v4(),"revision":1,"source_agent":agent.public_key(),"delivery_mode":"channel_subscriptions","provider":"github","message_expr":"payload.message","secret":"example-test-secret"});
+    let send = |app: Router, route: String, header: String, body: Vec<u8>| async move {
+        let req = Request::put(route)
+            .header("host", "gateway.example.org")
+            .header(AUTHORIZATION, header)
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        )
+    };
+    let auth = |key, path: &str, body: &[u8]| {
+        super::super::tests::signed_header(key, "PUT", &format!("{origin}{path}"), Some(body))
+    };
+    let body = serde_json::to_vec(&config).unwrap();
+    // A public owner cannot adopt a registration created by a trusted relay.
+    let legacy_id = Uuid::new_v4();
+    let legacy = Operation {
+        operation_id: Uuid::new_v4(),
+        integration_id: legacy_id,
+        revision: 1,
+        mutation: Mutation::PutIntegration {
+            registration: None,
+            provider: Provider::Github,
+            config: IntegrationConfig::default(),
+            community_host: address.clone(),
+        },
+    };
+    store.apply(legacy, chrono::Utc::now()).await.unwrap();
+    let legacy_path = format!("/v1/integrations/{legacy_id}");
+    let mut edit_legacy = config.clone();
+    edit_legacy["revision"] = 2.into();
+    let edit_body = serde_json::to_vec(&edit_legacy).unwrap();
+    assert_eq!(
+        send(
+            first.clone(),
+            legacy_path.clone(),
+            auth(&owner, &legacy_path, &edit_body),
+            edit_body
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let mut no_secret = config.clone();
+    no_secret.as_object_mut().unwrap().remove("secret");
+    let incomplete = serde_json::to_vec(&no_secret).unwrap();
+    assert_eq!(
+        send(
+            first.clone(),
+            path.clone(),
+            auth(&owner, &path, &incomplete),
+            incomplete
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(store.integration(id).await.unwrap().is_none());
+    let proof = auth(&owner, &path, &body);
+    assert_eq!(
+        send(
+            first.clone(),
+            path.clone(),
+            auth(&stranger, &path, &body),
+            body.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let wrong_origin = super::super::tests::signed_header(
+        &owner,
+        "PUT",
+        &format!("https://other.example.org{path}"),
+        Some(&body),
+    );
+    assert_eq!(
+        send(first.clone(), path.clone(), wrong_origin, body.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(first.clone(), path.clone(), proof.clone(), b"{}".to_vec())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, created) = send(first.clone(), path.clone(), proof.clone(), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["has_secret"], true);
+    assert!(!created.to_string().contains("example-test-secret"));
+    assert_eq!(
+        send(second.clone(), path.clone(), proof, body.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            second.clone(),
+            path.clone(),
+            auth(&owner, &path, &body),
+            body.clone()
+        )
+        .await
+        .1,
+        created
+    );
+    let mut different_mode = config.clone();
+    different_mode["delivery_mode"] = "caller_selects_channel".into();
+    different_mode["channel_expr"] = "payload.channel_id".into();
+    let changed_body = serde_json::to_vec(&different_mode).unwrap();
+    let (status, refused) = send(
+        second.clone(),
+        path.clone(),
+        auth(&owner, &path, &changed_body),
+        changed_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"], "delivery_mode_mismatch");
+    let other = format!("/v1/integrations/{}", Uuid::new_v4());
+    config["operation_id"] = Uuid::new_v4().to_string().into();
+    let body = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        send(
+            first.clone(),
+            other.clone(),
+            auth(&owner, &other, &body),
+            body
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    config["revision"] = 2.into();
+    config.as_object_mut().unwrap().remove("secret");
+    config["message_expr"] = "payload.updated".into();
+    let body = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        send(
+            first.clone(),
+            path.clone(),
+            auth(&owner, &path, &body),
+            body.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    profile.write().unwrap().clear();
+    assert_eq!(
+        send(second, path.clone(), auth(&owner, &path, &body), body)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 2);
+    relay.abort();
+}
+
+#[tokio::test]
+async fn public_put_checks_ownership_and_replay() {
+    exercise(Arc::new(MemoryStore::default())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires BUZZ_TEST_DATABASE_URL pointing to a scratch database"]
+async fn public_put_postgres() {
+    let pool = sqlx::PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    PostgresStore::migrate_scratch(&pool).await.unwrap();
+    exercise(Arc::new(PostgresStore::new(pool))).await;
+}

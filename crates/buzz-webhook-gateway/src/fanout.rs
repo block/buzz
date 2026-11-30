@@ -381,6 +381,7 @@ mod tests {
             integration_id,
             revision: 1,
             mutation: Mutation::PutIntegration {
+                registration: None,
                 community_host: "acme.communities.example.org".to_owned(),
                 provider: Provider::Github,
                 config: IntegrationConfig {

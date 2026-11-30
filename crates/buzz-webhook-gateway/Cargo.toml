@@ -21,6 +21,7 @@ async-trait = "0.1"
 axum = { workspace = true }
 base64 = "0.22"
 buzz-ws-client = { workspace = true }
+buzz-sdk = { workspace = true }
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 chrono = { workspace = true }
 hex = { workspace = true }
