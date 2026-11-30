@@ -129,9 +129,9 @@ async fn head(
 /// What one ref's decision relied on, as audit sequence numbers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Counted {
-    /// Approvals offered to the gate for this ref and tip.
+    /// Approvals that fill a human slot for this ref change.
     pub evidence: BTreeSet<String>,
-    /// Check results offered to the gate for this ref's required checks.
+    /// The newest trusted passing result for each check its rules require.
     pub checks: BTreeSet<String>,
 }
 
@@ -358,7 +358,7 @@ fn assemble(
             });
         }
     }
-    let mut approvals = Vec::new();
+    let (mut approvals, mut approval_seqs) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
         let read = approvers
             .get(&row.actor)
@@ -373,6 +373,7 @@ fn assemble(
             head: ids.oid(&e.head),
             base: ids.oid(&e.base),
         });
+        approval_seqs.push(row.seq);
     }
 
     let input = gate::Input {
@@ -387,7 +388,7 @@ fn assemble(
         approvals,
         posts,
     };
-    let counted = counted(&input, updates, rows, &mut ids);
+    let counted = counted(&input, updates, &approval_seqs);
     let verdict = if gate::decide(&input) {
         Ok(())
     } else {
@@ -534,40 +535,27 @@ fn expand(
     out
 }
 
-/// The evidence each ref's decision was offered: approvals naming its ref
-/// and new tip, and results for the checks its rules require on that tip.
+/// What each ref's decision credited, by the gate's own tests: the
+/// approvals that fill a human slot and the check results its rules rely
+/// on. `approval_seqs[j]` is the audit sequence of `input.approvals[j]`.
 fn counted(
     input: &gate::Input,
     updates: &[RefUpdate],
-    rows: &[EvidenceRow],
-    ids: &mut Interner,
+    approval_seqs: &[i64],
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
     for (u, c) in updates.iter().zip(&input.cmds) {
-        let required: BTreeSet<u64> = input
-            .floor
+        let evidence = approval_seqs
             .iter()
-            .chain(&input.repo_rules)
-            .filter(|r| r.git_ref == c.git_ref && r.req == gate::Req::Check)
-            .map(|r| r.check)
+            .enumerate()
+            .filter(|&(j, _)| gate::credits_approval(input, c, j))
+            .map(|(_, seq)| seq.to_string())
             .collect();
-        let mut counted = Counted::default();
-        for row in rows {
-            let e = &row.evidence;
-            if e.head != u.new_oid {
-                continue;
-            }
-            match &e.body {
-                EvidenceBody::Approval { approved: true } if e.git_ref == u.ref_name => {
-                    counted.evidence.insert(row.seq.to_string());
-                }
-                EvidenceBody::Check { name, .. } if required.contains(&ids.check(name)) => {
-                    counted.checks.insert(row.seq.to_string());
-                }
-                _ => {}
-            }
-        }
-        out.insert(u.ref_name.clone(), counted);
+        let checks = (0..input.posts.len())
+            .filter(|&j| gate::credits_post(input, c, j))
+            .map(|j| input.posts[j].seq.to_string())
+            .collect();
+        out.insert(u.ref_name.clone(), Counted { evidence, checks });
     }
     out
 }

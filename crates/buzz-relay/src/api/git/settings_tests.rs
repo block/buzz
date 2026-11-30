@@ -3360,6 +3360,21 @@ mod external_infra {
             Verdict::Landed,
             "independent membership survives grant expiry"
         );
+        // The receipt names the role that landed it, not the unused grant's.
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(repo.to_string())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            role.as_deref(),
+            Some("member"),
+            "direct member, manage grant"
+        );
         serving.finish().await.unwrap();
     }
 

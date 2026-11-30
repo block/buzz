@@ -464,3 +464,45 @@ fn a_restricted_relay_admits_an_agent_through_its_owner() {
     };
     assert!(!admitted(&person), "a person needs its own membership");
 }
+
+/// The receipt records what the gate credited, not every submission that
+/// names the tip (ReceiptsMatchDecisions).
+#[test]
+fn counted_is_what_the_gate_credited() {
+    let req = vec![review(1), Requirement::Check { name: "ci".into() }];
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], req)]));
+    let mut stale = approve(3, BOB);
+    stale.evidence.base = "cccccccccccccccccccccccccccccccccccccccc".into();
+    c.approvers.insert(CI.into(), person("guest"));
+    c.rows = vec![
+        approve(1, ALICE),
+        approve(2, PUSHER),
+        stale,
+        approve(4, CI),
+        check(5, CI, "ci", false),
+        check(6, CI, "ci", true),
+        check(7, ALICE, "ci", true),
+        check(8, CI, "lint", true),
+    ];
+    let d = c.decide();
+    assert!(d.verdict.is_ok());
+    let seqs = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(
+        d.counted[MAIN].evidence,
+        seqs(&["1"]),
+        "self, stale, check key"
+    );
+    assert_eq!(
+        d.counted[MAIN].checks,
+        seqs(&["6"]),
+        "failed, untrusted, unrequired"
+    );
+
+    c.rows.push(check(9, CI, "ci", false));
+    let d = c.decide();
+    assert!(d.verdict.is_err(), "the newest result failed");
+    assert!(
+        d.counted[MAIN].checks.is_empty(),
+        "a superseded pass is not relied on"
+    );
+}

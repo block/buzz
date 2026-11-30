@@ -139,12 +139,14 @@ pub(super) async fn land(
                     None,
                 );
                 let direct = decide.clone()(&mut tx, &authority).await?;
-                authority.grant = grant;
-                authority.role = delegated_role;
                 if direct.verdict.is_ok() {
+                    // The receipt names the authority used: the direct role,
+                    // with no grant and so no deadline.
                     authority.valid_until = None;
                     direct
                 } else {
+                    authority.grant = grant;
+                    authority.role = delegated_role;
                     decide(&mut tx, &authority).await?
                 }
             } else {

@@ -207,6 +207,24 @@ pub open spec fn latest_trusted_pass(i: Input, check: u64, head: u64) -> bool {
                ==> i.posts[k].seq < i.posts[j].seq
 }
 
+/// Some rule in force for the ref requires check n.
+pub open spec fn requires_check(i: Input, c: Cmd, n: u64) -> bool {
+    (exists|j: int| 0 <= j < i.floor.len() && floor_governs(i, c, i.floor[j])
+        && i.floor[j].req == Req::Check && i.floor[j].check == n)
+    || (exists|j: int| 0 <= j < i.repo_rules.len() && i.repo_rules[j].git_ref == c.git_ref
+           && i.repo_rules[j].req == Req::Check && i.repo_rules[j].check == n)
+}
+
+/// Post j is a pass that a check rule in force for the change relies on:
+/// the newest trusted result for its check on the change's new commit.
+pub open spec fn relied_on(i: Input, c: Cmd, j: int) -> bool {
+    requires_check(i, c, i.posts[j].check)
+    && trusted_result(i, i.posts[j].check, c.new, i.posts[j]) && i.posts[j].pass
+    && forall|k: int| 0 <= k < i.posts.len() && k != j
+           && trusted_result(i, i.posts[j].check, c.new, i.posts[k])
+           ==> i.posts[k].seq < i.posts[j].seq
+}
+
 pub open spec fn is_create(c: Cmd) -> bool { c.old == NO_COMMIT }
 pub open spec fn is_delete(c: Cmd) -> bool { c.old != NO_COMMIT && c.new == NO_COMMIT }
 pub open spec fn is_nonff(c: Cmd) -> bool { !is_create(c) && !is_delete(c) && !c.fast_forward }
@@ -527,6 +545,57 @@ pub fn ref_ok(i: &Input, c: &Cmd) -> (out: bool)
         Role::Admin
     };
     c.old == c.current && holds(i.pusher, need) && rules_hold(i, c)
+}
+
+fn requires(i: &Input, c: &Cmd, n: u64) -> (out: bool)
+    ensures out == requires_check(*i, *c, n),
+{
+    let mut j: usize = 0;
+    while j < i.floor.len()
+        invariant j <= i.floor.len(),
+            forall|k: int| 0 <= k < j ==> !(floor_governs(*i, *c, i.floor[k])
+                && i.floor[k].req == Req::Check && i.floor[k].check == n),
+        decreases i.floor.len() - j,
+    {
+        if floor_on(i, c, i.floor[j]) && matches!(i.floor[j].req, Req::Check) && i.floor[j].check == n {
+            return true;
+        }
+        j += 1;
+    }
+    let mut j: usize = 0;
+    while j < i.repo_rules.len()
+        invariant j <= i.repo_rules.len(),
+            forall|k: int| 0 <= k < i.floor.len() ==> !(floor_governs(*i, *c, i.floor[k])
+                && i.floor[k].req == Req::Check && i.floor[k].check == n),
+            forall|k: int| 0 <= k < j ==> !(i.repo_rules[k].git_ref == c.git_ref
+                && i.repo_rules[k].req == Req::Check && i.repo_rules[k].check == n),
+        decreases i.repo_rules.len() - j,
+    {
+        let x = i.repo_rules[j];
+        if x.git_ref == c.git_ref && matches!(x.req, Req::Check) && x.check == n { return true; }
+        j += 1;
+    }
+    false
+}
+
+/// Whether approval j fills a human slot for the change: what its receipt
+/// records as counted.
+pub fn credits_approval(i: &Input, c: &Cmd, j: usize) -> (out: bool)
+    requires j < i.approvals.len(),
+    ensures out == reviews(*i, *c, i.approvals[j as int]),
+{
+    counts(i, c, i.approvals[j], wants_fresh(i, c))
+}
+
+/// Whether post j is a check result the change's rules rely on: what its
+/// receipt records as checks.
+pub fn credits_post(i: &Input, c: &Cmd, j: usize) -> (out: bool)
+    requires j < i.posts.len(),
+    ensures out == relied_on(*i, *c, j as int),
+{
+    let q = i.posts[j];
+    requires(i, c, q.check) && trusted_post(i, q.check, c.new, q) && q.pass
+        && newest(i, q.check, c.new, j)
 }
 
 /// The decision for a whole push: every ref change, or none.
