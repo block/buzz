@@ -506,7 +506,7 @@ impl SearchIndex {
         // whole exchange too.
         let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| SearchError::Engine("request timed out".into()))??
+            .map_err(|_| SearchError::Timeout("request timed out"))??
         else {
             return Ok(BulkOutcome {
                 failed: events,
@@ -939,7 +939,7 @@ mod tests {
         server.abort();
         // Mutation: send without bounding the request by what is left → RED.
         assert!(
-            matches!(&timed_out, Err(SearchError::Engine(reason)) if reason == "request timed out"),
+            matches!(&timed_out, Err(SearchError::Timeout("request timed out"))),
             "{timed_out:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
