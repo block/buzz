@@ -558,7 +558,7 @@ void main() {
                   pubkey: scout,
                   displayName: 'Scout',
                   nip05Handle: 'scout',
-                  timeZone: 'Europe/Paris',
+                  about: List.filled(12, 'Profile description').join('\n'),
                   avatarUrl:
                       'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%201%201%22/%3E',
                 ),
