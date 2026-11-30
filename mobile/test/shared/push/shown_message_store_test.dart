@@ -9,6 +9,69 @@ String _id(int n) => n.toRadixString(16).padLeft(64, '0');
 String _name(DateTime time, int n) =>
     '${(time.millisecondsSinceEpoch ~/ 1000).toString().padLeft(12, '0')}-${_id(n)}';
 
+/// Every `Directory(path)` the store makes lists [stuck] as a file whose
+/// delete fails, as an undeletable file would.
+final class _StuckOverrides extends IOOverrides {
+  _StuckOverrides(this.stuck);
+  final String stuck;
+  @override
+  Directory createDirectory(String path) =>
+      _ListingDirectory(super.createDirectory(path), stuck);
+}
+
+class _ListingDirectory implements Directory {
+  _ListingDirectory(this._real, this._stuck);
+  final Directory _real;
+  final String _stuck;
+  @override
+  String get path => _real.path;
+  @override
+  Future<bool> exists() => _real.exists();
+  @override
+  Future<Directory> create({bool recursive = false}) async {
+    await _real.create(recursive: recursive);
+    return this;
+  }
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) async* {
+    final all = await _real
+        .list(recursive: recursive, followLinks: followLinks)
+        .toList();
+    // The stuck marker first, whatever order the filesystem lists in.
+    for (final e in all) {
+      if (e is File && e.path.endsWith(_stuck)) yield _StuckFile(e);
+    }
+    for (final e in all) {
+      if (!(e is File && e.path.endsWith(_stuck))) yield e;
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _StuckFile implements File {
+  _StuckFile(this._real);
+  final File _real;
+  @override
+  String get path => _real.path;
+  @override
+  Uri get uri => _real.uri;
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async =>
+      throw PathAccessException(
+        path,
+        const OSError('Operation not permitted', 1),
+        'Cannot delete file',
+      );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   late Directory directory;
   final now = DateTime.utc(2026, 11, 15, 12);
@@ -273,39 +336,46 @@ void main() {
       expect(left(ids), 0);
     });
 
-    test(
-      'are pruned past one that cannot be deleted',
-      () async {
-        final store = open();
-        expect(
-          await store.claim(
-            'community',
-            _id(1),
-            now.subtract(const Duration(minutes: 1)),
-          ),
-          isTrue,
+    test('are pruned past one that cannot be deleted', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      final ids = [for (var n = 2; n < 14; n++) n];
+      for (final n in ids) {
+        await store.recordShown(
+          'community',
+          _id(n),
+          stale.subtract(Duration(seconds: n)),
         );
-        final ids = [for (var n = 2; n < 14; n++) n];
-        for (final n in ids) {
-          await store.recordShown(
-            'community',
-            _id(n),
-            stale.subtract(Duration(seconds: n)),
-          );
-        }
-        final stuck = [
-          for (final entry in directory.listSync(recursive: true))
-            if (entry is File && entry.path.endsWith(_id(2))) entry.path,
-        ].single;
-        Process.runSync('chflags', ['uchg', stuck]);
-        addTearDown(() => Process.runSync('chflags', ['nouchg', stuck]));
+      }
+      await IOOverrides.runWithIOOverrides(
+        () => open().newestShown('community'),
+        _StuckOverrides(_id(2)),
+      );
+      expect(left(ids), 1);
+      expect(left([2]), 1);
+    });
 
-        await open().newestShown('community');
-        expect(left(ids), 1);
-        expect(left([2]), 1);
-      },
-      // No portable way to make one file undeletable: Linux needs root.
-      skip: !Platform.isMacOS,
-    );
+    test('past one that cannot be deleted still keep a won claim to its '
+        'window', () async {
+      expect(await open().claim('community', _id(1), now), isTrue);
+      await open().recordShown('community', _id(2), stale);
+      // Older than the window: shown and pruned before, now fetched again.
+      final won = await IOOverrides.runWithIOOverrides(
+        () => open().claim(
+          'community',
+          _id(3),
+          now.subtract(const Duration(minutes: 31)),
+        ),
+        _StuckOverrides(_id(2)),
+      );
+      expect(won, isFalse);
+    });
   });
 }
