@@ -223,28 +223,6 @@ Caller-selected routing requires an owner registration and a signing key that
 matches its bound source-agent. The current single-key sender can exercise one such agent
 locally. Rendering `message_data_expr` is still pending.
 
-Apply the gateway migrations before starting the new binary. Pause
-caller-selected intake during upgrade. If the database already has queued
-caller-selected deliveries or messages from the previous version, stop the
-old workers before starting the new ones. Use this query to check both queues:
-
-```sql
-SELECT i.id FROM webhook_gateway_integrations i
-WHERE i.delivery_mode = 'caller_selects_channel' AND (
-  EXISTS (SELECT 1 FROM webhook_gateway_deliveries d
-          WHERE d.integration_id = i.id AND d.state = 'queued')
-  OR EXISTS (SELECT 1 FROM webhook_gateway_messages m
-             WHERE m.integration_id = i.id AND m.state = 'queued')
-);
-```
-
-Existing subscription-derived messages on those integrations were addressed
-under the previous policy. Drain them under that policy before cutover or
-inspect them before resuming workers. Resume caller-selected intake only on
-upgraded instances. New direct work uses a separate due timestamp, so older
-workers leave it queued. On a full rollback, pause caller-selected intake
-until an upgraded instance can accept and drain it again.
-
 ### 7. Send a webhook
 
 This signs a body the way GitHub does. The `Host` header must equal the
