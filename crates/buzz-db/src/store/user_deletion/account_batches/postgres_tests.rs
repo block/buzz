@@ -186,7 +186,6 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
     let mut output = Vec::new();
     let summary = f.run(ExecutionMode::ReadOnly, &mut output).await.unwrap();
     assert!(summary.read_only && summary.supported_scope_exhausted);
-    assert!(!summary.account_erasure_complete);
     // 24 owned rows plus 11 nullable attribution operations.
     assert_eq!(summary.items, 35);
     let mut keys = BTreeSet::new();
@@ -211,11 +210,7 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
     assert_eq!(f.snapshot().await, before);
     let summary = f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
     assert_eq!(summary.items, 35);
-    assert!(
-        !summary.read_only
-            && summary.supported_scope_exhausted
-            && !summary.account_erasure_complete
-    );
+    assert!(!summary.read_only && summary.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
     assert_eq!(
         f.run(ExecutionMode::Delete, &mut Vec::new())

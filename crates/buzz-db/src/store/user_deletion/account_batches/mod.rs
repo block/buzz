@@ -76,8 +76,6 @@ pub struct AccountBatchSummary {
     pub batches: u32,
     /// False if the invocation limit stopped before all supported operations.
     pub supported_scope_exhausted: bool,
-    /// Always false: profile, shared-state, device and access verification remain.
-    pub account_erasure_complete: bool,
 }
 
 impl UserDeletionStore {
@@ -119,7 +117,6 @@ impl UserDeletionStore {
             items: 0,
             batches: 0,
             supported_scope_exhausted: true,
-            account_erasure_complete: false,
         };
         if delete {
             let mut start_tx = self.pool.begin().await?;
@@ -286,8 +283,7 @@ async fn start(
                 "historical superseded signed membership snapshots"]},
         "unsupported":["profile cleanup","remaining workflow handlers",
             "device ownership attribution",
-            "repository and config-backed authority revocation","cache and live-session invalidation"],
-        "account_erasure_complete":false}),
+            "repository and config-backed authority revocation","cache and live-session invalidation"]}),
     )
 }
 

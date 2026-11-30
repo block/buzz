@@ -73,11 +73,13 @@ const RULES: &[Rule] = &[
 ];
 
 fn after_purge_content(result: &Value) -> Result<Decision> {
-    // Real content cleanup leaves account and agent cleanup to later stages.
-    if result["account_erasure_complete"] == false {
+    if matches!(
+        result["content"]["record"].as_str(),
+        Some("preview_complete" | "delete_complete")
+    ) {
         return Ok(Decision::Stage("purge_account"));
     }
-    Err(invalid("missing content cleanup result"))
+    Err(invalid("missing content cleanup completion record"))
 }
 
 pub(super) fn rule(name: &str) -> Result<&'static Rule> {
@@ -252,11 +254,25 @@ mod tests {
     #[test]
     fn content_cleanup_precedes_account_cleanup() {
         let content = rule(COMMUNITY_INITIAL_STAGE).unwrap();
-        assert_eq!(
-            (content.decide)(&serde_json::json!({"account_erasure_complete":false})).unwrap(),
-            Decision::Stage("purge_account")
-        );
-        assert!((content.decide)(&serde_json::json!({})).is_err());
+        for record in ["preview_complete", "delete_complete"] {
+            let mut result = serde_json::json!({"content": {"record": record}});
+            assert_eq!(
+                (content.decide)(&result).unwrap(),
+                Decision::Stage("purge_account")
+            );
+            // Older persisted summaries have the same completion record.
+            result["account_erasure_complete"] = false.into();
+            assert_eq!(
+                (content.decide)(&result).unwrap(),
+                Decision::Stage("purge_account")
+            );
+        }
+        for incomplete in [
+            serde_json::json!({"account_erasure_complete": false}),
+            serde_json::json!({"content": {"record": "delete_start"}}),
+        ] {
+            assert!((content.decide)(&incomplete).is_err());
+        }
     }
 
     #[test]

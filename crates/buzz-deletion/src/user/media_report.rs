@@ -89,8 +89,7 @@ pub(super) async fn execute(
         }
     }
     let summary = json!({"mode": mode, "selected_files": selected,
-        "kept_files": kept, "deleted_versions": deleted_versions,
-        "account_erasure_complete": false});
+        "kept_files": kept, "deleted_versions": deleted_versions});
     write!(output, "\n  ],\n  \"summary\": ")?;
     serde_json::to_writer_pretty(&mut *output, &summary)?;
     writeln!(output, "\n}}")?;

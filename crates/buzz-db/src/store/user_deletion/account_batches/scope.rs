@@ -153,7 +153,6 @@ impl UserDeletionStore {
             items: 0,
             batches: 0,
             supported_scope_exhausted: true,
-            account_erasure_complete: false,
         };
         line(
             writer,

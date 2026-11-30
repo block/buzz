@@ -43,8 +43,6 @@ pub struct ProfileBatchSummary {
     /// Outstanding prerequisites observed before preceding stages have applied changes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prerequisites: Vec<String>,
-    /// Always false; the independent final verifier owns that claim.
-    pub account_erasure_complete: bool,
 }
 
 #[derive(Clone)]
@@ -141,8 +139,7 @@ impl UserDeletionStore {
             "target_pubkeys":plan.scope.targets, "read_only":!delete,
             "blockers":plan.blockers,
             "retained":["deletion records", "replay protection", "repositories"],
-            "external_work":["media objects", "client caches", "online admission and writer fencing"],
-            "account_erasure_complete":false}),
+            "external_work":["media objects", "client caches", "online admission and writer fencing"]}),
         )?;
         let signer = if delete && plan.ops.iter().any(|o| o.snapshot.is_some()) {
             Some(
@@ -280,7 +277,6 @@ impl UserDeletionStore {
             batches,
             target_pubkeys: plan.scope.targets,
             prerequisites: plan.blockers,
-            account_erasure_complete: false,
         };
         line(writer, &summary)?;
         conn.close().await?;

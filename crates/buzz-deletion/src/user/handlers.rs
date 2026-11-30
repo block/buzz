@@ -180,8 +180,7 @@ async fn purge_content(
             &mut options.batch_output(row),
         )
         .await?;
-    // Agent cleanup is a separate handler; do not claim it is unnecessary.
-    Ok(serde_json::json!({"content": summary, "account_erasure_complete": false}))
+    Ok(serde_json::json!({"content": summary}))
 }
 
 async fn handle_remaining_stage(
@@ -198,9 +197,7 @@ async fn handle_remaining_stage(
             } else {
                 "read-only"
             };
-            Ok(
-                serde_json::json!({"execution_mode":mode,"implemented":false,"account_erasure_complete":false}),
-            )
+            Ok(serde_json::json!({"execution_mode":mode,"implemented":false}))
         }
         "delete_owned_community" => {
             let request = store.get(lease.request_id).await?;

@@ -132,7 +132,6 @@ belongs to the profile handoff. The workflow adapter uses its approved human/com
 root and invokes this same handler on each retry. Agents are direct children of
 that human only; their own agents are not recursively included. Deployment-global
 cleanup is never inferred from a community stage. Final coordinator integration and independent verification remain separate.
-Every result therefore keeps **`account_erasure_complete: false`**.
 
 This is application code over existing tables: no schema migration, backfill,
 trigger, function or foreign key is added. Normal serving behavior and existing

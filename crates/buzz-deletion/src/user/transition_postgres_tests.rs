@@ -405,7 +405,11 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
                 .save_stage_success(
                     &lease,
                     row.id,
-                    serde_json::json!({"account_erasure_complete":false}),
+                    if row.stage == "purge_content" {
+                        serde_json::json!({"content": {"record": "delete_complete"}})
+                    } else {
+                        serde_json::json!({})
+                    },
                 )
                 .await
                 .unwrap();
@@ -555,7 +559,7 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
     assert_eq!(
         saved.stage_history[0].metadata_json["result"],
         serde_json::json!({
-            "execution_mode": "delete", "implemented": false, "account_erasure_complete": false
+            "execution_mode": "delete", "implemented": false
         })
     );
     let NextStage::Stage(media) = store.get_next_stage(&lease, Some(gate.id)).await.unwrap() else {
@@ -569,11 +573,7 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
     assert_eq!(resumed.id, media.id);
     store.start_stage(&lease, media.id).await.unwrap();
     store
-        .save_stage_success(
-            &lease,
-            media.id,
-            serde_json::json!({"account_erasure_complete": false}),
-        )
+        .save_stage_success(&lease, media.id, serde_json::json!({}))
         .await
         .unwrap();
     let NextStage::Stage(next) = store.get_next_stage(&lease, Some(media.id)).await.unwrap() else {
@@ -593,7 +593,11 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
             .save_stage_success(
                 &lease,
                 row.id,
-                serde_json::json!({"account_erasure_complete": false}),
+                if name == "purge_content" {
+                    serde_json::json!({"content": {"record": "delete_complete"}})
+                } else {
+                    serde_json::json!({})
+                },
             )
             .await
             .unwrap();
@@ -619,7 +623,7 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
     assert_eq!(stage.status, "completed");
     let result = &stage.metadata_json["result"];
     assert_eq!(result["implemented"], false);
-    assert_eq!(result["account_erasure_complete"], false);
+    assert!(result.get("account_erasure_complete").is_none());
     assert_eq!(result["summary"]["remaining"], serde_json::json!([]));
     for name in ["gate_user", "global_cleanup"] {
         assert!(result["summary"]["skipped_unimplemented"]

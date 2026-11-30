@@ -6,7 +6,7 @@ The workflow orders account gating, media cleanup, and per-community content,
 account and profile cleanup. Both modes record the account gate as unimplemented and continue.
 The gate does not prevent new writes by the user or their agents. Use read-only mode
 for live data while the gate is unimplemented. Both modes finish `global_cleanup` with
-`implemented: false` and `account_erasure_complete: false`. The parent can
+`implemented: false`. Final inspection lists the skipped steps under `skipped_unimplemented`. The parent can
 complete while global operator roles, listener registrations and feedback remain.
 The workflow enforces stage order. Standalone content, account, profile and media
 commands also support explicit deletion. Finish the prerequisite stages before
@@ -382,7 +382,6 @@ Shared files retain storage claims and audit history, even after the target's
 uploader rows are removed. Those historical claims can protect a blob after
 both uploaders have left; claim retirement is not implemented here. A bare blob
 with no surviving attribution cannot be assigned to a user by this handler.
-The result always reports `account_erasure_complete: false`.
 
 ## Index rollout
 

@@ -26,9 +26,7 @@ sessions need separate enforcement and verification.
 
 Profile rows, profile events, managed-agent definitions and archived identities
 belong to profile cleanup. Independent leftover-data verification and final
-coordinator wiring belong to the verifier change. The existing account command
-must keep reporting `account_erasure_complete: false` while those prerequisites
-and the remaining account work are incomplete.
+coordinator wiring belong to the verifier change. The account command reports completion for its supported scope.
 
 For supported selectors and runnable commands, see [account cleanup](operator-user-account-cleanup.md).
 

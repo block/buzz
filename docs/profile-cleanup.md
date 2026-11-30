@@ -74,7 +74,7 @@ for an agent that can no longer be discovered. Source fingerprints and the full
 current ownership set are rechecked inside the batch transaction; a mismatch rolls back that batch. A failure after commit
 but before output is an error and does not mean the batch rolled back. No success
 marker is printed if prerequisites or final profile checks fail. The final
-summary always has `account_erasure_complete: false`.
+summary reports the profile rows and identities covered by this stage.
 
 Never stop or restart a relay for user deletion, including rehearsals and production.
 Login-triggered profile publication and external agent/config writers can recreate

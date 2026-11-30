@@ -84,7 +84,6 @@ pub(super) fn observed_complete(result: &Value) -> bool {
 fn delegated_observation(child: &DeletionRequest, completed: bool) -> Value {
     let mut metadata = observation(child, completed);
     metadata["delegated"] = true.into();
-    metadata["account_erasure_complete"] = false.into();
     metadata
 }
 

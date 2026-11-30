@@ -84,7 +84,7 @@ impl Fixture {
                     &lease,
                     row.id,
                     if name == "purge_content" {
-                        json!({"content": {}, "account_erasure_complete": false})
+                        json!({"content": {"record": "delete_complete"}})
                     } else {
                         json!({"fixture_prerequisite": true})
                     },
@@ -182,10 +182,9 @@ impl Fixture {
             account.metadata_json["result"]["supported_scope_exhausted"],
             true
         );
-        assert_eq!(
-            account.metadata_json["result"]["account_erasure_complete"],
-            false
-        );
+        assert!(account.metadata_json["result"]
+            .get("account_erasure_complete")
+            .is_none());
         assert_eq!(
             account.metadata_json["transition"],
             json!({"kind":"stage","stage":"purge_profile"})
