@@ -35,15 +35,17 @@ Run every command below from the repository root with Hermit active.
 ### 1. Build
 
 ```bash
-cargo build -p buzz-relay -p buzz-cli -p buzz-webhook-gateway --example dev_nip98
+cargo build -p buzz-relay -p buzz-cli -p buzz-webhook-gateway --bins --examples
 export GW=/tmp/buzz-gw && mkdir -p $GW
 NIP98=./target/debug/examples/dev_nip98 BUZZ=./target/debug/buzz
 ```
 
-### 2. Start a relay on port 80
+### 2. Start a relay
 
-The forwarder posts to `{scheme}://{community_host}/events`, and a community
-host can't carry a port, so the relay must listen on the default port.
+The forwarder posts to `{scheme}://{community_host}/events` by default.
+For local HTTP on an unprivileged port, set `BUZZ_WEBHOOK_RELAY_PORT` in the
+gateway and use the same port in `BUZZ_BIND_ADDR`, `RELAY_URL` and
+`BUZZ_RELAY_URL`. The integration's `community_host` remains `localhost`.
 
 ```bash
 (set -a && . ./.env && set +a && \
@@ -59,6 +61,7 @@ that stands in for the relay on the management API; and a user who owns the
 channel.
 
 ```bash
+umask 077
 for name in gateway relaymgmt owner; do
   $NIP98 keygen > $GW/$name.keys
   sed -n 's/^secret_key=//p' $GW/$name.keys > $GW/$name.sk
@@ -74,6 +77,7 @@ The gateway keeps its own database. Migrations run with the admin role from
 ```bash
 ADMIN_URL=$(sed -n 's/^DATABASE_URL=//p' .env | sed 's#/[^/]*$#/buzz_gateway#')
 openssl rand -hex 16 > $GW/runtime.password
+openssl rand -base64 32 > $GW/keyring
 RUNTIME_URL=$(echo "$ADMIN_URL" | sed "s#//[^@]*@#//gateway_runtime:$(cat $GW/runtime.password)@#")
 
 docker exec buzz-postgres psql -U buzz -c "CREATE DATABASE buzz_gateway" \
@@ -84,7 +88,7 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
 DATABASE_URL=$RUNTIME_URL \
 BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8481 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
-BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(head -c 32 /dev/urandom | base64)" \
+BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
 BUZZ_WEBHOOK_RELAY_PUBKEYS=$(cat $GW/relaymgmt.pk) \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
@@ -194,6 +198,114 @@ message expression failed, is counted as failed; its error is in
 docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
+
+## Channel-owned subscriptions (experimental)
+
+Set `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=true` when starting the gateway to
+route integrations in `channel_subscriptions` mode using channel artifacts.
+The default uses gateway-managed subscriptions. The existing signing key
+identifies the posting agent for each integration in this spike.
+
+The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
+kind 45010, the receiving channel as `h`, and the posting agent's lowercase
+hex public key in `p`. Its deterministic UUIDv8 uses the channel, type, and
+the same public key as the derivation key. The payload is
+`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. The transform is optional
+and is compiled and cached for the spike. Delivery uses the integration's
+existing message expression. Anyone who can post in the channel can write
+its record, including other community members in an open channel.
+
+### Verify with a local relay
+
+1. Follow steps 1–6 above, with these substitutions:
+   - Run the relay with `BUZZ_BIND_ADDR=127.0.0.1:18090`,
+     `RELAY_URL=ws://localhost:18090` and a free `BUZZ_HEALTH_PORT`
+     such as 18080. Keep the relay in a separate terminal to restart it later.
+   - Start the gateway with `BUZZ_WEBHOOK_RELAY_PORT=18090`,
+     `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=true` and
+     `RUST_LOG=buzz_webhook_gateway=debug`. Set
+     `BUZZ_RELAY_URL=http://localhost:18090` for CLI commands.
+   - Add the posting identity to the channel after creating it. Create the
+     integration and secret, then use the artifact example below in place
+     of the management API subscription call.
+
+   ```bash
+   AGENT=$(cat "$GW/gateway.pk")
+   OWNER=$(cat "$GW/owner.sk")
+   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member \
+     --channel "$CHANNEL" --pubkey "$AGENT" --role bot
+
+   artifact() {
+     BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
+       "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" "$@"
+   }
+   webhook() {
+     local body signature
+     body=$(jq -nc --arg action "$1" \
+       '{action:$action,number:42,pull_request:{title:"Example"}}')
+     signature=$(printf '%s' "$body" | openssl dgst -sha256 \
+       -hmac "$(cat "$GW/github.secret")" | awk '{print $NF}')
+     curl -fsS "http://localhost:8480/webhooks/$INTEGRATION" \
+       -H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' \
+       -H "X-GitHub-Delivery: $2" -H "X-Hub-Signature-256: sha256=$signature" \
+       --data-binary "$body"
+   }
+   delivery() {
+     mgmt GET "/v1/integrations/$INTEGRATION/deliveries" |
+       jq --arg id "$1" '.deliveries[] | select(.delivery_id == $id) | {state, messages}'
+   }
+   ```
+
+2. Send each webhook and poll `delivery <label>` until its state is
+   `accepted` and `messages.queued` is zero. The accepted message counts
+   should be 0 before creation, 1 for the matching request and 0 for the
+   nonmatching request. Verify the signed kind-9 messages with
+   `BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" messages get --channel "$CHANNEL"`.
+
+   ```bash
+   webhook opened before-create
+   HEAD_ID=$(artifact create 'event.type == "pull_request.opened"' 'payload')
+   webhook opened created-matching
+   webhook closed created-nonmatching
+
+   HEAD_ID=$(artifact update "$HEAD_ID" 'event.type == "pull_request.closed"')
+   webhook opened updated-nonmatching
+   webhook closed updated-matching
+
+   HEAD_ID=$(artifact delete "$HEAD_ID")
+   webhook closed after-delete
+   HEAD_ID=$(artifact restore "$HEAD_ID" 'event.type == "pull_request.closed"')
+   webhook closed restored-matching
+   ```
+
+   Expect 0 for `updated-nonmatching` and `after-delete`, and 1 for
+   `updated-matching` and `restored-matching`. Poll between each operation
+   and its successor to observe each revision.
+
+3. Remove and then re-add the agent. Wait for each
+   `webhook channel subscriptions synced` entry in the gateway log before
+   sending the next request. Expect 0 after removal even in an open channel,
+   and 1 after re-adding.
+
+   ```bash
+   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels remove-member \
+     --channel "$CHANNEL" --pubkey "$AGENT"
+   # After the log reports zero rules.
+   webhook closed after-member-remove
+   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member \
+     --channel "$CHANNEL" --pubkey "$AGENT" --role bot
+   # After the log reports one rule.
+   webhook closed after-member-add
+   ```
+
+4. Stop the relay from its terminal and restart the same command with the
+   same database and key. Keep the gateway running. After a new sync reports
+   one rule, run `webhook closed after-relay-restart` and expect 1.
+5. Restart the gateway with the same keyring and
+   `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=false`. Create the management API
+   subscription from step 6 and send `webhook opened stored-matching`.
+   Expect 1 for that request and 0 for `webhook closed stored-nonmatching`,
+   even though the artifact still matches closed pull requests.
 
 ### Other providers
 

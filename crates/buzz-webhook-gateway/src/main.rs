@@ -1,7 +1,17 @@
 use buzz_webhook_gateway::{
-    config::Config, fanout::Fanout, forwarder::Forwarder, http::IntakeLimits, intake::RateLimiter,
-    postgres::PostgresStore, relay_client::HttpRelayClient, router_with_metrics,
-    secrets::SecretKeyring, signer::GatewayKeySigner, store::Store, AppState,
+    channel_subscriptions::ChannelSubscriptions,
+    config::Config,
+    fanout::Fanout,
+    forwarder::Forwarder,
+    http::IntakeLimits,
+    intake::RateLimiter,
+    postgres::PostgresStore,
+    relay_client::HttpRelayClient,
+    router_with_metrics,
+    secrets::SecretKeyring,
+    signer::{GatewayKeySigner, MessageSigner},
+    store::Store,
+    AppState,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -60,20 +70,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
-    let fanout = tokio::spawn(
-        Fanout {
-            store: Arc::clone(&store) as Arc<dyn Store>,
-            concurrency: c.forward_concurrency,
-            retry_max_age,
-            now: chrono::Utc::now,
-        }
-        .run(),
-    );
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(c.signing_keys.clone()));
+    let fanout = Fanout {
+        store: Arc::clone(&store) as Arc<dyn Store>,
+        concurrency: c.forward_concurrency,
+        retry_max_age,
+        now: chrono::Utc::now,
+    };
+    let fanout = if c.channel_subscriptions {
+        let source = Arc::new(ChannelSubscriptions::new(
+            c.relay_scheme,
+            Arc::clone(&signer),
+        ));
+        tokio::spawn(fanout.run_with_channel_subscriptions(source))
+    } else {
+        tokio::spawn(fanout.run())
+    };
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
             client: Arc::new(HttpRelayClient::new()?),
-            signer: Arc::new(GatewayKeySigner::new(c.signing_keys.clone())),
+            signer,
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
             retry_max_age,

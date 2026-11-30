@@ -71,8 +71,8 @@ pub fn message_event_id(author: PublicKey, message: &ClaimedMessage) -> EventId 
 /// A relay endpoint, such as `events` or `query`, of a community.
 pub fn relay_url(scheme: RelayScheme, community_host: &str, endpoint: &str) -> Option<Url> {
     let url = Url::parse(&format!(
-        "{}://{community_host}/{endpoint}",
-        scheme.as_str()
+        "{}/{endpoint}",
+        scheme.origin(community_host, false)
     ))
     .ok()?;
     (url.host_str() == Some(community_host)).then_some(url)

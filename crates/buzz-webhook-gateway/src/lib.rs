@@ -2,6 +2,7 @@
 //! them durably, fans each out to the channel subscriptions of its
 //! integration, and sends the matches to the owning community relay as signed
 //! kind-9 channel messages.
+pub mod channel_subscriptions;
 pub mod config;
 pub mod fanout;
 pub mod filter;
@@ -13,7 +14,9 @@ pub mod metrics;
 pub mod postgres;
 pub mod providers;
 pub mod relay_client;
+pub mod relay_ws;
 pub mod secrets;
 pub mod signer;
 pub mod store;
+pub mod subscription_artifact;
 pub use http::{router, router_with_metrics, AppState};

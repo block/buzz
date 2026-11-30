@@ -20,6 +20,7 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { workspace = true }
 base64 = "0.22"
+buzz-ws-client = { workspace = true }
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 chrono = { workspace = true }
 hex = { workspace = true }
@@ -40,4 +41,6 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tower = { workspace = true }

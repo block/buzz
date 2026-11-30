@@ -390,13 +390,17 @@ impl SubscriptionStore for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<FanoutCommit, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        let live: Vec<_> = s
-            .subscriptions
-            .values()
-            .filter(|sub| sub.integration_id == integration_id && sub.is_live())
-            .cloned()
-            .collect();
-        let live = Evaluated::of(&live);
+        let stale = if let FanoutOutcome::Fanned { evaluated, .. } = &outcome {
+            let live: Vec<_> = s
+                .subscriptions
+                .values()
+                .filter(|sub| sub.integration_id == integration_id && sub.is_live())
+                .cloned()
+                .collect();
+            *evaluated != Evaluated::of(&live)
+        } else {
+            false
+        };
         let Some(row) = s
             .deliveries
             .get_mut(&(integration_id, delivery_id.to_owned()))
@@ -412,11 +416,12 @@ impl SubscriptionStore for MemoryStore {
                 row.last_error = Some(storable(&error));
                 return Ok(FanoutCommit::Settled);
             }
-            FanoutOutcome::Fanned { evaluated, .. } if evaluated != live => {
+            FanoutOutcome::Fanned { .. } if stale => {
                 row.next_attempt_at = Some(now);
                 return Ok(FanoutCommit::Stale);
             }
-            FanoutOutcome::Fanned { messages, .. } => messages,
+            FanoutOutcome::Fanned { messages, .. }
+            | FanoutOutcome::FannedFromRelay { messages } => messages,
         };
         row.state = DeliveryState::Accepted;
         row.completed_at = Some(now);

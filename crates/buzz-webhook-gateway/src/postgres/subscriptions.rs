@@ -208,6 +208,9 @@ impl SubscriptionStore for PostgresStore {
                 }
                 (DeliveryState::Accepted, None, messages)
             }
+            FanoutOutcome::FannedFromRelay { messages } => {
+                (DeliveryState::Accepted, None, messages)
+            }
             FanoutOutcome::Failed(error) => {
                 (DeliveryState::Failed, Some(storable(&error)), Vec::new())
             }

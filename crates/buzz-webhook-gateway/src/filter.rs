@@ -107,6 +107,17 @@ pub struct MessageExpr {
     expression: IdedExpr,
 }
 
+#[derive(Debug)]
+pub(crate) struct Transform {
+    _expression: IdedExpr,
+}
+
+pub(crate) fn compile_transform(source: &str) -> Result<Transform, CompileError> {
+    compile(source, Returns::Any).map(|expression| Transform {
+        _expression: expression,
+    })
+}
+
 impl Filter {
     /// The parsed expression.
     pub fn expression(&self) -> &IdedExpr {
