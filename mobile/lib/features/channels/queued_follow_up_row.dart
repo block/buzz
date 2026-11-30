@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import '../../shared/theme/buzz_icons.dart';
+import '../../shared/theme/color_scheme.dart';
 import '../../shared/widgets/anchored_popover_menu.dart';
 import '../../shared/theme/mobile_appearance.dart';
 
@@ -26,6 +27,9 @@ class QueuedFollowUpRow extends StatelessWidget {
     final stroke = colors.brightness == Brightness.dark
         ? const Color(0xFF333333)
         : const Color(0xFFE8E8E8);
+    final controlFill = colors.brightness == Brightness.dark
+        ? darkColorScheme.surfaceContainerHigh
+        : lightColorScheme.surfaceContainerLow;
     final accent = ChatColors.of(context);
     Widget action(
       String label,
@@ -48,7 +52,7 @@ class QueuedFollowUpRow extends StatelessWidget {
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             color: !prominent
-                ? background
+                ? controlFill
                 : callback == null
                 ? colors.outlineVariant
                 : accent.outgoing,
@@ -116,39 +120,46 @@ class QueuedFollowUpRow extends StatelessWidget {
                           key: const ValueKey('queue-action-menu'),
                           width: 44,
                           height: 48,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: background,
-                              shape: BoxShape.circle,
-                            ),
-                            child: IosMessageCreateButton(
-                              accessibilityLabel: 'Queued message options',
-                              icon: 'more',
-                              destructiveIndices: const {2},
-                              iconSize: 16,
-                              width: 44,
-                              height: 48,
-                              enabled: edit != null,
-                              eagerGestures: false,
-                              foregroundColor: colors.onSurfaceVariant,
-                              actions: [
-                                (
-                                  label: 'Send now',
-                                  symbol: 'arrow.up',
-                                  onPressed: send,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: controlFill,
+                                  shape: BoxShape.circle,
                                 ),
-                                (
-                                  label: 'Edit',
-                                  symbol: 'tabler-pencil',
-                                  onPressed: edit,
-                                ),
-                                (
-                                  label: 'Cancel',
-                                  symbol: 'xmark',
-                                  onPressed: remove,
-                                ),
-                              ],
-                            ),
+                              ),
+                              IosMessageCreateButton(
+                                accessibilityLabel: 'Queued message options',
+                                icon: 'more',
+                                destructiveIndices: const {2},
+                                iconSize: 16,
+                                width: 44,
+                                height: 48,
+                                enabled: edit != null,
+                                eagerGestures: false,
+                                foregroundColor: colors.onSurfaceVariant,
+                                actions: [
+                                  (
+                                    label: 'Send now',
+                                    symbol: 'arrow.up',
+                                    onPressed: send,
+                                  ),
+                                  (
+                                    label: 'Edit',
+                                    symbol: 'tabler-pencil',
+                                    onPressed: edit,
+                                  ),
+                                  (
+                                    label: 'Cancel',
+                                    symbol: 'xmark',
+                                    onPressed: remove,
+                                  ),
+                                ],
+                              ),
+                            ],
                           ),
                         )
                       else
@@ -201,7 +212,7 @@ class QueuedFollowUpRow extends StatelessWidget {
                                   },
                           ),
                         ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 4),
                       action(
                         'Send now',
                         BuzzIcons.arrowUp,

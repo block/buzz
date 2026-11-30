@@ -1018,7 +1018,7 @@ void main() {
           expect(decoration.color!.a, 1);
           final options = find.byKey(const ValueKey('queue-action-menu'));
           final send = find.widgetWithIcon(IconButton, BuzzIcons.arrowUp);
-          expect(tester.getRect(send).left - tester.getRect(options).right, 8);
+          expect(tester.getRect(send).left - tester.getRect(options).right, 4);
           expect(tester.getSize(options), const Size(44, 48));
           final nativeMenu = tester.widget<UiKitView>(
             find.descendant(of: options, matching: find.byType(UiKitView)),
