@@ -23,6 +23,7 @@ search_suite_tests! {
     fn search_finds_event_in_same_community,
     fn search_does_not_return_other_community_events,
     fn authors_filter_restricts_results,
+    fn author_kind_filter_keeps_people_or_agents,
     fn channel_scope_restricts_results,
     fn channel_scope_of_thousands_of_channels,
     fn empty_query_returns_empty_result_no_roundtrip,
@@ -161,6 +162,7 @@ async fn search(
             per_page: 10,
             mode: SearchMode::FullText,
             sort: SearchSort::Newest,
+            from: None,
         })
         .await
 }

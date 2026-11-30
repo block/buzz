@@ -36,8 +36,8 @@ use serde_json::{json, Value};
 use crate::aws_credentials::{default_chain, CachedCredentials};
 use crate::query::{normalized_search_text, page_bounds, PageBounds};
 use crate::{
-    ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit, SearchQuery,
-    SearchResult, SearchSort,
+    AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
+    SearchQuery, SearchResult, SearchSort,
 };
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
@@ -1050,6 +1050,16 @@ fn search_body(
     if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
         let authors: Vec<String> = authors.iter().map(hex::encode).collect();
         filter.push(json!({ "terms": { "author": authors } }));
+    }
+    if let Some(from) = query.from {
+        let agent = [
+            json!({ "term": { "author_is_agent": true } }),
+            json!({ "term": { "author": hex::encode(from.relay) } }),
+        ];
+        filter.push(match from.kind {
+            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
+            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
+        });
     }
     let mut range = serde_json::Map::new();
     if let Some(since) = query.since {
