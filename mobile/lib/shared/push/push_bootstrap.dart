@@ -131,6 +131,8 @@ String buzzPushPublicationAttemptKey({
   token,
   descriptor.executorKeyId,
   descriptor.executorPubkey,
+  // A rotated metadata key is recorded by enrolling again.
+  descriptor.relayMetadataPubkey ?? '',
   descriptor.hGrammar,
   buzzPushSubscriptionsFingerprint(subscriptions),
 ].join('|');

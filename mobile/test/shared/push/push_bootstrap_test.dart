@@ -279,6 +279,22 @@ void main() {
     );
   });
 
+  test('a rotated relay metadata key changes publication attempt identity', () {
+    String key(String? self) => buzzPushPublicationAttemptKey(
+      communityId: 'community',
+      relayBaseUrl: 'https://relay.example',
+      token: 'token',
+      descriptor: _descriptor(
+        keyId: 'relay-v1',
+        pubkey: _hex('b'),
+        relayMetadataPubkey: self,
+      ),
+      subscriptions: const [],
+    );
+    expect(key(_hex('c')), isNot(key(_hex('d'))));
+    expect(key(_hex('c')), isNot(key(null)));
+  });
+
   test('relay grammar upgrade changes publication attempt identity', () {
     String key(String grammar) => buzzPushPublicationAttemptKey(
       communityId: 'community',
@@ -396,11 +412,13 @@ BuzzPushLeaseDescriptor _descriptor({
   required String keyId,
   required String pubkey,
   String hGrammar = 'uuid-v4-lowercase',
+  String? relayMetadataPubkey,
 }) => BuzzPushLeaseDescriptor(
   origin: 'wss://relay.example',
   hGrammar: hGrammar,
   executorKeyId: keyId,
   executorPubkey: pubkey,
+  relayMetadataPubkey: relayMetadataPubkey,
   transport: 'apns',
   maxLeaseTtlSeconds: 3600,
   maxContentLength: 4096,
