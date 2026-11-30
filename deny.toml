@@ -84,6 +84,12 @@ ignore = [
     # (via axum and nostr-sdk) still require ^0.26, and no patched 0.26 release
     # exists. Remove when those consumers move to webpki-roots 1.
     { id = "RUSTSEC-2026-0381", reason = "only webpki-roots 0.26.11 remains: a shim re-exporting the patched 1.0.10; required by tokio-tungstenite 0.28/0.29" },
+    # curve25519-dalek 4.1.3 has no patched release (the fix is 5.1.0). It only
+    # selects the faulty AVX-512 backend when compiled with nightly; this
+    # workspace pins a stable toolchain. Only path: buzz-mesh-smoke (dev) →
+    # mesh-llm → crypto_box 0.9 → curve25519-dalek 4. Remove when mesh-llm moves
+    # off crypto_box 0.9.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via buzz-mesh-smoke → mesh-llm → crypto_box 0.9; AVX-512 backend needs nightly, workspace builds on stable" },
 ]
 
 [licenses]
