@@ -54,7 +54,7 @@ pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a bulk write, which is slower than a search: the first writes
 /// into a new Serverless index took 20 seconds. A write that times out is
 /// sent again while the first may still be applied late.
-const BULK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The status OpenSearch throttles with, notably Serverless while it scales.
 const THROTTLED: u16 = 429;
@@ -342,6 +342,22 @@ impl SearchIndex {
         removed: &[[u8; 32]],
         version: i64,
     ) -> Result<BulkOutcome, SearchError> {
+        self.write_within(community, documents, removed, version, BULK_TIMEOUT)
+            .await
+    }
+
+    /// [`SearchIndex::write`] that ends within `budget`, however many
+    /// requests the batch takes: each request may use what is left of it, and
+    /// one that runs out fails like any other.
+    pub async fn write_within(
+        &self,
+        community: CommunityId,
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+        version: i64,
+        budget: Duration,
+    ) -> Result<BulkOutcome, SearchError> {
+        let deadline = std::time::Instant::now() + budget;
         let sizes = documents
             .iter()
             .map(|document| document_bytes(community, document))
@@ -353,8 +369,16 @@ impl SearchIndex {
         let mut any_processed = false;
         while let Some(range) = pending.pop_front() {
             let (documents, removed) = split_items(documents, removed, &range);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if range.start > 0 && left.is_zero() && !stopped {
+                stopped = true;
+                outcome
+                    .reason
+                    .get_or_insert_with(|| "bulk write ran out of time".into());
+            }
             if outcome.throttled || stopped {
-                // Not sent: the cluster asked for less, or is failing.
+                // Not sent: the cluster asked for less, is failing, or the
+                // batch is out of time.
                 outcome
                     .failed
                     .extend(documents.iter().map(|document| document.event_id));
@@ -362,7 +386,7 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, removed, version)
+                .write_request(community, documents, removed, version, left)
                 .await
             {
                 Ok(RequestResult::Outcome(part)) => {
@@ -389,18 +413,17 @@ impl SearchIndex {
                     }
                 }
                 // Earlier requests were applied: report this one's items as
-                // failed (or rejected), so the rows of the applied ones are completed.
+                // failed so the rows of the applied ones are completed and
+                // these stay queued.
                 Err(error) if any_processed => {
-                    let refused = matches!(error, SearchError::Rejected(_));
-                    stopped = !refused;
-                    let events: Vec<[u8; 32]> = documents
+                    stopped = true;
+                    let failed: Vec<[u8; 32]> = documents
                         .iter()
                         .map(|document| document.event_id)
                         .chain(removed.iter().copied())
                         .collect();
                     BulkOutcome {
-                        failed: if refused { Vec::new() } else { events.clone() },
-                        rejected: if refused { events } else { Vec::new() },
+                        failed,
                         reason: Some(error.kind()),
                         ..BulkOutcome::default()
                     }
@@ -425,6 +448,7 @@ impl SearchIndex {
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
+        timeout: Duration,
     ) -> Result<RequestResult, SearchError> {
         if documents.is_empty() && removed.is_empty() {
             return Ok(RequestResult::Outcome(BulkOutcome::default()));
@@ -457,29 +481,50 @@ impl SearchIndex {
             .map(|document| document.event_id)
             .chain(removed.iter().copied())
             .collect();
-        let response = self
-            .client
-            .bulk(BulkParts::None)
-            .require_alias(true)
-            .request_timeout(BULK_TIMEOUT)
-            .body(operations)
-            .send()
+        enum BulkResponse {
+            Throttled,
+            PayloadTooLarge,
+            Body(Value),
+        }
+        let timeout = timeout.min(BULK_TIMEOUT);
+        let exchange = async {
+            let response = self
+                .client
+                .bulk(BulkParts::None)
+                .require_alias(true)
+                .request_timeout(timeout)
+                .body(operations)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            let status = response.status_code().as_u16();
+            if status == THROTTLED {
+                return Ok(BulkResponse::Throttled);
+            }
+            if status == PAYLOAD_TOO_LARGE {
+                return Ok(BulkResponse::PayloadTooLarge);
+            }
+            checked(response).await.map(BulkResponse::Body)
+        };
+        // The request timeout starts only once the request is signed, and
+        // SigV4 signing can first wait on a credential refresh: bound the
+        // whole exchange too.
+        let body = match tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(transport_error)?;
-        let status = response.status_code().as_u16();
-        if status == THROTTLED {
-            return Ok(RequestResult::Outcome(BulkOutcome {
-                failed: events,
-                rejected: Vec::new(),
-                conflicts: 0,
-                throttled: true,
-                reason: Some(format!("HTTP {THROTTLED}")),
-            }));
-        }
-        if status == PAYLOAD_TOO_LARGE {
-            return Ok(RequestResult::PayloadTooLarge);
-        }
-        let body = checked(response).await?;
+            .map_err(|_| SearchError::Timeout("request timed out"))??
+        {
+            BulkResponse::Throttled => {
+                return Ok(RequestResult::Outcome(BulkOutcome {
+                    failed: events,
+                    rejected: Vec::new(),
+                    conflicts: 0,
+                    throttled: true,
+                    reason: Some(format!("HTTP {THROTTLED}")),
+                }));
+            }
+            BulkResponse::PayloadTooLarge => return Ok(RequestResult::PayloadTooLarge),
+            BulkResponse::Body(body) => body,
+        };
         if body["errors"] != true {
             return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
@@ -840,12 +885,29 @@ mod tests {
             )
             .await
             .expect("the first request was applied");
-        server.abort();
 
         // Mutation: propagate a later request's error → RED.
         assert_eq!(outcome.failed, [[2; 32], [3; 32]]);
         assert!(outcome.rejected.is_empty());
         assert_eq!(requests.load(Ordering::SeqCst), 2, "the rest is not sent");
+
+        // A batch with no time left fails without sending anything.
+        let timed_out = index
+            .write_within(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[],
+                1,
+                Duration::ZERO,
+            )
+            .await;
+        server.abort();
+        // Mutation: send without bounding the request by what is left → RED.
+        assert!(
+            matches!(&timed_out, Err(SearchError::Timeout("request timed out"))),
+            "{timed_out:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
     #[test]
