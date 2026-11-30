@@ -266,6 +266,7 @@ impl DatastoreSpanError for DbError {
             E::InviteRestricted => "invite_restricted",
             E::InviteIssuerNotAdmin => "invite_issuer_not_admin",
             E::InviteOwnerMismatch => "invite_owner_mismatch",
+            E::InviteRevokeForbidden => "invite_revoke_forbidden",
             E::Serde(_) => "serde",
             E::InvalidData(_) => "invalid_data",
             E::PartitionDroppedMidAudit(_) => "partition_dropped_mid_audit",

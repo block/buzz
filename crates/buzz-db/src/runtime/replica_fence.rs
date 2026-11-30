@@ -519,6 +519,7 @@ impl crate::error::DatastoreSpanError for ProbeError {
         match self {
             Self::Writer(e) => e.span_error_type(),
             Self::MaskedActivity { .. } => "masked_activity",
+            Self::PreparedTransactions { .. } => "prepared_transactions",
             Self::HeartbeatRowMissing => "heartbeat_row_missing",
             Self::Deadline(_) => "deadline",
         }
