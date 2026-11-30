@@ -92,12 +92,14 @@ enum RequestResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkOutcome {
     /// Events whose item failed transiently (5xx, 409 conflict, 429
-    /// throttled, or unsent after an earlier failure): their outbox rows
-    /// stay queued as they are.
+    /// throttled, a later request that failed or was refused as a whole, or
+    /// unsent after an earlier failure): their outbox rows stay queued as
+    /// they are.
     pub failed: Vec<[u8; 32]>,
-    /// Events OpenSearch refused for good (per-item HTTP 400 or 413, a
-    /// single-item request refused with HTTP 413, or a later request refused
-    /// with HTTP 400): their outbox rows should be parked.
+    /// Events OpenSearch refused for good (per-item HTTP 400 or 413, or a
+    /// single-item request refused with HTTP 413): their outbox rows should
+    /// be parked. A later request refused as a whole (HTTP 400) is reported
+    /// in `failed` instead so its rows are retried.
     pub rejected: Vec<[u8; 32]>,
     /// How many of `failed` the index already held at this version or a newer
     /// one (HTTP 409). A request applied after its batch ended has no one
@@ -362,10 +364,11 @@ impl SearchIndex {
     /// [`MAX_BULK_BYTES`] goes out as several bulk requests, one after the
     /// other; a multi-item request that still gets HTTP 413 is split in half
     /// and retried, so only a document too large on its own is reported as
-    /// rejected. Once one request is throttled or fails transiently the rest
-    /// are not sent and count as failed. After the first completed request, a
-    /// failed request's items count as failed and a refused one's as rejected,
-    /// so the items of the requests already applied still count as written.
+    /// rejected. Once one request is throttled or fails, the rest are not
+    /// sent and count as failed. After the first completed request, any later
+    /// failed or whole-request refused (HTTP 400) request's items count as
+    /// failed and are retried, so the items of the requests already applied
+    /// still count as written.
     /// Deleting a document that is not there succeeds. The request requires
     /// the alias, so a missing index fails the write instead of being created
     /// with a dynamic mapping.
