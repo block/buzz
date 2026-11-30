@@ -1,0 +1,316 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+
+import '../../shared/theme/theme_provider.dart';
+import '../../shared/me/me_sync.dart';
+import '../../shared/crypto/nip44.dart';
+import 'agent_activity/observer_models.dart';
+import 'compose_bar.dart';
+import 'queued_follow_up_row.dart';
+import 'agent_activity/observer_subscription.dart';
+
+final followUpBehavior = NotifierProvider<FollowUpBehavior, bool>(
+  FollowUpBehavior.new,
+);
+
+class FollowUpBehavior extends Notifier<bool> {
+  @override
+  bool build() =>
+      ref.watch(savedPrefsProvider).getBool('solo-queue-follow-ups') ?? false;
+
+  Future<void> setQueued(bool queued) async {
+    state = queued;
+    await ref.read(savedPrefsProvider).setBool('solo-queue-follow-ups', queued);
+  }
+}
+
+typedef _Row = Map<String, dynamic>;
+
+class SoloFollowUps extends ConsumerStatefulWidget {
+  const SoloFollowUps({
+    super.key,
+    required this.scope,
+    required this.agent,
+    required this.busy,
+    required this.connected,
+    required this.channelId,
+    required this.send,
+    required this.composer,
+  });
+  final String scope;
+  final String? agent;
+  final bool busy, connected;
+  final String channelId;
+  final ComposeBarOnSend send;
+  final Widget Function(
+    ComposeBarOnSend, [
+    String? editText,
+    Widget? queue,
+    ValueChanged<String>? onEditChanged,
+  ])
+  composer;
+
+  @override
+  ConsumerState<SoloFollowUps> createState() => _SoloFollowUpsState();
+}
+
+class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
+  late List<_Row> rows;
+  bool sending = false;
+  int completedAt = 0;
+  int awaitingSince = 0;
+  bool turnActive = false;
+  _Row? editing;
+  String? error;
+  String get storageKey => 'solo-follow-ups.v1.${widget.scope}';
+
+  @override
+  void initState() {
+    super.initState();
+    final stored = ref.read(savedPrefsProvider).getString(storageKey);
+    final decoded = stored == null
+        ? []
+        : jsonDecode(nip44Decrypt(ref.read(meSyncProvider).key, stored));
+    rows = ((decoded is List ? decoded : decoded['rows']) as List).cast<_Row>();
+    editing = decoded is Map ? decoded['draft'] as _Row? : null;
+    scheduleDelivery();
+  }
+
+  @override
+  void didUpdateWidget(SoloFollowUps oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    scheduleDelivery();
+  }
+
+  void scheduleDelivery() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          sending ||
+          rows.isEmpty ||
+          error != null ||
+          widget.busy ||
+          !widget.connected ||
+          widget.agent != rows.first['agent'] ||
+          rows.first['sending'] == true ||
+          turnActive ||
+          completedAt <= (rows.first['after'] as int)) {
+        return;
+      }
+      unawaited(deliver(rows.first));
+    });
+  }
+
+  Future<void> save() async {
+    final prefs = ref.read(savedPrefsProvider);
+    final stored = rows.isEmpty && editing == null
+        ? await prefs.remove(storageKey)
+        : await prefs.setString(
+            storageKey,
+            nip44Encrypt(
+              ref.read(meSyncProvider).key,
+              jsonEncode({'rows': rows, 'draft': editing}),
+            ),
+          );
+    if (!stored) throw StateError('Could not save queued follow-ups.');
+  }
+
+  Future<void> submit(
+    String content,
+    List<String> mentions, {
+    List<List<String>> mediaTags = const [],
+  }) async {
+    if (!ref.read(followUpBehavior) ||
+        (!widget.busy &&
+            !turnActive &&
+            awaitingSince <= completedAt &&
+            rows.isEmpty) ||
+        widget.agent == null) {
+      final started = DateTime.now().millisecondsSinceEpoch;
+      await widget.send(content, mentions, mediaTags: mediaTags);
+      if (mounted && widget.agent != null) awaitingSince = started;
+      return;
+    }
+    final row = <String, dynamic>{
+      'text': content,
+      'mentions': mentions,
+      'media': mediaTags,
+      'agent': widget.agent,
+      'after': DateTime.now().millisecondsSinceEpoch,
+    };
+    setState(() => rows.add(row));
+    try {
+      await save();
+    } catch (_) {
+      if (mounted) setState(() => rows.remove(row));
+      rethrow;
+    }
+  }
+
+  Future<void> deliver(_Row row) async {
+    if (sending || !widget.connected) return;
+    setState(() {
+      sending = true;
+      error = null;
+    });
+    final started = DateTime.now().millisecondsSinceEpoch;
+    try {
+      row['sending'] = true;
+      await save();
+      if (!mounted) return;
+      final mentions = (row['mentions'] as List).cast<String>();
+      await widget.send(
+        row['text'] as String,
+        mentions.isEmpty ? [row['agent'] as String] : mentions,
+        mediaTags: [
+          for (final tag in row['media'] as List) (tag as List).cast<String>(),
+        ],
+      );
+      if (!mounted) return;
+      awaitingSince = started;
+      setState(() {
+        rows.remove(row);
+        if (rows.isNotEmpty) {
+          rows.first['after'] = started > completedAt ? started : completedAt;
+        }
+      });
+      await save();
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => error = 'Couldn’t send follow-up. Tap Send now to retry.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
+
+  Future<void> saveEdit(
+    String content,
+    List<String> mentions, {
+    List<List<String>> mediaTags = const [],
+  }) async {
+    final row = editing;
+    if (row == null) return;
+    final recipients = {
+      ...(row['mentions'] as List).cast<String>(),
+      ...mentions,
+    }.toList();
+    final tags = [
+      for (final tag in row['media'] as List) (tag as List).cast<String>(),
+      ...mediaTags,
+    ];
+    await submit(content, recipients, mediaTags: tags);
+    if (!mounted) return;
+    setState(() => editing = null);
+    await save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activity = ref.watch(
+      observerRelayProvider.select((state) {
+        var started = 0;
+        var finished = 0;
+        for (final frame
+            in state.framesByAgent[widget.agent] ?? const <ObserverFrame>[]) {
+          if (frame.channelId != widget.channelId) continue;
+          final time =
+              DateTime.tryParse(frame.timestamp)?.millisecondsSinceEpoch ?? 0;
+          if ((frame.kind == 'turn_started' || frame.kind == 'turn_liveness') &&
+              time > started) {
+            started = time;
+          }
+          if (frame.kind == 'turn_completed' && time > finished) {
+            finished = time;
+          }
+        }
+        return (started, finished);
+      }),
+    );
+    completedAt = activity.$2;
+    turnActive = activity.$1 > completedAt;
+    scheduleDelivery();
+    final queue = rows.isEmpty
+        ? null
+        : Semantics(
+            label: 'Queued follow-ups',
+            container: true,
+            explicitChildNodes: true,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * .35,
+              ),
+              child: ListView(
+                primary: false,
+                physics: const ClampingScrollPhysics(),
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
+                children: [
+                  if (error != null)
+                    Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  for (final row in rows)
+                    QueuedFollowUpRow(
+                      key: ObjectKey(row),
+                      text: (row['text'] as String).isEmpty
+                          ? 'Attachment'
+                          : row['text'] as String,
+                      status: row['sending'] == true
+                          ? (sending
+                                ? 'Sending…'
+                                : 'Check the chat before retrying')
+                          : null,
+                      edit: sending || editing != null
+                          ? null
+                          : () async {
+                              setState(() {
+                                rows.remove(row);
+                                editing = row;
+                                error = null;
+                              });
+                              await save();
+                            },
+                      remove: sending
+                          ? null
+                          : () async {
+                              setState(() {
+                                rows.remove(row);
+                                error = null;
+                              });
+                              await save();
+                              scheduleDelivery();
+                            },
+                      send: sending || !widget.connected
+                          ? null
+                          : () => deliver(row),
+                    ),
+                ],
+              ),
+            ),
+          );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Offstage(
+          offstage: editing != null,
+          child: widget.composer(submit, null, editing == null ? queue : null),
+        ),
+        if (editing case final row?)
+          widget.composer(saveEdit, row['text'] as String, queue, (value) {
+            if (identical(editing, row) && row['text'] != value) {
+              row['text'] = value;
+              unawaited(save());
+            }
+          }),
+      ],
+    );
+  }
+}

@@ -87,6 +87,9 @@ Future<void> _sendTextOnlyDraft({
 }
 
 void _useComposeDraftLifecycle({
+  required String? queuedEditText,
+  required ValueChanged<String>? onQueuedEditChanged,
+  required FocusNode focusNode,
   required BuildContext context,
   required ObjectRef<_ComposerVoiceNote> voiceNote,
   required WidgetRef ref,
@@ -107,12 +110,25 @@ void _useComposeDraftLifecycle({
   required _IOSAttachmentPopoverController iosAttachmentPopover,
   required VoidCallback onDraftIdentityChanged,
 }) {
+  _useQueuedEdit(
+    context,
+    controller,
+    focusNode,
+    queuedEditText,
+    onQueuedEditChanged,
+  );
+  final editingQueuedMessage = queuedEditText != null;
   // Retire the old listener before restoring another scope's text: replacement
   // effects can run before the previous effect's cleanup.
   final owner = useMemoized(Object.new, [draftKey, draftIdentity]);
   final currentOwner = useRef(owner)..value = owner;
   final lastDraftIdentity = useRef<String?>(null);
   useEffect(() {
+    if (editingQueuedMessage) {
+      void changed() => draftRevision.value++;
+      controller.addListener(changed);
+      return () => controller.removeListener(changed);
+    }
     final identity = '$draftIdentity\u0000$draftKey';
     final shouldHydrate = lastDraftIdentity.value != identity;
     final identityChanged =
@@ -277,4 +293,55 @@ void _useComposerBusy({
       );
     };
   }, [isSending, uploadingCount, preparingAttachments, isDraft]);
+}
+
+String _composeEditorKey(
+  String channelId,
+  String? threadHeadId,
+  String? queuedEditText,
+) {
+  final key = composeDraftKey(channelId, threadHeadId: threadHeadId);
+  return queuedEditText == null ? key : 'queue-edit:$key';
+}
+
+void _useQueuedEdit(
+  BuildContext context,
+  TextEditingController controller,
+  FocusNode focusNode,
+  String? queuedEditText,
+  ValueChanged<String>? onQueuedEditChanged,
+) {
+  useEffect(() {
+    final text = queuedEditText;
+    if (text != null) {
+      controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) focusNode.requestFocus();
+      });
+      void recordEdit() => onQueuedEditChanged?.call(controller.text);
+      controller.addListener(recordEdit);
+      return () => controller.removeListener(recordEdit);
+    }
+    return null;
+  }, [controller]);
+}
+
+void _useCollapseWhenUnfocused(
+  FocusNode focusNode,
+  ValueNotifier<bool> isEmojiPickerOpen,
+  VoidCallback collapseComposer,
+) {
+  useEffect(() {
+    void collapseWhenUnfocused() {
+      if (!focusNode.hasFocus && !isEmojiPickerOpen.value) {
+        collapseComposer();
+      }
+    }
+
+    focusNode.addListener(collapseWhenUnfocused);
+    return () => focusNode.removeListener(collapseWhenUnfocused);
+  }, [focusNode]);
 }

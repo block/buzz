@@ -1,6 +1,9 @@
 part of '../compose_bar.dart';
 
 class ComposeBar extends HookConsumerWidget {
+  final Widget? aboveComposer;
+  final String? queuedEditText;
+  final ValueChanged<String>? onQueuedEditChanged;
   final String channelId;
   final String channelName;
   final String? hintText;
@@ -35,6 +38,9 @@ class ComposeBar extends HookConsumerWidget {
   const ComposeBar({
     super.key,
     required this.channelId,
+    this.queuedEditText,
+    this.onQueuedEditChanged,
+    this.aboveComposer,
     this.interactionLocked = false,
     this.channelName = '',
     this.hintText,
@@ -54,10 +60,10 @@ class ComposeBar extends HookConsumerWidget {
     final controller = useMemoized(_MarkdownEditingController.new);
     final draftText = useListenableSelector(controller, () => controller.text);
     useEffect(() => controller.dispose, [controller]);
-    final draftKey = composeDraftKey(channelId, threadHeadId: threadHeadId);
+    final draftKey = _composeEditorKey(channelId, threadHeadId, queuedEditText);
     final draftRevision = useRef(0);
     final draftIdentity = _composerDraftIdentity(ref);
-    final isComposerExpanded = useState(false);
+    final isComposerExpanded = useState(queuedEditText != null);
     final androidImeTransitionStarted = useState(
       defaultTargetPlatform != TargetPlatform.android,
     );
@@ -142,6 +148,9 @@ class ComposeBar extends HookConsumerWidget {
     );
     final prefillText = useRef<String?>(null);
     _useComposeDraftLifecycle(
+      queuedEditText: queuedEditText,
+      onQueuedEditChanged: onQueuedEditChanged,
+      focusNode: focusNode,
       context: context,
       voiceNote: voiceNoteRef,
       prefillText: prefillText,
@@ -177,17 +186,7 @@ class ComposeBar extends HookConsumerWidget {
       isComposerExpanded.value = false;
     }
 
-    useEffect(() {
-      void collapseWhenUnfocused() {
-        if (!focusNode.hasFocus && !isEmojiPickerOpen.value) {
-          collapseComposer();
-        }
-      }
-
-      focusNode.addListener(collapseWhenUnfocused);
-      return () => focusNode.removeListener(collapseWhenUnfocused);
-    }, [focusNode]);
-
+    _useCollapseWhenUnfocused(focusNode, isEmojiPickerOpen, collapseComposer);
     _useComposerKeyboardMetrics(
       context: context,
       focusNode: focusNode,
@@ -1113,6 +1112,7 @@ class ComposeBar extends HookConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ?aboveComposer,
             _UploadProgressMotion(
               visible: uploadingCount.value > 0,
               progress: uploadProgress.value,

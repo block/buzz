@@ -1,0 +1,192 @@
+import 'dart:typed_data';
+import 'package:buzz/features/channels/agent_activity/observer_models.dart';
+import 'package:buzz/features/channels/agent_activity/observer_subscription.dart';
+import 'package:buzz/features/channels/solo_follow_ups.dart';
+import 'package:buzz/shared/me/me_sync.dart';
+import 'package:buzz/shared/theme/theme_provider.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _Sync extends Fake implements MeSync {
+  @override
+  final key = Uint8List(32);
+}
+
+class _Activity extends ObserverRelayNotifier {
+  @override
+  ObserverRelayState build() => const ObserverRelayState.initial();
+
+  void start(String channel) => complete(channel, 4, kind: 'turn_started');
+
+  void complete(String channel, int seq, {String kind = 'turn_completed'}) {
+    state = ObserverRelayState(
+      connection: ObserverConnectionState.open,
+      framesByAgent: {
+        'agent': [
+          ObserverFrame(
+            seq: seq,
+            timestamp: DateTime.now()
+                .toUtc()
+                .add(Duration(seconds: seq))
+                .toIso8601String(),
+            kind: kind,
+            channelId: channel,
+          ),
+        ],
+      },
+    );
+  }
+}
+
+void main() {
+  testWidgets('only completion in this Solo releases one follow-up at a time', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'solo-queue-follow-ups': true});
+    final prefs = await SharedPreferences.getInstance();
+    final activity = _Activity();
+    final container = ProviderContainer(
+      overrides: [
+        savedPrefsProvider.overrideWithValue(prefs),
+        meSyncProvider.overrideWithValue(_Sync()),
+        observerRelayProvider.overrideWith(() => activity),
+      ],
+    );
+    addTearDown(container.dispose);
+    final sent = <String>[];
+    var number = 0;
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.iOS),
+          home: Scaffold(
+            body: SoloFollowUps(
+              scope: 'identity/chat',
+              channelId: 'chat',
+              agent: 'agent',
+              connected: true,
+              busy: false,
+              composer: (submit, [text, queue, onEditChanged]) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ?queue,
+                  if (text != null)
+                    TextFormField(
+                      initialValue: text,
+                      onChanged: onEditChanged,
+                      onFieldSubmitted: (v) => submit(v, []),
+                    )
+                  else
+                    TextButton(
+                      onPressed: () => submit('message ${++number}', []),
+                      child: const Text('Submit'),
+                    ),
+                ],
+              ),
+              send: (text, mentions, {mediaTags = const []}) async {
+                sent.add(text);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.text('Submit'));
+      await tester.pumpAndSettle();
+    }
+    expect(sent, ['message 1']);
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsOneWidget);
+    final queue = find.descendant(
+      of: find.bySemanticsLabel('Queued follow-ups'),
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(queue).position;
+    expect(position.maxScrollExtent, 0);
+    expect(position.physics.shouldAcceptUserOffset(position), isFalse);
+    final drag = await tester.startGesture(tester.getCenter(queue));
+    await drag.moveBy(const Offset(0, 40));
+    await tester.pump();
+    expect(position.pixels, 0);
+    await drag.up();
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 240);
+    addTearDown(tester.view.reset);
+    await tester.pumpAndSettle();
+    final overflow = tester.state<ScrollableState>(queue).position;
+    expect(overflow.maxScrollExtent, greaterThan(0));
+    await tester.drag(queue, const Offset(0, -60));
+    await tester.pumpAndSettle();
+    expect(overflow.pixels, greaterThan(0));
+    tester.view.reset();
+    await tester.pumpAndSettle();
+    activity.complete('other', 1);
+    await tester.pumpAndSettle();
+    expect(sent, ['message 1']);
+    activity.complete('chat', 2);
+    await tester.pumpAndSettle();
+    expect(sent, ['message 1', 'message 2']);
+    activity.complete('chat', 3);
+    await tester.pumpAndSettle();
+    expect(sent, ['message 1', 'message 2', 'message 3']);
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+
+    activity.start('chat');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Submit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('message 4'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextFormField>(find.byType(TextFormField)).initialValue,
+      'message 4',
+    );
+    expect(find.text('Editing queued message'), findsNothing);
+    expect(find.text('Cancel'), findsNothing);
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+    await tester.enterText(find.byType(TextFormField), 'Requeued follow-up');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.text('Requeued follow-up'), findsOneWidget);
+    await tester.tap(find.byTooltip('Queued message options'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getCenter(find.text('Send now')).dy,
+      lessThan(tester.getCenter(find.text('Edit')).dy),
+    );
+    expect(
+      tester.getCenter(find.text('Edit')).dy,
+      lessThan(tester.getCenter(find.text('Cancel')).dy),
+    );
+    await tester.tap(find.text('Edit'));
+    await tester.pumpAndSettle();
+    activity.complete('chat', 5);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'Edited follow-up');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+    expect(sent.last, 'Edited follow-up');
+    activity.start('chat');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Submit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Queued message options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+    expect(sent.last, 'Edited follow-up');
+    await tester.tap(find.text('Submit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Queued message options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Send now'));
+    await tester.pumpAndSettle();
+    expect(sent.last, 'message 6');
+    expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+  });
+}

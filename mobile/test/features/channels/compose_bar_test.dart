@@ -47,6 +47,7 @@ import '../../shared/community/community_storage_test.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/queued_follow_up_row.dart';
 import 'package:buzz/features/channels/mentions/mention_candidates_provider.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
@@ -228,6 +229,8 @@ Future<void> _sendNativeAttachmentPopoverCall(
 late SharedPreferences _testPrefs;
 
 Widget _buildComposeBar({
+  Widget? aboveComposer,
+  String? queuedEditText,
   String? hintText,
   required MediaUploadService uploadService,
   required ComposeBarOnSend onSend,
@@ -271,6 +274,8 @@ Widget _buildComposeBar({
         child: Builder(
           builder: (context) {
             final composeBar = ComposeBar(
+              queuedEditText: queuedEditText,
+              aboveComposer: aboveComposer,
               hintText: hintText,
               key: ValueKey(composeBarKey),
               channelId: 'channel-1',
@@ -950,6 +955,96 @@ void main() {
       expect(find.byIcon(BuzzIcons.smilePlus), findsOneWidget);
       expect(find.byIcon(BuzzIcons.aLargeSmall), findsOneWidget);
     });
+
+    testWidgets('opens a queued edit in the composer with its text focused', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildComposeBar(
+          queuedEditText: 'Original queued text',
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          onSend: (text, mentions, {mediaTags = const []}) async {},
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = tester.widget<TextField>(find.byType(TextField));
+      expect(field.controller!.text, 'Original queued text');
+      expect(field.focusNode!.hasFocus, isTrue);
+    });
+
+    testWidgets(
+      'queued pill follows the right edge throughout composer expansion',
+      (tester) async {
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _testUploadService(nostr.Keys.generate().nsec),
+            onSend: (text, mentions, {mediaTags = const []}) async {},
+            aboveComposer: const QueuedFollowUpRow(
+              text: 'Later',
+              edit: null,
+              remove: null,
+              send: null,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        double checkEdge() {
+          final pill = find.descendant(
+            of: find.byType(QueuedFollowUpRow),
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is DecoratedBox &&
+                  w.decoration is BoxDecoration &&
+                  (w.decoration as BoxDecoration).borderRadius ==
+                      BorderRadius.circular(24),
+            ),
+          );
+          final surface = find
+              .descendant(
+                of: find.byKey(const ValueKey('ios-composer-controls')),
+                matching: find.byType(IosGlassNavigationButton),
+              )
+              .last;
+          expect(
+            tester.getTopRight(pill).dx,
+            closeTo(tester.getTopRight(surface).dx, .01),
+          );
+          final decoration =
+              tester.widget<DecoratedBox>(pill).decoration as BoxDecoration;
+          expect(
+            decoration.color,
+            Theme.of(tester.element(pill)).scaffoldBackgroundColor,
+          );
+          expect(decoration.color!.a, 1);
+          final options = find.byKey(const ValueKey('queue-action-menu'));
+          final send = find.widgetWithIcon(IconButton, BuzzIcons.arrowUp);
+          expect(tester.getRect(send).left - tester.getRect(options).right, 8);
+          expect(tester.getSize(options), const Size(44, 48));
+          final nativeMenu = tester.widget<UiKitView>(
+            find.descendant(of: options, matching: find.byType(UiKitView)),
+          );
+          final params = nativeMenu.creationParams as Map;
+          expect(
+            (params['menu'] as List).map((e) => [e['label'], e['symbol']]),
+            [
+              ['Send now', 'arrow.up'],
+              ['Edit', 'tabler-pencil'],
+              ['Cancel', 'xmark'],
+            ],
+          );
+          return tester.getTopRight(surface).dx;
+        }
+
+        final collapsed = checkEdge();
+        await tester.tap(find.text('Message'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        checkEdge();
+        await tester.pumpAndSettle();
+        expect(checkEdge(), greaterThan(collapsed));
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('notifies focus intent before attaching the focused field', (
       tester,
