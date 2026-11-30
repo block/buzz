@@ -689,6 +689,7 @@ class FrostedAppBar extends StatelessWidget {
                     )
             : null);
 
+    final isPortraitHeading = portraitHeader != null && !useNativeNavigation;
     final titleRow = SizedBox(
       height: barContentHeight,
       child: Padding(
@@ -717,7 +718,8 @@ class FrostedAppBar extends StatelessWidget {
             title: title == null
                 ? null
                 : Semantics(
-                    header: true,
+                    header: isPortraitHeading ? true : null,
+                    headingLevel: isPortraitHeading ? 1 : null,
                     child: DefaultTextStyle.merge(
                       style: effectiveTitleStyle,
                       overflow: TextOverflow.ellipsis,
