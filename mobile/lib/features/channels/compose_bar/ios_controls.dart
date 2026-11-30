@@ -23,9 +23,7 @@ class _IosComposerControls extends StatelessWidget {
   Widget build(BuildContext context) => TextFieldTapRegion(
     child: Row(
       key: const ValueKey('ios-composer-controls'),
-      crossAxisAlignment: defaultTargetPlatform == TargetPlatform.android
-          ? CrossAxisAlignment.center
-          : CrossAxisAlignment.end,
+      crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         _AttachmentTrigger(
           key: const ValueKey('ios-composer-plus'),

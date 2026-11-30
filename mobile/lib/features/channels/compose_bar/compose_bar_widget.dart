@@ -195,6 +195,8 @@ class ComposeBar extends HookConsumerWidget {
       androidImeFallbackTimer: androidImeFallbackTimer,
       androidImeTransitionStarted: androidImeTransitionStarted,
       collapseComposer: collapseComposer,
+      attachmentSurface: attachmentSurface,
+      expanded: isComposerExpanded,
       keepKeyboardSpace: () =>
           inputTool.value != null || isEmojiPickerOpen.value,
     );
@@ -405,7 +407,6 @@ class ComposeBar extends HookConsumerWidget {
     final mentionRows = mentionChooser.rows;
     final suggestions = mentionRows.rows;
 
-    // Filter channels against the query.
     final channels = channelsAsync.asData?.value ?? <Channel>[];
     final channelSuggestions = filterChannels(channels, channelQuery.value);
 
@@ -511,13 +512,12 @@ class ComposeBar extends HookConsumerWidget {
     }
 
     bool canSend() =>
-        !(draftMembers != null && preparingAttachments.value > 0) &&
+        preparingAttachments.value == 0 &&
         !interactionLocked &&
         (controller.text.trim().isNotEmpty || hasAttachments) &&
         !isSending.value &&
         uploadingCount.value == 0;
 
-    // Send the message.
     Future<void> send() async {
       if (!canSend()) return;
       // A draft saved by an earlier Buzz yields to member names first.
@@ -1009,6 +1009,7 @@ class ComposeBar extends HookConsumerWidget {
         }),
         onVoiceNote: () {
           inputTool.value = null;
+          attachmentSurface.value = _AttachmentSurface.closed;
           voiceNote.start();
         },
         onFiles: () => chooseAttachment(() {
@@ -1127,6 +1128,8 @@ class ComposeBar extends HookConsumerWidget {
               controller: suggestionOverlayController,
               suppressed:
                   defaultTargetPlatform == TargetPlatform.iOS ||
+                  (defaultTargetPlatform == TargetPlatform.android &&
+                      attachmentSurface.value != _AttachmentSurface.closed) ||
                   (inputTool.value != null &&
                       inputTool.value != _InputTool.keyboard),
               attachmentSurface: attachmentSurface,
@@ -1181,7 +1184,7 @@ class ComposeBar extends HookConsumerWidget {
                     showFormatting.value = true;
                   },
                   hasPendingUploads: uploadingCount.value > 0,
-                  canSend: draftText.trim().isNotEmpty || hasAttachments,
+                  canSend: canSend(),
                   isSending:
                       isSending.value || (draftMembers != null && sending),
                   readOnly: readOnly,

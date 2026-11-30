@@ -292,6 +292,22 @@ class _ComposeBarLayout extends HookWidget {
           ),
       ],
     );
+    Widget withControls(Widget body) => _IosComposerControls(
+      showSend:
+          controller.text.isNotEmpty ||
+          attachments.isNotEmpty ||
+          hasPendingUploads ||
+          isSending,
+      isSending: isSending,
+      canSend: canSend && !hasPendingUploads && !readOnly,
+      enabled: !readOnly,
+      onAttachments: onAttachmentTap,
+      attachmentSurface: attachmentSurface,
+      onSend: onSend,
+      onVoiceNote: onVoiceNote,
+      child: body,
+    );
+    final android = defaultTargetPlatform == TargetPlatform.android;
     final contentMotionDuration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 140);
@@ -314,7 +330,7 @@ class _ComposeBarLayout extends HookWidget {
           ),
         ),
         child: voiceNoteRecorder == null
-            ? composerContent
+            ? (android ? withControls(composerContent) : composerContent)
             : KeyedSubtree(
                 key: const ValueKey('composer-voice-note-content'),
                 child: voiceNoteRecorder!,
@@ -346,25 +362,6 @@ class _ComposeBarLayout extends HookWidget {
             (hasDraft || (!keyboardToolbar && isExpanded)) &&
             voiceNoteRecorder == null &&
             voiceNoteInsetProgress == 0;
-        Widget withControls(Widget body) => _IosComposerControls(
-          showSend:
-              controller.text.isNotEmpty ||
-              attachments.isNotEmpty ||
-              hasPendingUploads ||
-              isSending,
-          isSending: isSending,
-          canSend: canSend && !hasPendingUploads && !readOnly,
-          enabled: !readOnly,
-          onAttachments: onAttachmentTap,
-          attachmentSurface: attachmentSurface,
-          onSend: onSend,
-          onVoiceNote: onVoiceNote,
-          child: body,
-        );
-        final inlineControls =
-            defaultTargetPlatform == TargetPlatform.android &&
-            voiceNoteRecorder == null &&
-            recordingTransition.value <= 0.001;
         final composer = KeyedSubtree(
           key: surfaceKey,
           child: Container(
@@ -393,7 +390,7 @@ class _ComposeBarLayout extends HookWidget {
                       : Grid.xxs) +
                   Grid.half * voiceNoteInsetProgress,
             ),
-            child: inlineControls ? withControls(child!) : child,
+            child: child,
           ),
         );
         if (!usesIosConcentricSurface) return composer;
@@ -410,7 +407,7 @@ class _ComposeBarLayout extends HookWidget {
           contentClipRadius: radius.topLeft.x,
           child: composer,
         );
-        if (inlineControls ||
+        if (android ||
             voiceNoteRecorder != null ||
             recordingTransition.value > 0.001) {
           return iosComposer;

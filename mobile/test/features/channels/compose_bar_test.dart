@@ -4668,6 +4668,19 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('recent-photo-one')));
       await tester.pumpAndSettle();
 
+      final navigator = Navigator.of(tester.element(find.byType(ComposeBar)));
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute(
+            builder: (_) => const Scaffold(body: Text('Another conversation')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Add 2 photos'), findsNothing);
+      navigator.pop();
+      await tester.pumpAndSettle();
+
       expect(find.text('Add 2 photos'), findsOneWidget);
       expect(
         find.descendant(
@@ -4684,6 +4697,15 @@ void main() {
         findsOneWidget,
       );
 
+      await tester.binding.setSurfaceSize(const Size(700, 215));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpAndSettle();
+      final addPhotos = find.text('Add 2 photos');
+      await tester.ensureVisible(addPhotos);
+      await tester.pumpAndSettle();
+      expect(addPhotos.hitTestable(), findsOneWidget);
+      await tester.binding.setSurfaceSize(null);
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('recent-photo-two')));
       await tester.pumpAndSettle();
 
@@ -4801,8 +4823,14 @@ void main() {
           ),
         );
 
+        await _expandComposer(tester);
+        tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+        addTearDown(tester.view.reset);
+        await tester.pumpAndSettle();
         await _openAttachmentMenu(tester);
         expect(find.byKey(const ValueKey('attachment-menu')), findsOneWidget);
+        tester.view.viewInsets = FakeViewPadding.zero;
+        await tester.pumpAndSettle();
         await tester.tapAt(const Offset(24, 24));
         await tester.pumpAndSettle();
 
@@ -4811,6 +4839,7 @@ void main() {
           find.byKey(const ValueKey('attachment-dismiss-barrier')),
           findsNothing,
         );
+        expect(find.byType(TextField), findsNothing);
         expect(find.byTooltip('Add attachment').hitTestable(), findsOneWidget);
       } finally {
         debugDefaultTargetPlatformOverride = previousPlatform;
@@ -7607,6 +7636,7 @@ void main() {
     ) async {
       final recorder = _FakeVoiceNoteRecorder();
       final uploadService = _FakeVoiceNoteUploadService();
+      var playerCount = 0;
       String? sentContent;
       List<List<String>> sentMediaTags = const [];
 
@@ -7615,7 +7645,10 @@ void main() {
           uploadService: uploadService,
           viewPadding: const EdgeInsets.only(bottom: 34),
           voiceNoteRecorderFactory: () => recorder,
-          voiceNotePlayerFactory: _FakeVoiceNotePlayer.new,
+          voiceNotePlayerFactory: () {
+            playerCount++;
+            return _FakeVoiceNotePlayer();
+          },
           onSend:
               (
                 content,
@@ -7730,6 +7763,7 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('voice-note-recorder-stop')));
       await tester.pumpAndSettle();
+      expect(playerCount, 1);
 
       expect(
         find.byKey(const ValueKey('composer-voice-note-remove')),
