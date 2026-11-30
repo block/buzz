@@ -741,16 +741,13 @@ test-unit:
 test-integration:
     ./scripts/run-tests.sh integration
 
-# Run PostgreSQL-backed tests (auto-starts Docker services and sets local DB env)
+# Run PostgreSQL-backed tests (auto-starts Docker services, including OpenSearch,
+# matching the CI PostgreSQL lane)
 [positional-arguments]
 test-postgres *ARGS: _ensure-services
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
-    # Full lane (no args) or any buzz-search/opensearch selection needs OpenSearch.
-    if [[ $# -eq 0 ]] || [[ " $* " == *"buzz-search"* ]] || [[ " $* " == *"opensearch"* ]]; then
-        "{{justfile_directory()}}/bin/just" _ensure-opensearch
-    fi
     export PGHOST="${PGHOST:-localhost}"
     export PGPORT="${PGPORT:-5432}"
     export PGUSER="${PGUSER:-buzz}"
@@ -758,22 +755,17 @@ test-postgres *ARGS: _ensure-services
     export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
     export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
     export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
+    case "${BUZZ_TEST_OPENSEARCH_URL%/}" in
+        http://localhost:9200|http://127.0.0.1:9200)
+            "{{justfile_directory()}}/bin/just" _ensure-opensearch
+            ;;
+    esac
     ./scripts/postgres-test-run.sh "$@"
 
 # Run search integration tests (Postgres FTS + OpenSearch; auto-starts Postgres and OpenSearch)
 [positional-arguments]
-test-search *ARGS: _ensure-services _ensure-opensearch
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    export PGHOST="${PGHOST:-localhost}"
-    export PGPORT="${PGPORT:-5432}"
-    export PGUSER="${PGUSER:-buzz}"
-    export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
-    export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
-    export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
-    export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
-    ./scripts/postgres-test-run.sh -p buzz-search --tests "$@"
+test-search *ARGS:
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-search --tests "$@"
 
 # Enforce-mode upload/publication/read journey (requires PostgreSQL and Redis).
 # Uses the isolated PostgreSQL runner, including CLI edits and the target index.
