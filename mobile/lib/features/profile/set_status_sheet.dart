@@ -86,6 +86,20 @@ Future<void> _showNativeStatusEditor(
   final notifier = container.read(userStatusProvider.notifier);
   final sheetTheme = utilitySheetThemeData(Theme.of(context));
   final currentExpiration = currentStatus?.expirationDateTime;
+  Map<String, Object?> selection(String emoji) {
+    if (!emoji.startsWith(':')) return {'emoji': emoji};
+    final url = container
+        .read(customEmojiListProvider)
+        .where((entry) => ':${entry.shortcode}:' == emoji)
+        .firstOrNull
+        ?.url;
+    return {
+      'emoji': emoji,
+      if (url != null)
+        'iconBytes': container.read(customEmojiBytesCacheProvider).lookup(url),
+    };
+  }
+
   var draft = <String, dynamic>{
     'text': currentStatus?.text ?? '',
     'emoji': currentStatus?.emoji ?? '',
@@ -104,25 +118,31 @@ Future<void> _showNativeStatusEditor(
     if (call.method != 'chooseStatusEmoji' || !context.mounted) return null;
     // Resolve the palette before opening the picker: its Flutter loading
     // surface would otherwise sit underneath this native presentation.
-    await container.read(customEmojiPaletteProvider.future);
+    var unicodeOnly = false;
+    try {
+      await container.read(customEmojiPaletteProvider.future);
+    } catch (_) {
+      unicodeOnly = true;
+    }
     if (!context.mounted) return null;
-    final selection = Completer<String?>();
+    final result = Completer<Map<String, Object?>?>();
     showEmojiPicker(
       context: context,
+      nativeEmojiOnly: unicodeOnly,
       onSelect: (emoji) {
-        if (!selection.isCompleted) selection.complete(emoji);
+        if (!result.isCompleted) result.complete(selection(emoji));
       },
       onDismiss: () {
-        if (!selection.isCompleted) selection.complete(null);
+        if (!result.isCompleted) result.complete(null);
       },
     );
-    return selection.future;
+    return result.future;
   });
   try {
     while (context.mounted) {
       final value = await channel.invokeMapMethod<String, dynamic>(
         'presentStatus',
-        draft,
+        {...draft, ...selection(draft['emoji'] as String)},
       );
       if (value == null) return;
       final expiration = _nativeStatusExpiration(value['expiresAt']);

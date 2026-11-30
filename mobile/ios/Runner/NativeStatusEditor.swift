@@ -8,9 +8,11 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
   let statusField = UITextField()
   private let emojiButton = UIButton(type: .system)
   private var emoji = ""
+  private var thumbnail: UIImage?
+  private let spinner = UIActivityIndicatorView(style: .medium)
   let datePicker = UIDatePicker()
   private let configuration: [String: Any]
-  private let onChooseEmoji: (@escaping (String?) -> Void) -> Void
+  private let onChooseEmoji: (@escaping ((String, UIImage?)?) -> Void) -> Void
   private let onCancel: () -> Void
   private let onSet: ([String: Any]) -> Void
   private var duration: Int
@@ -19,8 +21,9 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
   private let presets = [("🗣️", "In a meeting"), ("🚌", "Commuting"),
                          ("🤒", "Out sick"), ("🏖️", "Vacationing"), ("🏠", "Working remotely")]
 
-  init(configuration: [String: Any], onChooseEmoji: @escaping (@escaping (String?) -> Void) -> Void = { $0(nil) }, onCancel: @escaping () -> Void,
+  init(configuration: [String: Any], initialThumbnail: UIImage? = nil, onChooseEmoji: @escaping (@escaping ((String, UIImage?)?) -> Void) -> Void = { $0(nil) }, onCancel: @escaping () -> Void,
        onSet: @escaping ([String: Any]) -> Void) {
+    thumbnail = initialThumbnail
     self.configuration = configuration
     self.onChooseEmoji = onChooseEmoji
     self.onCancel = onCancel
@@ -61,6 +64,12 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
     emoji = configuration["emoji"] as? String ?? ""
     emojiButton.backgroundColor = color("containerBackgroundArgb", fallback: .secondarySystemGroupedBackground)
     emojiButton.layer.cornerRadius = 26
+    spinner.translatesAutoresizingMaskIntoConstraints = false
+    emojiButton.addSubview(spinner)
+    NSLayoutConstraint.activate([
+      spinner.centerXAnchor.constraint(equalTo: emojiButton.centerXAnchor),
+      spinner.centerYAnchor.constraint(equalTo: emojiButton.centerYAnchor),
+    ])
     emojiButton.titleLabel?.font = .systemFont(ofSize: 24)
     emojiButton.titleLabel?.adjustsFontSizeToFitWidth = true
     emojiButton.accessibilityLabel = "Choose status emoji"
@@ -174,6 +183,7 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
   override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
     tableView.deselectRow(at: indexPath, animated: true)
     if indexPath.section == 2 {
+      thumbnail = nil
       emoji = presets[indexPath.row].0
       statusField.text = presets[indexPath.row].1
       changed()
@@ -183,17 +193,23 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
   }
 
   override func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
-    indexPath.section == 0 ? 52 : UITableView.automaticDimension
+    indexPath.section == 0 ? max(52, ceil(statusField.intrinsicContentSize.height) + 16) : UITableView.automaticDimension
   }
 
   @objc private func chooseEmoji() {
     view.endEditing(true)
     emojiButton.isEnabled = false
+    spinner.startAnimating()
+    emojiButton.setImage(nil, for: .normal)
+    emojiButton.setTitle(nil, for: .normal)
     onChooseEmoji { [weak self] value in
       guard let self else { return }
       self.emojiButton.isEnabled = true
-      guard let value else { return }
-      self.emoji = value
+      self.spinner.stopAnimating()
+      if let (emoji, thumbnail) = value {
+        self.emoji = emoji
+        self.thumbnail = thumbnail
+      }
       self.changed()
     }
   }
@@ -208,16 +224,48 @@ final class NativeStatusEditorViewController: UITableViewController, UITextField
     // The color emoji font draws below the center of UIKit’s title line.
     emojiButton.titleLabel?.transform = CGAffineTransform(
       translationX: 0, y: displayEmoji.count == 1 ? -3 : 0)
-    emojiButton.setTitle(displayEmoji.isEmpty ? nil : displayEmoji, for: .normal)
-    emojiButton.setImage(displayEmoji.isEmpty ? UIImage(systemName: "face.smiling") : nil, for: .normal)
+    let custom = displayEmoji.hasPrefix(":") && displayEmoji.hasSuffix(":")
+    let image = custom ? thumbnail ?? UIImage(systemName: "sparkles")
+      : displayEmoji.isEmpty ? UIImage(systemName: "face.smiling") : nil
+    emojiButton.setImage(image, for: .normal)
+    emojiButton.setTitle(image == nil ? displayEmoji : nil, for: .normal)
     emojiButton.accessibilityValue = displayEmoji.isEmpty ? nil : displayEmoji
-    emojiButton.menu = emoji.isEmpty ? nil : UIMenu(children: [
-      UIAction(title: "Remove emoji") { [weak self] _ in
-        self?.emoji = ""
-        self?.changed()
+    var actions = [UIAction(title: "Type or paste emoji") { [weak self] _ in self?.enterEmoji() }]
+    if !emoji.isEmpty {
+      actions.append(UIAction(title: "Remove emoji") { [weak self] _ in self?.removeEmoji() })
+    }
+    emojiButton.menu = UIMenu(children: actions)
+    emojiButton.accessibilityCustomActions = emoji.isEmpty ? [] : [
+      UIAccessibilityCustomAction(name: "Remove emoji") { [weak self] _ in
+        self?.removeEmoji()
+        return true
       }
-    ])
+    ]
     navigationItem.rightBarButtonItem?.isEnabled = !displayEmoji.isEmpty
+  }
+
+  private func removeEmoji() {
+    emoji = ""
+    thumbnail = nil
+    changed()
+  }
+
+  private func enterEmoji() {
+    let alert = UIAlertController(title: "Type or paste emoji", message: nil, preferredStyle: .alert)
+    alert.addTextField { field in
+      field.placeholder = "Emoji"
+      field.autocorrectionType = .no
+      field.autocapitalizationType = .none
+    }
+    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+    alert.addAction(UIAlertAction(title: "Set", style: .default) { [weak self, weak alert] _ in
+      guard let self, let text = alert?.textFields?.first?.text,
+            let character = text.trimmingCharacters(in: .whitespacesAndNewlines).first else { return }
+      self.emoji = String(character)
+      self.thumbnail = nil
+      self.changed()
+    })
+    present(alert, animated: true)
   }
 
   @objc private func cancel() { onCancel() }

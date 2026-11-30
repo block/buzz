@@ -103,10 +103,14 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       return
     }
     let editor = NativeStatusEditorViewController(
-      configuration: arguments,
+      configuration: arguments, initialThumbnail: emojiThumbnail(arguments),
       onChooseEmoji: { [weak self] completion in
         self?.channel.invokeMethod("chooseStatusEmoji", arguments: nil) { value in
-          completion(value as? String)
+          guard let selection = value as? [String: Any], let emoji = selection["emoji"] as? String else {
+            completion(nil)
+            return
+          }
+          completion((emoji, emojiThumbnail(selection)))
         }
       },
       onCancel: { [weak self] in self?.finish(value: nil) },
@@ -345,11 +349,7 @@ final class NativeProfileTextEditorViewController:
     sectionIcon = selection["icon"] as? String ?? ""
     emojiButton.accessibilityValue = sectionIcon.isEmpty ? nil : sectionIcon
     let custom = sectionIcon.hasPrefix(":") && sectionIcon.hasSuffix(":")
-    var image: UIImage?
-    if let bytes = selection["iconBytes"] as? FlutterStandardTypedData,
-       let source = UIImage(data: bytes.data) {
-      image = source.preparingThumbnail(of: CGSize(width: 26, height: 26))?.withRenderingMode(.alwaysOriginal)
-    }
+    var image = emojiThumbnail(selection)
     if image == nil && (sectionIcon.isEmpty || custom) {
       image = UIImage(systemName: custom ? "sparkles" : "face.smiling")
     }
@@ -703,6 +703,12 @@ private extension UIColor {
   }
 }
 
+private func emojiThumbnail(_ selection: [String: Any]) -> UIImage? {
+  guard let bytes = selection["iconBytes"] as? FlutterStandardTypedData,
+        let source = UIImage(data: bytes.data) else { return nil }
+  return source.preparingThumbnail(of: CGSize(width: 26, height: 26))?.withRenderingMode(.alwaysOriginal)
+}
+
 /// Lay out the emoji control and text input used by the section and status editors.
 @MainActor
 func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UITextField,
@@ -717,6 +723,7 @@ func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UI
   fieldContainer.addSubview(field)
   let row = UIStackView(arrangedSubviews: [button, fieldContainer])
   row.spacing = 8
+  row.alignment = .center
   row.translatesAutoresizingMaskIntoConstraints = false
   cell.contentView.addSubview(row)
   NSLayoutConstraint.activate([
@@ -724,7 +731,9 @@ func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UI
     row.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor),
     row.topAnchor.constraint(equalTo: cell.contentView.topAnchor),
     row.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
-    button.widthAnchor.constraint(equalTo: row.heightAnchor),
+    button.widthAnchor.constraint(equalToConstant: 52),
+    button.heightAnchor.constraint(equalToConstant: 52),
+    fieldContainer.heightAnchor.constraint(equalTo: row.heightAnchor),
     field.leadingAnchor.constraint(equalTo: fieldContainer.leadingAnchor, constant: 16),
     field.trailingAnchor.constraint(equalTo: fieldContainer.trailingAnchor, constant: -16),
     field.topAnchor.constraint(equalTo: fieldContainer.topAnchor),

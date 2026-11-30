@@ -39,13 +39,14 @@ final class ProfileSetupRecoveryTests: XCTestCase {
   @MainActor
   func testStatusFormPresetsCustomExpirationClearAndRailActions() throws {
     var values: [[String: Any]] = []
+    var finishChoice: (((String, UIImage?)?) -> Void)?
     var cancelled = false
     let expiration = Date().addingTimeInterval(172800)
     let editor = NativeStatusEditorViewController(
       configuration: ["text": "", "emoji": "", "duration": 0,
                       "expiresAt": expiration.timeIntervalSince1970,
                       "hasExistingStatus": true],
-      onChooseEmoji: { $0(":buzz:") },
+      onChooseEmoji: { finishChoice = $0 },
       onCancel: { cancelled = true }, onSet: { values.append($0) })
     let navigation = UINavigationController(rootViewController: editor)
     navigation.loadViewIfNeeded()
@@ -75,6 +76,18 @@ final class ProfileSetupRecoveryTests: XCTestCase {
     XCTAssertTrue(editor.statusField.isDescendant(of: emojiCell))
     let chooseEmoji = try XCTUnwrap(descendants(emojiCell).compactMap { $0 as? UIButton }.first { $0.accessibilityLabel == "Choose status emoji" })
     chooseEmoji.sendActions(for: .touchUpInside)
+    let spinner = try XCTUnwrap(descendants(chooseEmoji).compactMap { $0 as? UIActivityIndicatorView }.first)
+    XCTAssertTrue(spinner.isAnimating)
+    finishChoice?((":buzz:", nil))
+    XCTAssertFalse(spinner.isAnimating)
+    XCTAssertNotNil(chooseEmoji.image(for: .normal))
+    XCTAssertNil(chooseEmoji.title(for: .normal))
+    XCTAssertTrue(chooseEmoji.menu?.children.contains { $0.title == "Type or paste emoji" } == true)
+    editor.statusField.font = .preferredFont(forTextStyle: .body, compatibleWith:
+      UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge))
+    let rowHeight = editor.tableView(editor.tableView, heightForRowAt: IndexPath(row: 0, section: 0))
+    XCTAssertGreaterThan(rowHeight, 52)
+    XCTAssertGreaterThanOrEqual(rowHeight, editor.statusField.intrinsicContentSize.height)
     XCTAssertEqual(chooseEmoji.accessibilityValue, ":buzz:")
     UIApplication.shared.sendAction(try XCTUnwrap(submit.action), to: submit.target, from: submit, for: nil)
     XCTAssertEqual(values.last?["text"] as? String, "In a meeting")
