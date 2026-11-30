@@ -425,3 +425,18 @@ The normal sqlx migration-version rollback constraints still apply: recover
 with a corrected binary retaining the migration history, rather than deleting
 migration records or changing checksums. Workflow requests and history are
 retained for inspection; this scaffold has no automatic retention job.
+
+### Uploads between the gate and media cleanup
+
+When the gate reports success, every upload by the user or their agents that
+can still write must already have a committed ticket visible to the drain.
+The real gate must coordinate closing admission with ticket creation on every
+serving replica. An upload that passed authentication just before the gate
+closed must either have a visible ticket or be refused before writing.
+Disconnecting sessions alone leaves a gap between authentication and ticket
+creation. The dummy gate does not enforce this guarantee.
+
+The drain counts the user's own tickets and tickets from agents they currently
+own in the upload's community, matching media cleanup's ownership rule.
+If a blocking ticket is active, the worker exits with code 3. Keep the gate
+closed and rerun the same request later.

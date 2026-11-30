@@ -3151,7 +3151,6 @@ impl DeletionStore {
             owner,
             lease_duration,
             None,
-            None,
         )
         .await
     }
@@ -3163,7 +3162,6 @@ impl DeletionStore {
         owner: &str,
         lease_duration: Duration,
         actor: Option<&[u8]>,
-        verified_owner: Option<&[u8]>,
     ) -> Result<ServingWriteLease> {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
@@ -3174,10 +3172,9 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey, actor_owner_pubkey) \
+             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
-                    now() + make_interval(secs => $4), $5, COALESCE($6, \
-                    (SELECT agent_owner_pubkey FROM users WHERE community_id=$1 AND pubkey=$5)) \
+                    now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
@@ -3187,7 +3184,6 @@ impl DeletionStore {
             .bind(owner)
             .bind(lease_seconds)
             .bind(actor)
-            .bind(verified_owner)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {

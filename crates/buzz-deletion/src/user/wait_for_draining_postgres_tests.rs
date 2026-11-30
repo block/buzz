@@ -19,10 +19,10 @@ async fn drain_counts_only_current_uploads_for_the_requested_user() {
     let alice = nostr::Keys::generate().public_key();
     let bob = nostr::Keys::generate().public_key();
     assert!(handle(&db, &alice.to_hex(), false).await.is_err());
-    let a = crate::acquire_media_upload(&db, community, &alice, None)
+    let a = crate::acquire_media_upload(&db, community, &alice)
         .await
         .unwrap();
-    let b = crate::acquire_media_upload(&db, community, &bob, None)
+    let b = crate::acquire_media_upload(&db, community, &bob)
         .await
         .unwrap();
     let error = tokio::time::timeout(
@@ -42,11 +42,40 @@ async fn drain_counts_only_current_uploads_for_the_requested_user() {
     assert!(handle(&db, &bob.to_hex(), true).await.unwrap().drained);
     b.finish().await.unwrap();
     let agent = nostr::Keys::generate().public_key();
-    let upload = crate::acquire_media_upload(&db, community, &agent, Some(&alice))
+    let other = CommunityId::from_uuid(Uuid::new_v4());
+    sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+        .bind(other.as_uuid())
+        .bind(format!("{}.example.org", other.as_uuid()))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for (id, owner) in [(community, alice), (other, bob)] {
+        sqlx::query("INSERT INTO users(community_id,pubkey,agent_owner_pubkey) VALUES($1,$2,$3)")
+            .bind(id.as_uuid())
+            .bind(agent.as_bytes().as_slice())
+            .bind(owner.as_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    let upload = crate::acquire_media_upload(&db, community, &agent)
         .await
         .unwrap();
     assert_eq!(
         inspect(&db, &alice.to_hex(), true).await.unwrap().activity[0].active,
+        1
+    );
+    assert!(handle(&db, &bob.to_hex(), true).await.unwrap().drained);
+    sqlx::query("UPDATE users SET agent_owner_pubkey=$3 WHERE community_id=$1 AND pubkey=$2")
+        .bind(community.as_uuid())
+        .bind(agent.as_bytes().as_slice())
+        .bind(bob.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(handle(&db, &alice.to_hex(), true).await.unwrap().drained);
+    assert_eq!(
+        inspect(&db, &bob.to_hex(), true).await.unwrap().activity[0].active,
         1
     );
     upload.finish().await.unwrap();

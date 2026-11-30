@@ -16,29 +16,21 @@ pub struct MediaUploadActivity {
 
 impl DeletionStore {
     /// Register a verified media signer on the serving lease.
-    /// Owner attribution comes from a verified agent assertion, if supplied, or
-    /// the same community's authoritative profile. Never pass a client claim.
     pub async fn acquire_media_upload_lease(
         &self,
         community: CommunityId,
         actor: &[u8],
-        verified_owner: Option<&[u8]>,
         executor: &str,
         duration: Duration,
     ) -> Result<ServingWriteLease> {
         nostr::PublicKey::from_slice(actor)
             .map_err(|_| DbError::InvalidData("invalid upload signer".into()))?;
-        if let Some(owner) = verified_owner {
-            nostr::PublicKey::from_slice(owner)
-                .map_err(|_| DbError::InvalidData("invalid verified upload owner".into()))?;
-        }
         self.acquire_attributed_serving_write_lease(
             community,
             "media_upload",
             executor,
             duration,
             Some(actor),
-            verified_owner,
         )
         .await
     }
@@ -48,8 +40,8 @@ impl DeletionStore {
     /// This does not block future admission. The caller must first establish
     /// that every serving replica rejects new uploads for this user and its
     /// agents, and that all replicas implement attributed lease tracking.
-    /// Read current ownership as well as admission ownership, so reassignment
-    /// cannot hide an existing upload from either affected account.
+    /// Match direct agent ownership in the ticket's community at observation time,
+    /// as media cleanup does when it selects files.
     pub async fn user_media_upload_activity(
         &self,
         pubkey: &str,
@@ -72,7 +64,7 @@ impl DeletionStore {
                     count(*) FILTER (WHERE l.actor_pubkey IS NULL) AS unattributed
                  FROM community_serving_write_leases l
                  WHERE l.operation = 'media_upload' AND l.lease_until >= now() AND (
-                    l.actor_pubkey IS NULL OR l.actor_pubkey = $1 OR l.actor_owner_pubkey = $1 OR
+                    l.actor_pubkey IS NULL OR l.actor_pubkey = $1 OR
                     EXISTS (SELECT 1 FROM users u WHERE u.community_id = l.community_id
                         AND u.pubkey = l.actor_pubkey AND u.agent_owner_pubkey = $1))
                  GROUP BY l.community_id ORDER BY l.community_id LIMIT 1001",

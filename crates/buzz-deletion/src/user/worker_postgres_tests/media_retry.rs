@@ -34,7 +34,6 @@ async fn gate_then_media_requires_delete_and_retries_storage_failure_before_comm
         &options.db,
         buzz_core::CommunityId::from_uuid(Uuid::from_u128(11)),
         &nostr::PublicKey::from_hex(&target).unwrap(),
-        None,
     )
     .await
     .unwrap();

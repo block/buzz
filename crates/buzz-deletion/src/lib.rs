@@ -209,16 +209,12 @@ pub async fn acquire_media_upload(
     db: &Db,
     community: buzz_core::CommunityId,
     actor: &nostr::PublicKey,
-    verified_owner: Option<&nostr::PublicKey>,
 ) -> Result<ServingWriteGuard> {
     let store = store(db);
     let lease = store
         .acquire_media_upload_lease(
             community,
             actor.as_bytes(),
-            verified_owner
-                .map(nostr::PublicKey::as_bytes)
-                .map(|key| key.as_slice()),
             &default_executor_id(),
             DEFAULT_LEASE_DURATION,
         )

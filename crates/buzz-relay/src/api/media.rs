@@ -62,7 +62,6 @@ impl FromRequestParts<Arc<AppState>> for UploadContext {
 }
 
 pub(crate) struct AuthenticatedUpload {
-    token_owner: Option<nostr::PublicKey>,
     auth_event: nostr::Event,
     /// Community resolved from the request host at extraction time (row zero for
     /// this HTTP door), identical to the WS door in `router.rs` and the bridge
@@ -460,7 +459,6 @@ pub(crate) async fn upload_blob(
     slot.finish(AuthResult::Success);
 
     let auth = AuthenticatedUpload {
-        token_owner,
         auth_event,
         tenant: ctx.tenant,
         route_mode: ctx.route_mode,
@@ -495,7 +493,6 @@ async fn upload_blob_result(
         &state.db,
         auth.tenant.community(),
         &auth.auth_event.pubkey,
-        auth.token_owner.as_ref(),
     )
     .await
     .map_err(serving_write_error)
