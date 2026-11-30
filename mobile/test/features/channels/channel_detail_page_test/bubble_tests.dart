@@ -167,6 +167,22 @@ void bubbleLayoutTests() {
           find.bySemanticsLabel('Open Alex *literal* profile'),
           findsOneWidget,
         );
+        final profileControl = tester.getSemantics(
+          find.bySemanticsLabel('Open Alex *literal* profile'),
+        );
+        expect(
+          profileControl.getSemanticsData().hasAction(SemanticsAction.tap),
+          isTrue,
+        );
+        profileControl.owner!.performAction(
+          profileControl.id,
+          SemanticsAction.tap,
+        );
+        await tester.pumpAndSettle();
+        final profileSheet = find.byType(UserProfileSheet);
+        expect(profileSheet, findsOneWidget);
+        Navigator.of(tester.element(profileSheet)).pop();
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
         Future<void> expectActions(String text, {bool own = false}) async {

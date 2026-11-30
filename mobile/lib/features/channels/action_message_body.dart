@@ -81,6 +81,8 @@ class ActionMessageBody extends StatelessWidget {
                     container: true,
                     label: 'Open $displayName profile',
                     button: true,
+                    onTap: onAuthorTap,
+                    excludeSemantics: true,
                     child: IconButton(
                       onPressed: onAuthorTap,
                       alignment: AlignmentDirectional.centerStart,
@@ -89,13 +91,11 @@ class ActionMessageBody extends StatelessWidget {
                         minWidth: Grid.xl,
                         minHeight: Grid.xl,
                       ),
-                      icon: ExcludeSemantics(
-                        child: SmallAvatar(
-                          pubkey: pubkey,
-                          userCache: {pubkey.toLowerCase(): ?profile},
-                          agent: isAgent,
-                          size: Grid.sm,
-                        ),
+                      icon: SmallAvatar(
+                        pubkey: pubkey,
+                        userCache: {pubkey.toLowerCase(): ?profile},
+                        agent: isAgent,
+                        size: Grid.sm,
                       ),
                     ),
                   ),
