@@ -2228,3 +2228,81 @@ async fn activity_writer_retry_keeps_a_rewind_between_attempts() {
     assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
     assert!(f.conversation().await.unread);
 }
+
+/// The one-time carryover of NIP-RS unread state: a conversation or thread
+/// the floor made read is flagged unread, a retry changes nothing more, and
+/// once the person makes any other read-state change a late carryover is
+/// ignored.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
+    let f = fixture().await;
+    let root = f.post(&f.other, "old root", 10).await;
+    f.reply(&f.other, &root, "old reply", 20).await;
+    let quiet = f.channel().await;
+    let quiet_msg = f.event(&f.other, 9, "old elsewhere", 30, vec![]);
+    f.store(&quiet_msg, quiet, None).await;
+    // The account starts now: everything above is read by the floor, and
+    // the thread I was never part of is not listed.
+    let marker = f.list().await.marker.expect("marker");
+    assert!(!f.conversation().await.unread);
+    assert!(f
+        .list()
+        .await
+        .rows
+        .iter()
+        .all(|row| row.id != root.id.to_hex()));
+
+    let carry = |target: ReadTarget| ReadIntent::CarryUnread { target };
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        f.intent(carry(f.target(Some(&root)))).await,
+        IntentOutcome::Applied
+    );
+    // A retry is harmless.
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.conversation().await.unread);
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    // Other devices learn of it from `since`.
+    let changed = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(changed
+        .rows
+        .iter()
+        .any(|row| row.id == f.channel.to_string()));
+    assert!(changed.rows.iter().any(|row| row.id == root.id.to_hex()));
+    // A conversation I cannot see is blocked, as for any intent.
+    let unseen = ReadTarget {
+        channel_id: Uuid::new_v4(),
+        root_id: None,
+    };
+    assert_eq!(f.intent(carry(unseen)).await, IntentOutcome::Blocked);
+
+    // I read the conversation. A carryover that arrives after that, a late
+    // retry or another device's, changes nothing, here or anywhere else.
+    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+    assert!(!f.conversation().await.unread);
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+    let elsewhere = ReadTarget {
+        channel_id: quiet,
+        root_id: None,
+    };
+    assert_eq!(f.intent(carry(elsewhere)).await, IntentOutcome::Applied);
+    assert!(!f.row(&quiet.to_string()).await.unread);
+    // The thread's flag from the carryover stands until the thread is read.
+    assert!(f.row(&root.id.to_hex()).await.unread);
+}

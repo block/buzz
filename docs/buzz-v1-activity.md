@@ -262,6 +262,7 @@ For Buzz's own clients that is buzz-app for the desktop and web app, and
  {"type":"mark_read","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
  {"type":"mark_unread","target":{"channel_id":"<uuid>","root_id":"<64-hex>"}},
  {"type":"mark_unread","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
+ {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
  {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"}
 ]}
 ```
@@ -293,6 +294,10 @@ The two keep independent read positions.
   already earlier, or was never set, stays where it is. It is the one intent
   that moves a position backward. Messages from before the account started
   stay read (the floor below); only the flag shows.
+- **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
+  the scope unread, as `mark_unread` without a message does, but only until
+  the person's first other intent is applied. After that it is applied and
+  changes nothing.
 - **`set_state`** sets `default` or `muted`.
 
 Posting a message moves your own read position to it, in the thread and, for a
@@ -327,12 +332,36 @@ clock skew, and messages with the identical stamp are read together.
 
 ## Moving over from NIP-RS
 
-The relay cannot read NIP-RS: its blobs are encrypted to their owner, and this
-version carries nothing over. Every read position is floored at the moment the
-account starts, so the switch can make old messages read, never unread: a
-channel or mention still unread under NIP-RS when the person first uses a v1
-client is read on the relay. How a client carries its NIP-RS read state over
-is not part of this version.
+The relay cannot read NIP-RS: its blobs are encrypted to their owner. Every
+read position is floored at the moment the account starts, so on its own the
+switch would make everything that was unread under NIP-RS read.
+
+The client carries that unread state over once, with `carry_unread`:
+
+1. When a client first uses v1 for an account, before it sends any other
+   intent, it takes every channel and thread its NIP-RS state shows as unread,
+   manual unread overrides included, and sends one `carry_unread` for each,
+   100 to a request. It retries a request until every outcome is known.
+2. Each flags its scope unread on the relay. The row stays unread until the
+   person reads it with `mark_through`, on any device. A flag also keeps a
+   thread on the list after the 30-day window.
+3. The person's first other applied intent (a mark, an unread, a state
+   change) closes the carryover for the account. From then on `carry_unread`
+   is applied and changes nothing, so a retry that lands late, or a second
+   device that upgrades later, cannot undo what the person did since. A client
+   that is still carrying over holds the person's own intents until it is
+   done.
+
+What does not carry over, by design: the old unread mention counts, where the
+"new messages" line sat, and reads made on a device that has not upgraded
+yet, which reach the relay only once that device upgrades. The counts and the
+line come back with the next new message. A carryover cut short by another
+device's intent leaves the scopes it had not reached read.
+
+Only the guard is relay code, in this repository. Reading the NIP-RS state and
+sending the `carry_unread` intents is client code: in buzz-app for the desktop
+and web app, and in `mobile/` here for the mobile app. Both hold and decrypt
+their own NIP-RS state today.
 
 Mentions and replies read by dwell, and messages marked unread one by one,
 were kept on one device under NIP-RS. From the switch on they are kept on the
@@ -345,7 +374,7 @@ relay and agree on every device.
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text |
 | `personal_read_frontiers` | person and scope | read position, state, manual unread, when the person was last part of the thread, their change counter at their last write |
-| `personal_read_accounts` | person | when unread tracking started, their change counter |
+| `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
 The event log is the truth. The two shared tables are caches of it that prove
@@ -460,8 +489,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   eight-second request deadline bound the work.
 
 Apply migrations 0114, 0115 and 0116 (or the equivalent desired schema).
-0116 adds one nullable column, `event_mentions.read_at`, with no default and
-no index. 0114 creates
+0116 adds two nullable columns, `event_mentions.read_at` and
+`personal_read_accounts.carry_closed_at`, with no default and no index. 0114 creates
 `channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
 the three existing tables and makes `personal_read_frontiers.through_timestamp`
 nullable. The two shared tables have no index beyond their primary key: every
@@ -512,8 +541,8 @@ are strict: unknown parameters and intent types are rejected, so send a new one
 only after the relay advertises a version that has it. The relay sends no new
 WebSocket frames.
 
-The intent `mark_read` and `mark_unread` with a `message_id` were added to
-version 2 before any client shipped it.
+The intents `mark_read`, `mark_unread` with a `message_id`, and
+`carry_unread` were added to version 2 before any client shipped it.
 
 Not in this version: a window of rows around a given message, search cursors,
 reading NIP-RS on the relay, per-row mention counts, reply counts, the message

@@ -315,7 +315,47 @@ async fn anchor(
     Ok(Some(msg))
 }
 
+/// Whether the person may still carry NIP-RS unread state over: they have
+/// made no read-state change here other than a carryover.
+async fn carry_open(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT carry_closed_at IS NULL FROM personal_read_accounts
+         WHERE community_id=$1 AND actor=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(actor)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
+/// Close the carryover on the person's first other read-state change.
+async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<()> {
+    sqlx::query(
+        "UPDATE personal_read_accounts SET carry_closed_at=now()
+         WHERE community_id=$1 AND actor=$2 AND carry_closed_at IS NULL",
+    )
+    .bind(community.as_uuid())
+    .bind(actor)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn apply(
+    tx: &mut CommunityTx,
+    community: CommunityId,
+    actor: &[u8],
+    seq: i64,
+    intent: &ReadIntent,
+) -> Result<IntentOutcome> {
+    let outcome = apply_one(tx, community, actor, seq, intent).await?;
+    if outcome == IntentOutcome::Applied && !matches!(intent, ReadIntent::CarryUnread { .. }) {
+        close_carry(tx, community, actor).await?;
+    }
+    Ok(outcome)
+}
+
+async fn apply_one(
     tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
@@ -352,6 +392,12 @@ pub(super) async fn apply(
             return Ok(IntentOutcome::Applied);
         }
         (ReadIntent::MarkUnread { .. }, None) => Change::Unread,
+        (ReadIntent::CarryUnread { .. }, None) => {
+            if !carry_open(tx, community, actor).await? {
+                return Ok(IntentOutcome::Applied);
+            }
+            Change::Unread
+        }
         (ReadIntent::MarkRead { .. }, Some(msg)) => {
             if !read_mention(tx, community, actor, msg).await? {
                 return Ok(IntentOutcome::Applied);

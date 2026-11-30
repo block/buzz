@@ -80,6 +80,15 @@ pub enum ReadIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
     },
+    /// The one-time carryover of NIP-RS unread state at the switch to
+    /// `/buzz/v1`: flag a context unread, as `MarkUnread` without a message
+    /// does, but only while the person has made no other read-state change
+    /// here. After their first one it changes nothing, so a carryover retried
+    /// late cannot undo what they did since.
+    CarryUnread {
+        /// Channel or canonical thread unread under NIP-RS.
+        target: ReadTarget,
+    },
     /// Follow, mute or reset a context.
     SetState {
         /// Channel or canonical thread.
@@ -96,6 +105,7 @@ impl ReadIntent {
             ReadIntent::MarkThrough { target, .. }
             | ReadIntent::MarkRead { target, .. }
             | ReadIntent::MarkUnread { target, .. }
+            | ReadIntent::CarryUnread { target }
             | ReadIntent::SetState { target, .. } => target,
         }
     }
@@ -141,5 +151,10 @@ mod tests {
             Ok(ReadIntent::MarkRead { .. })
         ));
         assert!(parse(json!({"type":"mark_read","target":target})).is_err());
+        assert!(matches!(
+            parse(json!({"type":"carry_unread","target":target})),
+            Ok(ReadIntent::CarryUnread { .. })
+        ));
+        assert!(parse(json!({"type":"carry_unread","target":target,"message_id":"ab"})).is_err());
     }
 }

@@ -12,5 +12,8 @@ CREATE TABLE personal_read_accounts (
     -- row, increments seq and stamps the frontier row it changed, so seq
     -- order is commit order. It is the personal half of the activity marker.
     seq BIGINT NOT NULL DEFAULT 0,
+    -- The person's first read-state change other than carrying NIP-RS unread
+    -- state over; a carryover after it changes nothing. NULL: still open.
+    carry_closed_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor)
 );
