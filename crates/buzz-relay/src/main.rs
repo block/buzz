@@ -41,6 +41,7 @@ async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
         read_database_url: None,
         max_connections: 5,
         min_connections: 1,
+        writer_pool_role: buzz_db::DbPoolRole::Audit,
         ..config.clone()
     };
     Db::connect_writer_pool(&audit_config)

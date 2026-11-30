@@ -743,6 +743,11 @@ pub struct DbConfig {
     /// Whether every new writer-pool connection defaults all transactions to
     /// read-only. Intended for operator audit commands, never the relay pool.
     pub default_transaction_read_only: bool,
+    /// `pool_role` label for metrics of the pool [`Db::connect_writer_pool`]
+    /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
+    /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
+    /// retirements do not count as the serving writer's.
+    pub writer_pool_role: DbPoolRole,
 }
 
 impl Default for DbConfig {
@@ -768,6 +773,7 @@ impl Default for DbConfig {
             idle_txn_timeout_ms: DEFAULT_IDLE_TXN_TIMEOUT_MS,
             statement_timeout_ms: DEFAULT_STATEMENT_TIMEOUT_MS,
             default_transaction_read_only: false,
+            writer_pool_role: DbPoolRole::Writer,
         }
     }
 }
@@ -851,6 +857,9 @@ impl Db {
             Some(url) => Some(Self::connect_read_pool(config, url, read_max_connections)?),
             None => None,
         };
+        if let Some(read_pool) = &read_pool {
+            connection_lifetime::spawn_idle_sweep(read_pool.clone(), config.connection_lifetime());
+        }
         let replica_read_max_age = read_budget_from_ms(config.replica_read_max_age_ms);
         let fence_probe_interval =
             replica_fence::probe_interval_from_ms(config.replica_fence_probe_interval_ms);
@@ -922,6 +931,7 @@ impl Db {
         }
         let default_transaction_read_only = config.default_transaction_read_only;
         let lifetime = config.connection_lifetime();
+        let pool_role = config.writer_pool_role;
         let options = PgPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
@@ -929,7 +939,7 @@ impl Db {
             .max_lifetime(lifetime.max())
             .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
             .after_release(move |_conn, meta| {
-                let keep = !lifetime.retire_on_release(meta.age, DbPoolRole::Writer);
+                let keep = !lifetime.retire_on_release(meta.age, pool_role);
                 Box::pin(async move { Ok::<_, sqlx::Error>(keep) })
             })
             .after_connect(move |conn, _meta| {
@@ -1011,6 +1021,7 @@ impl Db {
         match options.connect(&config.database_url).await {
             Ok(pool) => {
                 pool_attempt.succeed();
+                connection_lifetime::spawn_idle_sweep(pool.clone(), lifetime);
                 Ok(pool)
             }
             Err(error) => {

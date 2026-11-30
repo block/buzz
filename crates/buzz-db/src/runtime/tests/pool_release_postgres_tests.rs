@@ -217,3 +217,50 @@ async fn silence_after_release_hook_does_not_strand_sqlx_ping() {
     fresh_query(&pool).await;
     pool.close().await;
 }
+
+/// A cohort that warms in a burst and then sits idle retires across the
+/// jitter window, not in one reaper pass, and the floor holds. Without the
+/// idle sweep, sqlx's reaper closes the whole idle surplus in one pass at
+/// `max_lifetime`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn idle_cohort_retires_across_the_jitter_window() {
+    let scratch = ScratchDb::create(&crate::test_support::database_url(), "idle_cohort").await;
+    let pool = Db::connect_writer_pool(&DbConfig {
+        database_url: scratch.url().to_owned(),
+        max_connections: 12,
+        min_connections: 3,
+        acquire_timeout_secs: TEST_LANE_ACQUIRE_TIMEOUT.as_secs(),
+        max_lifetime_secs: 4,
+        max_lifetime_jitter_secs: 3,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("production writer pool");
+    drop(hold(&pool, 12).await);
+
+    let started = std::time::Instant::now();
+    let mut previous = pool.size();
+    let mut drops = Vec::new();
+    while started.elapsed() < Duration::from_secs(6) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let size = pool.size();
+        if size < previous {
+            drops.push(started.elapsed());
+        }
+        previous = size;
+    }
+    eprintln!("idle cohort: retirement samples at {drops:?}");
+    assert!(
+        drops.len() >= 3,
+        "the idle cohort must retire over several sweeps, got {drops:?}"
+    );
+    let span = drops[drops.len() - 1] - drops[0];
+    assert!(
+        span >= Duration::from_secs(1),
+        "retirements must spread across the window, got {drops:?}"
+    );
+    await_capacity(&pool, 3).await;
+    fresh_query(&pool).await;
+    pool.close().await;
+}
