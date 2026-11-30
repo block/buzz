@@ -1084,6 +1084,7 @@ class ComposeBar extends HookConsumerWidget {
       attachmentSurface,
       isEmojiPickerOpen,
       insertEmoji,
+      queueAttachment,
     );
 
     return _ComposerDockFrame(

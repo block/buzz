@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
+
+import 'package:uuid/uuid.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +45,7 @@ void showEmojiPicker({
   required void Function(String emoji) onSelect,
   VoidCallback? onDismiss,
   bool nativeEmojiOnly = false,
+  ValueChanged<Uint8List>? onGifSelected,
 }) {
   // A caller can open the picker from a context that outlived its widget, such
   // as the message row behind the actions sheet after the timeline rebuilt it.
@@ -58,6 +62,7 @@ void showEmojiPicker({
         onSelect: onSelect,
         onDismiss: onDismiss,
         nativeEmojiOnly: nativeEmojiOnly,
+        onGifSelected: onGifSelected,
       ),
     );
     return;

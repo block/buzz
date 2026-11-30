@@ -62,6 +62,34 @@ final class NativeEmojiPickerCoordinator: NSObject,
     }
   }
 
+  @MainActor
+  static func searchGifs(_ query: String) async throws -> [[String: String]] {
+    guard let channel = activeCoordinator?.channel else { throw NativeEmojiMediaBytesError() }
+    return try await withCheckedThrowingContinuation { continuation in
+      channel.invokeMethod("gifSearch", arguments: query) { result in
+        if let rows = result as? [[String: String]] {
+          continuation.resume(returning: rows)
+        } else {
+          continuation.resume(throwing: NativeEmojiMediaBytesError())
+        }
+      }
+    }
+  }
+
+  @MainActor
+  static func stageGif(_ url: URL) async throws {
+    guard let coordinator = activeCoordinator else { throw NativeEmojiMediaBytesError() }
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      coordinator.channel.invokeMethod("selectGif", arguments: url.absoluteString) { result in
+        if result is FlutterError {
+          continuation.resume(throwing: NativeEmojiMediaBytesError())
+        } else {
+          continuation.resume()
+        }
+      }
+    }
+  }
+
   private func handle(
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
@@ -106,6 +134,7 @@ final class NativeEmojiPickerCoordinator: NSObject,
     let content = NativeEmojiPickerView(
       data: data,
       appearance: appearance,
+      showGifs: arguments["showGifs"] as? Bool ?? false,
       largeEmoji: arguments["largeEmoji"] as? Bool ?? false,
       initialSkinTone: (arguments["skinTone"] as? NSNumber)?.intValue ?? 0,
       onSelect: { [weak self] emoji in self?.select(emoji) },
@@ -115,6 +144,10 @@ final class NativeEmojiPickerCoordinator: NSObject,
       onClose: { [weak self] in self?.dismiss() }
     )
     let controller = UIHostingController(rootView: content)
+    if #available(iOS 16.4, *), content.showGifs {
+      // Lay out from the presented sheet bounds, including the home-indicator region.
+      controller.safeAreaRegions = .keyboard
+    }
     controller.view.backgroundColor = appearance.surface
     controller.modalPresentationStyle = .pageSheet
     controller.overrideUserInterfaceStyle = appearance.isDark ? .dark : .light
