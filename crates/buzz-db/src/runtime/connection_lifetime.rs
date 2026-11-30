@@ -87,9 +87,11 @@ impl ConnectionLifetime {
     }
 
     /// The age at which a connection created `created` after the process
-    /// anchor retires: a point in `[max - jitter, max]` that depends only on
-    /// its creation time, so it is the same on every release of that
-    /// connection and differs between connections created together.
+    /// anchor retires: a point in `[max - jitter, max]` derived from its
+    /// creation time. Because the creation time is recomputed on each check,
+    /// a connection's point is approximately fixed: one of at most two
+    /// candidates, both in the window (see [`CREATION_RESOLUTION_NS`]).
+    /// Connections created together get different points.
     fn retire_at(&self, created: Duration) -> Duration {
         let bucket = (created.as_nanos() / CREATION_RESOLUTION_NS) as u64;
         let fraction = (splitmix64(bucket) >> 11) as f64 / (1u64 << 53) as f64;

@@ -258,10 +258,13 @@ async fn trickle_cycles_idle_cohort_through_jittered_retirement() {
         drops.len() >= 3,
         "the cohort must retire over several releases, got {drops:?}"
     );
+    // Retirement points are random, so a valid run can cluster: assert a
+    // spread well above the fixed-lifetime control (one reaper pass put all
+    // nine retirements within ~0.2s), not a share of the 3s window.
     let span = drops[drops.len() - 1] - drops[0];
     assert!(
-        span >= Duration::from_secs(1),
-        "retirements must spread across the window, got {drops:?}"
+        span >= Duration::from_millis(500),
+        "retirements must spread beyond one reaper pass, got {drops:?}"
     );
     await_capacity(&pool, 3).await;
     fresh_query(&pool).await;
