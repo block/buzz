@@ -13,7 +13,8 @@ pub const MAX_LIMIT: u32 = 200;
 /// never reply-budget candidates, even if they have thread metadata.
 pub const ROW_KINDS: [u32; 4] = [9, 40002, 45001, 45003];
 
-/// A position in `(created_at DESC, id ASC)` order.
+/// A position in `(created_at DESC, id ASC)` order. Newer windows walk the
+/// same order in reverse, so a cursor from either direction splits one sequence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Cursor {
     /// Nonnegative Unix seconds, representable by PostgreSQL/chrono.
@@ -31,6 +32,26 @@ impl Cursor {
     }
 }
 
+/// Which way a window walks from its cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    /// Newest first: `created_at DESC, id ASC`, continuing with `until`/`before_id`.
+    #[default]
+    Older,
+    /// Oldest first: `created_at ASC, id DESC`, continuing with `since`/`after_id`.
+    Newer,
+}
+
+impl Direction {
+    /// The wire name used in the request, the binding and the bounds content.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Older => "older",
+            Self::Newer => "newer",
+        }
+    }
+}
+
 /// Validated pagination and response-affecting arguments. Construct with
 /// [`Request::parse`]; the database also validates public inputs defensively.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +66,10 @@ pub struct Request {
     pub depth: u32,
     /// Sorted, deduplicated conversation row kinds.
     pub kinds: Vec<u32>,
-    /// Request upper bound; absent means newest page.
+    /// Traversal direction; absent on the wire means older.
+    pub direction: Direction,
+    /// Exclusive start position; absent means the newest page (older) or the
+    /// oldest page (newer).
     pub cursor: Option<Cursor>,
     /// Include root/retained-row edits, reactions and deletion closure.
     pub include_aux: bool,
@@ -89,8 +113,11 @@ impl Request {
             "kinds",
             "limit",
             "depth_limit",
+            "direction",
             "until",
             "before_id",
+            "since",
+            "after_id",
             "include_aux",
         ];
         if object.keys().any(|key| !FIELDS.contains(&key.as_str())) {
@@ -123,20 +150,39 @@ impl Request {
             .collect::<Result<Vec<_>, _>>()?;
         kinds.sort_unstable();
         kinds.dedup();
-        let cursor = match (raw.get("until"), raw.get("before_id")) {
+        let direction = match raw.get("direction") {
+            None => Direction::Older,
+            Some(v) if v == "older" => Direction::Older,
+            Some(v) if v == "newer" => Direction::Newer,
+            Some(_) => return Err("thread_window: direction must be \"older\" or \"newer\"".into()),
+        };
+        let (time_key, id_key, other_time, other_id) = match direction {
+            Direction::Older => ("until", "before_id", "since", "after_id"),
+            Direction::Newer => ("since", "after_id", "until", "before_id"),
+        };
+        if raw.get(other_time).is_some() || raw.get(other_id).is_some() {
+            return Err(format!(
+                "thread_window: {} windows continue with {time_key} and {id_key}",
+                direction.as_str()
+            ));
+        }
+        let cursor = match (raw.get(time_key), raw.get(id_key)) {
             (None, None) => None,
             (Some(ts), Some(id)) => {
                 let cursor = Cursor {
-                    created_at: ts
-                        .as_i64()
-                        .filter(|n| *n >= 0)
-                        .ok_or("thread_window: until must be nonnegative integer seconds")?,
+                    created_at: ts.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                        format!("thread_window: {time_key} must be nonnegative integer seconds")
+                    })?,
                     id: event_id(id)?,
                 };
                 cursor.timestamp()?;
                 Some(cursor)
             }
-            _ => return Err("thread_window requires both until and before_id, or neither".into()),
+            _ => {
+                return Err(format!(
+                    "thread_window requires both {time_key} and {id_key}, or neither"
+                ))
+            }
         };
         let include_aux = match raw.get("include_aux") {
             None => false,
@@ -150,6 +196,7 @@ impl Request {
             limit,
             depth,
             kinds,
+            direction,
             cursor,
             include_aux,
         })
@@ -164,7 +211,7 @@ impl Request {
         let canonical = json!([
             "tw",
             1,
-            "older",
+            self.direction.as_str(),
             resolved_host,
             reader_hex,
             self.channel.to_string(),
@@ -205,6 +252,9 @@ mod tests {
             ("offset", json!(0)),
             ("authors", json!([])),
             ("since", json!(1)),
+            ("after_id", json!("ab".repeat(32))),
+            ("direction", json!("both")),
+            ("direction", json!(null)),
             ("#p", json!([])),
             ("kinds", json!([7])),
             ("kinds", json!([])),
@@ -228,6 +278,36 @@ mod tests {
             f["before_id"] = json!("a".repeat(64));
             assert!(Request::parse(&f).is_err(), "{f}");
         }
+        // A newer window continues only with since/after_id.
+        for (key, value) in [
+            ("since", json!(1)),
+            ("after_id", json!("ab".repeat(32))),
+            ("until", json!(1)),
+            ("before_id", json!("ab".repeat(32))),
+        ] {
+            let mut f = filter();
+            f["direction"] = json!("newer");
+            f[key] = value;
+            assert!(Request::parse(&f).is_err(), "{f}");
+        }
+        let mut f = filter();
+        f["direction"] = json!("newer");
+        f["until"] = json!(1);
+        f["before_id"] = json!("ab".repeat(32));
+        assert!(Request::parse(&f).is_err(), "{f}");
+        f.as_object_mut().unwrap().remove("until");
+        f.as_object_mut().unwrap().remove("before_id");
+        f["since"] = json!(1);
+        f["after_id"] = json!("AB".repeat(32));
+        let request = Request::parse(&f).unwrap();
+        assert_eq!(request.direction, Direction::Newer);
+        assert_eq!(
+            request.cursor,
+            Some(Cursor {
+                created_at: 1,
+                id: "ab".repeat(32)
+            })
+        );
     }
     #[test]
     fn binding_normalizes_defaults_and_binds_every_argument() {
@@ -246,6 +326,7 @@ mod tests {
         explicit["limit"] = json!(50);
         explicit["depth_limit"] = json!(100);
         explicit["include_aux"] = json!(false);
+        explicit["direction"] = json!("older");
         explicit["#e"] = json!(["AB".repeat(32)]);
         assert_eq!(expected, binding(&explicit));
         for (key, val) in [
@@ -264,9 +345,21 @@ mod tests {
         for (host, reader) in [("other.example", "ab"), ("relay.example", "cd")] {
             assert_ne!(expected, request.binding(host, &reader.repeat(32)));
         }
-        let mut changed = f;
+        let mut changed = f.clone();
         changed["until"] = json!(0);
         changed["before_id"] = json!("ab".repeat(32));
         assert_ne!(expected, binding(&changed));
+        let mut newer = f.clone();
+        newer["direction"] = json!("newer");
+        assert_eq!(
+            binding(&newer),
+            "tw:1:e403992cd5cdaed6fd7ed2a6eda2d60b1cd73e0932b56a22ba5eb863fb6aa397"
+        );
+        let mut newer_cursor = newer.clone();
+        newer_cursor["since"] = json!(0);
+        newer_cursor["after_id"] = json!("ab".repeat(32));
+        // The same cursor walking the other way is a different request.
+        assert_ne!(binding(&changed), binding(&newer_cursor));
+        assert_ne!(binding(&newer), binding(&newer_cursor));
     }
 }

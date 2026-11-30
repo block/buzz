@@ -193,7 +193,7 @@ impl Fixture {
         );
         let content: Value = serde_json::from_str(&event.content).unwrap();
         assert_eq!(content["version"], 1);
-        assert_eq!(content["direction"], "older");
+        assert_eq!(content["direction"], request.direction.as_str());
         assert_eq!(
             content["has_more"].as_bool().unwrap(),
             !content["next_cursor"].is_null()
@@ -336,6 +336,22 @@ async fn thread_window_real_query_signed_bounds_and_sentinel_aux() {
     let tail = f.query(&next).await;
     assert_eq!(f.bounds(&tail, &next)["next_cursor"], Value::Null);
     assert_eq!(ids(&tail, Some(9)), [replies[0].id.to_hex()]);
+    // Newer windows walk the same replies oldest-first under their own binding.
+    let mut newer = filter.clone();
+    newer["direction"] = json!("newer");
+    let page = f.query(&newer).await;
+    let rows = ids(&page, Some(9));
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0], replies[0].id.to_hex());
+    assert_eq!(rows[49], replies[49].id.to_hex());
+    assert!(ids(&page, None).contains(&root_edit.id.to_hex().as_str()));
+    let bounds = f.bounds(&page, &newer);
+    assert_eq!(bounds["next_cursor"]["id"], replies[49].id.to_hex());
+    newer["since"] = bounds["next_cursor"]["created_at"].clone();
+    newer["after_id"] = bounds["next_cursor"]["id"].clone();
+    let tail = f.query(&newer).await;
+    assert_eq!(f.bounds(&tail, &newer)["next_cursor"], Value::Null);
+    assert_eq!(ids(&tail, Some(9)), [replies[50].id.to_hex()]);
     // Actual mobile sentinel + unbounded depth remain valid ONLY in legacy.
     // Both cursor spellings and absent/false opt-in preserve ASC/ASC and no bounds.
     for flag in [None, Some(false)] {

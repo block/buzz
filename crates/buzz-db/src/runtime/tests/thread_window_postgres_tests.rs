@@ -29,7 +29,7 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         insert_thread_reply(pool, cid, channel, &root, &old).await;
     }
     insert_thread_reply(&writer, cid, channel, &root, &middle).await;
-    let db = Db::from_pools(writer.clone(), replica.clone());
+    let mut db = Db::from_pools(writer.clone(), replica.clone());
     let community = CommunityId::from_uuid(cid);
     let mut req = request(channel, &root, base + 30);
     // An old delivered tail does not justify an uncovered request upper bound.
@@ -66,6 +66,35 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     assert!(!session.is_replica());
     assert_eq!(head.rows[0].event.id, middle.id);
     drop(session);
+    // A newer page ends at the newest reply, so neither a cursor below a
+    // covered upper bound nor a freshly checked replica may sign exhaustion.
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    let (_, session) = db
+        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .await
+        .unwrap();
+    assert!(session.is_replica(), "the max age admits this replica");
+    drop(session);
+    let mut later = req.clone();
+    later.direction = buzz_core::thread_window::Direction::Newer;
+    for cursor in [
+        None,
+        Some(buzz_core::thread_window::Cursor {
+            created_at: base as i64 + 10,
+            id: old.id.to_hex(),
+        }),
+    ] {
+        later.cursor = cursor;
+        let (page, session) = db
+            .get_thread_window_with_session(community, &later, &mut ScanBudget::default())
+            .await
+            .unwrap();
+        assert!(!session.is_replica());
+        assert_eq!(page.rows.last().map(|e| e.event.id), Some(middle.id));
+        assert!(!page.has_more);
+        drop(session);
+    }
+    db.set_replica_read_max_age_for_tests(None);
 
     // Complete the reply fixture, then lag *recent* edits and channel-less
     // deletions. Coverage of old replies is not a freshness proof for aux.

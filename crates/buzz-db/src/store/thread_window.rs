@@ -1,8 +1,8 @@
-//! NIP-CW thread-mode newest-first reply windows. This path deliberately does not change
+//! NIP-CW thread-mode reply windows, newest-first or oldest-first. This path deliberately does not change
 //! legacy forward threads or the permissive generic event reconstruction path.
 
 use buzz_core::{
-    thread_window::{Cursor, Request, MAX_LIMIT, ROW_KINDS},
+    thread_window::{Cursor, Direction, Request, MAX_LIMIT, ROW_KINDS},
     CommunityId, StoredEvent,
 };
 use chrono::{DateTime, Utc};
@@ -20,7 +20,8 @@ use buzz_datastore_tracing::datastore_span;
 /// authoritative scan bounds.
 #[derive(Debug)]
 pub struct ThreadWindow {
-    /// Reconstructed replies, newest first (id ascending for ties).
+    /// Reconstructed replies in the request's direction: newest first (id
+    /// ascending for ties), or the exact reverse for newer windows.
     pub rows: Vec<StoredEvent>,
     /// Another eligible raw reply exists after this page.
     pub has_more: bool,
@@ -121,17 +122,22 @@ async fn select_window(
         .push_bind(request.channel)
         .push(" AND tm.depth BETWEEN 1 AND ")
         .push_bind(request.depth as i32);
+    // Newer windows scan the same index backwards.
+    let (before, after, order) = match request.direction {
+        Direction::Older => ("<", ">", "tm.event_created_at DESC, tm.event_id ASC"),
+        Direction::Newer => (">", "<", "tm.event_created_at ASC, tm.event_id DESC"),
+    };
     if let Some(cursor) = &request.cursor {
         let (ts, id) = cursor_key(cursor)?;
-        // The redundant upper timestamp bound gives PostgreSQL an index range
-        // start instead of filtering all newer keys at a deep cursor.
-        q.push(" AND tm.event_created_at <= ")
+        // The redundant timestamp bound gives PostgreSQL an index range start
+        // instead of filtering every key on the far side of a deep cursor.
+        q.push(format!(" AND tm.event_created_at {before}= "))
             .push_bind(ts)
-            .push(" AND (tm.event_created_at < ")
+            .push(format!(" AND (tm.event_created_at {before} "))
             .push_bind(ts)
             .push(" OR (tm.event_created_at = ")
             .push_bind(ts)
-            .push(" AND tm.event_id > ")
+            .push(format!(" AND tm.event_id {after} "))
             .push_bind(id)
             .push("))");
     }
@@ -139,15 +145,15 @@ async fn select_window(
     // cannot turn a selective live/kind index into a root-wide scan per reply.
     // PK uniqueness makes the inner LIMIT 1 exact. All eligibility predicates
     // still precede the *outer* limit+1 that establishes page bounds.
-    q.push(" ORDER BY tm.event_created_at DESC, tm.event_id ASC OFFSET 0) tm \
+    q.push(format!(" ORDER BY {order} OFFSET 0) tm \
         JOIN LATERAL (SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, e.channel_id, e.deleted_at \
         FROM events e WHERE e.community_id = tm.community_id \
         AND e.created_at = tm.event_created_at AND e.id = tm.event_id LIMIT 1) e ON true \
-        WHERE e.channel_id = ")
+        WHERE e.channel_id = "))
         .push_bind(request.channel)
         .push(" AND e.deleted_at IS NULL AND e.kind = ANY(")
         .push_bind(request.kinds.iter().map(|k| *k as i32).collect::<Vec<_>>())
-        .push(") ORDER BY tm.event_created_at DESC, tm.event_id ASC LIMIT ")
+        .push(format!(") ORDER BY {order} LIMIT "))
         .push_bind(i64::from(request.limit) + 1);
     // Selectivity varies drastically with root/depth/cursor. A cached generic
     // plan can sort the entire root (and exceeded the SQL deadline in paging
@@ -204,10 +210,11 @@ async fn writer_window(
 }
 
 impl Db {
-    /// Newest-first thread page and its proved replica transaction. Backward
-    /// cursors supply an upper bound, including terminal pages; no forward
-    /// thread "last delivered row is newest" inference is used. Head routing
-    /// inherits the existing default-off budget. Writer follow-ups are pooled,
+    /// Thread page and its proved replica transaction. Older cursors supply
+    /// an upper bound, including terminal pages; no forward thread "last
+    /// delivered row is newest" inference is used. Head pages end at the
+    /// newest reply, so they inherit the existing default-off budget. Newer
+    /// pages always read the writer. Writer follow-ups are pooled,
     /// not a snapshot spanning the response or subsequent history pages. The
     /// caller must share `budget` with every window and auxiliary scan in the request.
     #[datastore_span(name = "get_thread_window", system = "postgresql")]
@@ -218,19 +225,34 @@ impl Db {
         budget: &mut ScanBudget,
     ) -> Result<(ThreadWindow, ReadSession)> {
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
-        let path = if cursor.is_some() {
-            "thread_window_cursor"
-        } else {
-            "thread_window_head"
+        let (path, predicate) = match (request.direction, &cursor) {
+            // Even a freshly checked replica can miss a committed reply and
+            // sign a false exhausted newer page.
+            (Direction::Newer, _) => ("thread_window_newer", None),
+            (Direction::Older, Some(_)) => (
+                "thread_window_cursor",
+                Some(RoutePredicate::from_channel_cursor(
+                    request.channel,
+                    &cursor,
+                )),
+            ),
+            (Direction::Older, None) => ("thread_window_head", Some(RoutePredicate::Bounded)),
         };
-        if let RouteDecision::Replica(mut tx, _, reason) = self
-            .route_read(
-                path,
-                RoutePredicate::from_channel_cursor(request.channel, &cursor),
-                crate::observability::ReaderOperation::SubscriptionHistory,
-            )
-            .await?
-        {
+        let decision = match predicate {
+            Some(predicate) => Some(
+                self.route_read(
+                    path,
+                    predicate,
+                    crate::observability::ReaderOperation::SubscriptionHistory,
+                )
+                .await?,
+            ),
+            None => {
+                Self::record_route(path, "writer", "newer_direction");
+                None
+            }
+        };
+        if let Some(RouteDecision::Replica(mut tx, _, reason)) = decision {
             let result = async {
                 set_deadline(&mut tx).await?;
                 select_window(&mut tx, community, request, budget).await

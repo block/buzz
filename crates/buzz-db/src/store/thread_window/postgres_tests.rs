@@ -61,6 +61,11 @@ fn request(channel: Uuid, root: &nostr::Event, limit: u32) -> Request {
     .unwrap()
 }
 
+fn newer(mut request: Request) -> Request {
+    request.direction = Direction::Newer;
+    request
+}
+
 async fn replies(
     db: &Db,
     cid: CommunityId,
@@ -172,6 +177,22 @@ async fn cardinalities() {
         db.insert_event(cid, &root, Some(ch)).await.unwrap();
         let expected = replies(&db, cid, ch, &keys, &root, count).await;
         assert_pages(&db, cid, request(ch, &root, 50), &expected).await;
+        let oldest_first: Vec<_> = expected.iter().rev().cloned().collect();
+        assert_pages(&db, cid, newer(request(ch, &root, 50)), &oldest_first).await;
+        // Both directions from one reply split the thread around it exactly,
+        // across same-second groups.
+        if let Some(anchor) = expected.get(count / 2) {
+            let cursor = Cursor {
+                created_at: anchor.created_at.as_secs() as i64,
+                id: anchor.id.to_hex(),
+            };
+            let mut older = request(ch, &root, 50);
+            older.cursor = Some(cursor.clone());
+            assert_pages(&db, cid, older, &expected[count / 2 + 1..]).await;
+            let mut later = newer(request(ch, &root, 50));
+            later.cursor = Some(cursor);
+            assert_pages(&db, cid, later, &oldest_first[count - count / 2..]).await;
+        }
         let (head, _) = db
             .get_thread_window_with_session(
                 cid,
