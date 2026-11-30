@@ -370,3 +370,52 @@ class _ComposerSearchSuggestions<T> extends StatelessWidget {
     );
   }
 }
+
+void _selectEmojiSuggestion(
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  ValueNotifier<String?> emojiQuery,
+  _EmojiChoice choice,
+) {
+  final query = _emojiQuery(controller.value);
+  if (query == null || query != emojiQuery.value) return;
+  final caret = controller.selection.end;
+  final start = caret - query.length - 1;
+  final suffix = _emojiSuffix.matchAsPrefix(controller.text, caret)!;
+  _replaceComposerRange(
+    controller,
+    start: start,
+    end: suffix.end,
+    replacement: choice.text,
+    caret: start + choice.text.length,
+  );
+  focusNode.requestFocus();
+  emojiQuery.value = null;
+}
+
+// Insert a selected channel into the text field.
+void _insertChannelSuggestion(
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  int channelStart,
+  ObjectRef<bool> isModifyingText,
+  ValueNotifier<String?> channelQuery,
+  ValueNotifier<_InputTool?> inputTool,
+  Channel channel,
+) {
+  final start = channelStart.clamp(0, controller.text.length);
+  isModifyingText.value = true;
+  try {
+    spliceAndMoveCursor(
+      controller,
+      focusNode,
+      start: start,
+      replacement: '#${channel.name} ',
+    );
+  } finally {
+    isModifyingText.value = false;
+  }
+  channelQuery.value = null;
+  inputTool.value = null;
+  unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+}

@@ -443,41 +443,18 @@ class ComposeBar extends HookConsumerWidget {
       return emojiIndex.rank(query, limit: _emojiSuggestionLimit);
     }, [emojiQuery.value, emojiIndex]);
 
-    void selectEmoji(_EmojiChoice choice) {
-      final query = _emojiQuery(controller.value);
-      if (query == null || query != emojiQuery.value) return;
-      final caret = controller.selection.end;
-      final start = caret - query.length - 1;
-      final suffix = _emojiSuffix.matchAsPrefix(controller.text, caret)!;
-      _replaceComposerRange(
-        controller,
-        start: start,
-        end: suffix.end,
-        replacement: choice.text,
-        caret: start + choice.text.length,
-      );
-      focusNode.requestFocus();
-      emojiQuery.value = null;
-    }
+    void selectEmoji(_EmojiChoice choice) =>
+        _selectEmojiSuggestion(controller, focusNode, emojiQuery, choice);
 
-    // Insert a selected channel into the text field.
-    void insertChannel(Channel channel) {
-      final start = channelStartIdx.value.clamp(0, controller.text.length);
-      isModifyingText.value = true;
-      try {
-        spliceAndMoveCursor(
-          controller,
-          focusNode,
-          start: start,
-          replacement: '#${channel.name} ',
-        );
-      } finally {
-        isModifyingText.value = false;
-      }
-      channelQuery.value = null;
-      inputTool.value = null;
-      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
-    }
+    void insertChannel(Channel channel) => _insertChannelSuggestion(
+      controller,
+      focusNode,
+      channelStartIdx.value,
+      isModifyingText,
+      channelQuery,
+      inputTool,
+      channel,
+    );
 
     // Insert `@` at the cursor to manually trigger mention mode.
     void triggerMention() => _insertTriggerAtCursor(controller, focusNode, '@');
