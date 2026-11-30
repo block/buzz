@@ -13,10 +13,61 @@ provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, d
                                            forwarder: sign message, reply or edit, POST {scheme}://{community_host}/events
 ```
 
-Integrations, their secrets and subscriptions are written through the
+Trusted relays manage integrations, secrets and subscriptions through the
 management API on the private listener. Callers sign each request with NIP-98
 using a key listed in `BUZZ_WEBHOOK_RELAY_PUBKEYS`. In production the relay
 makes these calls; locally you make them yourself.
+
+## Configure an individually owned integration
+
+Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
+map from external HTTPS origins to community relay hosts, for example
+`{"https://gateway.example.org":"community.example.org"}`. Route that origin to the
+public listener behind TLS and preserve its Host header. The gateway reads the
+agent's latest kind-0 profile from the mapped relay's `/query` endpoint using
+its configured read identity (`BUZZ_WEBHOOK_SIGNING_KEY`). Apply the gateway
+migrations before enabling the route.
+
+The client provisions the source-agent directly with its hosted key service. It chooses
+the delivery mode during enrolment and waits for relay acceptance of the signed
+kind-0 profile before registering the integration. The profile must include
+`["t","buzz:integration-source"]` and a single `delivery_mode` tag matching the PUT.
+
+Send `PUT https://gateway.example.org/v1/integrations/{uuid}` with the user's
+NIP-98 `Authorization` header. Sign the full URL, method and SHA-256 of the exact
+JSON bytes. The agent must have signed its current profile and included a valid
+NIP-OA `auth` tag from the same user. The relay lookup runs on every request,
+including retries. A channel membership or a caller-supplied owner key cannot
+establish individual ownership.
+
+```json
+{
+  "operation_id": "03e657d6-aabc-4274-ab91-ab84135111b9",
+  "revision": 1,
+  "source_agent": "<agent public key in hex>",
+  "provider": "github",
+  "secret": "<provider signing secret>",
+  "delivery_mode": "channel_subscriptions",
+  "message_expr": "payload.action",
+  "group_id_expr": "payload.issue.node_id",
+  "group_key_action": "update_message_and_reply_in_thread"
+}
+```
+
+A successful PUT returns the saved settings, revision, `has_secret`, and
+`delivery_url`. GitHub and PagerDuty registrations require a secret on creation.
+On an edit, omit it to keep the current secret or supply a replacement to rotate
+immediately. For each edit use a new operation ID and a higher revision. To retry
+the same operation, keep the body and integration UUID and issue a new proof
+(use a unique nonce tag for same-second retries). The gateway rejects a reused
+proof with 401, a different signer with 403, and a conflicting registration or
+revision with 409. Delivery mode is fixed at creation. Switching modes requires
+a new integration, agent key and webhook URL. If the relay cannot answer the ownership query, it returns 503.
+
+Channel-owned integrations depend on the relay's proposed countersigned channel
+binding. Direct user configuration currently supports individually owned agents.
+External origin discovery through NIP-11 and publishing as the source-agent are
+separate from this management endpoint.
 
 ## Run it locally
 

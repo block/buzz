@@ -95,6 +95,14 @@ impl IntegrationSecret {
     }
 }
 
+/// Verified source-agent binding and optional encrypted provider secret from a user PUT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub agent: nostr::PublicKey,
+    pub owner: nostr::PublicKey,
+    pub secret: Option<(String, Vec<u8>)>,
+}
+
 /// A management mutation. Every mutation carries the caller's `operation_id`
 /// and the integration revision it produces; the store applies it at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +110,7 @@ pub enum Mutation {
     /// Create or replace. The config's expressions are checked by the
     /// caller before this.
     PutIntegration {
+        registration: Option<Registration>,
         community_host: String,
         provider: Provider,
         config: IntegrationConfig,
@@ -139,7 +148,14 @@ impl Operation {
                 community_host,
                 provider,
                 config,
+                registration,
             } => {
+                if let Some(r) = registration {
+                    hasher.update(b"user_registration\0");
+                    hasher.update(r.agent.as_bytes());
+                    hasher.update(r.owner.as_bytes());
+                    hasher.update([u8::from(r.secret.is_some())]);
+                }
                 hasher.update(b"put_integration\0");
                 hasher.update(community_host.as_bytes());
                 hasher.update(b"\0");
@@ -193,6 +209,12 @@ pub enum ApplyOutcome {
     /// An integration stays bound to the community it was created for:
     /// queued messages are signed for and sent to that community.
     CommunityChanged,
+    /// An integration keeps the routing mode selected when its source-agent was created.
+    DeliveryModeChanged,
+    /// This integration or agent is already bound to another registration.
+    BindingConflict,
+    /// A new registration for a shared-secret provider requires its secret.
+    MissingSecret,
 }
 
 /// Lifecycle of a stored delivery, and of each message fanned out from it.
@@ -395,6 +417,12 @@ impl IntegrationView {
 pub trait Store: SubscriptionStore + Send + Sync {
     /// Readiness must fail closed when durable state cannot participate.
     async fn ready(&self) -> Result<(), StoreError>;
+    /// Claim one verified NIP-98 proof across gateway replicas while it can be accepted.
+    async fn consume_proof(
+        &self,
+        id: nostr::EventId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
     /// An integration and its verifying secrets read from one snapshot, so a
@@ -455,19 +483,54 @@ pub fn transition(
             });
         }
     }
-    if let (Mutation::PutIntegration { community_host, .. }, Some(current)) =
-        (&operation.mutation, &integration)
+    if let (
+        Mutation::PutIntegration {
+            community_host,
+            config,
+            ..
+        },
+        Some(current),
+    ) = (&operation.mutation, &integration)
     {
         if *community_host != current.community_host {
             return Err(ApplyOutcome::CommunityChanged);
         }
+        if current.config.delivery_mode != config.delivery_mode {
+            return Err(ApplyOutcome::DeliveryModeChanged);
+        }
     }
+    let replacement = match &operation.mutation {
+        Mutation::PutIntegration {
+            registration: Some(registration),
+            provider,
+            ..
+        } => {
+            if registration.secret.is_none()
+                && integration
+                    .as_ref()
+                    .is_none_or(|old| old.provider != *provider)
+            {
+                return Err(ApplyOutcome::MissingSecret);
+            }
+            registration
+                .secret
+                .as_ref()
+                .map(|(key, bytes)| (key, bytes, Duration::zero()))
+        }
+        Mutation::PutSecret {
+            key_id,
+            ciphertext,
+            grace,
+        } => Some((key_id, ciphertext, *grace)),
+        _ => None,
+    };
     let mut next = match (&operation.mutation, integration) {
         (
             Mutation::PutIntegration {
                 community_host,
                 provider,
                 config,
+                ..
             },
             existing,
         ) => Integration {
@@ -482,32 +545,7 @@ pub fn transition(
             updated_at: now,
         },
         (_, None) => return Err(ApplyOutcome::NotFound),
-        (
-            Mutation::PutSecret {
-                key_id,
-                ciphertext,
-                grace,
-            },
-            Some(existing),
-        ) => {
-            for secret in secrets.iter_mut().filter(|s| s.retired_at.is_none()) {
-                secret.retired_at = Some(now);
-                secret.grace_until = Some(now + *grace);
-            }
-            secrets.insert(
-                0,
-                IntegrationSecret {
-                    id: Uuid::new_v4(),
-                    integration_id: existing.id,
-                    key_id: key_id.clone(),
-                    ciphertext: ciphertext.clone(),
-                    created_at: now,
-                    retired_at: None,
-                    grace_until: None,
-                },
-            );
-            existing
-        }
+        (Mutation::PutSecret { .. }, Some(existing)) => existing,
         (Mutation::Disable, Some(mut existing)) => {
             existing.enabled = false;
             existing.disabled_at = Some(now);
@@ -519,6 +557,24 @@ pub fn transition(
             existing
         }
     };
+    if let Some((key_id, ciphertext, grace)) = replacement {
+        for secret in secrets.iter_mut().filter(|s| s.retired_at.is_none()) {
+            secret.retired_at = Some(now);
+            secret.grace_until = Some(now + grace);
+        }
+        secrets.insert(
+            0,
+            IntegrationSecret {
+                id: Uuid::new_v4(),
+                integration_id: next.id,
+                key_id: key_id.clone(),
+                ciphertext: ciphertext.clone(),
+                created_at: now,
+                retired_at: None,
+                grace_until: None,
+            },
+        );
+    }
     next.revision = operation.revision;
     next.updated_at = now;
     Ok(next)

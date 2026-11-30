@@ -17,6 +17,7 @@
 //! original response and an out-of-date relay learns the current revision.
 mod cel_validator;
 mod subscriptions;
+pub mod user;
 
 use cel_validator::refuse_config;
 
@@ -158,7 +159,7 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Reject> {
     serde_json::from_slice(body).map_err(|_| Reject::Invalid)
 }
 
-fn valid_community_host(host: &str) -> bool {
+pub(crate) fn valid_community_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMMUNITY_HOST_BYTES
         && host
@@ -255,6 +256,11 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
         )
             .into_response(),
         Ok(ApplyOutcome::NotFound) => error(StatusCode::NOT_FOUND, "not_found"),
+        Ok(ApplyOutcome::BindingConflict) => error(StatusCode::CONFLICT, "registration_conflict"),
+        Ok(ApplyOutcome::DeliveryModeChanged) => {
+            error(StatusCode::CONFLICT, "delivery_mode_immutable")
+        }
+        Ok(ApplyOutcome::MissingSecret) => error(StatusCode::BAD_REQUEST, "secret_required"),
         Ok(ApplyOutcome::CommunityChanged) => {
             error(StatusCode::CONFLICT, "community_host_immutable")
         }
@@ -298,6 +304,7 @@ async fn put_integration(
             integration_id: id,
             revision: request.revision,
             mutation: Mutation::PutIntegration {
+                registration: None,
                 community_host: request.community_host,
                 provider: request.provider,
                 config,

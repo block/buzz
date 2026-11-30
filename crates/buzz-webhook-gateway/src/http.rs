@@ -24,7 +24,9 @@ pub struct AppState {
     pub store: Arc<dyn Store>,
     /// Seals provider secrets at rest; only the current key seals.
     pub secrets: Arc<SecretKeyring>,
-    /// Relays allowed to call the management API.
+    /// Optional direct management for verified individual agent owners.
+    pub user_management: Option<Arc<crate::management::user::UserManagement>>,
+    /// Relays allowed to call the private management API.
     pub relay_pubkeys: Arc<Vec<PublicKey>>,
     /// Public intake bounds from configuration.
     pub intake: IntakeLimits,
@@ -80,8 +82,13 @@ pub fn router_with_metrics(
 ) -> (Router, Router) {
     let public = Router::new()
         .merge(crate::intake::routes())
-        .layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes))
-        .with_state(state.clone());
+        .layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
+    let public = if state.user_management.is_some() {
+        public.merge(crate::management::user::routes())
+    } else {
+        public
+    };
+    let public = public.with_state(state.clone());
     let mut private = Router::new()
         .merge(crate::management::routes())
         .layer(RequestBodyLimitLayer::new(
