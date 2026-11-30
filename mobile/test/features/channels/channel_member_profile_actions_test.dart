@@ -437,7 +437,10 @@ void main() {
         isTrue,
       );
       expect(find.bySemanticsLabel('Updating…'), findsNothing);
-      for (final label in ['Make conversation admin', 'Remove from conversation']) {
+      for (final label in [
+        'Make conversation admin',
+        'Remove from conversation',
+      ]) {
         expect(
           tester
               .getSemantics(find.text(label))
