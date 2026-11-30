@@ -5,24 +5,25 @@
 //! fixed lifetime they all close in the same few seconds too, and the next
 //! burst re-dials them from cold (TCP+TLS+SCRAM per connection, on the
 //! request path). [`ConnectionLifetime`] gives each connection its own
-//! retirement point in `[max_lifetime - jitter, max_lifetime]`.
+//! retirement point in `[max_lifetime - jitter, max_lifetime]`, checked in
+//! the pools' `after_release` hooks: retiring on release closes a connection
+//! after its request is done, and sqlx's floor maintenance dials any
+//! replacement in the background. sqlx's `max_lifetime` stays the hard
+//! ceiling.
 //!
-//! The point is checked in two places, both off the request path:
-//! - The pools' `after_release` hooks, when a request returns a busy
-//!   connection. The request is already done, and sqlx's floor maintenance
-//!   dials any replacement in the background.
-//! - [`spawn_idle_sweep`], for connections that sit idle. sqlx's own reaper
-//!   wakes once per `max_lifetime` and closes every idle connection past it
-//!   in one pass, so a cohort that warms in a burst and then goes quiet would
-//!   still close together. The sweep returns each idle connection through the
-//!   same release hook at a cadence finer than the window.
-//!
-//! sqlx's `max_lifetime` stays the hard ceiling.
+//! The check runs whenever a connection is released, which covers idle
+//! connections too while the pool serves any traffic: sqlx's idle queue is
+//! FIFO, so each checkout takes the connection that has been idle longest,
+//! and a trickle of queries cycles every idle connection through release.
+//! A pool with no traffic at all is left to sqlx's reaper, which closes its
+//! idle connections past `max_lifetime` (or `idle_timeout`) in one pass per
+//! period. That costs nothing until traffic returns, and a connection past
+//! its point is closed by then whether or not points were spread. Spreading
+//! retirement inside the reaper itself would need a per-connection deadline
+//! in sqlx's own maintenance, which sqlx 0.9 does not offer.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-use sqlx::PgPool;
 
 use super::DbPoolRole;
 
@@ -46,10 +47,6 @@ pub(crate) struct ConnectionLifetime {
 /// a point only if they were established within the same 10 µs.
 const CREATION_RESOLUTION_NS: u128 = 10_000;
 
-/// Bounds on [`ConnectionLifetime::idle_sweep_interval`].
-const MIN_IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
-
 impl ConnectionLifetime {
     /// Policy for `max_lifetime_secs` with a retirement window of
     /// `jitter_secs`, clamped to the lifetime.
@@ -66,14 +63,6 @@ impl ConnectionLifetime {
     /// The hard ceiling to hand sqlx as `max_lifetime`.
     pub(crate) fn max(&self) -> Duration {
         self.max
-    }
-
-    /// How often [`spawn_idle_sweep`] checks idle connections: a tenth of
-    /// the window, within [`MIN_IDLE_SWEEP_INTERVAL`] and
-    /// [`MAX_IDLE_SWEEP_INTERVAL`]. `None` when jitter is off.
-    fn idle_sweep_interval(&self) -> Option<Duration> {
-        (!self.jitter.is_zero())
-            .then(|| (self.jitter / 10).clamp(MIN_IDLE_SWEEP_INTERVAL, MAX_IDLE_SWEEP_INTERVAL))
     }
 
     /// Whether a connection of `age` should close instead of returning to
@@ -105,47 +94,6 @@ impl ConnectionLifetime {
         let bucket = (created.as_nanos() / CREATION_RESOLUTION_NS) as u64;
         let fraction = (splitmix64(bucket) >> 11) as f64 / (1u64 << 53) as f64;
         self.max - self.jitter + self.jitter.mul_f64(fraction)
-    }
-}
-
-/// Retire `pool`'s idle connections at their own points (see the module
-/// docs). Every [`ConnectionLifetime::idle_sweep_interval`], it takes each
-/// idle connection once and returns it through the pool's release path,
-/// which runs the `after_release` retirement check. Returns are awaited one
-/// at a time, so the sweep holds at most one connection out of the idle
-/// queue, for the round trip of sqlx's release ping. sqlx's idle queue is
-/// FIFO, so a pass of `num_idle` takes visits each idle connection once.
-///
-/// A no-op when jitter is off. Must be called inside a Tokio runtime. The
-/// task holds a pool handle and ends when the pool is closed.
-pub(crate) fn spawn_idle_sweep(pool: PgPool, lifetime: ConnectionLifetime) {
-    let Some(interval) = lifetime.idle_sweep_interval() else {
-        return;
-    };
-    let mut closed = pool.close_event();
-    tokio::spawn(async move {
-        let _ = closed
-            .do_until(async {
-                let mut ticks = tokio::time::interval(interval);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    ticks.tick().await;
-                    sweep_idle_once(&pool).await;
-                }
-            })
-            .await;
-    });
-}
-
-/// One sweep pass over `pool`'s idle connections (see [`spawn_idle_sweep`]).
-async fn sweep_idle_once(pool: &PgPool) {
-    for _ in 0..pool.num_idle() {
-        let Some(mut conn) = pool.try_acquire() else {
-            return;
-        };
-        // What dropping the connection would do, but awaited, so the next
-        // take does not pull a second connection out of the idle queue.
-        conn.return_to_pool().await;
     }
 }
 
@@ -217,23 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_sweep_runs_well_inside_the_window() {
-        assert_eq!(ConnectionLifetime::new(300, 0).idle_sweep_interval(), None);
-        assert_eq!(
-            ConnectionLifetime::new(300, 60).idle_sweep_interval(),
-            Some(Duration::from_secs(6))
-        );
-        assert_eq!(
-            ConnectionLifetime::new(4, 1).idle_sweep_interval(),
-            Some(MIN_IDLE_SWEEP_INTERVAL)
-        );
-        assert_eq!(
-            ConnectionLifetime::new(3_600, 600).idle_sweep_interval(),
-            Some(MAX_IDLE_SWEEP_INTERVAL)
-        );
-    }
-
-    #[test]
     fn a_connection_keeps_its_retirement_point_across_releases() {
         let lifetime = ConnectionLifetime::new(300, 60);
         let created = Duration::from_millis(12_340);
@@ -245,6 +176,30 @@ mod tests {
                 point
             );
         }
+    }
+
+    #[test]
+    fn a_connection_on_a_bucket_boundary_has_at_most_two_points_both_in_the_window() {
+        // sqlx reads `age` a synchronous call before this module reads the
+        // clock, so the recomputed creation instant is late by well under
+        // the resolution: it lands in the true bucket or the next one.
+        let lifetime = ConnectionLifetime::new(300, 60);
+        let window = Duration::from_secs(240)..=Duration::from_secs(300);
+        let boundary = Duration::from_millis(12_340);
+        let mut points: Vec<Duration> = [0, 50, 100, 500]
+            .into_iter()
+            .flat_map(|ns| {
+                [
+                    boundary - Duration::from_nanos(1) + Duration::from_nanos(ns),
+                    boundary + Duration::from_nanos(ns),
+                ]
+            })
+            .map(|created| lifetime.retire_at(created))
+            .collect();
+        points.sort();
+        points.dedup();
+        assert!(points.len() <= 2, "{points:?}");
+        assert!(points.iter().all(|p| window.contains(p)), "{points:?}");
     }
 
     #[test]

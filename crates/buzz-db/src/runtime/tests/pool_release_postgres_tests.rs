@@ -218,13 +218,14 @@ async fn silence_after_release_hook_does_not_strand_sqlx_ping() {
     pool.close().await;
 }
 
-/// A cohort that warms in a burst and then sits idle retires across the
-/// jitter window, not in one reaper pass, and the floor holds. Without the
-/// idle sweep, sqlx's reaper closes the whole idle surplus in one pass at
-/// `max_lifetime`.
+/// A cohort that warms in a burst and then serves only a trickle of queries
+/// retires across the jitter window, not in one reaper pass, and the floor
+/// holds: the FIFO idle queue cycles every idle connection through the
+/// release check. Without the release check, sqlx's reaper closes the whole
+/// surplus in one pass at `max_lifetime`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn idle_cohort_retires_across_the_jitter_window() {
+async fn trickle_cycles_idle_cohort_through_jittered_retirement() {
     let scratch = ScratchDb::create(&crate::test_support::database_url(), "idle_cohort").await;
     let pool = Db::connect_writer_pool(&DbConfig {
         database_url: scratch.url().to_owned(),
@@ -243,6 +244,8 @@ async fn idle_cohort_retires_across_the_jitter_window() {
     let mut previous = pool.size();
     let mut drops = Vec::new();
     while started.elapsed() < Duration::from_secs(6) {
+        // One short query every 20ms: far below the pool's capacity.
+        sqlx::query("SELECT 1").execute(&pool).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let size = pool.size();
         if size < previous {
@@ -253,7 +256,7 @@ async fn idle_cohort_retires_across_the_jitter_window() {
     eprintln!("idle cohort: retirement samples at {drops:?}");
     assert!(
         drops.len() >= 3,
-        "the idle cohort must retire over several sweeps, got {drops:?}"
+        "the cohort must retire over several releases, got {drops:?}"
     );
     let span = drops[drops.len() - 1] - drops[0];
     assert!(

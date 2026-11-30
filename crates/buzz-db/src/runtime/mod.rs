@@ -857,9 +857,6 @@ impl Db {
             Some(url) => Some(Self::connect_read_pool(config, url, read_max_connections)?),
             None => None,
         };
-        if let Some(read_pool) = &read_pool {
-            connection_lifetime::spawn_idle_sweep(read_pool.clone(), config.connection_lifetime());
-        }
         let replica_read_max_age = read_budget_from_ms(config.replica_read_max_age_ms);
         let fence_probe_interval =
             replica_fence::probe_interval_from_ms(config.replica_fence_probe_interval_ms);
@@ -1021,7 +1018,6 @@ impl Db {
         match options.connect(&config.database_url).await {
             Ok(pool) => {
                 pool_attempt.succeed();
-                connection_lifetime::spawn_idle_sweep(pool.clone(), lifetime);
                 Ok(pool)
             }
             Err(error) => {
