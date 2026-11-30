@@ -1096,6 +1096,10 @@ void iosControlsTests() {
 
       expectSendReachable();
       final field = find.byType(TextField);
+      final editorState = tester.state<EditableTextState>(
+        find.byType(EditableText),
+      );
+      tester.view.padding = const FakeViewPadding(left: 47, right: 47);
       final insert = tester
           .widget<TextField>(field)
           .contentInsertionConfiguration!
@@ -1108,7 +1112,48 @@ void iosControlsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Remove attachment'), findsOneWidget);
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText)),
+        same(editorState),
+      );
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      await tester.tap(find.byTooltip('Remove attachment').hitTestable());
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText)),
+        same(editorState),
+      );
+      for (var i = 0; i < 2; i++) {
+        insert(
+          KeyboardInsertedContent(
+            mimeType: 'image/png',
+            uri: 'content://clipboard/image$i.png',
+            data: _pngBytes,
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(find.byTooltip('Remove attachment'), findsNWidgets(2));
+      final strip = find
+          .ancestor(
+            of: find.byTooltip('Remove attachment').first,
+            matching: find.byType(ListView),
+          )
+          .first;
+      final thumbnails = find.byWidgetPredicate(
+        (widget) =>
+            widget.key is ValueKey<String> &&
+            (widget.key as ValueKey<String>).value.startsWith(
+              'compose-attachment:',
+            ),
+      );
+      expect(
+        tester.getRect(thumbnails.last).left,
+        lessThan(tester.getRect(strip).right),
+      );
+      await tester.tap(find.byTooltip('Remove attachment').first);
+      await tester.pumpAndSettle();
       insert(
         const KeyboardInsertedContent(
           mimeType: 'image/png',

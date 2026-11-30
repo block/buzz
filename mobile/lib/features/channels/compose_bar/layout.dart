@@ -648,7 +648,7 @@ class _IosEditingContent extends HookWidget {
     required this.editor,
   });
 
-  final Widget? attachmentStrip;
+  final _AttachmentStrip? attachmentStrip;
   final Widget? errorLabel;
   final TextStyle textStyle;
   final Widget editor;
@@ -737,15 +737,26 @@ class _IosEditingContent extends HookWidget {
     );
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
-      child: inlineAttachment
-          ? Row(
-              children: [
-                SizedBox(width: 72, child: attachmentStrip),
-                const SizedBox(width: Grid.xxs),
-                Expanded(child: content),
-              ],
-            )
-          : content,
+      child: Row(
+        children: [
+          if (inlineAttachment)
+            SizedBox(
+              width:
+                  attachmentStrip!.attachments.first.kind ==
+                      _PendingAttachmentKind.voiceNote
+                  ? 96
+                  : attachmentStrip!.attachments.length > 1
+                  ? 104
+                  : 72,
+              child: attachmentStrip,
+            ),
+          if (inlineAttachment) const SizedBox(width: Grid.xxs),
+          Expanded(
+            key: const ValueKey('composer-editor-column'),
+            child: content,
+          ),
+        ],
+      ),
     );
   }
 }

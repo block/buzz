@@ -788,6 +788,7 @@ class _AttachmentStrip extends StatelessWidget {
       height: thumbHeight,
       child: LayoutBuilder(
         builder: (context, constraints) => ListView.separated(
+          padding: EdgeInsets.zero,
           scrollDirection: Axis.horizontal,
           itemCount: attachments.length,
           separatorBuilder: (_, _) => const SizedBox(width: Grid.half),
@@ -797,6 +798,7 @@ class _AttachmentStrip extends StatelessWidget {
               return SizedBox(
                 width: constraints.maxWidth,
                 child: VoiceNoteAttachment.local(
+                  compact: constraints.maxWidth < 128,
                   path: attachment.file.path,
                   duration: attachment.duration ?? Duration.zero,
                   waveform: attachment.waveform,
