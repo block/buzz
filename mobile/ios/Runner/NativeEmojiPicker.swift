@@ -379,9 +379,14 @@ final class ProfileSheetPresenter: NSObject, UISheetPresentationControllerDelega
         if let s = self.sessions.last, s.id == id, let sheet = s.host.sheetPresentationController,
            let open = args["open"] as? Bool {
           s.host.isModalInPresentation = open
-          sheet.animateChanges {
+          let updateDetents = {
             sheet.detents = open ? [.large()] : s.ordinaryDetents
             sheet.selectedDetentIdentifier = .large
+          }
+          if UIAccessibility.isReduceMotionEnabled {
+            updateDetents()
+          } else {
+            sheet.animateChanges(updateDetents)
           }
           self.channel.invokeMethod("expanded", arguments: ["id": id, "expanded": true])
         }

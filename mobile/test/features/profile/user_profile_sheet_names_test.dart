@@ -70,6 +70,10 @@ void main() {
         expected == null ? findsNothing : findsOneWidget,
       );
       expect(
+        find.text('Location'),
+        expected == null ? findsNothing : findsOneWidget,
+      );
+      expect(
         tester
             .widget<ProfileDetailsCards>(find.byType(ProfileDetailsCards))
             .details
@@ -78,6 +82,49 @@ void main() {
       );
     }
   });
+
+  testWidgets('iOS Reduce Motion keeps a long profile status static', (
+    tester,
+  ) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(reduceMotion: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          userCacheProvider.overrideWith(
+            () => _UserCache({scout: UserProfile(pubkey: scout)}),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(body: UserProfileSheet(pubkey: scout)),
+        ),
+      ),
+    );
+    const text =
+        'On a walk, back after lunch and available for questions later';
+    final element = tester.element(find.byType(UserProfileSheet));
+    ProviderScope.containerOf(element)
+        .read(userStatusCacheProvider.notifier)
+        .updateStatus(
+          scout,
+          const UserStatus(text: text, emoji: '', updatedAt: 1),
+        );
+    await tester.pumpAndSettle();
+    expect(find.text(text), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text(text),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is SingleChildScrollView &&
+              w.scrollDirection == Axis.horizontal,
+        ),
+      ),
+      findsNothing,
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   for (final hasPubkey in [true, false]) {
     testWidgets(
@@ -283,6 +330,9 @@ void main() {
     tester,
   ) async {
     const bridge = MethodChannel('buzz/profile_sheet');
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(reduceMotion: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final photoModes = <bool>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(bridge, (
       call,
@@ -328,6 +378,20 @@ void main() {
     final closeCenter = tester.getCenter(find.byTooltip('Close sheet'));
     final panelWidth = tester.getSize(find.byType(ProfileSheetLayout)).width;
     open.value = true;
+    await tester.pump();
+    expect(
+      tester
+          .widget<TweenAnimationBuilder<double>>(
+            find
+                .ancestor(
+                  of: find.byKey(target),
+                  matching: find.byType(TweenAnimationBuilder<double>),
+                )
+                .first,
+          )
+          .duration,
+      Duration.zero,
+    );
     await tester.pumpAndSettle();
     expect(tester.getBottomRight(find.byKey(target)).dy, greaterThan(340));
     final backCenter = tester.getCenter(find.byType(BackButton));
@@ -400,6 +464,7 @@ void main() {
                   pubkey: scout,
                   displayName: 'Scout',
                   nip05Handle: 'scout',
+                  timeZone: 'Europe/Paris',
                   avatarUrl:
                       'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%201%201%22/%3E',
                 ),

@@ -101,7 +101,7 @@ class _LocalSky extends HookWidget {
     final pulse = useAnimationController(duration: const Duration(seconds: 4));
     final animate =
         stars > 0 &&
-        !MediaQuery.disableAnimationsOf(context) &&
+        !profileReduceMotion(context) &&
         TickerMode.valuesOf(context).enabled;
     useEffect(() {
       if (animate) pulse.repeat(reverse: true);

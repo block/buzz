@@ -145,6 +145,10 @@ class ProfileDetailsCards extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasLocation =
+        (details.city?.trim().isNotEmpty ?? false) ||
+        _locations.containsKey(details.timeZone) ||
+        details.coordinates != null;
     final description = about.trim().isNotEmpty
         ? about.trim()
         : details.talkToMeAbout?.trim() ?? '';
@@ -248,18 +252,20 @@ class ProfileDetailsCards extends StatelessWidget {
                       ),
                     const SizedBox(height: 32),
                   ],
-                  const ProfileSectionLabel(
-                    label: 'Office Location',
-                    title: true,
-                    opaqueTitle: true,
-                  ),
-                  const SizedBox(height: 8),
-                  _LocationCard(
-                    details: details,
-                    avatarUrl: avatarUrl,
-                    flat: true,
-                  ),
-                  const SizedBox(height: 16),
+                  if (hasLocation) ...[
+                    const ProfileSectionLabel(
+                      label: 'Office Location',
+                      title: true,
+                      opaqueTitle: true,
+                    ),
+                    const SizedBox(height: 8),
+                    _LocationCard(
+                      details: details,
+                      avatarUrl: avatarUrl,
+                      flat: true,
+                    ),
+                    const SizedBox(height: 16),
+                  ],
                 ]
                 .map(
                   (child) => child is _TeamStrip || horizontalInset == 0
@@ -346,7 +352,7 @@ class ProfileDetailsCards extends StatelessWidget {
                   ),
               ],
             ),
-        _LocationCard(details: details, avatarUrl: avatarUrl),
+        if (hasLocation) _LocationCard(details: details, avatarUrl: avatarUrl),
         if (publicKey != null)
           AppListCard(
             outlined: true,
@@ -650,6 +656,12 @@ class _LocationCard extends HookWidget {
     final city = _displayLocation(details.city);
     final coords =
         details.coordinates ?? _directoryCentres[city?.toLowerCase()];
+    final placeLabel =
+        city ??
+        (details.city?.trim().isNotEmpty == true ? details.city!.trim() : null);
+    final mapQuery =
+        city ??
+        (coords == null ? null : '${coords.latitude},${coords.longitude}');
     final useGlobe = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     final colors = context.colors;
     final dark = colors.brightness == Brightness.dark;
@@ -663,13 +675,15 @@ class _LocationCard extends HookWidget {
         _ProfileRow(
           icon: Icons.public,
           label:
-              city ?? (local != null ? 'Local time' : 'Location unavailable'),
+              placeLabel ?? (local != null ? 'Local time' : 'Office location'),
           value: local == null
               ? ''
               : '${TimeOfDay.fromDateTime(local).format(context)} ${local.timeZoneName}',
-          onOpen: city == null
+          onOpen: mapQuery == null
               ? null
-              : () => launchUrl(Uri.https('maps.apple.com', '/', {'q': city})),
+              : () => launchUrl(
+                  Uri.https('maps.apple.com', '/', {'q': mapQuery}),
+                ),
         ),
       if (coords == null)
         AspectRatio(
@@ -684,9 +698,11 @@ class _LocationCard extends HookWidget {
                   ),
                 ),
         ),
-      if (coords != null && city != null)
+      if (coords != null)
         Semantics(
-          label: 'Map highlighting $city',
+          label: city == null
+              ? 'Office location map'
+              : 'Map highlighting $city',
           image: true,
           child: ClipRect(
             child: AspectRatio(
@@ -762,7 +778,9 @@ class _LocationCard extends HookWidget {
                             ignoring: useGlobe,
                             child: GestureDetector(
                               onTap: () => launchUrl(
-                                Uri.https('maps.apple.com', '/', {'q': city}),
+                                Uri.https('maps.apple.com', '/', {
+                                  'q': mapQuery,
+                                }),
                               ),
                               child: RepaintBoundary(
                                 key: pinKey,
@@ -855,7 +873,7 @@ class _LocationCard extends HookWidget {
           : _relativeClockLabel(
               local.timeZoneOffset - now.toLocal().timeZoneOffset,
             );
-      final location = city?.trim() ?? '';
+      final location = placeLabel ?? '';
       final comma = location.lastIndexOf(',');
       final place = comma > 0 ? location.substring(0, comma).trim() : location;
       final country = comma > 0 ? location.substring(comma + 1).trim() : '';
@@ -941,10 +959,10 @@ class _LocationCard extends HookWidget {
                   alignment: Alignment.bottomLeft,
                   heightFactor: 1,
                   child: GestureDetector(
-                    onTap: city == null
+                    onTap: mapQuery == null
                         ? null
                         : () => launchUrl(
-                            Uri.https('maps.apple.com', '/', {'q': city}),
+                            Uri.https('maps.apple.com', '/', {'q': mapQuery}),
                           ),
                     child: DefaultTextStyle(
                       style: context.textTheme.bodySmall!.copyWith(
@@ -958,7 +976,9 @@ class _LocationCard extends HookWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            place.isEmpty ? 'Location unavailable' : place,
+                            place.isEmpty
+                                ? (sky ? 'Local time' : 'Office location')
+                                : place,
                             style: context.textTheme.titleMedium?.copyWith(
                               color: captionColor,
                               height: 1.1,

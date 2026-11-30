@@ -267,10 +267,7 @@ void main() {
       expect(function.dy, greaterThan(role.dy));
       expect(tenure.dy, greaterThan(function.dy));
       expect(ldap.dy, lessThan(team.dy));
-      expect(
-        tester.getBottomLeft(card).dy,
-        lessThan(tester.getTopLeft(find.text('Office Location')).dy),
-      );
+      expect(find.text('Office Location'), findsNothing);
       await tester.ensureVisible(card);
       await tester.tap(card);
       expect(opened?.name, 'Alex');

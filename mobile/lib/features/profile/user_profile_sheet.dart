@@ -540,8 +540,7 @@ class UserProfileSheet extends HookConsumerWidget {
                                   ),
                                   const SizedBox(width: Grid.xs),
                                   AnimatedSwitcher(
-                                    duration:
-                                        MediaQuery.disableAnimationsOf(context)
+                                    duration: profileReduceMotion(context)
                                         ? Duration.zero
                                         : const Duration(milliseconds: 180),
                                     switchInCurve: Curves.easeOutCubic,
@@ -793,7 +792,7 @@ class _StatusTicker extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
-    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final reducedMotion = profileReduceMotion(context);
     final line = text.replaceAll(RegExp(r'\s+'), ' ').trim();
     final scroll = useScrollController();
     final copy = useMemoized(GlobalKey.new);
@@ -808,6 +807,7 @@ class _StatusTicker extends HookWidget {
 
       animation.addListener(move);
       animation.repeat(
+        count: 1,
         period: Duration(milliseconds: (travel / 24 * 1000).round()),
       );
       return () {

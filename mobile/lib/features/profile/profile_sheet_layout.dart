@@ -14,6 +14,10 @@ import '../../shared/widgets/native_profile_sheet.dart';
 import '../../shared/widgets/navigation_backdrop.dart';
 import '../../shared/widgets/ios_navigation_bar.dart';
 
+bool profileReduceMotion(BuildContext context) =>
+    MediaQuery.disableAnimationsOf(context) ||
+    View.of(context).platformDispatcher.accessibilityFeatures.reduceMotion;
+
 const _compactHeight = 340.0;
 const _navigationHeight = 60.0;
 
@@ -158,7 +162,7 @@ class ProfileSheetLayout extends HookConsumerWidget {
     );
     final panelKey = useMemoized(GlobalKey.new);
     final photoOrigin = useRef(Rect.zero);
-    final duration = MediaQuery.disableAnimationsOf(context)
+    final duration = profileReduceMotion(context)
         ? Duration.zero
         : const Duration(milliseconds: 240);
     useEffect(() {
