@@ -134,19 +134,40 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 
   static final _marker = RegExp(r'^([cw])-([0-9]{12})-([0-9a-f]{64})$');
 
+  /// The community's markers, without a baseline dated after the present.
+  ///
+  /// A baseline is capped at the phone's clock when it is written, so one
+  /// written while the clock ran fast is in the future once the clock is
+  /// corrected, and as the newest marker it would hold back every message
+  /// until real time caught up. Claim watermarks carry the sender's time, so
+  /// only a baseline can be in the future. It is deleted, not only skipped, so
+  /// that once real time passes it, it doesn't come back above the claims made
+  /// since.
   Future<List<_Marker>> _markers(Directory directory) async {
     if (!await directory.exists()) return const [];
-    return [
-      await for (final entry in directory.list())
-        if (entry is File)
-          if (_marker.firstMatch(entry.uri.pathSegments.last) case final match?)
-            (
-              claim: match.group(1) == 'c',
-              seconds: int.parse(match.group(2)!),
-              id: match.group(3)!,
-              file: entry,
-            ),
-    ];
+    final now = _seconds(_now());
+    final markers = <_Marker>[];
+    await for (final entry in directory.list()) {
+      if (entry is! File) continue;
+      final match = _marker.firstMatch(entry.uri.pathSegments.last);
+      if (match == null) continue;
+      final marker = (
+        claim: match.group(1) == 'c',
+        seconds: int.parse(match.group(2)!),
+        id: match.group(3)!,
+        file: entry,
+      );
+      if (!marker.claim && marker.id == _baselineId && marker.seconds > now) {
+        try {
+          await entry.delete();
+        } on PathNotFoundException {
+          // Another scan deleted it first.
+        }
+        continue;
+      }
+      markers.add(marker);
+    }
+    return markers;
   }
 
   static int? _newest(Iterable<_Marker> all) {

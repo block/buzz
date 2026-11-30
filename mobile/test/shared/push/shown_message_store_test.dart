@@ -220,6 +220,41 @@ void main() {
       },
     );
 
+    test('written while the clock ran fast is dropped once it is corrected, '
+        'and keeps what was shown', () async {
+      final shown = now.subtract(const Duration(minutes: 5));
+      expect(await open().claim('community', _id(1), shown), isTrue);
+      final fast = now.add(const Duration(minutes: 40));
+      await DirectoryShownMessageStore(
+        directory,
+        now: () => fast,
+      ).recordBaseline('community', fast, restart: true);
+
+      final store = open();
+      expect(await store.newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+      expect(
+        await store.claim(
+          'community',
+          _id(2),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      expect(await store.claim('community', _id(1), shown), isFalse);
+      // Once real time passes where it was, it doesn't come back.
+      final later = DirectoryShownMessageStore(
+        directory,
+        now: () => fast.add(const Duration(minutes: 10)),
+      );
+      expect(await later.newestShown('community'), (
+        at: now.subtract(const Duration(minutes: 1)),
+        baseline: false,
+      ));
+    });
+
     test('concurrent with claims never loses a claim or the record', () async {
       final enrolled = now.subtract(const Duration(hours: 2));
       final shown = now.subtract(const Duration(minutes: 1));

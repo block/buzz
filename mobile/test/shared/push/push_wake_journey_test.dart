@@ -6,6 +6,7 @@ import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 
 import 'package:buzz/shared/push/push_wake_runner.dart';
+import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:buzz/shared/relay/nostr_models.dart';
@@ -1036,5 +1037,71 @@ void main() {
       expect(result.notifications, isEmpty);
       expect(relay.queries.length - before, lessThan(3));
     }
+  });
+
+  group('a baseline written while the phone clock ran fast', () {
+    // Turned on while the clock was 40 minutes fast; it has since been
+    // corrected.
+    Future<void> enableFast(FakePushRelay relay) =>
+        DirectoryShownMessageStore(
+          fixture.directory,
+          now: () => pushWakeClock.add(const Duration(minutes: 40)),
+        ).recordBaseline(
+          relay.communityId,
+          pushWakeClock.add(const Duration(minutes: 40)),
+          restart: true,
+        );
+
+    test('does not hide the message that caused a wake', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      await enableFast(relay);
+      final cause = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [cause.id]);
+      expect((await fixture.wake()).notifications, isEmpty);
+    });
+
+    test('does not outrank a message shown after the correction', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      await enableFast(relay);
+      // A wake after the correction showed this one.
+      final shown = relay.message(
+        dm,
+        friend,
+        'shown',
+        age: const Duration(minutes: 30),
+      );
+      expect(
+        await fixture.openStore().claim(
+          relay.communityId,
+          shown.id,
+          DateTime.fromMillisecondsSinceEpoch(
+            shown.createdAt * 1000,
+            isUtc: true,
+          ),
+        ),
+        isTrue,
+      );
+      // Its wake arrives 25 minutes late.
+      final delayed = relay.message(
+        dm,
+        friend,
+        'delayed',
+        age: const Duration(minutes: 25),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [delayed.id]);
+    });
   });
 }
