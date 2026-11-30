@@ -54,35 +54,47 @@ pub(super) async fn query(
             }
         })?;
     if let Some(repo) = id.repo() {
-        record_read(state, tenant, repo, actor).await?;
+        record_read(state, tenant, repo, actor, grant).await?;
     }
     Ok(Json(
         json!({"governance_head": 1, "community_id": tenant.community().as_uuid(), "document": id.to_string(), "head": head}),
     ))
 }
 
-/// Record a state read of a governed repository before it is shown
-/// ([`crate::api::git::reads`]); no record, no read.
+/// Decide a state read of a repository before it is shown
+/// ([`crate::api::git::reads`]): refused if the actor may no longer read it,
+/// recorded if it is governed. No record, no read.
 pub(super) async fn record_read(
     state: &AppState,
     tenant: &TenantContext,
     repo: &buzz_core::governance::RepoCoordinate,
     actor: &nostr::PublicKey,
+    grant: Option<&buzz_core::governance::GitGrant>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     use crate::api::git::reads;
-    reads::record(
+    let decided = reads::decide(
         &state.db,
         tenant.community(),
         repo,
         actor.as_bytes(),
+        grant,
+        !state.config.require_relay_membership,
         reads::Door::State,
+        None,
     )
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "governed read record failed");
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "repository read unavailable",
-        )
-    })
+    .await;
+    match decided {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(api_error(
+            StatusCode::FORBIDDEN,
+            "restricted: repository read denied",
+        )),
+        Err(error) => {
+            tracing::error!(%error, "governed read record failed");
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "repository read unavailable",
+            ))
+        }
+    }
 }

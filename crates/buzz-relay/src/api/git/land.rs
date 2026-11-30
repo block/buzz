@@ -502,12 +502,13 @@ pub(super) async fn committed_for_write(
     }
 }
 
-/// The committed manifest a read serves: the row's, else the cache's.
+/// The committed manifest a read serves, and its digest: the row's, else
+/// the cache's.
 pub(super) async fn committed_for_read(
     state: &AppState,
     tenant: &TenantContext,
     repo: &RepoCoordinate,
-) -> Result<Option<Manifest>, Response> {
+) -> Result<Option<(String, Manifest)>, Response> {
     let row = state
         .db
         .git_repo_manifest(tenant.community(), repo)
@@ -517,12 +518,15 @@ pub(super) async fn committed_for_read(
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
     match (row, cache) {
-        (Some(row), Some((_, digest, manifest))) if row == digest => Ok(Some(manifest)),
+        (Some(row), Some((_, digest, manifest))) if row == digest => Ok(Some((digest, manifest))),
         (Some(row), cache) if adopted(state, tenant, repo, &row, cache.as_ref()).await? => {
-            Ok(cache.map(|(_, _, manifest)| manifest))
+            Ok(cache.map(|(_, digest, manifest)| (digest, manifest)))
         }
-        (Some(row), _) => read_manifest(&state.git_store, repo, &row).await.map(Some),
-        (None, cache) => Ok(cache.map(|(_, _, manifest)| manifest)),
+        (Some(row), _) => {
+            let manifest = read_manifest(&state.git_store, repo, &row).await?;
+            Ok(Some((row, manifest)))
+        }
+        (None, cache) => Ok(cache.map(|(_, digest, manifest)| (digest, manifest))),
     }
 }
 

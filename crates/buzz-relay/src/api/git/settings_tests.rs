@@ -3077,6 +3077,158 @@ mod external_infra {
         }
     }
 
+    /// A governed read is decided in one step after its door picks what it
+    /// shows. Removed from the channel after the pick and before that step,
+    /// the reader is refused and nothing is recorded; removed after it, the
+    /// read shows what it picked, recorded with that manifest. A read whose
+    /// record cannot be written shows nothing.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_read_is_decided_once_under_current_authority() {
+        for door in ["advertisement", "upload-pack", "default branch"] {
+            for case in ["revoked before", "revoked after", "unrecorded"] {
+                let f = Fixture::new().await;
+                f.floor().await;
+                let community = f.tenant.community();
+                let picked = f.snapshot().await;
+                let main = picked.manifest.refs["refs/heads/main"].clone();
+                let owner = f.owner.public_key().to_hex();
+                let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+                let (method, path, body, url) = match door {
+                    "advertisement" => (
+                        "GET",
+                        "info/refs?service=git-upload-pack",
+                        String::new(),
+                        repo_url.clone(),
+                    ),
+                    "upload-pack" => {
+                        let want = format!("want {main}\n");
+                        let body = format!("{:04x}{want}00000009done\n", want.len() + 4);
+                        ("POST", "git-upload-pack", body, repo_url.clone())
+                    }
+                    _ => (
+                        "GET",
+                        "default-branch",
+                        String::new(),
+                        format!("http://{}{}", f.tenant.host(), f.path()),
+                    ),
+                };
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/git/{owner}/{}/{path}", f.repo))
+                    .header("host", f.tenant.host())
+                    .header("authorization", token(&f.member, "GET", &url, None))
+                    .body(Body::from(body))
+                    .unwrap();
+                let remove = || async {
+                    f.state
+                        .db
+                        .remove_member(
+                            community,
+                            f.channel,
+                            f.member.public_key().as_bytes(),
+                            f.owner.public_key().as_bytes(),
+                        )
+                        .await
+                        .unwrap()
+                };
+                // A failing audit append for this community's reads only;
+                // the name keeps concurrent fixtures apart.
+                let fail = format!("git_read_fail_{}", community.as_uuid().simple());
+                if case == "unrecorded" {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS \
+                         $$BEGIN RAISE EXCEPTION 'audit unavailable'; END$$; \
+                         CREATE TRIGGER {fail} BEFORE INSERT ON audit_log FOR EACH ROW \
+                         WHEN (NEW.action = 'git_read' AND NEW.community_id = '{}') \
+                         EXECUTE FUNCTION {fail}()",
+                        community.as_uuid()
+                    )))
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+                }
+                let hook = match case {
+                    "revoked before" => Some(crate::nip_fi_test_hooks::git_read_picked_hook::arm(
+                        community,
+                    )),
+                    "revoked after" => Some(crate::nip_fi_test_hooks::git_read_decided_hook::arm(
+                        community,
+                    )),
+                    _ => None,
+                };
+                let router = super::super::super::transport::git_router(f.state.clone());
+                let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+                if let Some((arrived, release)) = hook {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+                        .await
+                        .expect("the read reached its decision in time")
+                        .unwrap();
+                    remove().await;
+                    release.notify_one();
+                }
+                let response = read.await.unwrap();
+                if case == "unrecorded" {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "DROP TRIGGER {fail} ON audit_log; DROP FUNCTION {fail}()"
+                    )))
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+                }
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let shown = String::from_utf8_lossy(&bytes);
+                let label = format!("{door}, {case}: {status} {shown}");
+                let served = shown.contains(&main)
+                    || shown.contains(&picked.digest)
+                    || bytes.windows(4).any(|w| w == b"PACK");
+                let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+                    "SELECT detail->>'door', detail->>'manifest' FROM audit_log \
+                     WHERE community_id=$1 AND action='git_read' AND actor_pubkey=$2 ORDER BY seq",
+                )
+                .bind(community.as_uuid())
+                .bind(f.member.public_key().to_bytes().to_vec())
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+                match case {
+                    "revoked before" => {
+                        assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
+                        assert!(!served, "{label}");
+                        assert!(rows.is_empty(), "{label}: refused, unrecorded");
+                    }
+                    "revoked after" => {
+                        assert_eq!(status, StatusCode::OK, "{label}");
+                        assert!(served, "{label}");
+                        let door = if door == "default branch" {
+                            "state"
+                        } else {
+                            "fetch"
+                        };
+                        assert_eq!(
+                            rows,
+                            [(Some(door.into()), Some(picked.digest.clone()))],
+                            "{label}: recorded with the manifest it showed"
+                        );
+                        assert_eq!(
+                            f.call(&f.member, None, None).await.0,
+                            StatusCode::NOT_FOUND,
+                            "{label}: the next read is refused"
+                        );
+                    }
+                    _ => {
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+                        assert!(!served, "{label}");
+                        assert!(rows.is_empty(), "{label}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Membership works independently; without membership the owner grant
     /// must cover the repository, action and current floor lifetime.
     #[tokio::test]
@@ -4987,7 +5139,11 @@ mod external_infra {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(read, m0.manifest, "governed reads serve the row");
+                assert_eq!(
+                    read,
+                    (m0.digest.clone(), m0.manifest.clone()),
+                    "governed reads serve the row"
+                );
                 assert_eq!(row().await.as_deref(), Some(m0.digest.as_str()));
                 continue;
             }
@@ -5004,7 +5160,8 @@ mod external_infra {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(read.refs.contains_key("refs/heads/second"), "reads adopt");
+            assert!(read.1.refs.contains_key("refs/heads/second"), "reads adopt");
+            assert_eq!(read.0, d2, "a read names the manifest it serves");
             assert_eq!(row().await.as_deref(), Some(d2.as_str()));
             // Two legacy pushes past the row: the cache's parent is not the
             // row, so nothing is adopted.

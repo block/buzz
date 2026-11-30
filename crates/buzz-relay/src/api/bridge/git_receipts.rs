@@ -67,7 +67,7 @@ pub(super) async fn query(
                 api_error(StatusCode::SERVICE_UNAVAILABLE, "Git receipts unavailable")
             }
         })?;
-    super::governance::record_read(state, tenant, &repo, actor).await?;
+    super::governance::record_read(state, tenant, &repo, actor, grant).await?;
     Ok(Json(
         json!({"git_receipts":1,"community_id":tenant.community().as_uuid(),"repo":repo.to_string(),"receipts":page.receipts,"next_before":page.next_before}),
     ))

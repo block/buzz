@@ -96,18 +96,22 @@ impl DefaultBranchSnapshot {
         })
     }
 
-    /// Record that `reader` is shown this snapshot.
+    /// Decide that `reader` is shown this snapshot.
     async fn record_read(
         &self,
         state: &AppState,
         reader: &nostr::PublicKey,
+        grant: Option<&buzz_core::governance::GitGrant>,
     ) -> Result<(), Response> {
         super::transport::record_read(
             &state.db,
             self.tenant.community(),
             &self.repo,
             reader,
+            grant,
+            !state.config.require_relay_membership,
             super::reads::Door::State,
+            Some(&self.digest),
         )
         .await
     }
@@ -382,7 +386,9 @@ async fn get_default_branch(
     .await?;
     let repo = super::land::coordinate(&owner, repo_name);
     let snapshot = DefaultBranchSnapshot::load(&state, &auth.tenant, repo).await?;
-    snapshot.record_read(&state, &auth.caller).await?;
+    snapshot
+        .record_read(&state, &auth.caller, auth.grant.as_ref())
+        .await?;
     Ok(Json(snapshot.response()))
 }
 
@@ -415,7 +421,9 @@ async fn set_default_branch(
     })?;
     let repo = super::land::coordinate(&owner, repo_name);
     let snapshot = DefaultBranchSnapshot::load(&state, &auth.tenant, repo).await?;
-    snapshot.record_read(&state, &auth.caller).await?;
+    snapshot
+        .record_read(&state, &auth.caller, auth.grant.as_ref())
+        .await?;
     let serving_write = buzz_deletion::acquire_serving_write(
         &state.db,
         auth.tenant.community(),

@@ -54,7 +54,7 @@ pub(super) async fn query(
                     )
                 }
             })?;
-    super::governance::record_read(state, tenant, &repo, actor).await?;
+    super::governance::record_read(state, tenant, &repo, actor, grant).await?;
     Ok(Json(effective))
 }
 

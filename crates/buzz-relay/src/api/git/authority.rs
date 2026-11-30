@@ -40,13 +40,25 @@ pub(crate) async fn credited_role(
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     let mut tx = db.begin_event_write_transaction(community).await?;
     let facts = buzz_db::git_land::key_facts_for_read(&mut tx, channel, key).await?;
+    let role = credited(&mut tx, &facts, repo, grant, open).await?;
+    tx.rollback().await?;
+    Ok(role)
+}
+
+/// The role `facts` earn in `repo`: their admission, then the greater of
+/// direct membership and a live grant capped by the recorded owner's role.
+pub(crate) async fn credited(
+    tx: &mut buzz_db::AdmittedTx,
+    facts: &buzz_db::git_land::KeyFacts,
+    repo: &RepoCoordinate,
+    grant: Option<&GitGrant>,
+    open: bool,
+) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     if !facts.git_admitted(open) {
         return Ok(Err(NOT_A_MEMBER));
     }
     let level = match &facts.owner {
-        Some((owner, _)) => {
-            buzz_db::governance::live_grant_level(&mut tx, grant, repo, owner).await?
-        }
+        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, grant, repo, owner).await?,
         None => None,
     };
     let role = credit(
@@ -57,7 +69,6 @@ pub(crate) async fn credited_role(
             .map(|(_, owner)| owner.channel_role.as_deref()),
         level.map(grant_role),
     );
-    tx.rollback().await?;
     Ok(role.ok_or(NOT_A_MEMBER))
 }
 

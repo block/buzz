@@ -774,8 +774,8 @@ pub(super) fn hydrate_error_to_response(owner: &str, repo: &str, err: HydrateErr
 ///    through its own channel role or, for an agent, a live grant capped by
 ///    its owner's channel role.
 ///
-/// The door then picks what it will show and records the read
-/// ([`record_read`]) before showing it.
+/// The door then picks what it will show and decides the read
+/// ([`record_read`]), rechecking this authority, before showing it.
 ///
 /// Fail-closed: missing/deleted announcement, invalid owner, missing or
 /// malformed `buzz-channel` binding, non-member, unknown role, and every DB
@@ -898,27 +898,44 @@ pub(super) async fn authorize_git_read(
     Ok(repo_event.event)
 }
 
-/// Record that `caller` is shown `repo` through `door`, after the door has
-/// picked what it shows and before it shows it ([`super::reads`]): a read
-/// found ungoverned shows only a state picked while it was. No record, no
-/// read.
+/// Decide that `caller` is shown `repo` through `door`, after the door has
+/// picked what it shows (`manifest`, for a Git door) and before it shows it
+/// ([`super::reads::decide`]): refused if the caller may no longer read it,
+/// recorded if it is governed. No record, no read.
+#[allow(clippy::too_many_arguments)] // the caller's identity, authority and what it is shown
 pub(super) async fn record_read(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     repo: &buzz_core::governance::RepoCoordinate,
     caller: &nostr::PublicKey,
+    grant: Option<&buzz_core::governance::GitGrant>,
+    open: bool,
     door: super::reads::Door,
+    manifest: Option<&str>,
 ) -> Result<(), Response> {
-    super::reads::record(db, community, repo, &caller.to_bytes(), door)
-        .await
-        .map_err(|e| {
+    let decided = super::reads::decide(
+        db,
+        community,
+        repo,
+        &caller.to_bytes(),
+        grant,
+        open,
+        door,
+        manifest,
+    )
+    .await;
+    match decided {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((StatusCode::NOT_FOUND, "repository not found").into_response()),
+        Err(e) => {
             error!(repo = %repo, error = %e, "git read: record failed (deny)");
-            (
+            Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "repository read unavailable",
             )
-                .into_response()
-        })
+                .into_response())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1138,7 +1155,9 @@ pub async fn info_refs(
     // permit — once: the record below and both paths are about this state.
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
-    let Some(manifest) = super::land::committed_for_read(&state, &auth.tenant, &repo).await? else {
+    let Some((digest, manifest)) =
+        super::land::committed_for_read(&state, &auth.tenant, &repo).await?
+    else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
     record_read(
@@ -1146,7 +1165,10 @@ pub async fn info_refs(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
+        auth.grant.as_ref(),
+        !state.config.require_relay_membership,
         super::reads::Door::Fetch,
+        Some(&digest),
     )
     .await?;
 
@@ -1394,19 +1416,22 @@ pub async fn upload_pack(
 
     let repo = super::land::coordinate(&params.owner, repo_name);
     let committed = super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo).await?;
-    if committed.is_some() {
+    if let Some((digest, _)) = &committed {
         record_read(
             &state.db,
             auth.tenant.community(),
             &repo,
             &auth.pubkey,
+            auth.grant.as_ref(),
+            !state.config.require_relay_membership,
             super::reads::Door::Fetch,
+            Some(digest),
         )
         .await?;
     }
     let repo = match hydrate_manifest_for_read(
         &state.git_store,
-        committed,
+        committed.map(|(_, manifest)| manifest),
         HydrationOptions {
             pack_cache: &state.git_pack_cache,
             scratch_dir: &state.config.git_repo_path,
