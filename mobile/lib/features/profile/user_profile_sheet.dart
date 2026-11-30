@@ -518,7 +518,7 @@ class UserProfileSheet extends HookConsumerWidget {
               if (isAgent) ...[
                 if (agentIdentity != null) Builder(builder: agentIdentity!),
                 if (showPublicKey)
-                  AppListCard(
+                  AppListCard.sheet(
                     outlined: true,
                     label: 'Public key',
                     horizontalPadding: 0,
