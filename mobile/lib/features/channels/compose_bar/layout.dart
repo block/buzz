@@ -35,10 +35,12 @@ class _ComposeBarLayout extends HookWidget {
   final bool hasPendingUploads;
   final bool isSending;
   final bool readOnly;
+  final TextStyle textStyle;
 
   const _ComposeBarLayout({
     required this.dictationTurns,
     required this.surfaceKey,
+    required this.textStyle,
     required this.voiceNoteRecorder,
     this.keyboardToolbar = false,
     this.onTextTap,
@@ -113,7 +115,7 @@ class _ComposeBarLayout extends HookWidget {
       hasDraft ? controller.text : resolvedHint,
       maxLines: hasDraft ? null : 1,
       overflow: hasDraft ? TextOverflow.clip : TextOverflow.ellipsis,
-      style: messageBodyTextStyle.copyWith(
+      style: textStyle.copyWith(
         color: hasDraft
             ? context.colors.onSurface
             : context.colors.onSurfaceVariant,
@@ -158,6 +160,7 @@ class _ComposeBarLayout extends HookWidget {
         // Keep the inactive state outside the focus system.
         if (isExpanded && keyboardToolbar)
           _IosEditingContent(
+            textStyle: textStyle,
             attachmentStrip: attachmentStrip,
             errorLabel: errorLabel,
             editor: _buildTextField(context),
@@ -406,6 +409,7 @@ class _ComposeBarLayout extends HookWidget {
             ),
             child: showIosControls
                 ? _IosComposerControls(
+                    textStyle: textStyle,
                     dictationTurns: dictationTurns,
                     reducedMotion: resizeDuration == Duration.zero,
                     draft: controller.text,
@@ -616,13 +620,11 @@ class _ComposeBarLayout extends HookWidget {
       ),
       minLines: 1,
       maxLines: keyboardToolbar ? 10 : 5,
-      style: messageBodyTextStyle,
+      style: textStyle,
       decoration: InputDecoration(
         hintText: resolvedHint,
         hintMaxLines: 1,
-        hintStyle: messageBodyTextStyle.copyWith(
-          color: context.colors.onSurfaceVariant,
-        ),
+        hintStyle: textStyle.copyWith(color: context.colors.onSurfaceVariant),
         border: InputBorder.none,
         enabledBorder: InputBorder.none,
         focusedBorder: InputBorder.none,
@@ -640,6 +642,7 @@ class _ComposeBarLayout extends HookWidget {
 /// leaves too little room for the editor and its controls.
 class _IosEditingContent extends HookWidget {
   const _IosEditingContent({
+    required this.textStyle,
     required this.attachmentStrip,
     required this.errorLabel,
     required this.editor,
@@ -647,6 +650,7 @@ class _IosEditingContent extends HookWidget {
 
   final Widget? attachmentStrip;
   final Widget? errorLabel;
+  final TextStyle textStyle;
   final Widget editor;
 
   @override
@@ -680,14 +684,14 @@ class _IosEditingContent extends HookWidget {
     final direction = Directionality.of(context);
     final minEditor = useMemoized(() {
       final line = TextPainter(
-        text: const TextSpan(text: 'M', style: messageBodyTextStyle),
+        text: TextSpan(text: 'M', style: textStyle),
         textScaler: scaler,
         textDirection: direction,
       )..layout();
       final height = line.height.ceilToDouble() + 2 * Grid.half + 2;
       line.dispose();
       return height;
-    }, [scaler, direction]);
+    }, [scaler, direction, textStyle]);
     final keyboardOpen = keyboardInset.value > 0;
     final maxHeight = !keyboardOpen
         ? double.infinity

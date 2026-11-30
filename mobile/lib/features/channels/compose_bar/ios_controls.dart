@@ -16,6 +16,7 @@ class _IosComposerControls extends StatelessWidget {
     required this.reducedMotion,
     required this.child,
     required this.draft,
+    required this.textStyle,
     required this.onEmoji,
     required this.enabled,
     required this.onAttachments,
@@ -25,6 +26,7 @@ class _IosComposerControls extends StatelessWidget {
   final _AttachmentSurface attachmentSurface;
   final Widget child;
   final String draft;
+  final TextStyle textStyle;
   final VoidCallback onEmoji;
   final Animation<double> dictationTurns;
   final bool reducedMotion;
@@ -57,8 +59,9 @@ class _IosComposerControls extends StatelessWidget {
             final direction = Directionality.of(context);
             final scaler = MediaQuery.textScalerOf(context);
             final stacked = useMemoized(
-              () => _draftWraps(draft, inlineWidth, direction, scaler),
-              [draft, inlineWidth, direction, scaler],
+              () =>
+                  _draftWraps(draft, inlineWidth, direction, scaler, textStyle),
+              [draft, inlineWidth, direction, scaler, textStyle],
             );
             final field = Padding(
               // Lay out at the destination width once. Animating the width
@@ -164,11 +167,12 @@ bool _draftWraps(
   double width,
   TextDirection direction,
   TextScaler scaler,
+  TextStyle textStyle,
 ) {
   bool wraps(String text) {
     if (text.contains('\n')) return true;
     final painter = TextPainter(
-      text: TextSpan(text: text, style: messageBodyTextStyle),
+      text: TextSpan(text: text, style: textStyle),
       textDirection: direction,
       textScaler: scaler,
       maxLines: 1,
