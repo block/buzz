@@ -308,7 +308,7 @@ Future<PushWakeResult> resolvePushWake({
 }
 
 /// Whether a wake reads [community]: push is on, it has a signing key and a
-/// subscription the relay has accepted.
+/// non-empty push subscription.
 bool pushWakeCommunityEligible(Community community) =>
     community.pushNotificationsEnabled &&
     (community.nsec?.isNotEmpty ?? false) &&

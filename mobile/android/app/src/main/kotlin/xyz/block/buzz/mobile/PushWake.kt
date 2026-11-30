@@ -41,8 +41,9 @@ internal object PushWake {
     const val WATCHDOG_MS = 8_000L
 
     /**
-     * Watchdog time held back from Dart's lookup: its claim grace, the answer's
-     * trip back and posting. A slow engine start then shortens the lookup
+     * Watchdog time held back from Dart's lookup: its claim grace, the recheck
+     * of the communities before posting (`wakeRevalidationGrace`), the
+     * answer's trip back and posting. A slow engine start then shortens the lookup
      * instead of letting the watchdog end it after messages were recorded as
      * shown but before they were posted.
      */

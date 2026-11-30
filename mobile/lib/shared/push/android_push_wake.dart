@@ -91,15 +91,28 @@ class PushWakeChannelHandler {
 
   /// [result] without the notifications whose community changed since they
   /// were read. Those messages are already recorded as shown, and dropping
-  /// them is the point: the user no longer wants them.
+  /// them is the point: the user no longer wants them. Failed communities
+  /// that are gone or no longer read by a wake are dropped too, so they don't
+  /// raise the generic notification.
   ///
-  /// When the communities can't be read in time nothing can be checked, so the
-  /// error propagates instead of posting unchecked previews. The handler then
-  /// shows its generic notification, since the messages are lost to later
-  /// wakes.
+  /// When the communities can't be read in time nothing can be checked, so no
+  /// preview is posted unchecked. The messages are already recorded as shown,
+  /// so the result reports them as [PushWakeResult.unreported], and the
+  /// handler keeps its generic notification until the user clears it.
   Future<PushWakeResult> _stillWanted(PushWakeResult result) async {
     if (result.notifications.isEmpty) return result;
-    final communities = await _loadCommunities().timeout(revalidationGrace);
+    final List<Community> communities;
+    try {
+      communities = await _loadCommunities().timeout(revalidationGrace);
+    } on Object catch (error) {
+      debugPrint('Push wake could not read communities to recheck: $error');
+      return PushWakeResult(
+        notifications: const [],
+        failedCommunityIds: result.failedCommunityIds,
+        interrupted: result.interrupted,
+        unreported: true,
+      );
+    }
     final current = {
       for (final community in communities)
         if (pushWakeCommunityEligible(community)) community.id: community,
@@ -113,7 +126,10 @@ class PushWakeChannelHandler {
 
     return PushWakeResult(
       notifications: [...result.notifications.where(unchanged)],
-      failedCommunityIds: result.failedCommunityIds,
+      failedCommunityIds: [
+        ...result.failedCommunityIds.where(current.containsKey),
+      ],
+      // These carry no community, so they stay whichever communities remain.
       interrupted: result.interrupted,
       unreported: result.unreported,
     );

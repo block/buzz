@@ -232,18 +232,25 @@ void main() {
 
       final payload = handler.wake();
       // The sign-out lands while the relay is still thinking.
+      while (relay.queries.isEmpty) {
+        await Future<void>.delayed(Duration.zero);
+      }
       removed = true;
       hold.complete();
 
       expect((await payload)['notifications'], isEmpty);
     });
 
-    test('communities that cannot be read fail the wake loudly', () async {
-      final unread = fixture.handler(
-        loadNow: () => Completer<List<Community>>().future,
-        grace: const Duration(milliseconds: 20),
-      );
-      await expectLater(unread.wake(), throwsA(isA<TimeoutException>()));
+    test('communities that cannot be read post no preview, and the generic '
+        'notification stays', () async {
+      final unread = await fixture
+          .handler(
+            loadNow: () => Completer<List<Community>>().future,
+            grace: const Duration(milliseconds: 20),
+          )
+          .wake();
+      expect(unread['notifications'], isEmpty);
+      expect(unread['unreported'], isTrue);
 
       // The first wake recorded its message as shown, so this one has a new
       // message to post.
@@ -253,10 +260,34 @@ void main() {
         'again',
         age: const Duration(minutes: 1),
       );
-      final broken = fixture.handler(
-        loadNow: () async => throw StateError('storage'),
+      final broken = await fixture
+          .handler(loadNow: () async => throw StateError('storage'))
+          .wake();
+      expect(broken['notifications'], isEmpty);
+      expect(broken['unreported'], isTrue);
+    });
+
+    test('a failed community removed during the run is not reported', () async {
+      final gone = fixture.addCommunity()..unreachable = true;
+      final payload = await fixture
+          .handler(loadNow: () async => [relay.community])
+          .wake();
+
+      expect(payload['notifications'], hasLength(1));
+      expect(payload['incomplete'], isFalse);
+
+      // While it is still there, its failure is reported.
+      relay.message(
+        relay.dmChannel(),
+        relay.person('Friend'),
+        'again',
+        age: const Duration(minutes: 1),
       );
-      await expectLater(broken.wake(), throwsA(isA<StateError>()));
+      final kept = await fixture
+          .handler(loadNow: () async => [relay.community, gone.community])
+          .wake();
+      expect(kept['notifications'], hasLength(1));
+      expect(kept['incomplete'], isTrue);
     });
 
     test('a wake with nothing to post reads no communities again', () async {
