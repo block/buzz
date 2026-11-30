@@ -508,6 +508,18 @@ String canonicalBuzzPushRelayOrigin(String relayUrl) {
   return '$scheme://${uri.replace(scheme: httpScheme).authority}';
 }
 
+/// The relay origin Android push state is kept under: the configured URL's
+/// scheme and authority, as [canonicalBuzzPushRelayOrigin] gives them, with
+/// any path ignored. A relay can serve its WebSocket at a path while its
+/// NIP-11 and HTTP API stay at the host root, which is where push talks to it.
+String androidBuzzPushRelayOrigin(String relayUrl) {
+  final uri = Uri.tryParse(relayUrl);
+  if (uri == null) {
+    throw FormatException('Invalid relay URL for push: $relayUrl');
+  }
+  return canonicalBuzzPushRelayOrigin(uri.replace(path: '').toString());
+}
+
 String canonicalBuzzPushRelayHttpUrl(String relayUrl) {
   final uri = _buzzPushRelayUri(relayUrl);
   final scheme = switch (uri.scheme) {

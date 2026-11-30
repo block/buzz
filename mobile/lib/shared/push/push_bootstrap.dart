@@ -659,14 +659,14 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
 Set<String> _desiredPushRelays(WidgetRef ref) =>
     _pushRelayOrigins(ref.read(communityListProvider).value ?? const []);
 
-/// The relays of the communities whose push is on, as grants name them. A
-/// relay URL with no origin (a path, say) never had a grant, so it names none.
+/// The relays of the communities whose push is on, as Android grants name
+/// them. A relay URL with no origin never had a grant, so it names none.
 Set<String> _pushRelayOrigins(List<Community> communities) {
   final origins = <String>{};
   for (final community in communities) {
     if (!community.pushNotificationsEnabled) continue;
     try {
-      origins.add(canonicalBuzzPushRelayOrigin(community.relayUrl));
+      origins.add(androidBuzzPushRelayOrigin(community.relayUrl));
     } on FormatException {
       continue;
     }

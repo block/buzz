@@ -276,6 +276,21 @@ void main() {
     );
   });
 
+  test('the Android relay origin ignores a path', () {
+    expect(
+      androidBuzzPushRelayOrigin('wss://relay.example/socket'),
+      'wss://relay.example',
+    );
+    expect(
+      androidBuzzPushRelayOrigin('wss://relay.example:443/socket'),
+      'wss://relay.example',
+    );
+    expect(
+      () => androidBuzzPushRelayOrigin('wss://user@relay.example/socket'),
+      throwsFormatException,
+    );
+  });
+
   test('community removal journals one precise lease address', () async {
     final outbox = _outbox(
       storage: storage,
