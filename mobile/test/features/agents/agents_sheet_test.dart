@@ -6,7 +6,6 @@ import 'package:buzz/shared/widgets/duo_toolbar.dart';
 import 'package:buzz/shared/widgets/app_list_card.dart';
 import 'package:buzz/shared/widgets/agent_artwork_panel.dart';
 import 'package:buzz/shared/agents/remote_agents.dart';
-import 'package:buzz/shared/hosted/hosted_environment.dart';
 import 'package:buzz/shared/hosted/organization_environment.dart';
 import 'package:buzz/shared/me/me_sync.dart';
 import 'package:buzz/shared/me/default_agent.dart';
