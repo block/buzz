@@ -23,23 +23,23 @@ class _SendButton extends StatelessWidget {
             ? null
             : () => _runComposerAction(onTap),
         style: IconButton.styleFrom(
-          backgroundColor: context.colors.primary,
-          disabledBackgroundColor: context.colors.primary.withValues(
-            alpha: 0.5,
-          ),
+          backgroundColor: ChatColors.of(context).outgoing,
+          disabledBackgroundColor: ChatColors.of(
+            context,
+          ).outgoing.withValues(alpha: 0.5),
           shape: const CircleBorder(),
         ),
         padding: EdgeInsets.zero,
         icon: isSending
             ? BuzzLoadingIndicator(
                 size: 18,
-                color: context.colors.onPrimary,
+                color: ChatColors.of(context).foreground,
                 semanticLabel: 'Sending message',
               )
             : Icon(
                 BuzzIcons.arrowUp,
                 size: 18,
-                color: context.colors.onPrimary,
+                color: ChatColors.of(context).foreground,
               ),
       ),
     );

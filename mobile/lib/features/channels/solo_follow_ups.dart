@@ -60,9 +60,26 @@ class SoloFollowUps extends ConsumerStatefulWidget {
 class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
   late List<_Row> rows;
   bool sending = false;
-  int completedAt = 0;
-  int awaitingSince = 0;
-  bool turnActive = false;
+  Timer? activityLease;
+  (int, int) lastActivity = (0, 0);
+
+  // ACP normally sends a heartbeat every ten seconds. Allow a missed beat.
+  static const heartbeatGrace = Duration(seconds: 25);
+  static const typingGrace = Duration(seconds: 8);
+
+  void holdForActivity(Duration duration) {
+    activityLease?.cancel();
+    activityLease = Timer(duration, () {
+      if (mounted) setState(() => activityLease = null);
+    });
+  }
+
+  @override
+  void dispose() {
+    activityLease?.cancel();
+    super.dispose();
+  }
+
   _Row? editing;
   String? error;
   String get storageKey => 'solo-follow-ups.v1.${widget.scope}';
@@ -76,12 +93,17 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         : jsonDecode(nip44Decrypt(ref.read(meSyncProvider).key, stored));
     rows = ((decoded is List ? decoded : decoded['rows']) as List).cast<_Row>();
     editing = decoded is Map ? decoded['draft'] as _Row? : null;
-    scheduleDelivery();
+    if (rows.isNotEmpty) holdForActivity(typingGrace);
   }
 
   @override
   void didUpdateWidget(SoloFollowUps oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.agent != oldWidget.agent ||
+        (!oldWidget.connected && widget.connected)) {
+      lastActivity = (0, 0);
+      holdForActivity(typingGrace);
+    }
     scheduleDelivery();
   }
 
@@ -95,8 +117,7 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
           !widget.connected ||
           widget.agent != rows.first['agent'] ||
           rows.first['sending'] == true ||
-          turnActive ||
-          completedAt <= (rows.first['after'] as int)) {
+          activityLease != null) {
         return;
       }
       unawaited(deliver(rows.first));
@@ -123,14 +144,13 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
     List<List<String>> mediaTags = const [],
   }) async {
     if (!ref.read(followUpBehavior) ||
-        (!widget.busy &&
-            !turnActive &&
-            awaitingSince <= completedAt &&
-            rows.isEmpty) ||
+        (!widget.busy && activityLease == null && rows.isEmpty) ||
         widget.agent == null) {
-      final started = DateTime.now().millisecondsSinceEpoch;
+      if (widget.agent != null &&
+          (mentions.isEmpty || mentions.contains(widget.agent))) {
+        holdForActivity(typingGrace);
+      }
       await widget.send(content, mentions, mediaTags: mediaTags);
-      if (mounted && widget.agent != null) awaitingSince = started;
       return;
     }
     final row = <String, dynamic>{
@@ -138,7 +158,6 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
       'mentions': mentions,
       'media': mediaTags,
       'agent': widget.agent,
-      'after': DateTime.now().millisecondsSinceEpoch,
     };
     setState(() => rows.add(row));
     try {
@@ -155,12 +174,14 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
       sending = true;
       error = null;
     });
-    final started = DateTime.now().millisecondsSinceEpoch;
     try {
       row['sending'] = true;
       await save();
       if (!mounted) return;
       final mentions = (row['mentions'] as List).cast<String>();
+      if (mentions.isEmpty || mentions.contains(widget.agent)) {
+        holdForActivity(typingGrace);
+      }
       await widget.send(
         row['text'] as String,
         mentions.isEmpty ? [row['agent'] as String] : mentions,
@@ -169,13 +190,7 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         ],
       );
       if (!mounted) return;
-      awaitingSince = started;
-      setState(() {
-        rows.remove(row);
-        if (rows.isNotEmpty) {
-          rows.first['after'] = started > completedAt ? started : completedAt;
-        }
-      });
+      setState(() => rows.remove(row));
       await save();
     } catch (_) {
       if (mounted) {
@@ -231,8 +246,15 @@ class _SoloFollowUpsState extends ConsumerState<SoloFollowUps> {
         return (started, finished);
       }),
     );
-    completedAt = activity.$2;
-    turnActive = activity.$1 > completedAt;
+    if (activity != lastActivity) {
+      lastActivity = activity;
+      if (activity.$1 > activity.$2) {
+        holdForActivity(heartbeatGrace);
+      } else if (activity.$2 > 0) {
+        activityLease?.cancel();
+        activityLease = null;
+      }
+    }
     scheduleDelivery();
     final queue = rows.isEmpty
         ? null
