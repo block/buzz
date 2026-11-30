@@ -615,7 +615,6 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
       Env.pushGatewayUrl,
       communitiesForSnapshotRefresh:
           ref.read(communityListProvider).value ?? [community],
-      relayOrigin: descriptor.origin,
       relayPubkey: descriptor.executorPubkey,
       relayMetadataPubkey: descriptor.relayMetadataPubkey,
       desiredRelays: () => _desiredPushRelays(ref),

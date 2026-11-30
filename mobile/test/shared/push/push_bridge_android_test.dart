@@ -156,7 +156,6 @@ void main() {
     final grant = (await enrollBuzzPush(
       'wss://relay.example/',
       'https://gateway.example/',
-      relayOrigin: 'wss://relay.example',
       relayPubkey: 'a' * 64,
       desiredRelays: () => {'wss://relay.example'},
     ))!;
@@ -190,7 +189,6 @@ void main() {
     await enrollBuzzPush(
       'wss://relay.example/',
       'https://gateway.example/',
-      relayOrigin: 'wss://relay.example',
       relayPubkey: 'a' * 64,
       relayMetadataPubkey: 'c' * 64,
       desiredRelays: () => {'wss://relay.example'},
@@ -203,6 +201,46 @@ void main() {
       ),
       {'wss://relay.example': 'c' * 64},
     );
+  });
+
+  test('the key is recorded under the configured relay origin', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var now = 1_750_000_000;
+    final store = _MemoryStore();
+    debugAndroidPushAuthority = AndroidPushAuthority(
+      keystore: FakeAndroidKeystore(),
+      gateway: fakeGatewayClient(
+        FakePushGateway(nowSeconds: () => now),
+        baseUrl: 'https://gateway.example',
+      ),
+      store: store,
+      now: () => DateTime.fromMillisecondsSinceEpoch(now * 1000),
+      sleep: (_) async {},
+    );
+    fcmDeviceToken.value = 'fcm-token';
+    Future<void> enroll(String relayUrl, String metadataKey) => enrollBuzzPush(
+      relayUrl,
+      'https://gateway.example/',
+      relayPubkey: 'a' * 64,
+      relayMetadataPubkey: metadataKey,
+      desiredRelays: () => {'wss://relay-a.example', 'wss://relay-b.example'},
+    ).then((_) {});
+    Future<Map<String, String>> keys() => readAndroidPushRelayMetadataKeys(
+      store,
+      gatewayUrl: Uri.parse('https://gateway.example'),
+    );
+
+    // A join link can carry the default port, which the relay leaves out.
+    await enroll('wss://relay-a.example:443', 'c' * 64);
+    expect(await keys(), {'wss://relay-a.example': 'c' * 64});
+
+    // Relay B shares relay A's executor key. Whatever origin it advertises,
+    // its key is recorded for B only.
+    await enroll('wss://relay-b.example', 'd' * 64);
+    expect(await keys(), {
+      'wss://relay-a.example': 'c' * 64,
+      'wss://relay-b.example': 'd' * 64,
+    });
   });
 
   test('a phone that cannot attest reports push as unavailable', () async {
@@ -221,7 +259,6 @@ void main() {
       enrollBuzzPush(
         'wss://relay.example/',
         'https://gateway.example/',
-        relayOrigin: 'wss://relay.example',
         relayPubkey: 'a' * 64,
         desiredRelays: () => {'wss://relay.example'},
       ),
@@ -239,7 +276,6 @@ void main() {
     Future<void> enroll() => enrollBuzzPush(
       'wss://relay.example/',
       'https://gateway.example/',
-      relayOrigin: 'wss://relay.example',
       relayPubkey: 'a' * 64,
       desiredRelays: () => {'wss://relay.example'},
       diagnostics: diagnostics,
@@ -298,7 +334,6 @@ void main() {
       enrollBuzzPush(
         'wss://relay.example/',
         'https://gateway.example/',
-        relayOrigin: 'wss://relay.example',
         relayPubkey: 'a' * 64,
         desiredRelays: () => {'wss://relay.example'},
       ),

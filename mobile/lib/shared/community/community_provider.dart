@@ -187,7 +187,11 @@ Future<_PushLeaseTarget> _pushLeaseTarget(
   var installationId = community.pushLeaseInstallationId;
   if (installationId == null) {
     final matchingGrant = (await readBuzzPushEndpointGrants())
-        .where((grant) => grant.relayOrigin == descriptor.origin)
+        .where(
+          (grant) =>
+              grant.relayOrigin ==
+              canonicalBuzzPushRelayOrigin(community.relayUrl),
+        )
         .firstOrNull;
     _checkDeadline(deadline);
     if (matchingGrant == null) {
