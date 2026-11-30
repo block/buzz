@@ -1011,6 +1011,8 @@ enum Bulk {
     Pass,
     /// Answer HTTP 429, as Serverless does while it scales.
     Throttle,
+    /// Forward every bulk request after this long, as a slow cluster does.
+    Delay(Duration),
     /// Signal `arrived`, wait for `release`, then forward it.
     Hold {
         arrived: tokio::sync::oneshot::Sender<()>,
@@ -1145,6 +1147,10 @@ async fn proxy_request(
                     ))
                     .expect("throttled response");
             }
+            Bulk::Delay(delay) => {
+                *bulk.lock().await = Bulk::Delay(delay);
+                tokio::time::sleep(delay).await;
+            }
             Bulk::Hold { arrived, release } => {
                 let _ = arrived.send(());
                 let _ = release.await;
@@ -1207,6 +1213,64 @@ async fn throttling_keeps_rows_queued() {
     index.refresh().await.expect("refresh");
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     assert_eq!(find(&service, community, "slowword").await.len(), 2);
+    index.delete().await.expect("delete index");
+}
+
+/// A batch too large for one bulk request ends within its time budget on a
+/// slow cluster: the batch's transaction is idle meanwhile, and Postgres
+/// ends one that idles too long. The request that ran out fails, and the
+/// one applied before it still counts.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_slow_batch_write_ends_within_its_budget() {
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let (community, keys, channel) = late_community(&db).await;
+    // Two documents of five mebibytes: one bulk request each.
+    let text = "word ".repeat(1024 * 1024);
+    let events = [
+        channel_message(&keys, channel, 9, "first", &[], 0),
+        channel_message(&keys, channel, 9, "second", &[], 1),
+    ];
+    let documents: Vec<SearchDocument> = events
+        .iter()
+        .map(|event| document_of(event, channel, &text))
+        .collect();
+
+    // The first request goes through undelayed; the second is held past
+    // whatever is left of the budget.
+    let budget = Duration::from_secs(10);
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived: arrived_tx,
+            release: release_rx,
+        })
+        .await;
+    let started = std::time::Instant::now();
+    let search_index = proxy.index(&prefix);
+    let write = search_index.write_within(community, &documents, &[], 1, budget);
+    tokio::pin!(write);
+    tokio::select! {
+        _ = &mut write => panic!("the write ended before its first request arrived"),
+        _ = arrived => {}
+    }
+    proxy.set(Bulk::Delay(Duration::from_secs(60))).await;
+    release.send(()).expect("release the first request");
+    let outcome = write.await.expect("the first request was applied");
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome.failed, vec![events[1].id.to_bytes()]);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("opensearch: request timed out")
+    );
+    assert!(
+        elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+        "the write ends at its budget: {elapsed:?}"
+    );
     index.delete().await.expect("delete index");
 }
 
