@@ -27,6 +27,10 @@ abstract interface class ShownMessageStore {
   /// recorded message, in which case it returns false and the caller must not
   /// notify.
   ///
+  /// Either way the caller fetched the message, so [newestShown] moves up to
+  /// its time (capped at the present). A claim lost to [recordShown] still
+  /// advances the next fetch past what the app already received.
+  ///
   /// Callers claim before they post, so a message is posted at most once. If
   /// posting then fails, the message is not offered again, which is better
   /// than repeating it. For the same reason, a caller that stops waiting for a
@@ -54,7 +58,7 @@ Future<ShownMessageStore> openShownMessageStore() async {
 }
 
 /// A [ShownMessageStore] kept as empty marker files: a claim marker per
-/// message, and a watermark marker per message a wake claimed.
+/// message, and a watermark marker per message a wake fetched.
 ///
 /// The claim marker's name holds only the message's own time and id, which
 /// never change, so every claim for one message names the same file, and
@@ -62,8 +66,11 @@ Future<ShownMessageStore> openShownMessageStore() async {
 /// lock to take. The claim that creates it wins. [recordShown] creates only
 /// this marker.
 ///
-/// A winning wake then writes a watermark marker: the message's time capped at the
-/// present, so a future-dated message can't hold back later ones.
+/// A wake that claims the message then writes a watermark marker, whether it
+/// won or lost to [recordShown]: the message's time capped at the present, so a
+/// future-dated message can't hold back later ones. A lost claim writes it
+/// exclusively and stops if it is already there, so repeated wakes over
+/// recorded messages don't rescan the directory.
 /// [newestShown] is the newest watermark, so it needs no shared cursor file
 /// whose concurrent read-modify-write could move it backwards. If the process
 /// dies between the two files, the fetch only starts earlier, and the claim
@@ -153,6 +160,16 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     try {
       await _claimMarker(directory, created, eventId).create(exclusive: true);
     } on PathExistsException {
+      // Lost, usually to the app, which records each message it receives
+      // without a watermark. This wake fetched the message, so its watermark
+      // still advances the next fetch: otherwise a wake that reaches only
+      // messages the app already recorded would fetch them all again on every
+      // wake. A watermark already there means another wake did this.
+      try {
+        await _advance(directory, created, eventId, exclusive: true);
+      } on Object {
+        // Bookkeeping only. The next lost or won claim tries again.
+      }
       return false;
     }
     // The claim is won and can't be undone, so nothing after this may throw:
@@ -161,30 +178,43 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     // watermark only makes later fetches start earlier, and a skipped prune
     // runs again on the next claim.
     try {
-      final now = _seconds(_now());
-      final watermark = created < now ? created : now;
-      await File('${directory.path}/w-${_digits(watermark)}-$eventId').create();
-      // Check the window only after the markers exist. A concurrent claim that
-      // advances the newest watermark may delete markers below its cutoff, and
-      // the newest watermark never moves backwards because it is the maximum
-      // of marker names and is never itself below a cutoff, so a message that
-      // was shown and then pruned is rejected here instead of being claimed
-      // again.
-      final all = await _markers(directory);
-      final cutoff = _newest(all)! - shownMessageReorderWindow.inSeconds;
-      for (final marker in all) {
-        if (marker.seconds < cutoff) {
-          try {
-            await marker.file.delete();
-          } on PathNotFoundException {
-            // Another claim pruned it first.
-          }
-        }
-      }
-      return created >= cutoff;
+      return created >= await _advance(directory, created, eventId);
     } on Object {
       return true;
     }
+  }
+
+  /// Writes the watermark for a message a wake fetched, prunes the markers
+  /// below the reorder window and returns its cutoff. When [exclusive], an
+  /// existing watermark throws [PathExistsException] before the scan.
+  Future<int> _advance(
+    Directory directory,
+    int created,
+    String eventId, {
+    bool exclusive = false,
+  }) async {
+    final now = _seconds(_now());
+    final watermark = created < now ? created : now;
+    await File(
+      '${directory.path}/w-${_digits(watermark)}-$eventId',
+    ).create(exclusive: exclusive);
+    // Check the window only after the markers exist. A concurrent claim that
+    // advances the newest watermark may delete markers below its cutoff, and
+    // the newest watermark never moves backwards because it is the maximum of
+    // marker names and is never itself below a cutoff, so a message that was
+    // shown and then pruned is rejected here instead of being claimed again.
+    final all = await _markers(directory);
+    final cutoff = _newest(all)! - shownMessageReorderWindow.inSeconds;
+    for (final marker in all) {
+      if (marker.seconds < cutoff) {
+        try {
+          await marker.file.delete();
+        } on PathNotFoundException {
+          // Another claim pruned it first.
+        }
+      }
+    }
+    return cutoff;
   }
 
   @override

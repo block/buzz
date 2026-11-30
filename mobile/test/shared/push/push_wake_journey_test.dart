@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
+import 'package:buzz/shared/push/shown_message_store.dart';
 
 import 'package:buzz/shared/push/push_wake_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -114,6 +115,90 @@ void main() {
       final result = await fixture.wake();
 
       expect(result.notifications.map((n) => n.eventId), [missed.id]);
+      // The wake fetched both, so the next one starts after them.
+      expect((await fixture.wake()).notifications, isEmpty);
+    });
+
+    // Records [count] DMs as received in the app, one every [spacing] and
+    // ending now, after a wake two hours ago.
+    Future<List<NostrEvent>> receivedInApp(
+      FakePushRelay relay,
+      int count,
+      Duration spacing,
+    ) async {
+      await shownAgo(relay, const Duration(hours: 2));
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      final received = [
+        for (var i = count - 1; i >= 0; i--)
+          relay.message(
+            dm,
+            friend,
+            'seen in the app',
+            at: pushWakeClock.subtract(spacing * i),
+          ),
+      ];
+      final recording = appRecorder(relay);
+      received.forEach(recording.observe);
+      await recording.idle;
+      return received;
+    }
+
+    test('more than one fetch can read moves the next fetch past them, '
+        'with one generic notification', () async {
+      final relay = fixture.addCommunity();
+      final received = await receivedInApp(
+        relay,
+        260,
+        const Duration(seconds: 15),
+      );
+
+      final first = await fixture.wake();
+      expect(first.incomplete, isTrue);
+      expect(first.notifications, isEmpty);
+
+      final before = messageQueries(relay).length;
+      final second = await fixture.wake();
+      expect(second.incomplete, isFalse);
+      expect(second.notifications, isEmpty);
+      expect(messageQueries(relay).length - before, lessThanOrEqualTo(2));
+      expect(
+        await fixture.openStore().newestShown(relay.communityId),
+        DateTime.fromMillisecondsSinceEpoch(
+          received.last.createdAt * 1000,
+          isUtc: true,
+        ),
+      );
+    });
+
+    test('a fetch that reads them all moves the next fetch past them and '
+        'prunes the old records', () async {
+      final relay = fixture.addCommunity();
+      await receivedInApp(relay, 60, const Duration(minutes: 1));
+
+      final first = await fixture.wake();
+      expect(first.incomplete, isFalse);
+      expect(first.notifications, isEmpty);
+
+      final before = messageQueries(relay).length;
+      expect((await fixture.wake()).notifications, isEmpty);
+      expect(messageQueries(relay).length - before, 1);
+
+      final cutoff =
+          pushWakeClock.millisecondsSinceEpoch ~/ 1000 -
+          shownMessageReorderWindow.inSeconds;
+      final markers = [
+        for (final entry in directory.listSync(recursive: true))
+          if (entry is File) entry.uri.pathSegments.last,
+      ];
+      expect(markers, isNotEmpty);
+      for (final marker in markers) {
+        expect(
+          int.parse(marker.split('-')[1]),
+          greaterThanOrEqualTo(cutoff),
+          reason: marker,
+        );
+      }
     });
   });
 
