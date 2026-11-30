@@ -213,12 +213,6 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
         .bind(number)
         .execute(tx.conn())
         .await?;
-    // Read the audience tag before the scrub below clears it.
-    sqlx::query(include_str!("account_agents.sql"))
-        .bind(community)
-        .bind(number)
-        .execute(tx.conn())
-        .await?;
     sqlx::query("UPDATE events e SET pubkey=''::bytea,content='',sig=''::bytea,
         tags=COALESCE((SELECT jsonb_agg(jsonb_build_array('e',lower(tag->>1),'',tag->>3))
             FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='e'

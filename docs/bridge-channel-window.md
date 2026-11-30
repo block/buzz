@@ -123,9 +123,7 @@ The relay keeps the count in `thread_agent_reply_counts`, one row per thread
 root that has had an agent-audience reply; no row means 0. The reply insert
 (`insert_event_with_thread_metadata_tx`) and every soft delete
 (`soft_delete_event_and_update_thread_in_tx`, which NIP-09, kind 9005 and admin
-deletes share) adjust it in the same transaction as `descendant_count`, as
-does bulk user-content deletion (`user_deletion/content_batches`), before it
-scrubs or removes the replies.
+deletes share) adjust it in the same transaction as `descendant_count`.
 
 It is a table, not a `thread_metadata` column, because adding a column to
 `thread_metadata` takes an `ACCESS EXCLUSIVE` lock on a table every reply
