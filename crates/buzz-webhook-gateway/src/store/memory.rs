@@ -482,7 +482,7 @@ impl SubscriptionStore for MemoryStore {
                                 .is_some_and(|(other_id, _)| other_id == id)
                     });
                     !blocked
-                        && (*action != super::GroupKeyAction::UpdateMessage
+                        && (*action == super::GroupKeyAction::ReplyInThread
                             || s.groups[id]
                                 .last_signed_at
                                 .is_none_or(|last| last.timestamp() < now.timestamp()))
@@ -535,20 +535,29 @@ impl SubscriptionStore for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        let Some(row) = s
-            .messages
-            .get_mut(&message.key)
-            .filter(|row| row.state == DeliveryState::Queued && row.attempts == message.attempts)
-        else {
+        let Some(row) = s.messages.get_mut(&message.key).filter(|row| {
+            row.state == DeliveryState::Queued
+                && row.attempts == message.attempts
+                && row.signed_at.is_some()
+        }) else {
             return Ok(());
         };
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
-                row.state = DeliveryState::Accepted;
-                row.event_id = Some(event_id.clone());
-                row.completed_at = Some(now);
-                row.next_attempt_at = None;
                 row.last_error = None;
+                if let Some((_, action)) =
+                    row.group.as_mut().filter(|_| message.needs_thread_reply())
+                {
+                    *action = super::GroupKeyAction::ReplyInThread;
+                    row.signed_at = None;
+                    row.event_id = None;
+                    row.next_attempt_at = Some(now);
+                } else {
+                    row.state = DeliveryState::Accepted;
+                    row.event_id = Some(event_id.clone());
+                    row.completed_at = Some(now);
+                    row.next_attempt_at = None;
+                }
                 if let Some((id, _)) = row.group.clone() {
                     let group = s
                         .groups

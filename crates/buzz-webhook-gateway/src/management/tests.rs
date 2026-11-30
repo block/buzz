@@ -188,7 +188,7 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         ("message_expr", "\"PR #\" + string(payload.number)"),
         ("message_data_expr", "{\"status\": payload.action}"),
         ("group_key_expr", "string(payload.number)"),
-        ("group_key_action", "update_message"),
+        ("group_key_action", "update_message_and_reply_in_thread"),
     ] {
         configured[field] = serde_json::json!(value);
     }
