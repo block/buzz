@@ -45,10 +45,15 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on a search that serves results, sent to OpenSearch too so it
+/// stops a search the relay gave up on. Below the Postgres search's 20
+/// second statement timeout and the desktop's 30 second request timeout, so
+/// the relay answers before its clients give up.
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a bulk write, which is slower than a search: the first writes
 /// into a new Serverless index took 20 seconds. A write that times out is
 /// sent again while the first may still be applied late.
-const BULK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The status OpenSearch throttles with, notably Serverless while it scales.
 const THROTTLED: u16 = 429;
@@ -323,6 +328,22 @@ impl SearchIndex {
         removed: &[[u8; 32]],
         version: i64,
     ) -> Result<BulkOutcome, SearchError> {
+        self.write_within(community, documents, removed, version, BULK_TIMEOUT)
+            .await
+    }
+
+    /// [`SearchIndex::write`] that ends within `budget`, however many
+    /// requests the batch takes: each request may use what is left of it, and
+    /// one that runs out fails like any other.
+    pub async fn write_within(
+        &self,
+        community: CommunityId,
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+        version: i64,
+        budget: Duration,
+    ) -> Result<BulkOutcome, SearchError> {
+        let deadline = std::time::Instant::now() + budget;
         let sizes = documents
             .iter()
             .map(|document| document_bytes(community, document))
@@ -331,8 +352,16 @@ impl SearchIndex {
         let mut stopped = false;
         for range in request_ranges(sizes, MAX_BULK_BYTES) {
             let (documents, removed) = split_items(documents, removed, &range);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if range.start > 0 && left.is_zero() && !stopped {
+                stopped = true;
+                outcome
+                    .reason
+                    .get_or_insert_with(|| "bulk write ran out of time".into());
+            }
             if outcome.throttled || stopped {
-                // Not sent: the cluster asked for less, or is failing.
+                // Not sent: the cluster asked for less, is failing, or the
+                // batch is out of time.
                 outcome
                     .failed
                     .extend(documents.iter().map(|document| document.event_id));
@@ -340,7 +369,7 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, removed, version)
+                .write_request(community, documents, removed, version, left)
                 .await
             {
                 Ok(part) => part,
@@ -381,6 +410,7 @@ impl SearchIndex {
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
+        timeout: Duration,
     ) -> Result<BulkOutcome, SearchError> {
         if documents.is_empty() && removed.is_empty() {
             return Ok(BulkOutcome::default());
@@ -413,16 +443,29 @@ impl SearchIndex {
             .map(|document| document.event_id)
             .chain(removed.iter().copied())
             .collect();
-        let response = self
-            .client
-            .bulk(BulkParts::None)
-            .require_alias(true)
-            .request_timeout(BULK_TIMEOUT)
-            .body(operations)
-            .send()
+        let timeout = timeout.min(BULK_TIMEOUT);
+        let exchange = async {
+            let response = self
+                .client
+                .bulk(BulkParts::None)
+                .require_alias(true)
+                .request_timeout(timeout)
+                .body(operations)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if response.status_code().as_u16() == THROTTLED {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
+        };
+        // The request timeout starts only once the request is signed, and
+        // SigV4 signing can first wait on a credential refresh: bound the
+        // whole exchange too.
+        let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == THROTTLED {
+            .map_err(|_| SearchError::Engine("request timed out".into()))??
+        else {
             return Ok(BulkOutcome {
                 failed: events,
                 rejected: 0,
@@ -430,8 +473,7 @@ impl SearchIndex {
                 throttled: true,
                 reason: Some(format!("HTTP {THROTTLED}")),
             });
-        }
-        let body = checked(response).await?;
+        };
         if body["errors"] != true {
             return Ok(BulkOutcome::default());
         }
@@ -471,7 +513,13 @@ impl SearchIndex {
     }
 
     /// Run a message search against the alias.
-    pub(crate) async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+    /// Search the index, bounded by `timeout` on both the client and the
+    /// cluster.
+    pub(crate) async fn search(
+        &self,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Result<SearchResult, SearchError> {
         let PageBounds {
             page,
             per_page,
@@ -492,14 +540,15 @@ impl SearchIndex {
         let response = self
             .client
             .search(SearchParts::Index(&[&self.alias]))
-            .body(search_body(query, &text, offset, per_page))
+            .request_timeout(timeout)
+            .body(search_body(query, &text, offset, per_page, timeout))
             .send()
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
         // A partly failed search is an error, not fewer hits.
         if body["timed_out"] == true {
-            return Err(SearchError::Engine("search timed out".into()));
+            return Err(SearchError::Timeout("search timed out"));
         }
         if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
             return Err(SearchError::Engine("search shards failed".into()));
@@ -599,7 +648,13 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; the text must match every word.
-fn search_body(query: &SearchQuery, text: &str, offset: i64, per_page: u32) -> Value {
+fn search_body(
+    query: &SearchQuery,
+    text: &str,
+    offset: i64,
+    per_page: u32,
+    timeout: Duration,
+) -> Value {
     let mut filter =
         vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
     let channels = |ids: &[uuid::Uuid]| json!({ "terms": { "channel": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>() } });
@@ -650,6 +705,7 @@ fn search_body(query: &SearchQuery, text: &str, offset: i64, per_page: u32) -> V
         "size": per_page,
         "track_total_hits": false,
         "track_scores": true,
+        "timeout": format!("{}ms", timeout.as_millis()),
         "_source": ["event_id", "kind", "author", "channel", "created_at"],
         "query": { "bool": { "filter": filter, "must": [text_match] } },
         "sort": sort
@@ -704,7 +760,7 @@ async fn checked(response: Response) -> Result<Value, SearchError> {
 
 fn transport_error(error: opensearch::Error) -> SearchError {
     if error.is_timeout() {
-        SearchError::Engine("request timed out".into())
+        SearchError::Timeout("request timed out")
     } else {
         SearchError::Engine("request failed".into())
     }
@@ -777,12 +833,29 @@ mod tests {
             )
             .await
             .expect("the first request was applied");
-        server.abort();
 
         // Mutation: propagate a later request's error → RED.
         assert_eq!(outcome.failed, [[2; 32], [3; 32]]);
         assert_eq!(outcome.rejected, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 2, "the rest is not sent");
+
+        // A batch with no time left fails without sending anything.
+        let timed_out = index
+            .write_within(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[],
+                1,
+                Duration::ZERO,
+            )
+            .await;
+        server.abort();
+        // Mutation: send without bounding the request by what is left → RED.
+        assert!(
+            matches!(&timed_out, Err(SearchError::Engine(reason)) if reason == "request timed out"),
+            "{timed_out:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
     #[test]
