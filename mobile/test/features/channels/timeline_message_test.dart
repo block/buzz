@@ -448,6 +448,42 @@ void main() {
       expect(result[0].edited, true);
     });
 
+    test('historical narration follows ordinary edits and deletion', () {
+      final original = _textMsg(
+        id: threadIdA,
+        content: '/me waves',
+        createdAt: 1,
+      );
+      final originalWire = jsonEncode(original.toJson());
+      // A cached event authored before the feature has no extra marker.
+      final history = [original];
+      expect(formatTimeline(history).single.action, 'waves');
+
+      history.add(
+        _edit(id: 'e1', targetId: threadIdA, content: 'Back to work'),
+      );
+      expect(formatTimeline(history).single.action, isNull);
+
+      history.add(
+        _edit(
+          id: 'e2',
+          targetId: threadIdA,
+          content: '/me gets lunch',
+          createdAt: 3000,
+        ),
+      );
+      final edited = formatTimeline(history).single;
+      expect(edited.id, original.id);
+      expect(edited.createdAt, original.createdAt);
+      expect(edited.content, '/me gets lunch');
+      expect(edited.action, 'gets lunch');
+      expect(edited.edited, isTrue);
+      expect(jsonEncode(original.toJson()), originalWire);
+
+      history.add(_deletion(id: 'd1', targets: [threadIdA], createdAt: 4000));
+      expect(formatTimeline(history), isEmpty);
+    });
+
     test('applies edit tags for custom emoji rendering', () {
       final events = [
         _textMsg(

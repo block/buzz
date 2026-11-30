@@ -6,11 +6,12 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
+import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 void main() {
   test(
-    'adds the signed message locally before relay acknowledgement',
+    'publishes narration as ordinary signed text before relay acknowledgement',
     () async {
       final session = _PendingPublishRelaySession();
       final localMessages = <NostrEvent>[];
@@ -30,13 +31,26 @@ void main() {
         removeLocalMessage: (_, eventId) => removedIds.add(eventId),
       );
 
-      final result = send(channelId: _channelId, content: 'hello');
+      const content = '/me  waves 🐝\nand sits down  ';
+      final result = send(channelId: _channelId, content: content);
       await session.published;
 
       expect(localMessages, hasLength(1));
       expect(localMessages.single.id, session.event.id);
-      expect(localMessages.single.content, 'hello');
+      expect(localMessages.single.content, content);
       expect(localMessages.single.channelId, _channelId);
+      expect(session.event.kind, EventKind.streamMessage);
+      final wire = session.event.toJson();
+      // An ordinary Nostr reader needs no narration-aware decoder or tags.
+      expect(nostr.Event.fromMap(wire, verify: true).content, content);
+      final displayed = formatTimeline(localMessages).single;
+      expect(displayed.action, 'waves 🐝\nand sits down');
+      expect(displayed.content, content);
+      expect(session.event.toJson(), wire);
+      expect(
+        () => nostr.Event.fromMap(session.event.toJson(), verify: true),
+        returnsNormally,
+      );
       expect(animatedIds, [localMessages.single.id]);
       expect(removedIds, isEmpty);
 
