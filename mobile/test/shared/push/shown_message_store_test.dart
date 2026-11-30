@@ -6,6 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 String _id(int n) => n.toRadixString(16).padLeft(64, '0');
 
+String _name(DateTime time, int n) =>
+    '${(time.millisecondsSinceEpoch ~/ 1000).toString().padLeft(12, '0')}-${_id(n)}';
+
 void main() {
   late Directory directory;
   final now = DateTime.utc(2026, 11, 15, 12);
@@ -117,7 +120,10 @@ void main() {
           await at(Duration.zero).claim('community', _id(1), ahead),
           isTrue,
         );
-        expect(await at(replay).claim('community', _id(1), ahead), isFalse);
+        // As a wake does, read the watermark before claiming.
+        final wake = at(replay);
+        expect(await wake.newestShown('community'), now);
+        expect(await wake.claim('community', _id(1), ahead), isFalse);
         expect(await at(replay).newestShown('community'), now);
         expect(await at(replay).claim('community', _id(2), unseen), isTrue);
       });
@@ -132,7 +138,9 @@ void main() {
           Duration(minutes: 6),
           Duration(minutes: 13),
         ]) {
-          expect(await at(replay).claim('community', _id(1), ahead), isFalse);
+          final wake = at(replay);
+          await wake.newestShown('community');
+          expect(await wake.claim('community', _id(1), ahead), isFalse);
           expect(await at(replay).newestShown('community'), now);
         }
       },
@@ -154,6 +162,59 @@ void main() {
         expect(files, hasLength(2 * count));
       },
     );
+  });
+
+  group('a claim lost at or below the watermark read at wake start', () {
+    final recorded = now.subtract(const Duration(minutes: 5));
+    Iterable<String> files() => [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+    Future<void> setUpRecord() async {
+      expect(await open().claim('community', _id(1), now), isTrue);
+      await open().recordShown('community', _id(2), recorded);
+    }
+
+    test('writes nothing more', () async {
+      await setUpRecord();
+      final wake = open();
+      expect(await wake.newestShown('community'), now);
+      expect(await wake.claim('community', _id(2), recorded), isFalse);
+      expect(files(), hasLength(3));
+    });
+
+    test('still writes its watermark with no watermark read', () async {
+      await setUpRecord();
+      expect(await open().claim('community', _id(2), recorded), isFalse);
+      expect(
+        files().where((name) => name == 'w-${_name(recorded, 2)}'),
+        hasLength(1),
+      );
+    });
+
+    test('in one community does not skip a claim in another', () async {
+      await setUpRecord();
+      final other = now.subtract(const Duration(minutes: 1));
+      final wake = open();
+      expect(await wake.claim('another', _id(3), now), isTrue);
+      await wake.recordShown('another', _id(4), other);
+      expect(await wake.newestShown('community'), now);
+      expect(await wake.claim('another', _id(4), other), isFalse);
+      expect(
+        files().where((name) => name == 'w-${_name(other, 4)}'),
+        hasLength(1),
+      );
+    });
+
+    test('above the watermark still writes its watermark', () async {
+      await setUpRecord();
+      final later = now.add(const Duration(minutes: 1));
+      final wake = DirectoryShownMessageStore(directory, now: () => later);
+      expect(await wake.newestShown('community'), now);
+      await wake.recordShown('community', _id(3), later);
+      expect(await wake.claim('community', _id(3), later), isFalse);
+      expect(await wake.newestShown('community'), later);
+    });
   });
 
   group('stale records', () {
@@ -211,5 +272,40 @@ void main() {
       await open().newestShown('community');
       expect(left(ids), 0);
     });
+
+    test(
+      'are pruned past one that cannot be deleted',
+      () async {
+        final store = open();
+        expect(
+          await store.claim(
+            'community',
+            _id(1),
+            now.subtract(const Duration(minutes: 1)),
+          ),
+          isTrue,
+        );
+        final ids = [for (var n = 2; n < 14; n++) n];
+        for (final n in ids) {
+          await store.recordShown(
+            'community',
+            _id(n),
+            stale.subtract(Duration(seconds: n)),
+          );
+        }
+        final stuck = [
+          for (final entry in directory.listSync(recursive: true))
+            if (entry is File && entry.path.endsWith(_id(2))) entry.path,
+        ].single;
+        Process.runSync('chflags', ['uchg', stuck]);
+        addTearDown(() => Process.runSync('chflags', ['nouchg', stuck]));
+
+        await open().newestShown('community');
+        expect(left(ids), 1);
+        expect(left([2]), 1);
+      },
+      // No portable way to make one file undeletable: Linux needs root.
+      skip: !Platform.isMacOS,
+    );
   });
 }
