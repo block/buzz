@@ -195,6 +195,7 @@ impl DefaultBranchSnapshot {
                 seen: Some(&self.digest),
                 new: &digest,
                 updates: &[],
+                brought: &[],
             },
             async |tx, authority| {
                 // The floor's grant cap can decide whether a grant counts.

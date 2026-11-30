@@ -1439,6 +1439,7 @@ mod postgres_tests {
                 seen: None,
                 new: "review-manifest",
                 updates: &[],
+                brought: &[],
             },
             async |_tx, authority| {
                 assert_eq!(
@@ -1501,6 +1502,7 @@ mod postgres_tests {
                 seen: Some("review-manifest"),
                 new: "owner-left-manifest",
                 updates: &[],
+                brought: &[],
             },
             async |_tx, authority| {
                 decided.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1855,6 +1857,9 @@ mod external_infra {
                 &self.owner.public_key().to_hex(),
                 &self.repo,
             );
+            let brought = super::super::super::introducers::read(push.path(), &updates)
+                .await
+                .unwrap();
             let pusher = pusher.public_key().to_bytes();
             let verdict = super::super::super::land::land(
                 &self.state,
@@ -1867,6 +1872,7 @@ mod external_infra {
                     seen: parent.parent_digest.as_deref(),
                     new: prepared.digest(),
                     updates: &updates,
+                    brought: &brought,
                 },
                 async |tx, authority| {
                     super::super::super::gate::push(
@@ -1875,6 +1881,7 @@ mod external_infra {
                         &repo,
                         &pusher,
                         &updates,
+                        &brought,
                         scan,
                         !self.state.config.require_relay_membership,
                     )
@@ -3263,6 +3270,7 @@ mod external_infra {
                 seen: before.as_deref(),
                 new: "expired-candidate",
                 updates: &[],
+                brought: &[],
             },
             async |_tx, authority| {
                 assert!(
@@ -3342,6 +3350,7 @@ mod external_infra {
                 seen: before.as_deref(),
                 new: before.as_deref().unwrap(),
                 updates: &[],
+                brought: &[],
             },
             async |_tx, authority| {
                 assert_eq!(authority.role, Some(MemberRole::Member));
@@ -3936,6 +3945,159 @@ mod external_infra {
             .err()
             .unwrap();
         assert_eq!(refused.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn prior_introducers_cannot_approve_a_promotion() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let auth = |keys: &Keys| crate::handlers::ingest::IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        };
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        f.govern(
+            &f.owner,
+            &format!("rules:{repo}"),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .await;
+        let _ = f.snapshot().await;
+        let (f, owner, repo) = (&f, &owner, &repo);
+
+        let hydrate = || async {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                owner,
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 4 * 1024 * 1024,
+                    max_repo_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let commit = |path: std::path::PathBuf, parent: String, msg: &'static str| async move {
+            let oid = git(
+                &path,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    &format!("{parent}^{{tree}}"),
+                    "-p",
+                    &parent,
+                    "-m",
+                    msg,
+                ],
+            )
+            .await;
+            oid.trim().to_string()
+        };
+        let tip = |path: std::path::PathBuf, r: &'static str| async move {
+            git(&path, &["rev-parse", r]).await.trim().to_string()
+        };
+        let approve = |keys: &Keys, head: &str, base: &str| {
+            let event = Evidence {
+                community: *community.as_uuid(),
+                repo: repo.to_string(),
+                git_ref: "refs/heads/main".into(),
+                head: head.into(),
+                base: base.into(),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(keys)
+            .unwrap();
+            let (state, tenant, auth) = (f.state.clone(), f.tenant.clone(), auth(keys));
+            async move {
+                crate::handlers::ingest::ingest_event(&state, &tenant, event.clone(), auth)
+                    .await
+                    .unwrap();
+            }
+        };
+        let (push, parent) = hydrate().await;
+        let base = tip(push.path().into(), "refs/heads/main").await;
+        let x = commit(push.path().into(), base.clone(), "x").await;
+        git(push.path(), &["update-ref", "refs/heads/feat", &x]).await;
+        assert_eq!(
+            f.land_push_as(&f.maintainer, None, &push, &parent).await,
+            Verdict::Landed
+        );
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/staging", &x]).await;
+        assert_eq!(
+            f.land_push_as(&f.member, None, &push, &parent).await,
+            Verdict::Landed
+        );
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
+        for prior in [&f.member, &f.maintainer] {
+            approve(prior, &x, &base).await;
+            assert!(matches!(
+                f.land_push_as(&f.owner, None, &push, &parent).await,
+                Verdict::Refused(_)
+            ));
+        }
+        let add_reviewer = || async {
+            let key = Keys::generate();
+            f.state
+                .db
+                .ensure_user(community, key.public_key().as_bytes())
+                .await
+                .unwrap();
+            f.state
+                .db
+                .add_member(
+                    community,
+                    f.channel,
+                    key.public_key().as_bytes(),
+                    MemberRole::Admin,
+                    Some(f.owner.public_key().as_bytes()),
+                )
+                .await
+                .unwrap();
+            key
+        };
+        // An old push without OIDs conservatively disqualifies this reviewer.
+        let legacy = add_reviewer().await;
+        buzz_audit::AuditService::new(f.pool.clone())
+            .log(buzz_audit::NewAuditEntry {
+                community_id: community,
+                action: buzz_audit::AuditAction::GitLanded,
+                actor_pubkey: Some(legacy.public_key().to_bytes().to_vec()),
+                object_id: Some(repo.to_string()),
+                detail: serde_json::json!({"kind": "push"}),
+            })
+            .await
+            .unwrap();
+        approve(&legacy, &x, &base).await;
+        assert!(matches!(
+            f.land_push_as(&f.owner, None, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        let reviewer = add_reviewer().await;
+        approve(&reviewer, &x, &base).await;
+        assert_eq!(
+            f.land_push_as(&f.owner, None, &push, &parent).await,
+            Verdict::Landed
+        );
     }
 
     #[derive(Default)]

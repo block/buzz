@@ -427,6 +427,28 @@ pub async fn swap(
     .transpose()
 }
 
+/// All principals who brought any of these commits on any ref. For legacy
+/// push receipts without commit lists, conservatively exclude that pusher.
+/// Resolve later ownership registrations under the land's admission fence.
+pub async fn introducers(
+    tx: &mut AdmittedTx,
+    repo: &RepoCoordinate,
+    commits: &[String],
+) -> Result<Vec<String>> {
+    let community = tx.community();
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT coalesce(encode(u.agent_owner_pubkey,'hex'), a.detail->>'for', encode(a.actor_pubkey,'hex')) \
+         FROM audit_log a LEFT JOIN users u ON u.community_id=a.community_id AND u.pubkey=a.actor_pubkey \
+         WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push' \
+           AND (NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])"
+     )
+    .bind(community.as_uuid())
+    .bind(repo.to_string())
+    .bind(commits)
+    .fetch_all(tx.conn())
+    .await?)
+}
+
 impl Db {
     /// The repository's committed manifest digest, read from the writer.
     #[datastore_span(name = "git_repo_manifest", system = "postgresql")]

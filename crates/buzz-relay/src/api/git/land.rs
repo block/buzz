@@ -88,6 +88,7 @@ pub(super) struct Change<'a> {
     pub new: &'a str,
     /// The ref changes it makes.
     pub updates: &'a [RefUpdate],
+    pub brought: &'a [Vec<String>],
 }
 
 /// How a land ended.
@@ -201,6 +202,7 @@ pub(super) async fn land(
         detail: json!({
             "kind": change.kind,
             "stage": "land",
+            "brought": change.brought.iter().flatten().collect::<std::collections::BTreeSet<_>>(),
             "manifest": change.new,
             "parent": change.seen,
             "updates": change.updates.iter().map(|u| json!({

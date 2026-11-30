@@ -155,6 +155,7 @@ impl Case {
             &repo(),
             &pusher,
             &self.updates,
+            &vec![Vec::new(); self.updates.len()],
             self.scan,
             &self.rows,
             &self.approvers,

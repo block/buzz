@@ -156,12 +156,14 @@ pub(super) struct Heads {
 /// Legacy rules stay in their own evaluator so `require-patch`, owner-only
 /// pushes and tag defaults are exactly what they were.
 #[allow(clippy::result_large_err)] // The land's closures return its Axum response.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn push(
     tx: &mut AdmittedTx,
     authority: &Authority,
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
+    brought: &[Vec<String>],
     scan: gate::Scan,
     open: bool,
 ) -> Result<Decision, axum::response::Response> {
@@ -175,7 +177,7 @@ pub(super) async fn push(
             })
             .collect()),
     };
-    let governed = decide(tx, authority, repo, actor, updates, scan, open)
+    let governed = decide(tx, authority, repo, actor, updates, brought, scan, open)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "git land: governance unavailable");
@@ -202,12 +204,14 @@ pub(super) async fn push(
 /// Decide `updates` by `actor` under the governance read in `tx`.
 /// `scan` is the secret scan of what the push brings (`super::scan`);
 /// `open` is whether the community admits non-members.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn decide(
     tx: &mut AdmittedTx,
     authority: &Authority,
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
+    brought: &[Vec<String>],
     scan: gate::Scan,
     open: bool,
 ) -> Result<Decision, DbError> {
@@ -235,8 +239,19 @@ pub(super) async fn decide(
         facts: &authority.facts,
         grant: authority.grant,
     };
+    if brought.len() != updates.len() {
+        return Err(DbError::InvalidData("missing ref attribution".into()));
+    }
+    let mut authors = Vec::with_capacity(updates.len());
+    for commits in brought {
+        authors.push(if approvers.is_empty() || commits.is_empty() {
+            Vec::new()
+        } else {
+            git_land::introducers(tx, repo, commits).await?
+        });
+    }
     assemble(
-        &policy, repo, &pusher, updates, scan, &rows, &approvers, open,
+        &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open,
     )
 }
 
@@ -273,6 +288,7 @@ fn assemble(
     repo: &RepoCoordinate,
     pusher: &Principal<'_>,
     updates: &[RefUpdate],
+    authors: &[Vec<String>],
     scan: gate::Scan,
     rows: &[EvidenceRow],
     approvers: &HashMap<String, git_land::KeyFacts>,
@@ -300,7 +316,8 @@ fn assemble(
 
     let cmds: Vec<gate::Cmd> = updates
         .iter()
-        .map(|u| gate::Cmd {
+        .zip(authors)
+        .map(|(u, principals)| gate::Cmd {
             git_ref: ids.git_ref(&u.ref_name),
             is_branch: u.ref_name.starts_with("refs/heads/"),
             old: ids.oid(&u.old_oid),
@@ -314,9 +331,7 @@ fn assemble(
             // Stricter than the truth: any new tip may bring commits, so
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,
-            // Not tracked yet (git_repo_brought): earlier authors can
-            // still approve.
-            authors: Vec::new(),
+            authors: principals.iter().map(|p| ids.key(p)).collect(),
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
         })
