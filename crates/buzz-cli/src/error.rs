@@ -34,6 +34,7 @@ pub enum CliError {
 
     /// The owner declined the change when the Buzz desktop asked. Nothing
     /// was changed; it is their decision, so it is never retried.
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[error("{0}")]
     Declined(String),
 
