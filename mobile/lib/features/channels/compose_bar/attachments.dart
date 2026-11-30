@@ -777,7 +777,11 @@ class _AttachmentStrip extends StatelessWidget {
   final List<_PendingAttachment> attachments;
   final ValueChanged<int> onRemove;
 
-  const _AttachmentStrip({required this.attachments, required this.onRemove});
+  const _AttachmentStrip({
+    super.key,
+    required this.attachments,
+    required this.onRemove,
+  });
 
   @override
   Widget build(BuildContext context) {

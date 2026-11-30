@@ -178,47 +178,60 @@ class VoiceNoteAttachment extends HookConsumerWidget {
       ),
       child: Row(
         children: [
-          SizedBox.square(
-            dimension: 40,
-            child: Semantics(
-              container: true,
-              button: true,
-              label: playbackControlLabel,
-              onTap: onPlaybackPressed,
-              excludeSemantics: true,
-              child: ExcludeSemantics(
-                child: IconButton.filledTonal(
-                  key: const ValueKey('voice-note-play-pause'),
-                  tooltip: playbackControlLabel,
-                  onPressed: onPlaybackPressed,
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size.square(40),
-                    maximumSize: const Size.square(40),
-                    padding: EdgeInsets.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: state.isLoading
-                      ? ExcludeSemantics(
-                          child: BuzzLoadingIndicator(
+          if (compact && state.hasError && !isRemote)
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  'Voice note\nunavailable',
+                  semanticsLabel: 'Voice note unavailable',
+                  textAlign: TextAlign.center,
+                  style: context.textTheme.labelSmall,
+                ),
+              ),
+            )
+          else
+            SizedBox.square(
+              dimension: 40,
+              child: Semantics(
+                container: true,
+                button: true,
+                label: playbackControlLabel,
+                onTap: onPlaybackPressed,
+                excludeSemantics: true,
+                child: ExcludeSemantics(
+                  child: IconButton.filledTonal(
+                    key: const ValueKey('voice-note-play-pause'),
+                    tooltip: playbackControlLabel,
+                    onPressed: onPlaybackPressed,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size.square(40),
+                      maximumSize: const Size.square(40),
+                      padding: EdgeInsets.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: state.isLoading
+                        ? ExcludeSemantics(
+                            child: BuzzLoadingIndicator(
+                              size: 18,
+                              color: context.colors.onSecondaryContainer,
+                            ),
+                          )
+                        : state.hasError && isRemote
+                        ? Icon(
+                            BuzzIcons.refreshCcw,
+                            key: const ValueKey('voice-note-retry-icon'),
                             size: 18,
                             color: context.colors.onSecondaryContainer,
+                          )
+                        : VoiceNotePlayPauseIcon(
+                            isPlaying: state.isPlaying,
+                            color: context.colors.onSecondaryContainer,
                           ),
-                        )
-                      : state.hasError && isRemote
-                      ? Icon(
-                          BuzzIcons.refreshCcw,
-                          key: const ValueKey('voice-note-retry-icon'),
-                          size: 18,
-                          color: context.colors.onSecondaryContainer,
-                        )
-                      : VoiceNotePlayPauseIcon(
-                          isPlaying: state.isPlaying,
-                          color: context.colors.onSecondaryContainer,
-                        ),
+                  ),
                 ),
               ),
             ),
-          ),
           if (!compact) ...[
             const SizedBox(width: Grid.xxs),
             Expanded(

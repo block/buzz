@@ -82,6 +82,9 @@ class _ComposeBarLayout extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
+    final stripKey = useMemoized(() => GlobalKey(), [
+      attachments.firstOrNull?.id,
+    ]);
     final compactRecording =
         inlineDictation ||
         (defaultTargetPlatform == TargetPlatform.iOS &&
@@ -102,13 +105,14 @@ class _ComposeBarLayout extends HookWidget {
       return null;
     }, [voiceNoteRecorder != null, compactRecording, motionDuration]);
     return _DragDownToDismissKeyboard(
-      child: _buildBar(context, recordingTransition),
+      child: _buildBar(context, recordingTransition, stripKey),
     );
   }
 
   Widget _buildBar(
     BuildContext context,
     Animation<double> recordingTransition,
+    GlobalKey stripKey,
   ) {
     final hasDraft = controller.text.isNotEmpty;
     final inactiveText = Text(
@@ -132,6 +136,7 @@ class _ComposeBarLayout extends HookWidget {
     final attachmentStrip = attachments.isEmpty
         ? null
         : _AttachmentStrip(
+            key: stripKey,
             attachments: attachments,
             onRemove: onRemoveAttachment,
           );
@@ -418,6 +423,7 @@ class _ComposeBarLayout extends HookWidget {
             ),
             child: showIosControls
                 ? _IosComposerControls(
+                    hasAttachments: attachments.isNotEmpty,
                     textStyle: textStyle,
                     dictationTurns: dictationTurns,
                     reducedMotion: resizeDuration == Duration.zero,

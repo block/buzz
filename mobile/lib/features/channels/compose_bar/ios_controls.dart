@@ -16,6 +16,7 @@ class _IosComposerControls extends StatelessWidget {
     required this.reducedMotion,
     required this.child,
     required this.draft,
+    required this.hasAttachments,
     required this.textStyle,
     required this.onEmoji,
     required this.enabled,
@@ -26,6 +27,7 @@ class _IosComposerControls extends StatelessWidget {
   final _AttachmentSurface attachmentSurface;
   final Widget child;
   final String draft;
+  final bool hasAttachments;
   final TextStyle textStyle;
   final VoidCallback onEmoji;
   final Animation<double> dictationTurns;
@@ -60,10 +62,19 @@ class _IosComposerControls extends StatelessWidget {
             final scaler = MediaQuery.textScalerOf(context);
             final stacked = useMemoized(
               () =>
+                  hasAttachments ||
                   _draftWraps(draft, inlineWidth, direction, scaler, textStyle),
-              [draft, inlineWidth, direction, scaler, textStyle],
+              [
+                hasAttachments,
+                draft,
+                inlineWidth,
+                direction,
+                scaler,
+                textStyle,
+              ],
             );
             final field = Padding(
+              key: useMemoized(() => GlobalKey()),
               // Lay out at the destination width once. Animating the width
               // would rewrap the paragraph on every frame of a paste.
               padding: EdgeInsets.only(
@@ -94,7 +105,7 @@ class _IosComposerControls extends StatelessWidget {
                     alignment: Alignment.topLeft,
                     minWidth: fieldWidth,
                     maxWidth: fieldWidth,
-                    child: reducedMotion
+                    child: reducedMotion || hasAttachments
                         ? field
                         : AnimatedSize(
                             duration: transitionDuration,
