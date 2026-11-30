@@ -337,7 +337,6 @@ Widget _composerSuggestionPanel({
   required VoidCallback onMentionSearchRetry,
   required Map<String, UserProfile> userCache,
   required String? currentPubkey,
-  required bool isDmChannel,
   required ValueChanged<Channel> onChannelSelect,
   required ValueChanged<MentionCandidate> onMentionSelect,
 }) => channelSuggestions.isNotEmpty
@@ -370,7 +369,6 @@ Widget _composerSuggestionPanel({
             onRetry: onMentionSearchRetry,
             userCache: userCache,
             currentPubkey: currentPubkey,
-            isDmChannel: isDmChannel,
             onSelect: onMentionSelect,
           ),
         ),

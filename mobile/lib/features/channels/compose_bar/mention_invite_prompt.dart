@@ -26,7 +26,7 @@ Future<_NonMemberMentionChoice?> _promptNonMemberMention(
 }) {
   final one = names.length == 1;
   final verb = one ? 'is' : 'are';
-  final place = isDm ? 'DM' : 'channel';
+  final place = isDm ? 'DM' : 'conversation';
   final outcome = switch ((canInvite, isDm)) {
     (true, true) =>
       one
@@ -34,8 +34,7 @@ Future<_NonMemberMentionChoice?> _promptNonMemberMention(
                 'without inviting it.'
           : 'Invite them to the DM, where they can read earlier messages, or '
                 'send without inviting them.',
-    (true, false) =>
-      'Invite them to the channel, or send without inviting them.',
+    (true, false) => 'Invite them, or send without inviting them.',
     (false, true) =>
       'You can’t add agents to this DM. You can still send without inviting '
           'them.',
