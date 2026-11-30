@@ -617,6 +617,7 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
           ref.read(communityListProvider).value ?? [community],
       relayOrigin: descriptor.origin,
       relayPubkey: descriptor.executorPubkey,
+      relayMetadataPubkey: descriptor.relayMetadataPubkey,
       desiredRelays: () => _desiredPushRelays(ref),
       stillWanted: stillWanted,
       // Enrollment can finish after a community switch, when reports already

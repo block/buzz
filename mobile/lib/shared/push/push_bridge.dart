@@ -422,8 +422,10 @@ bool _wanted() => true;
 /// and accepted relay lease remain reusable and their generations do not move.
 ///
 /// On Android the grant comes from the Dart-side [AndroidPushAuthority], which
-/// needs the relay's [relayOrigin] and push key [relayPubkey] from its
-/// descriptor, where iOS native code fetches them itself.
+/// needs the relay's [relayOrigin], push key [relayPubkey] and metadata key
+/// [relayMetadataPubkey] (null when it advertises none) from its descriptor,
+/// where iOS native code fetches them itself. The metadata key is what the
+/// background wake trusts for channel titles.
 ///
 /// [desiredRelays] (Android) are the relay origins whose push is on, which
 /// enrollment uses to revoke delegations no relay points at any more.
@@ -436,6 +438,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   List<Community>? communitiesForSnapshotRefresh,
   String? relayOrigin,
   String? relayPubkey,
+  String? relayMetadataPubkey,
   Set<String> Function()? desiredRelays,
   bool Function() stillWanted = _wanted,
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
@@ -454,6 +457,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
       enrolled = await _androidPushAuthority.enroll(
         relayOrigin: relayOrigin,
         relayPubkey: relayPubkey,
+        relayMetadataPubkey: relayMetadataPubkey,
         endpoint: token,
         stillWanted: stillWanted,
         desiredRelays: desiredRelays,

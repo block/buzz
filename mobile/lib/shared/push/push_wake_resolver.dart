@@ -215,7 +215,10 @@ class PushWakeTimeouts {
 /// (self-authored, muted channels, hellthreads) and build title, body and
 /// target for each message. [relayHeaders] supplies the headers a community's
 /// relay needs beyond the request signature, such as the account assertion an
-/// organization relay requires.
+/// organization relay requires. [relayMetadataKey] says which key a community's
+/// relay signs its channel metadata with (NIP-11 `self`); channel titles come
+/// only from that key's events, so a community whose key it doesn't know (or
+/// that has none) gets no titles.
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
 /// in a background engine. Callers run it one at a time per process; see
@@ -225,6 +228,7 @@ Future<PushWakeResult> resolvePushWake({
   Future<List<Community>> Function()? loadCommunities,
   http.Client? httpClient,
   Future<Map<String, String>> Function(Community community)? relayHeaders,
+  Future<String?> Function(Community community)? relayMetadataKey,
   PushWakeTimeouts timeouts = const PushWakeTimeouts(),
   DateTime Function()? now,
 }) async {
@@ -258,6 +262,7 @@ Future<PushWakeResult> resolvePushWake({
           store: store,
           client: client,
           relayHeaders: relayHeaders,
+          relayMetadataKey: relayMetadataKey,
           timeouts: timeouts,
           clock: clock,
         ).catchError((Object _) {
@@ -339,6 +344,7 @@ Future<void> _resolveCommunity(
   required RelayHttpQueryClient client,
   required Future<Map<String, String>> Function(Community community)?
   relayHeaders,
+  required Future<String?> Function(Community community)? relayMetadataKey,
   required PushWakeTimeouts timeouts,
   required DateTime Function() clock,
 }) async {
@@ -595,24 +601,37 @@ Future<void> _resolveCommunity(
       try {
         final people = {for (final n in kept) senders[n.eventId]!}.toList();
         final channelIds = {for (final n in kept) n.target.channelId}.toList();
+        // A channel's kind 39000 is signed by the relay, so its titles are
+        // asked of the relay's own key only. Without that key there is
+        // nobody to trust for them, and the profile lookup goes alone.
+        final relayKey = (await relayMetadataKey?.call(
+          community,
+        ))?.toLowerCase();
         final metadata = await query([
           {
             'kinds': [EventKind.profile],
             'authors': people,
             'limit': people.length,
           },
-          {
-            'kinds': [39000],
-            '#d': channelIds,
-            'limit': channelIds.length,
-          },
+          if (relayKey != null)
+            {
+              'kinds': [39000],
+              'authors': [relayKey],
+              '#d': channelIds,
+              'limit': channelIds.length,
+            },
         ], timeout: metadataBudget);
         // A relay can't put words in a person's mouth: a profile must be
-        // signed by its author. A channel's kind 39000 is signed by the relay,
-        // and only its id and signature are checked here, not that the key is
-        // the relay's own. That check comes with the enrollment work (ticket 7
-        // in PLANS/ANDROID_PUSH.md), which knows the relay key.
-        final verified = metadata.where(_hasValidIdAndSignature).toList();
+        // signed by its author. A channel's title must be signed by the
+        // relay's key, whatever the relay answered the filter with.
+        final verified = metadata
+            .where(
+              (event) =>
+                  _hasValidIdAndSignature(event) &&
+                  (event.kind != 39000 ||
+                      event.pubkey.toLowerCase() == relayKey),
+            )
+            .toList();
         names = _profileNames(verified);
         channels = _channelNames(verified);
       } on Object {

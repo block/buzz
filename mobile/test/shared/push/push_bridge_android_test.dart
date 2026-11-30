@@ -171,6 +171,40 @@ void main() {
     );
   });
 
+  test('records the relay metadata key the descriptor advertised', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var now = 1_750_000_000;
+    final store = _MemoryStore();
+    debugAndroidPushAuthority = AndroidPushAuthority(
+      keystore: FakeAndroidKeystore(),
+      gateway: fakeGatewayClient(
+        FakePushGateway(nowSeconds: () => now),
+        baseUrl: 'https://gateway.example',
+      ),
+      store: store,
+      now: () => DateTime.fromMillisecondsSinceEpoch(now * 1000),
+      sleep: (_) async {},
+    );
+    fcmDeviceToken.value = 'fcm-token';
+
+    await enrollBuzzPush(
+      'wss://relay.example/',
+      'https://gateway.example/',
+      relayOrigin: 'wss://relay.example',
+      relayPubkey: 'a' * 64,
+      relayMetadataPubkey: 'c' * 64,
+      desiredRelays: () => {'wss://relay.example'},
+    );
+
+    expect(
+      await readAndroidPushRelayMetadataKeys(
+        store,
+        gatewayUrl: Uri.parse('https://gateway.example'),
+      ),
+      {'wss://relay.example': 'c' * 64},
+    );
+  });
+
   test('a phone that cannot attest reports push as unavailable', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     var now = 1_750_000_000;
