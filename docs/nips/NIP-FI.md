@@ -548,7 +548,7 @@ record **fences** an admission when all of these hold:
 - The admission's proven key or recorded owner is the record's target pubkey.
 - The record's scope covers the admitting assertion.
 - The admission happened at or before `recorded_at`, or before `until`.
-  The relay MUST read both admission times and `recorded_at` from one clock,
+  The relay MUST read every admission's time and `recorded_at` from one clock,
   that of the durable storage, so that skew between processes cannot leave an
   admission unfenced.  It MUST read an admission's time no later than it checks
   the deny set for that admission, and count the connection's lifetime from

@@ -169,7 +169,7 @@ A relay SHOULD include `reason` for `failed` and `cancelled`, and MUST omit it o
 
 A send has at most one status, and the relay MUST NOT revise it. A relay SHOULD store the status in the atomic change that ends the send. If it stores the status afterwards, it MUST record the outcome durably in that change, MUST sign the status when it stores it, and MUST keep trying until the status is stored.
 
-The relay signs a status with its [NIP-11](11.md) `self` key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is that key. A client that gets a status signed with another key reads the NIP-11 document again, once for each such key, before it ignores the status.
+The relay signs a status with its [NIP-11](11.md) `self` key, and MUST reject a `kind:30361` event that a client submits. Clients MUST accept a status only when its `pubkey` is that key. A client that gets a status signed with another key MUST read the NIP-11 document again, once for each such key, before it ignores the status.
 
 ## Reading
 
