@@ -3,6 +3,7 @@ import 'package:http/http.dart' as http;
 import 'package:buzz/shared/http/app_http_client.dart';
 
 import '../relay/nip11_document.dart';
+import '../relay/gif_capability.dart';
 import '../relay/relay.dart';
 import 'verified_profile.dart';
 
@@ -22,9 +23,12 @@ Future<VerifiedProfileDiscovery> fetchVerifiedProfileDiscovery(
   http.Client client,
   Uri uri, {
   Duration deadline = nip11Deadline,
-}) async => parseVerifiedProfileDiscovery(
-  await fetchNip11Document(client, uri, deadline: deadline),
-);
+  GifCapability? gifs,
+}) async {
+  final info = await fetchNip11Document(client, uri, deadline: deadline);
+  gifs?.update(info);
+  return parseVerifiedProfileDiscovery(info);
+}
 
 final verifiedProfileDiscoveryFetchProvider =
     Provider<VerifiedProfileDiscoveryFetch>((ref) {
@@ -32,5 +36,6 @@ final verifiedProfileDiscoveryFetchProvider =
       final uri = Uri.parse(
         ref.watch(relayConfigProvider.select((config) => config.baseUrl)),
       );
-      return () => fetchVerifiedProfileDiscovery(client, uri);
+      final gifs = ref.watch(gifCapabilityProvider(uri));
+      return () => fetchVerifiedProfileDiscovery(client, uri, gifs: gifs);
     });

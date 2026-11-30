@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../../relay/nip11_document.dart';
+import '../../relay/gif_capability.dart';
 import '../../hosted/bounded_http_response.dart';
 
 class ComposerGif {
@@ -11,85 +11,42 @@ class ComposerGif {
   final String preview;
   final Future<void> Function() reportShare;
 
-  const ComposerGif(this.url, this.preview, this.reportShare);
+  final String title;
+  const ComposerGif(
+    this.url,
+    this.preview,
+    this.reportShare, {
+    this.title = 'GIF',
+  });
+
+  String get markdown {
+    final label = title
+        .replaceAll(RegExp(r'[\[\]]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final source = url.replaceAll('(', '%28').replaceAll(')', '%29');
+    return '![${label.isEmpty ? "GIF" : label}]($source)';
+  }
 }
 
 class GifPickerSession {
-  final Uri base;
+  final GifEndpoints endpoints;
   final http.Client client;
   final String locale;
   final String customer;
   final String Function(Uri, List<int>) sign;
-  final _closed = Completer<void>();
-  ({Uri search, Uri share})? endpoints;
   Completer<void>? _searchAbort;
   int? _requestId;
   String? _lastQuery;
   List<Map<String, String>> _rows = const [];
 
   GifPickerSession(
-    this.base,
+    this.endpoints,
     this.client,
     this.locale,
     this.customer,
     this.sign,
   );
-
-  static ({Uri base, DateTime expires, ({Uri search, Uri share})? endpoints})?
-  _cached;
-  Future<bool> discover() async {
-    final cached = _cached;
-    if (cached != null &&
-        cached.base == base &&
-        cached.expires.isAfter(DateTime.now())) {
-      endpoints = cached.endpoints;
-      return endpoints != null;
-    }
-    final supported = await _discover();
-    if (!_closed.isCompleted && supported != null) {
-      _cached = (
-        base: base,
-        expires: DateTime.now().add(const Duration(minutes: 5)),
-        endpoints: endpoints,
-      );
-    }
-    return supported == true;
-  }
-
-  Future<bool?> _discover() async {
-    try {
-      final info = await fetchNip11Document(
-        client,
-        base.resolve('/info'),
-        followRedirects: false,
-        cancel: _closed.future,
-      );
-      if (info is! Map ||
-          info['supported_extensions'] is! List ||
-          !info['supported_extensions'].contains('buzz-gif')) {
-        return false;
-      }
-      final gif = info['gif'];
-      bool safe(Object? path) =>
-          path is String &&
-          RegExp(r'^/[A-Za-z0-9_/-]+$').hasMatch(path) &&
-          !path.contains('//');
-      if (gif is! Map ||
-          gif['provider'] != 'klipy' ||
-          !safe(gif['search']) ||
-          !safe(gif['share']) ||
-          _closed.isCompleted) {
-        return false;
-      }
-      endpoints = (
-        search: base.resolve(gif['search']),
-        share: base.resolve(gif['share']),
-      );
-      return true;
-    } catch (_) {
-      return null;
-    }
-  }
 
   Future<http.Response> _post(
     Uri url,
@@ -116,13 +73,14 @@ class GifPickerSession {
   }
 
   Future<List<Map<String, String>>> search(int id, String query) async {
+    query = query.trim();
     cancelSearch(_requestId);
     if (query == _lastQuery) return _rows;
     final abort = _searchAbort = Completer<void>();
     _requestId = id;
     try {
       final response = await _post(
-        endpoints!.search,
+        endpoints.search,
         {'query': query, 'locale': locale},
         cancel: abort.future,
         limit: 1024 * 1024,
@@ -150,8 +108,8 @@ class GifPickerSession {
         }
 
         final full = asset([
-          file['md']?['gif'],
           file['hd']?['gif'],
+          file['md']?['gif'],
           file['sm']?['gif'],
           file['xs']?['gif'],
         ]);
@@ -183,12 +141,12 @@ class GifPickerSession {
   ComposerGif? selection(String slug) {
     for (final row in _rows) {
       if (row['slug'] == slug) {
-        final share = endpoints!.share;
+        final share = endpoints.share;
         return ComposerGif(row['full']!, row['url']!, () async {
           try {
             await _post(share, {'slug': slug}, limit: 4096);
           } catch (_) {}
-        });
+        }, title: row['title']!);
       }
     }
     return null;
@@ -202,6 +160,5 @@ class GifPickerSession {
 
   void close() {
     cancelSearch(_requestId);
-    if (!_closed.isCompleted) _closed.complete();
   }
 }

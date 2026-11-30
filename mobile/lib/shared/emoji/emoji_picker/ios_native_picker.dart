@@ -125,6 +125,7 @@ Future<void> _presentIosEmojiPicker({
   final mediaAuth = container.read(mediaGetAuthServiceProvider);
   final mediaClient = container.read(mediaHttpClientProvider);
   final mediaDiskCache = container.read(mediaDiskCacheProvider);
+  final customUrls = customEmoji.map((emoji) => emoji.url).toSet();
   final emojiBytes = container.read(customEmojiBytesCacheProvider);
   // Native cells cancel their image request when they scroll away.
   final mediaBytesCancels = <int, Completer<void>>{};
@@ -146,14 +147,15 @@ Future<void> _presentIosEmojiPicker({
   final colors = context.colors;
   final locale = Localizations.localeOf(context).toLanguageTag();
   GifPickerSession? gifs;
-  if (onGifSelected != null) {
-    final config = container.read(relayConfigProvider);
-    final base = Uri.parse(config.baseUrl);
+  final config = container.read(relayConfigProvider);
+  final base = Uri.parse(config.baseUrl);
+  final endpoints = container.read(gifCapabilityProvider(base)).endpoints;
+  if (onGifSelected != null && endpoints != null) {
     final key = 'klipy-customer-id:${base.origin}';
     final customer = prefs.getString(key) ?? const Uuid().v4();
     if (!prefs.containsKey(key)) unawaited(prefs.setString(key, customer));
     gifs = GifPickerSession(
-      base,
+      endpoints,
       mediaClient,
       locale,
       customer,
@@ -183,8 +185,6 @@ Future<void> _presentIosEmojiPicker({
 
   _nativeEmojiPickerChannel.setMethodCallHandler((call) async {
     switch (call.method) {
-      case 'gifSupport':
-        return gifs?.discover() ?? false;
       case 'gifSearch':
         final args = call.arguments as Map;
         return gifs!.search(args['id'] as int, args['query'] as String);
@@ -237,7 +237,7 @@ Future<void> _presentIosEmojiPicker({
             client: mediaClient,
             diskCache: mediaDiskCache,
           ).loadEncodedBytes(cancel: cancel.future);
-          emojiBytes.remember(url, bytes);
+          if (customUrls.contains(url)) emojiBytes.remember(url, bytes);
           return bytes;
         } finally {
           mediaBytesCancels.remove(id);
@@ -276,7 +276,7 @@ Future<void> _presentIosEmojiPicker({
             if (!nativeEmojiOnly || !entry.emoji.startsWith(':')) entry.emoji,
         ],
         'largeEmoji': nativeEmojiOnly,
-        'showGifs': onGifSelected != null,
+        'showGifs': gifs != null,
         'skinTone': _validSkinTone(prefs.getInt(_emojiSkinTonePrefsKey)),
         'surfaceColor': colors.surface.toARGB32(),
         'controlColor': colors.surfaceContainerHighest.toARGB32(),

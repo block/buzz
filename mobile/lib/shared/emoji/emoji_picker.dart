@@ -20,6 +20,7 @@ import '../emoji/emoji_data_provider.dart';
 import '../emoji/emoji_search.dart';
 import '../emoji/native_emoji_glyph.dart';
 import '../relay/relay.dart';
+import '../relay/gif_capability.dart';
 import '../theme/theme.dart';
 import '../widgets/buzz_sheet_header.dart';
 import '../widgets/modal_presentation.dart';

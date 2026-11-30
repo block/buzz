@@ -81,14 +81,6 @@ final class NativeEmojiPickerCoordinator: NSObject,
   }
 
   @MainActor
-  static func supportsGifs() async -> Bool {
-    guard let channel = activeCoordinator?.channel else { return false }
-    return await withCheckedContinuation { continuation in
-      channel.invokeMethod("gifSupport", arguments: nil) { continuation.resume(returning: $0 as? Bool == true) }
-    }
-  }
-
-  @MainActor
   static func stageGif(_ slug: String) async -> Bool {
     guard let channel = activeCoordinator?.channel else { return false }
     return await withCheckedContinuation { continuation in
@@ -150,10 +142,6 @@ final class NativeEmojiPickerCoordinator: NSObject,
       onClose: { [weak self] in self?.dismiss() }
     )
     let controller = UIHostingController(rootView: content)
-    if #available(iOS 16.4, *), content.discoverGifs {
-      // Lay out from the presented sheet bounds, including the home-indicator region.
-      controller.safeAreaRegions = .keyboard
-    }
     controller.view.backgroundColor = appearance.surface
     controller.modalPresentationStyle = .pageSheet
     controller.overrideUserInterfaceStyle = appearance.isDark ? .dark : .light

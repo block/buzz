@@ -829,8 +829,8 @@ class _AttachmentStrip extends StatelessWidget {
                   ClipRRect(
                     borderRadius: BorderRadius.circular(Radii.dialog),
                     child: attachment.gif != null
-                        ? Image.network(
-                            attachment.gif!.preview,
+                        ? MediaImage(
+                            url: attachment.gif!.preview,
                             fit: BoxFit.cover,
                             errorBuilder: (_, _, _) =>
                                 const Icon(BuzzIcons.image),
@@ -966,21 +966,44 @@ bool Function(ComposerGif) _stageComposerGif(
   bool Function() rejects,
   ValueNotifier<List<_PendingAttachment>> attachments,
   ObjectRef<int> revision,
+  ObjectRef<_ComposerVoiceNote> voiceNote,
+  ValueNotifier<String?> error,
 ) => (gif) {
   if (rejects()) return false;
+  // Dismiss the picker to reveal the voice-note error in the composer.
+  if (_rejectsNonVoiceAttachment(voiceNote.value, attachments.value, error)) {
+    return true;
+  }
   attachments.value = [...attachments.value, _PendingAttachment.gif(gif)];
   revision.value++;
   return true;
 };
 
-String _withGifUrls(String text, List<_PendingAttachment> attachments) => [
+String _withGifMarkdown(String text, List<_PendingAttachment> attachments) => [
   if (text.isNotEmpty) text,
   for (final attachment in attachments)
-    if (attachment.gif case final gif?) gif.url,
+    if (attachment.gif case final gif?) gif.markdown,
 ].join('\n');
 
 void _reportSentGifs(List<_PendingAttachment> attachments) {
   for (final item in attachments) {
     if (item.gif case final gif?) unawaited(gif.reportShare());
   }
+}
+
+void _queuePastedImage(
+  KeyboardInsertedContent content,
+  void Function(XFile, _PendingAttachmentKind) queueAttachment,
+  ValueNotifier<String?> uploadError,
+) {
+  final bytes = content.data;
+  if (bytes == null || bytes.isEmpty) {
+    uploadError.value = 'Unable to read pasted image';
+    return;
+  }
+
+  queueAttachment(
+    XFile.fromData(bytes, name: 'Pasted image'),
+    _PendingAttachmentKind.image,
+  );
 }

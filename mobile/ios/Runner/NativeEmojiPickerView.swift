@@ -6,8 +6,7 @@ import UIKit
 struct NativeEmojiPickerView: View {
   let data: NativeEmojiPickerData
   let appearance: NativeEmojiPickerAppearance
-  let discoverGifs: Bool
-  @State private var showGifs = false
+  let showGifs: Bool
   @State private var stagingGif = false
   @State private var gifsSelected = false
   let largeEmoji: Bool
@@ -38,7 +37,7 @@ struct NativeEmojiPickerView: View {
     onSkinToneChanged: @escaping (Int) -> Void,
     onClose: @escaping () -> Void
   ) {
-    self.discoverGifs = showGifs
+    self.showGifs = showGifs
     self.data = data
     self.appearance = appearance
     self.largeEmoji = largeEmoji
@@ -71,7 +70,7 @@ struct NativeEmojiPickerView: View {
         }
         Divider().overlay(Color(uiColor: appearance.divider))
         if gifsSelected {
-          LiveGIFGrid(query: query, fallbackColor: appearance.secondaryText) { slug in
+          LiveGIFGrid(query: query.trimmingCharacters(in: .whitespacesAndNewlines), fallbackColor: appearance.secondaryText) { slug in
             guard gifsSelected, !stagingGif else { return }
             stagingGif = true
             Task { @MainActor in
@@ -103,12 +102,6 @@ struct NativeEmojiPickerView: View {
     }
     .interactiveDismissDisabled(stagingGif)
     .onDisappear { stagingGif = false }
-    .task {
-      if discoverGifs {
-        let supported = await NativeEmojiPickerCoordinator.supportsGifs()
-        if !Task.isCancelled { showGifs = supported }
-      }
-    }
   }
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

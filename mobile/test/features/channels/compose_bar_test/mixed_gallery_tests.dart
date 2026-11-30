@@ -50,21 +50,23 @@ void _mixedGalleryTests() {
       messenger.setMockMethodCallHandler(channel, (_) async => true);
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final events = <String>[];
+      final base = Uri.parse('http://localhost:3000');
+      final capability = GifCapability(base)
+        ..update({
+          'supported_extensions': ['buzz-gif'],
+          'gif': {'provider': 'klipy', 'search': '/search', 'share': '/share'},
+        });
       await tester.pumpWidget(
         _buildComposeBar(
           uploadService: _TrayPickerService(),
           overrides: [
+            gifCapabilityProvider(base).overrideWithValue(capability),
             mediaHttpClientProvider.overrideWithValue(
               http_testing.MockClient((req) async {
                 switch (req.url.path) {
-                  case '/info':
-                    return http.Response(
-                      '{"supported_extensions":["buzz-gif"],"gif":{"provider":"klipy","search":"/search","share":"/share"}}',
-                      200,
-                    );
                   case '/search':
                     return http.Response(
-                      '{"data":{"data":[{"type":"gif","slug":"cat","file":{"md":{"gif":{"url":"https://cdn.example/full.gif"}},"sm":{"webp":{"url":"https://cdn.example/small.webp"}}}}]}}',
+                      '{"data":{"data":[{"type":"gif","slug":"cat","title":"[ Cat ]","file":{"hd":{"gif":{"url":"https://cdn.example/full(cat).gif"}},"md":{"gif":{"url":"https://cdn.example/medium.gif"}},"sm":{"webp":{"url":"https://cdn.example/small.webp"}}}}]}}',
                       200,
                     );
                   case '/share':
@@ -97,7 +99,6 @@ void _mixedGalleryTests() {
         return value;
       }
 
-      expect(await native('gifSupport'), true);
       await native('gifSearch', {'id': 1, 'query': 'cat'});
       expect(await native('selectGif', 'cat'), true);
       expect(await native('selectGif', 'cat'), false);
@@ -108,7 +109,10 @@ void _mixedGalleryTests() {
       await _expandComposer(tester);
       await _tapComposerControl(tester, 'Send');
       await tester.pumpAndSettle();
-      expect(events, ['sent https://cdn.example/full.gif []', 'share']);
+      expect(events, [
+        'sent ![Cat](https://cdn.example/full%28cat%29.gif) []',
+        'share',
+      ]);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );

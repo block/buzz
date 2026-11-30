@@ -1,4 +1,4 @@
-import 'dart:async';
+import 'package:buzz/shared/relay/gif_capability.dart';
 import 'dart:convert';
 
 import 'package:buzz/shared/emoji/emoji_picker/gif_session.dart';
@@ -12,6 +12,8 @@ void main() {
     'gif': {'provider': 'klipy', 'search': '/search', 'share': '/share'},
   };
 
+  final base = Uri.parse('https://picker.example');
+  final supported = GifCapability(base)..update(capability);
   test(
     'selects full media, keeps a separate preview and reports only on send',
     () async {
@@ -19,8 +21,6 @@ void main() {
       final client = MockClient((request) async {
         paths.add(request.url.path);
         switch (request.url.path) {
-          case '/info':
-            return http.Response(jsonEncode(capability), 200);
           case '/search':
             return http.Response(
               jsonEncode({
@@ -52,78 +52,54 @@ void main() {
         }
       });
       final session = GifPickerSession(
-        Uri.parse('https://picker.example'),
+        supported.endpoints!,
         client,
         'en',
         'anon',
         (_, _) => 'signature',
       );
-      expect(await session.discover(), isTrue);
       await session.search(1, 'cat');
-      await session.search(2, 'cat');
+      await session.search(2, 'cat ');
       final picked = session.selection('cat')!;
       expect(picked.url, 'https://cdn.example/full.gif');
       expect(picked.preview, 'https://cdn.example/preview.webp');
       session.close();
-      expect(paths, ['/info', '/search']);
+      expect(paths, ['/search']);
       await picked.reportShare();
       expect(paths.last, '/share');
     },
   );
 
-  test('unsupported relay is cached and never searched', () async {
-    var calls = 0;
-    final client = MockClient((_) async {
-      calls++;
-      return http.Response('{}', 200);
-    });
-    for (var open = 0; open < 2; open++) {
-      final session = GifPickerSession(
-        Uri.parse('https://emoji-only.example'),
-        client,
-        'en',
-        'anon',
-        (_, _) => '',
-      );
-      expect(await session.discover(), isFalse);
-      session.close();
-    }
-    expect(calls, 1);
+  test('unknown or disabled capability keeps the picker emoji-only', () {
+    final cached = GifCapability(base);
+    expect(cached.endpoints, isNull);
+    cached.update(capability);
+    expect(cached.endpoints, isNotNull);
+    cached.update({});
+    expect(cached.endpoints, isNull);
   });
-
-  test('bounds both discovery and search response bodies', () async {
-    for (final oversizedInfo in [true, false]) {
-      final session = GifPickerSession(
-        Uri.parse('https://size-$oversizedInfo.example'),
-        MockClient((request) async {
-          if (!oversizedInfo && request.url.path == '/info') {
-            return http.Response(jsonEncode(capability), 200);
-          }
-          return http.Response(' ' * (1024 * 1024 + 1), 200);
-        }),
-        'en',
-        'anon',
-        (_, _) => '',
-      );
-      expect(await session.discover(), !oversizedInfo);
-      if (!oversizedInfo) {
-        await expectLater(session.search(1, ''), throwsFormatException);
-      }
-      session.close();
-    }
+  test('bounds search response size', () async {
+    final session = GifPickerSession(
+      supported.endpoints!,
+      MockClient((_) async => http.Response(' ' * (1024 * 1024 + 1), 200)),
+      'en',
+      'anon',
+      (_, _) => '',
+    );
+    await expectLater(session.search(1, ''), throwsFormatException);
+    session.close();
   });
   test(
     'replacement, native cancellation, and dismissal abort transport',
     () async {
       final client = _HangingSearchClient();
       final session = GifPickerSession(
-        Uri.parse('https://cancel.example'),
+        supported.endpoints!,
         client,
         'en',
         'anon',
         (_, _) => '',
       );
-      expect(await session.discover(), isTrue);
       final first = expectLater(
         session.search(1, 'a'),
         throwsA(isA<http.RequestAbortedException>()),
@@ -149,16 +125,6 @@ class _HangingSearchClient extends http.BaseClient {
   int aborted = 0;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (request.url.path == '/info') {
-      return http.StreamedResponse(
-        Stream.value(
-          utf8.encode(
-            '{"supported_extensions":["buzz-gif"],"gif":{"provider":"klipy","search":"/search","share":"/share"}}',
-          ),
-        ),
-        200,
-      );
-    }
     await (request as http.AbortableRequest).abortTrigger;
     aborted++;
     throw http.RequestAbortedException(request.url);

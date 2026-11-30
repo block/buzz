@@ -722,7 +722,7 @@ class ComposeBar extends HookConsumerWidget {
               }
             }
             final payload = _ComposeDraftPayload.fromDraft(
-              text: _withGifUrls(text, queuedAttachments),
+              text: _withGifMarkdown(text, queuedAttachments),
               attachments: uploaded,
               customEmoji: customEmoji,
             );
@@ -853,18 +853,8 @@ class ComposeBar extends HookConsumerWidget {
         onPasteImage: pasteClipboardImage,
       );
     }, [clipboardHasImage, pasteClipboardImage, controller, focusNode]);
-    void uploadPastedImage(KeyboardInsertedContent content) {
-      final bytes = content.data;
-      if (bytes == null || bytes.isEmpty) {
-        uploadError.value = 'Unable to read pasted image';
-        return;
-      }
-
-      queueAttachment(
-        XFile.fromData(bytes, name: 'Pasted image'),
-        _PendingAttachmentKind.image,
-      );
-    }
+    void uploadPastedImage(KeyboardInsertedContent content) =>
+        _queuePastedImage(content, queueAttachment, uploadError);
 
     void chooseAttachment(
       Future<void> Function() choose, {
@@ -1085,7 +1075,13 @@ class ComposeBar extends HookConsumerWidget {
       attachmentSurface,
       isEmojiPickerOpen,
       insertEmoji,
-      _stageComposerGif(rejectsAttachment, attachments, draftRevision),
+      _stageComposerGif(
+        rejectsAttachment,
+        attachments,
+        draftRevision,
+        voiceNoteRef,
+        uploadError,
+      ),
     );
 
     return _ComposerDockFrame(
