@@ -35,6 +35,10 @@ pub async fn inspect(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<Med
         uploads_blocked,
         "block new uploads on every replica before checking media drain"
     );
+    observe(db, pubkey).await
+}
+
+pub(super) async fn observe(db: &Db, pubkey: &str) -> Result<MediaDrainReport> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
     let activity = db
         .deletion_store()
@@ -49,7 +53,6 @@ pub async fn inspect(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<Med
 }
 
 /// Fail immediately if an upload is active or unattributed.
-/// A future workflow caller may save success only when this function succeeds.
 pub async fn handle(db: &Db, pubkey: &str, uploads_blocked: bool) -> Result<MediaDrainReport> {
     let report = inspect(db, pubkey, uploads_blocked).await?;
     require_drained(&report)?;

@@ -1062,7 +1062,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 109);
+        assert_eq!(migrations.len(), 110);
+        assert_eq!(migrations[109].version, 110);
+        assert_eq!(migrations[108].version, 109);
+        assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
         assert_eq!(migrations[107].version, 108);
         assert!(strip_sql_comments(migrations[107].sql.as_str())
             .contains("CREATE SEQUENCE search_index_version"));
@@ -2914,7 +2917,7 @@ mod postgres_tests {
                 .tables
                 .get(table)
                 .unwrap_or_else(|| panic!("schema.sql is missing deletion table {table}"));
-            // 0109 adds upload attribution. Compare the original surface here;
+            // 0110 adds upload attribution. Compare the original surface here;
             // live admin_schema_parity checks all new columns and constraints.
             let original_schema = if table == "community_serving_write_leases" {
                 let open = in_schema.find('(').expect("table body");
