@@ -1018,7 +1018,19 @@ void main() {
           expect(decoration.color!.a, 1);
           final options = find.byKey(const ValueKey('queue-action-menu'));
           final send = find.widgetWithIcon(IconButton, BuzzIcons.arrowUp);
-          expect(tester.getRect(send).left - tester.getRect(options).right, 4);
+          Rect circle(Finder control) => tester.getRect(
+            find.descendant(
+              of: control,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is Container &&
+                    w.decoration is BoxDecoration &&
+                    (w.decoration as BoxDecoration).shape == BoxShape.circle,
+              ),
+            ),
+          );
+          expect(circle(send).left - circle(options).right, 8);
+          expect(tester.getSize(send), const Size(44, 48));
           expect(tester.getSize(options), const Size(44, 48));
           final nativeMenu = tester.widget<UiKitView>(
             find.descendant(of: options, matching: find.byType(UiKitView)),

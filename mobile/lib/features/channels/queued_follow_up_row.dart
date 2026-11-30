@@ -42,7 +42,9 @@ class QueuedFollowUpRow extends StatelessWidget {
       child: IconButton(
         tooltip: label,
         onPressed: callback,
-        padding: EdgeInsets.zero,
+        padding: prominent
+            ? const EdgeInsetsDirectional.only(end: 8)
+            : EdgeInsets.zero,
         constraints: const BoxConstraints.tightFor(width: 44, height: 48),
         visualDensity: VisualDensity.standard,
         icon: Container(
@@ -212,7 +214,6 @@ class QueuedFollowUpRow extends StatelessWidget {
                                   },
                           ),
                         ),
-                      const SizedBox(width: 4),
                       action(
                         'Send now',
                         BuzzIcons.arrowUp,
