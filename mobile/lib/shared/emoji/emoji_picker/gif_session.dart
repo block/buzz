@@ -108,8 +108,8 @@ class GifPickerSession {
         }
 
         final full = asset([
-          file['hd']?['gif'],
           file['md']?['gif'],
+          file['hd']?['gif'],
           file['sm']?['gif'],
           file['xs']?['gif'],
         ]);

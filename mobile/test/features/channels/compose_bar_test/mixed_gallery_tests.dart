@@ -66,7 +66,7 @@ void _mixedGalleryTests() {
                 switch (req.url.path) {
                   case '/search':
                     return http.Response(
-                      '{"data":{"data":[{"type":"gif","slug":"cat","title":"[ Cat ]","file":{"hd":{"gif":{"url":"https://cdn.example/full(cat).gif"}},"md":{"gif":{"url":"https://cdn.example/medium.gif"}},"sm":{"webp":{"url":"https://cdn.example/small.webp"}}}}]}}',
+                      '{"data":{"data":[{"type":"gif","slug":"cat","title":"[ Cat ]","file":{"hd":{"gif":{"url":"https://cdn.example/large.gif"}},"md":{"gif":{"url":"https://cdn.example/medium(cat).gif"}},"sm":{"webp":{"url":"https://cdn.example/small.webp"}}}}]}}',
                       200,
                     );
                   case '/share':
@@ -110,7 +110,7 @@ void _mixedGalleryTests() {
       await _tapComposerControl(tester, 'Send');
       await tester.pumpAndSettle();
       expect(events, [
-        'sent ![Cat](https://cdn.example/full%28cat%29.gif) []',
+        'sent ![Cat](https://cdn.example/medium%28cat%29.gif) []',
         'share',
       ]);
     },
