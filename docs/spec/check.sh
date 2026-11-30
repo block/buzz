@@ -271,6 +271,7 @@ gcheck gov-authority     pass authority
 gcheck gov-review        pass review
 gcheck gov-fresh-target  pass fresh
 gcheck gov-stale-allowed pass staleok
+gcheck gov-named-base    pass named
 gcheck gov-check         pass check
 gcheck gov-codeowners    pass owners
 gcheck gov-rules         pass rules
@@ -305,6 +306,7 @@ gcheck evidence-any-repo         LandsUnderCurrentAuthority    review     eviden
 gcheck evidence-any-ref          LandsUnderCurrentAuthority    review     evidence-any-ref
 gcheck eligibility-at-approve    LandsUnderCurrentAuthority    review     eligibility-at-approve
 gcheck target-tip-ignored        LandsUnderCurrentAuthority    fresh      target-tip-ignored
+gcheck named-tip-ignored         LandsUnderCurrentAuthority    named      target-tip-ignored
 gcheck untrusted-check           LandsUnderCurrentAuthority    check      untrusted-check
 gcheck trusted-for-any-check     LandsUnderCurrentAuthority    check      trusted-for-any-check
 gcheck first-pass-wins           LandsUnderCurrentAuthority    check      first-pass-wins
@@ -363,6 +365,8 @@ gcheck reads-archived       NeverReadsArchived reads
 gcheck rebinds             NeverRebinds       governance
 gcheck owned-by-approval   NeverOwnedByApproval attest
 gcheck stale-base-counts   NeverCountsOldBase staleok
+gcheck lands-named-base    NeverLandsReviewed named
+gcheck refuses-stale-target NeverRefusesStaleTarget named
 gcheck aborts              NeverAborts               fence
 gcheck publish-after-expiry NeverPublishesAfterExpiry fence
 gcheck governs-while-reserved NeverGovernsWhileReserved fence

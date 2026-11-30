@@ -30,6 +30,8 @@
 (* "governance" adds g, owned by a, under a manage grant for r1, trying  *)
 (* to rebind r1 to ch2, where a is admin and g is not.  "attest" has g    *)
 (* unowned, approving with b's attestation, under a review floor.         *)
+(* "named" has c's approvals name their base, as the relay's do, under a  *)
+(* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
 (* The history:   c0 ── c1 ── c2        c0 ── s1 ── s2   (s1 has a secret) *)
 (*                  └── x1                                                 *)
@@ -75,6 +77,7 @@ S == Scenario
 
 StartFloor ==
     CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
+      [] S = "named" -> "fresh"
       [] S \in {"staleok", "repush", "attest"} -> "review"
       [] OTHER -> "none"
 
@@ -114,6 +117,7 @@ MCProposals ==
     CASE S = "authority" -> {Push(b, One(main, c1)), Push(g, One(main, c1)), Push(m, One(main, c1))}
       [] S = "review"    -> {Push(a, One(feat, c1)), Push(g, One(feat, c2)),
                              Push(c, One(main, c1)), Push(c, One(main, c2))}
+      [] S = "named"     -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"fresh", "staleok"} ->
                             {Push(b, One(feat, c2)), Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"check", "owners"} -> {Push(b, One(feat, c1)), Push(b, One(main, c1))}
@@ -135,6 +139,8 @@ MCReviews ==
       [] S = "owners" -> Approves({c, d}, main, c1)
       [] S = "repush" -> Approves({b}, main, c1)
       [] S = "attest" -> Approves({g}, main, c1)
+      [] S = "named"  -> {<<c, r1, main, c1, None, c0>>, <<c, r1, main, c2, None, c1>>,
+                          <<c, r1, main, c2, None, c0>>}
       [] OTHER -> {}
 
 MCPosts ==

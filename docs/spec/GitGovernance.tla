@@ -107,7 +107,8 @@ CONSTANTS
     GrantChoices,  \* <<agent, repo, level>> an owner may grant
     Proposals,     \* <<key, repo, {<<ref, new commit>>, ...}>>: pushes
     Reviews,       \* <<key, repo, ref, commit, owner>>: approvals; owner is the
-                   \* person an attestation on the approval names, or None
+                   \* person an attestation on the approval names, or None;
+                   \* a sixth component is a base the approval names (Approve)
     Posts,         \* <<key, check, repo, commit, result>>: check results
     ReadChoices,   \* <<key, repo, door>>
     TagChoices,    \* <<key, repo, labels body>>: channel topic edits
@@ -514,21 +515,24 @@ Propose(e) ==
 \* reviewer saw it, and whether the reviewer could write the repo then
 \* (only the seeded error "eligibility-at-approve" reads that).  The relay
 \* is looser: it takes an approval of any commit, shown or not, naming any
-\* tip, and binds it only at the decision.  The model keeps this narrower
-\* step on purpose.  An approval free to name any tip can always name the
-\* right one, so no check could catch "target-tip-ignored", and approving
-\* unshown commits multiplies the review scenario's states.  An
-\* attestation on it records the agent's owner if none is recorded, as
-\* Register does and under the same fence.
+\* tip, and binds it only at the decision.  A review that names its base
+\* (a sixth component) is that form, and the "named" scenario exercises
+\* it.  The other scenarios keep the narrower step on purpose: an approval
+\* free to name any tip can always name the right one, so no check there
+\* could catch "target-tip-ignored", and approving unshown commits
+\* multiplies the review scenario's states.  An attestation on it records
+\* the agent's owner if none is recorded, as Register does and under the
+\* same fence.
 Approve(e) ==
-    LET mint == /\ e[1] \in Agents /\ e[5] # None /\ owner[e[1]] = None
+    LET named == 6 \in DOMAIN e
+        mint == /\ e[1] \in Agents /\ e[5] # None /\ owner[e[1]] = None
                 /\ "evidence-drops-owner" \notin Faults IN
-    /\ e[4] \in visible[e[2]]
+    /\ named \/ e[4] \in visible[e[2]]
     /\ mint => reserved = {}
     /\ owner' = IF mint THEN [owner EXCEPT ![e[1]] = e[5]] ELSE owner
     /\ approvals' = approvals \cup
          {[by |-> e[1], repo |-> e[2], ref |-> e[3], head |-> e[4],
-           base |-> refs[e[2]][e[3]],
+           base |-> IF named THEN e[6] ELSE refs[e[2]][e[3]],
            held |-> "eligibility-at-approve" \in Faults /\ Holds(e[1], e[2], "member")]}
     /\ act' = [kind |-> "approve"]
     /\ UNCHANGED <<archived, commRole, chanRole, grants, gov, ver, sent, govlog,
@@ -959,4 +963,11 @@ NeverGovernsWhileReserved == [][act'.kind = "govern" => reserved = {}]_vars
 \* fresh-target rule.
 NeverCountsOldBase ==
     ~\E x \in receipts : x.ok /\ \E a \in x.evidence, c \in x.cmds : a.ref = c.ref /\ a.base # c.old
+
+\* A push is refused while an approval of its exact commit names a base
+\* other than the tip it moves.
+NeverRefusesStaleTarget ==
+    [][act'.kind = "accept" /\ ~act'.ok =>
+          \A c \in act'.p.cmds, a \in approvals :
+             a.repo = act'.p.repo /\ a.ref = c.ref /\ a.head = c.new => a.base = c.old]_vars
 =============================================================================
