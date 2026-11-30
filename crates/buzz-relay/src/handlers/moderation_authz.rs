@@ -2,10 +2,9 @@
 //!
 //! One capability seam for every moderation decision, per
 //! `PLANS/COMMUNITY_MODERATION_PLAN.md` §0.1: roles are community
-//! `owner`/`admin` (from tenant-scoped `relay_members`) plus existing
-//! channel-level owner/admin. There is no Moderator tier in v1 — but all
-//! authorization routes through [`authorize_moderation_action`] so adding one
-//! later is a policy change, not a rewrite.
+//! `owner`/`admin` (from tenant-scoped `relay_members`), the community
+//! moderator grant, and existing channel-level owner/admin. All authorization
+//! routes through [`authorize_moderation_action`].
 //!
 //! ## Tenant invariant
 //! Authority never crosses the tenant fence: the actor's role is read from
@@ -16,6 +15,7 @@
 
 use std::sync::Arc;
 
+use buzz_core::community::{CommunityAuthority, CommunityGrant};
 use buzz_core::tenant::TenantContext;
 use uuid::Uuid;
 
@@ -23,9 +23,10 @@ use crate::state::AppState;
 
 /// A moderation capability being exercised.
 ///
-/// V1 capability grid (plan §4 Gap A): community owner/admin hold all of
-/// these community-wide; channel owner/admin hold `DeleteMessage`/`Kick`
-/// within their channel only; members hold none.
+/// Capability grid: community owner/admin hold all of these community-wide;
+/// community moderators hold `DeleteMessage`/`Timeout`/`Untimeout`
+/// community-wide; channel owner/admin hold `DeleteMessage`/`Kick` within
+/// their channel only; members hold none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModerationAction {
     /// Delete any message (kind:9005 path).
@@ -64,22 +65,50 @@ pub enum ModerationAuthority {
     CommunityOwner,
     /// Actor is community `admin` in `relay_members`.
     CommunityAdmin,
+    /// Actor holds the community moderator grant.
+    CommunityModerator,
     /// Actor is channel owner/admin of the target's channel.
     ChannelRole,
+}
+
+/// A refused moderation action, distinct from a failed lookup. Its message is
+/// client-safe.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ModerationDenied(&'static str);
+
+/// Whether a moderator is barred from acting on `target`: an owner, admin or
+/// fellow moderator.
+fn outranks_moderator(target: &CommunityAuthority) -> bool {
+    target.is_steward() || target.has_grant(CommunityGrant::Moderator)
+}
+
+/// The capabilities a community moderator holds community-wide.
+fn moderator_may(action: ModerationAction) -> bool {
+    matches!(
+        action,
+        ModerationAction::DeleteMessage | ModerationAction::Timeout | ModerationAction::Untimeout
+    )
 }
 
 /// Decide whether `actor` may perform `action` on `target`.
 ///
 /// - Community `owner`/`admin` (tenant-scoped `relay_members.role`) are
 ///   authorized for every [`ModerationAction`] in any channel of their
-///   community — this is the bridge `validate_admin_event` is missing today.
+///   community.
+/// - A community moderator may delete messages and time members out or lift
+///   their timeouts, community-wide, but never against an owner, admin or
+///   fellow moderator, and a timeout target must be a member of this
+///   community.
 /// - Channel owner/admin keep their existing channel-local authority for
 ///   `DeleteMessage`/`Kick` (via `channel_id`).
-/// - Guard rails (plan): an admin cannot ban/timeout the community owner or
-///   a fellow admin; only the owner can action an admin.
+/// - Guard rails: an admin cannot ban/timeout the community owner or a fellow
+///   admin; only the owner can action an admin.
 ///
-/// Returns the matched authority for the audit row, or `Err` with a
-/// client-safe denial message.
+/// For `DeleteMessage`, `target` is the message author's pubkey.
+///
+/// Returns the matched authority for the audit row. A refusal is a
+/// [`ModerationDenied`] error; any other error is a failed lookup.
 pub async fn authorize_moderation_action(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -89,36 +118,25 @@ pub async fn authorize_moderation_action(
     action: ModerationAction,
 ) -> anyhow::Result<ModerationAuthority> {
     let community = tenant.community();
+    let actor =
+        super::side_effects::community_authority(state, community, &hex::encode(actor_pubkey))
+            .await?;
 
-    // Community role: `relay_members` stores pubkeys as 64-char hex, fenced to
-    // `community` in the query itself. This is the primary authority — owner and
-    // admin can moderate any channel in their community.
-    let actor_role = state
-        .db
-        .get_relay_member(community, &hex::encode(actor_pubkey))
-        .await?
-        .map(|m| m.role);
-
-    // The target's community role is read only for the admin guard rail — i.e.
-    // an admin actioning a pubkey with ban/timeout — so the owner and
-    // channel-role paths stay at a single query.
-    let target_role = match (actor_role.as_deref(), action, target) {
-        (Some("admin"), ModerationAction::Ban | ModerationAction::Timeout, target) => {
-            match target {
-                ModerationTarget::Pubkey(pk) => state
-                    .db
-                    .get_relay_member(community, &hex::encode(pk))
-                    .await?
-                    .map(|m| m.role),
-                _ => None,
-            }
-        }
+    // The target's standing is read only when a guard rail depends on it, so
+    // the owner and channel-role paths stay at a single query.
+    let reads_target = match actor.role() {
+        Some("owner") => false,
+        Some("admin") => matches!(action, ModerationAction::Ban | ModerationAction::Timeout),
+        _ => actor.has_grant(CommunityGrant::Moderator) && moderator_may(action),
+    };
+    let target_standing = match target {
+        ModerationTarget::Pubkey(pk) if reads_target => Some(
+            super::side_effects::community_authority(state, community, &hex::encode(pk)).await?,
+        ),
         _ => None,
     };
 
-    // The channel role is read only when community authority does not apply and
-    // the action is channel-local (DeleteMessage/Kick within `channel_id`).
-    let channel_role = match (actor_role.as_deref(), action, channel_id) {
+    let channel_role = match (actor.role(), action, channel_id) {
         (Some("owner") | Some("admin"), _, _) => None,
         (_, ModerationAction::DeleteMessage | ModerationAction::Kick, Some(channel_id)) => {
             state
@@ -130,28 +148,29 @@ pub async fn authorize_moderation_action(
     };
 
     decide_authority(
-        actor_role.as_deref(),
-        target_role.as_deref(),
+        &actor,
+        target_standing.as_ref(),
         channel_role.as_deref(),
         action,
     )
 }
 
-/// Pure authorization decision from resolved roles — the policy, factored out
-/// of the I/O so it is exhaustively unit-testable.
+/// Pure authorization decision from resolved authorities — the policy,
+/// factored out of the I/O so it is exhaustively unit-testable.
 ///
-/// - `actor_role` / `target_role`: community `relay_members` role, if any.
+/// - `target`: the target's community authority, when a guard rail needs it.
+///   A target with no `relay_members` row has no role.
 /// - `channel_role`: the actor's channel role, resolved by the caller only when
 ///   community authority does not apply and the action is channel-local.
 fn decide_authority(
-    actor_role: Option<&str>,
-    target_role: Option<&str>,
+    actor: &CommunityAuthority,
+    target: Option<&CommunityAuthority>,
     channel_role: Option<&str>,
     action: ModerationAction,
 ) -> anyhow::Result<ModerationAuthority> {
-    match actor_role {
+    match actor.role() {
         // Owner holds every capability, community-wide, with no guard rail.
-        Some("owner") => Ok(ModerationAuthority::CommunityOwner),
+        Some("owner") => return Ok(ModerationAuthority::CommunityOwner),
         // Admin holds every capability, but cannot ban/timeout the owner or a
         // fellow admin — only the owner may action an admin. The guard trips only
         // on a target *role* of owner/admin: a target with no `relay_members` row
@@ -162,21 +181,40 @@ fn decide_authority(
         // restriction; that remains benign, audited, and owner-reversible.
         Some("admin") => {
             if matches!(action, ModerationAction::Ban | ModerationAction::Timeout)
-                && matches!(target_role, Some("owner") | Some("admin"))
+                && matches!(
+                    target.and_then(CommunityAuthority::role),
+                    Some("owner") | Some("admin")
+                )
             {
-                anyhow::bail!("an admin cannot ban or time out a community owner or fellow admin");
+                return Err(ModerationDenied(
+                    "an admin cannot ban or time out a community owner or fellow admin",
+                )
+                .into());
             }
-            Ok(ModerationAuthority::CommunityAdmin)
+            return Ok(ModerationAuthority::CommunityAdmin);
         }
-        // Not a community owner/admin: channel owner/admin keep channel-local
-        // authority for DeleteMessage/Kick only.
-        _ => match (action, channel_role) {
-            (
-                ModerationAction::DeleteMessage | ModerationAction::Kick,
-                Some("owner") | Some("admin"),
-            ) => Ok(ModerationAuthority::ChannelRole),
-            _ => anyhow::bail!("moderator access required"),
-        },
+        _ => {}
+    }
+    let mut denial = "moderator access required";
+    if actor.has_grant(CommunityGrant::Moderator) && moderator_may(action) {
+        match target {
+            Some(t) if outranks_moderator(t) => {
+                denial = "a moderator cannot act on a community owner, admin or moderator";
+            }
+            Some(t) if t.role().is_none() && action != ModerationAction::DeleteMessage => {
+                denial = "the target is not a member of this community";
+            }
+            _ => return Ok(ModerationAuthority::CommunityModerator),
+        }
+    }
+    // A moderator's guard rail never removes channel-local authority they
+    // already hold as channel owner/admin.
+    match (action, channel_role) {
+        (
+            ModerationAction::DeleteMessage | ModerationAction::Kick,
+            Some("owner") | Some("admin"),
+        ) => Ok(ModerationAuthority::ChannelRole),
+        _ => Err(ModerationDenied(denial).into()),
     }
 }
 
@@ -197,6 +235,42 @@ mod tests {
         ModerationAction::ViewQueue,
     ];
 
+    fn standing(role: Option<&str>, moderator: bool) -> CommunityAuthority {
+        let grants = if moderator {
+            vec!["moderator".to_string()]
+        } else {
+            Vec::new()
+        };
+        CommunityAuthority::new(role, &grants)
+    }
+
+    fn decide(
+        actor: Option<&str>,
+        target: Option<&str>,
+        channel_role: Option<&str>,
+        action: ModerationAction,
+    ) -> anyhow::Result<ModerationAuthority> {
+        decide_authority(
+            &standing(actor, false),
+            Some(&standing(target, false)),
+            channel_role,
+            action,
+        )
+    }
+
+    fn moderator(
+        target: Option<CommunityAuthority>,
+        channel_role: Option<&str>,
+        action: ModerationAction,
+    ) -> anyhow::Result<ModerationAuthority> {
+        decide_authority(
+            &standing(Some("member"), true),
+            target.as_ref(),
+            channel_role,
+            action,
+        )
+    }
+
     fn ok(r: anyhow::Result<ModerationAuthority>) -> ModerationAuthority {
         r.expect("expected authorization")
     }
@@ -206,7 +280,7 @@ mod tests {
         for action in ALL_ACTIONS {
             // Even against another owner/admin target: the owner has no guard rail.
             assert_eq!(
-                ok(decide_authority(Some("owner"), Some("admin"), None, action)),
+                ok(decide(Some("owner"), Some("admin"), None, action)),
                 ModerationAuthority::CommunityOwner,
                 "owner must be authorized for {action:?}"
             );
@@ -218,17 +292,12 @@ mod tests {
         for action in ALL_ACTIONS {
             // Target is a plain member (or unknown) — admin holds every capability.
             assert_eq!(
-                ok(decide_authority(
-                    Some("admin"),
-                    Some("member"),
-                    None,
-                    action
-                )),
+                ok(decide(Some("admin"), Some("member"), None, action)),
                 ModerationAuthority::CommunityAdmin,
                 "admin must be authorized for {action:?} against a member"
             );
             assert_eq!(
-                ok(decide_authority(Some("admin"), None, None, action)),
+                ok(decide(Some("admin"), None, None, action)),
                 ModerationAuthority::CommunityAdmin,
                 "admin must be authorized for {action:?} against a non-member"
             );
@@ -240,7 +309,7 @@ mod tests {
         for target in ["owner", "admin"] {
             for action in [ModerationAction::Ban, ModerationAction::Timeout] {
                 assert!(
-                    decide_authority(Some("admin"), Some(target), None, action).is_err(),
+                    decide(Some("admin"), Some(target), None, action).is_err(),
                     "admin must not {action:?} a community {target}"
                 );
             }
@@ -254,18 +323,13 @@ mod tests {
         // *role*, never on a missing row.
         for action in [ModerationAction::Ban, ModerationAction::Timeout] {
             assert_eq!(
-                ok(decide_authority(Some("admin"), None, None, action)),
+                ok(decide(Some("admin"), None, None, action)),
                 ModerationAuthority::CommunityAdmin,
                 "admin must be able to {action:?} a non-member target"
             );
             // A plain member target is likewise fair game.
             assert_eq!(
-                ok(decide_authority(
-                    Some("admin"),
-                    Some("member"),
-                    None,
-                    action
-                )),
+                ok(decide(Some("admin"), Some("member"), None, action)),
                 ModerationAuthority::CommunityAdmin,
                 "admin must be able to {action:?} a plain member"
             );
@@ -285,7 +349,7 @@ mod tests {
             ModerationAction::ViewQueue,
         ] {
             assert_eq!(
-                ok(decide_authority(Some("admin"), Some("admin"), None, action)),
+                ok(decide(Some("admin"), Some("admin"), None, action)),
                 ModerationAuthority::CommunityAdmin,
                 "admin must be authorized for {action:?} even against an admin target"
             );
@@ -297,7 +361,7 @@ mod tests {
         for role in ["owner", "admin"] {
             for action in [ModerationAction::DeleteMessage, ModerationAction::Kick] {
                 assert_eq!(
-                    ok(decide_authority(None, None, Some(role), action)),
+                    ok(decide(None, None, Some(role), action)),
                     ModerationAuthority::ChannelRole,
                     "channel {role} must be authorized for {action:?}"
                 );
@@ -312,7 +376,7 @@ mod tests {
                 ModerationAction::ViewQueue,
             ] {
                 assert!(
-                    decide_authority(None, None, Some(role), action).is_err(),
+                    decide(None, None, Some(role), action).is_err(),
                     "channel {role} must NOT be authorized for community action {action:?}"
                 );
             }
@@ -323,13 +387,95 @@ mod tests {
     fn plain_channel_member_and_stranger_are_denied() {
         for action in ALL_ACTIONS {
             assert!(
-                decide_authority(None, None, Some("member"), action).is_err(),
+                decide(None, None, Some("member"), action).is_err(),
                 "channel member must be denied {action:?}"
             );
             assert!(
-                decide_authority(None, None, None, action).is_err(),
+                decide(None, None, None, action).is_err(),
                 "user with no role must be denied {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn moderator_holds_only_delete_and_timeouts_against_members() {
+        let member = || Some(standing(Some("member"), false));
+        for action in [
+            ModerationAction::DeleteMessage,
+            ModerationAction::Timeout,
+            ModerationAction::Untimeout,
+        ] {
+            assert_eq!(
+                ok(moderator(member(), None, action)),
+                ModerationAuthority::CommunityModerator,
+                "moderator must be authorized for {action:?} against a member"
+            );
+        }
+        for action in [
+            ModerationAction::Ban,
+            ModerationAction::Unban,
+            ModerationAction::Kick,
+            ModerationAction::ResolveReport,
+            ModerationAction::ViewQueue,
+        ] {
+            assert!(
+                moderator(member(), None, action).is_err(),
+                "moderator must not be authorized for {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn moderator_cannot_act_on_privileged_targets() {
+        for target in [
+            standing(Some("owner"), false),
+            standing(Some("admin"), false),
+            standing(Some("member"), true),
+        ] {
+            for action in [
+                ModerationAction::DeleteMessage,
+                ModerationAction::Timeout,
+                ModerationAction::Untimeout,
+            ] {
+                assert!(
+                    moderator(Some(target.clone()), None, action).is_err(),
+                    "moderator must not {action:?} {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moderator_times_out_only_community_members() {
+        let stranger = || Some(CommunityAuthority::default());
+        for action in [ModerationAction::Timeout, ModerationAction::Untimeout] {
+            assert!(
+                moderator(stranger(), None, action).is_err(),
+                "moderator must not {action:?} a non-member"
+            );
+        }
+        assert_eq!(
+            ok(moderator(stranger(), None, ModerationAction::DeleteMessage)),
+            ModerationAuthority::CommunityModerator,
+            "a departed member's message stays removable"
+        );
+    }
+
+    #[test]
+    fn moderator_who_is_channel_admin_keeps_channel_authority() {
+        let owner = Some(standing(Some("owner"), false));
+        assert!(moderator(owner.clone(), None, ModerationAction::DeleteMessage).is_err());
+        assert_eq!(
+            ok(moderator(
+                owner,
+                Some("admin"),
+                ModerationAction::DeleteMessage
+            )),
+            ModerationAuthority::ChannelRole,
+        );
+        assert_eq!(
+            ok(moderator(None, Some("admin"), ModerationAction::Kick)),
+            ModerationAuthority::ChannelRole,
+        );
     }
 }

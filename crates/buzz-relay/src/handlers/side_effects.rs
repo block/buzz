@@ -459,8 +459,9 @@ pub(crate) async fn authorized_standard_deletion_target(
 
 /// Whether `actor` may delete `author`'s event in `channel_id` with kind 9005:
 /// the author while still a member or the channel is open (a removed member
-/// of a private channel loses this), a channel owner/admin, or the owning
-/// human of the author agent, even when that human is not a channel member.
+/// of a private channel loses this), the owning human of the author agent
+/// (even when that human is not a channel member), or anyone the community
+/// moderation policy authorizes to delete messages in this channel.
 async fn may_delete_channel_event(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -486,13 +487,27 @@ async fn may_delete_channel_event(
     {
         return Ok(true);
     }
-    Ok(actor_is_channel_owner_or_admin(
-        &state.db.get_members(tenant.community(), channel_id).await?,
-        actor,
-    ) || state
+    if state
         .db
         .is_agent_owner(tenant.community(), author, actor)
-        .await?)
+        .await?
+    {
+        return Ok(true);
+    }
+    match super::moderation_authz::authorize_moderation_action(
+        tenant,
+        state,
+        actor,
+        Some(channel_id),
+        super::moderation_authz::ModerationTarget::Pubkey(author),
+        super::moderation_authz::ModerationAction::DeleteMessage,
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.is::<super::moderation_authz::ModerationDenied>() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Validate a standard NIP-09 deletion event before it is stored.
@@ -3578,15 +3593,37 @@ pub(crate) async fn persist_deletion(
             })
         })
         .collect::<anyhow::Result<_>>()?;
+    let actor = event.pubkey.to_bytes().to_vec();
+    let removed_author = match planned.first() {
+        Some(p) if is_group_deletion => moderated_author(tenant, state, &actor, &p.target).await?,
+        _ => None,
+    };
+    let reason_code = extract_tag_value(event, "reason_code");
+    let public_reason = extract_tag_value(event, "public_reason");
+    let audit = removed_author
+        .as_ref()
+        .map(|author| buzz_db::moderation::NewAction {
+            actor_pubkey: &actor,
+            action: "delete_message",
+            target_pubkey: Some(author),
+            target_event_id: planned.first().map(|p| p.id.as_slice()),
+            channel_id,
+            reason_code: reason_code.as_deref(),
+            public_reason: public_reason.as_deref(),
+            private_reason: None,
+            matched_principal: None,
+            actor_authority: None,
+        });
     let (stored, inserted, deleted, pin_lists) = state
         .db
-        .insert_deletion_event(
+        .insert_deletion_event_with_audit(
             tenant.community(),
             event,
             channel_id,
             thread_meta,
             &targets,
             &state.relay_keypair,
+            audit,
         )
         .await?;
     for list in &pin_lists {
@@ -3614,6 +3651,26 @@ pub(crate) async fn persist_deletion(
         }
     }
     Ok((stored, inserted || repaired))
+}
+
+/// The author of `target` when `actor` removes it as a moderator: neither its
+/// author nor the owner of its author agent.
+async fn moderated_author(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    actor: &[u8],
+    target: &StoredEvent,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let author = effective_message_author(&target.event, &state.relay_keypair.public_key());
+    if author == actor
+        || state
+            .db
+            .is_agent_owner(tenant.community(), &author, actor)
+            .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(author))
 }
 
 /// The kind 5 `e` targets that exist. Ingest has already checked authority over
@@ -3882,12 +3939,6 @@ fn has_moderation_delete_metadata(event: &Event) -> bool {
 
 fn author_delete_can_use_self_delete_path(author: &[u8], actor: &[u8], event: &Event) -> bool {
     author == actor && !has_moderation_delete_metadata(event)
-}
-
-fn actor_is_channel_owner_or_admin(members: &[MemberRecord], actor: &[u8]) -> bool {
-    members
-        .iter()
-        .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
 }
 
 #[cfg(test)]
@@ -5206,37 +5257,5 @@ mod tests {
         assert!(!author_delete_can_use_self_delete_path(
             &actor, &actor, &event
         ));
-    }
-
-    #[test]
-    fn member_role_is_not_owner_or_admin_for_moderation_metadata() {
-        let channel_id = Uuid::new_v4();
-        let actor = vec![7_u8; 32];
-        let members = vec![MemberRecord {
-            channel_id,
-            pubkey: actor.clone(),
-            role: "member".to_string(),
-            joined_at: chrono::Utc::now(),
-            invited_by: None,
-            removed_at: None,
-        }];
-
-        assert!(!actor_is_channel_owner_or_admin(&members, &actor));
-    }
-
-    #[test]
-    fn admin_role_is_owner_or_admin_for_moderation_metadata() {
-        let channel_id = Uuid::new_v4();
-        let actor = vec![7_u8; 32];
-        let members = vec![MemberRecord {
-            channel_id,
-            pubkey: actor.clone(),
-            role: "admin".to_string(),
-            joined_at: chrono::Utc::now(),
-            invited_by: None,
-            removed_at: None,
-        }];
-
-        assert!(actor_is_channel_owner_or_admin(&members, &actor));
     }
 }

@@ -10,8 +10,8 @@
 //! |------|----------------|----------------------------------------------------|
 //! | 9040 | Ban            | `community_bans` upsert, audit row, live disconnect (L4 fanout), restriction notice DM (L5) |
 //! | 9041 | Unban          | ban lift, audit row                                |
-//! | 9042 | Timeout        | `muted_until` upsert, audit row, notice DM         |
-//! | 9043 | Untimeout      | mute clear, audit row                              |
+//! | 9042 | Timeout        | `muted_until` upsert + audit row (one commit), notice DM |
+//! | 9043 | Untimeout      | mute clear + audit row (one commit)                |
 //! | 9044 | Resolve report | report status update, audit row, reporter notice DM; `delete`/`kick`/`ban` resolutions fan out through the existing 9005/9001 + 9040 paths |
 //!
 //! Targets (`p` tag pubkey, `report` tag row id) are resolved under the
@@ -318,9 +318,9 @@ async fn handle_timeout(
     .await
     .map_err(authz_denial)?;
 
-    state
+    let action_id = state
         .db
-        .timeout_community_member(
+        .timeout_community_member_with_audit(
             tenant.community(),
             &target,
             actor,
@@ -330,17 +330,6 @@ async fn handle_timeout(
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     state.invalidate_restrictions(tenant);
-
-    let action_id = insert_audit(
-        state,
-        tenant,
-        actor,
-        "timeout",
-        Some(&target),
-        None,
-        reason.as_deref(),
-    )
-    .await?;
 
     let public_reason = reason.clone().unwrap_or_default();
     if let Err(e) = send_moderation_notice(
@@ -387,15 +376,13 @@ async fn handle_untimeout(
 
     let cleared = state
         .db
-        .untimeout_community_member(tenant.community(), &target, actor)
+        .untimeout_community_member_with_audit(tenant.community(), &target, actor, "community")
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     if !cleared {
         return Err(invalid("member is not timed out"));
     }
     state.invalidate_restrictions(tenant);
-
-    insert_audit(state, tenant, actor, "untimeout", Some(&target), None, None).await?;
 
     info!(target_pubkey = %hex::encode(&target), "community timeout cleared");
     Ok(())

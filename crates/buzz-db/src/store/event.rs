@@ -2970,6 +2970,33 @@ impl Db {
         targets: &[crate::event::DeletionTarget<'_>],
         relay_signer: &nostr::Keys,
     ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
+        self.insert_deletion_event_with_audit(
+            community_id,
+            event,
+            channel_id,
+            thread_meta,
+            targets,
+            relay_signer,
+            None,
+        )
+        .await
+    }
+
+    /// [`Db::insert_deletion_event`] that also records `audit` in
+    /// `moderation_actions` in the same commit when the deletion is newly
+    /// stored, so a moderator's removal is never left unattributed.
+    #[allow(clippy::too_many_arguments)]
+    #[datastore_span(name = "insert_deletion_event_with_audit", system = "postgresql")]
+    pub async fn insert_deletion_event_with_audit(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+        targets: &[crate::event::DeletionTarget<'_>],
+        relay_signer: &nostr::Keys,
+        audit: Option<crate::moderation::NewAction<'_>>,
+    ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
             community_id,
@@ -2986,6 +3013,9 @@ impl Db {
         .await?;
         if inserted {
             crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+            if let Some(audit) = audit {
+                crate::moderation::insert_action_on(tx.conn(), community_id, audit).await?;
+            }
         }
         let mut deleted = Vec::with_capacity(targets.len());
         let mut messages = Vec::new();

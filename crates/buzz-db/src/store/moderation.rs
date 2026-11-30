@@ -560,7 +560,58 @@ pub async fn timeout_member(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    write_timeout(tx.conn(), community, pubkey, actor, muted_until, reason).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Upsert a timeout and insert its `timeout` audit row in one transaction,
+/// returning the audit row id. Neither commits without the other.
+pub async fn timeout_member_with_audit(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    actor: &[u8],
+    muted_until: DateTime<Utc>,
+    reason: Option<&str>,
+) -> Result<Uuid> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    write_timeout(tx.conn(), community, pubkey, actor, muted_until, reason).await?;
+    let action_id = insert_action_on(
+        tx.conn(),
+        community,
+        NewAction {
+            actor_pubkey: actor,
+            action: "timeout",
+            target_pubkey: Some(pubkey),
+            target_event_id: None,
+            channel_id: None,
+            reason_code: None,
+            public_reason: reason,
+            private_reason: None,
+            matched_principal: None,
+            actor_authority: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(action_id)
+}
+
+async fn write_timeout(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &[u8],
+    actor: &[u8],
+    muted_until: DateTime<Utc>,
+    reason: Option<&str>,
+) -> Result<()> {
+    crate::relay_invite::lock_admission(&mut *conn, community).await?;
     sqlx::query(
         r#"
         INSERT INTO community_bans (
@@ -578,10 +629,9 @@ pub async fn timeout_member(
     .bind(muted_until)
     .bind(reason)
     .bind(actor)
-    .execute(tx.conn())
+    .execute(&mut *conn)
     .await?;
-    crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community, pubkey).await?;
-    tx.commit().await?;
+    crate::relay_invite::revoke_banned_issuer_invites(conn, community, pubkey).await?;
     Ok(())
 }
 
@@ -798,12 +848,20 @@ pub async fn insert_action(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    crate::store::reference_check::require_optional_channel(
-        tx.conn(),
-        community,
-        action.channel_id,
-    )
-    .await?;
+    let id = insert_action_on(tx.conn(), community, action).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// [`insert_action`] on the caller's transaction, so the audit row commits
+/// with the action it records.
+pub(crate) async fn insert_action_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    action: NewAction<'_>,
+) -> Result<Uuid> {
+    crate::store::reference_check::require_optional_channel(conn, community, action.channel_id)
+        .await?;
     let row = sqlx::query(
         r#"
         INSERT INTO moderation_actions (
@@ -825,10 +883,8 @@ pub async fn insert_action(
     .bind(action.private_reason)
     .bind(action.matched_principal)
     .bind(action.actor_authority.unwrap_or("community"))
-    .fetch_one(tx.conn())
+    .fetch_one(&mut *conn)
     .await?;
-    tx.commit().await?;
-
     Ok(row.try_get("id")?)
 }
 
@@ -1045,6 +1101,20 @@ impl Db {
         reason: Option<&str>,
     ) -> Result<()> {
         timeout_member(&self.pool, community, pubkey, actor, muted_until, reason).await
+    }
+
+    /// Upsert a community timeout and its audit row atomically, returning the
+    /// audit row id.
+    #[datastore_span(name = "timeout_community_member_with_audit", system = "postgresql")]
+    pub async fn timeout_community_member_with_audit(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        actor: &[u8],
+        muted_until: DateTime<Utc>,
+        reason: Option<&str>,
+    ) -> Result<Uuid> {
+        timeout_member_with_audit(&self.pool, community, pubkey, actor, muted_until, reason).await
     }
 
     /// Clear a community timeout/write-block for a member pubkey.
