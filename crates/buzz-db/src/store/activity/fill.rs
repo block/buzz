@@ -227,7 +227,7 @@ impl Db {
                 match tokio::time::timeout_at(deadline, self.rebuild(community, wanting, deadline))
                     .await
                 {
-                    Ok(rebuilt) => rebuilt.map_err(|error| error.to_string()),
+                    Ok(rebuilt) => rebuilt.map_err(|error| error.kind()),
                     Err(_) => Ok(false),
                 }
             }
@@ -238,9 +238,9 @@ impl Db {
             Ok(false) => {
                 metrics::counter!("buzz_db_activity_repairs_unfinished_total").increment(1);
             }
-            Err(error) => {
+            Err(kind) => {
                 metrics::counter!("buzz_db_activity_repairs_skipped_total").increment(1);
-                tracing::debug!(%error, %community, "activity rows not rebuilt");
+                tracing::debug!(error_kind = %kind, %community, "activity rows not rebuilt");
             }
         }
     }
@@ -445,7 +445,7 @@ impl Db {
                     Ok(true) => break,
                     result if attempt < WARM_ATTEMPTS => {
                         if let Err(error) = result {
-                            tracing::debug!(%error, attempt, "activity warm batch failed");
+                            tracing::debug!(error_kind = %error.kind(), attempt, "activity warm batch failed");
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(
                             250 * u64::from(attempt),
