@@ -1050,10 +1050,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));
     }
 
-    // Emit kind:39000/39002 discovery events for channels that exist in the DB
-    // but don't have corresponding events (e.g. seeded via direct SQL inserts).
-    // Only runs when BUZZ_RECONCILE_CHANNELS=true (dev/CI environments).
-    // Production relays create channels through the event pipeline and don't need this.
+    // Republish discovery events (kinds 39000–39002) for every channel in the
+    // deployment's community that lacks any of them (e.g. seeded via direct
+    // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
+    // production relays use the lookback sweep above.
     if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
