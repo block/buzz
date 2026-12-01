@@ -1864,6 +1864,17 @@ impl DeletionStore {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            // The drain run still exits 0 and prints nothing for this
+            // request, so this line is what operators and monitors see.
+            // It follows the commit so it never reports a block that
+            // rolled back.
+            tracing::warn!(
+                request_id = %candidate.id,
+                community_id = %candidate.community_id,
+                stage = %candidate.stage,
+                blocked_reason = %message,
+                "community deletion request blocked at claim"
+            );
             return Ok(None);
         }
         let row = sqlx::query(
@@ -10421,6 +10432,80 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("count bystander rows");
             assert_eq!(kept, 1, "{table} keeps the bystander's row");
         }
+    }
+
+    /// A request the catalog check blocks at claim is logged once, after the
+    /// block commits, because the drain run that blocked it prints nothing
+    /// and exits 0. A block that rolls back is not logged.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn claim_logs_a_request_it_blocks() {
+        let (db, store, _scratch) = scratch_retiring_store("deletion_claim_log").await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        sqlx::query("DROP TABLE search_backfill")
+            .execute(&db.pool)
+            .await
+            .expect("drop a listed table");
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Only this module's records: sqlx may warn about a slow statement
+        // on a loaded runner.
+        let warnings = || -> Vec<serde_json::Value> {
+            logs.records()
+                .into_iter()
+                .filter(|record| record["target"] == "buzz_db::store::deletion")
+                .collect()
+        };
+
+        // A block that fails to commit is not reported.
+        sqlx::query(
+            "ALTER TABLE community_deletion_requests \
+             ADD CONSTRAINT test_refuse_block CHECK (blocked_at IS NULL) NOT VALID",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("refuse the block update");
+        store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect_err("the block update fails");
+        assert!(warnings().is_empty(), "{:?}", warnings());
+        sqlx::query("ALTER TABLE community_deletion_requests DROP CONSTRAINT test_refuse_block")
+            .execute(&db.pool)
+            .await
+            .expect("allow the block update");
+
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim");
+        assert!(claim.is_none(), "catalog drift blocks the claim");
+        let blocked = store.get(request.id).await.expect("load request");
+        let reason = blocked.blocked_reason.expect("blocked reason");
+        assert!(reason.contains("search_backfill"), "{reason}");
+
+        let logged = warnings();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let fields = &logged[0]["fields"];
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(
+            fields["message"],
+            "community deletion request blocked at claim"
+        );
+        assert_eq!(fields["request_id"], request.id.to_string());
+        assert_eq!(fields["community_id"], request.community_id.to_string());
+        assert_eq!(fields["stage"], "approved");
+        assert_eq!(fields["blocked_reason"], reason.as_str());
     }
 
     /// Scratch desired-state database and a store on it.
