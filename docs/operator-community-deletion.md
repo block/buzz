@@ -108,7 +108,10 @@ reports their objects with the `null` version id.
 5. Start one staffed manual run with
    `kubectl create job --from=cronjob/<cronjob-name> <job-name>`.
 6. Follow pod logs and re-run `buzz-admin deletions inspect <request-id>` to
-   verify lease, checkpoint, retry, blocked, and terminal state.
+   verify lease, checkpoint, retry, blocked, and terminal state. The logs are
+   JSON on stderr; by default each committed purge batch logs
+   `community deletion purge batch committed` with its `table`, `rows`, and
+   `elapsed_ms`. Setting `RUST_LOG` replaces the default filter.
 7. If a run fails or times out, fix the recorded dependency or permission
    failure. Do not add Kubernetes retries: the next scheduled drain consults the
    durable retry/checkpoint state and resumes only when the store allows it.
