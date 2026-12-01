@@ -1,6 +1,51 @@
 part of 'message_content_test.dart';
 
 void stackJourneyTests() {
+  testWidgets(
+    'opening a single iOS photo reuses its in-flight and cached preview',
+    (tester) async {
+      final response = Completer<http.Response>();
+      var requests = 0;
+      final client = MockClient((_) {
+        requests++;
+        return response.future;
+      });
+      await tester.pumpWidget(
+        _testable(
+          const MessageContent(
+            bubble: true,
+            content: '![Coast](https://example.com/ios-single-cache.png)',
+          ),
+          disableAnimations: true,
+          overrides: [mediaHttpClientProvider.overrideWithValue(client)],
+        ),
+      );
+      await tester.pump();
+      final card = find.byKey(const ValueKey('stack-card:0'));
+      final viewer = find.byType(MediaImageViewerPage);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(viewer, findsOneWidget);
+      response.complete(
+        http.Response.bytes(
+          base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPj/H4xhDABS0gn5PEa22gAAAABJRU5ErkJggg==',
+          ),
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(requests, 1);
+      Navigator.of(tester.element(viewer)).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(viewer, findsOneWidget);
+      expect(requests, 1);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   testWidgets('single photo announces loading and failure on its button', (
     tester,
   ) async {
