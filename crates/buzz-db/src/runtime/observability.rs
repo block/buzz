@@ -1636,7 +1636,11 @@ mod tests {
             .get_members_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
             .await;
         let _ = writer_db
-            .get_mention_names_for_event_write(Scope::Home(test_scope), &[vec![11; 32]], true)
+            .get_mention_names_for_event_write(
+                Scope::Home(test_scope),
+                &[vec![11; 32]],
+                &["https://issuer.example.org".to_owned()],
+            )
             .await;
         let _ = writer_db
             .huddle_started_link_exists_for_event_write(

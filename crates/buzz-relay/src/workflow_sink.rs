@@ -546,20 +546,20 @@ impl ActionSink for RelayActionSink {
                     .map_err(|e| ActionSinkError::Database(e.to_string()))?;
                 let member_pubkeys: Vec<Vec<u8>> =
                     members.iter().map(|m| m.pubkey.clone()).collect();
-                // Verified names count only where the community advertises
-                // them, matching profile search; leftover heads stay inert.
+                // Historical heads from revoked issuers must stay inert even
+                // when the community still advertises another issuer.
                 // A failed lookup fails the send like the reads around it,
                 // rather than silently dropping verified-only mentions.
-                let include_verified = crate::verified_profiles::try_discovery(&state, &tenant)
-                    .await
-                    .map_err(|e| ActionSinkError::Database(e.to_string()))?
-                    .is_some();
+                let verified_issuers =
+                    crate::verified_profiles::authorized_issuers(&state, &tenant)
+                        .await
+                        .map_err(|e| ActionSinkError::Database(e.to_string()))?;
                 let named_members = state
                     .db
                     .get_mention_names_for_event_write(
                         Scope::Home(tenant.community()),
                         &member_pubkeys,
-                        include_verified,
+                        &verified_issuers,
                     )
                     .await
                     .map_err(|e| ActionSinkError::Database(e.to_string()))?;
@@ -1118,13 +1118,19 @@ mod postgres_tests {
         let mut config = (*advertised.config).clone();
         config.relay_private_key = Some(advertised.relay_keypair.secret_key().to_secret_hex());
         config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-        config.nip_fi.communities =
-            crate::nip_fi_core::test_support::any_host("https://relay.example");
-        config.nip_fi.profile_policies = vec![buzz_db::verified_profiles::ProfilePolicy {
-            issuer: "https://issuer.test".to_owned(),
-            label: Some("Example".to_owned()),
-            refresh_seconds: 3600,
-        }];
+        config.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test_any_host(
+            "https://relay.example",
+            &["https://issuer.test"],
+        );
+        config.nip_fi.profile_policies =
+            ["https://issuer.test", "https://retired-issuer.example.org"]
+                .into_iter()
+                .map(|issuer| buzz_db::verified_profiles::ProfilePolicy {
+                    issuer: issuer.to_owned(),
+                    label: Some("Example".to_owned()),
+                    refresh_seconds: 3600,
+                })
+                .collect();
         advertised.config = Arc::new(config);
         Arc::new(advertised)
     }
@@ -1683,19 +1689,19 @@ mod postgres_tests {
         let verified = nostr::Keys::generate().public_key();
         let twin = nostr::Keys::generate().public_key();
         let outsider = nostr::Keys::generate().public_key();
+        let revoked = nostr::Keys::generate().public_key();
         for key in [twin, outsider] {
             state
                 .db
-                .ensure_user(community, &key.to_bytes())
+                .ensure_user(Scope::Home(community), &key.to_bytes())
                 .await
                 .expect("ensure user");
         }
-        for key in [verified, twin] {
+        for key in [verified, twin, revoked] {
             state
                 .db
                 .add_member(
-                    community,
-                    channel.id,
+                    Scope::Channel(community, channel.id),
                     &key.to_bytes(),
                     MemberRole::Member,
                     Some(&author_bytes),
@@ -1706,7 +1712,7 @@ mod postgres_tests {
         state
             .db
             .update_user_profile(
-                community,
+                Scope::Home(community),
                 &twin.to_bytes(),
                 Some("Alex Example"),
                 None,
@@ -1715,13 +1721,18 @@ mod postgres_tests {
             )
             .await
             .expect("ordinary name shadowing a verified alias");
-        for (key, username) in [(verified, "alex"), (outsider, "outsider")] {
+        for (key, username, issuer) in [
+            (verified, "alex", "https://issuer.test"),
+            (outsider, "outsider", "https://issuer.test"),
+            (revoked, "retired", "https://retired-issuer.example.org"),
+        ] {
             state
                 .db
                 .publish_verified_profile(
+                    Scope::Home(community),
                     buzz_db::verified_profiles::ProfileAdmission {
                         community,
-                        issuer: "https://identity.example.org",
+                        issuer,
                         pubkey: &key.to_hex(),
                         issued_at: Utc::now(),
                         admitted_at: Utc::now(),
@@ -1740,6 +1751,7 @@ mod postgres_tests {
         let other_community = match state
             .db
             .create_community_with_owner(
+                Scope::Fleet,
                 &format!("other-{}.example.org", Uuid::new_v4().simple()),
                 &author_hex,
                 &nostr::Keys::generate(),
@@ -1754,9 +1766,10 @@ mod postgres_tests {
         state
             .db
             .publish_verified_profile(
+                Scope::Home(other_community),
                 buzz_db::verified_profiles::ProfileAdmission {
                     community: other_community,
-                    issuer: "https://identity.example.org",
+                    issuer: "https://issuer.test",
                     pubkey: &verified.to_hex(),
                     issued_at: Utc::now(),
                     admitted_at: Utc::now(),
@@ -1839,6 +1852,14 @@ mod postgres_tests {
             "the first p tag attributes the message to its owner and is marked as attribution"
         );
         for (name, text, trigger, mentioned, authorized) in [
+            ("revoked-issuer", "@retired", "", false, false),
+            (
+                "active-and-revoked-issuers",
+                "@alex @retired",
+                "",
+                true,
+                true,
+            ),
             ("verified-username", "@alex", "", true, true),
             ("verified-username-mixed-case", "@ALEX", "", true, true),
             (
@@ -1911,9 +1932,69 @@ mod postgres_tests {
                 "{name}: delegated authority"
             );
         }
+        let mut database_state = (*advertised_test_state().await).clone();
+        let mut config = (*database_state.config).clone();
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        database_state.config = Arc::new(config);
+        let database_state = Arc::new(database_state);
+        database_state
+            .workflow_engine
+            .set_action_sink(Arc::new(RelayActionSink::new(&database_state)));
         state
             .db
-            .ensure_user(community, &verified.to_bytes())
+            .bind_nip_fi_issuers(
+                Scope::Home(community),
+                &[
+                    "https://issuer.test".to_owned(),
+                    "https://retired-issuer.example.org".to_owned(),
+                ],
+            )
+            .await
+            .expect("bind both issuers");
+        for (name, revoke, expected_mentions) in [
+            (
+                "both-issuers-authorized",
+                false,
+                vec![verified.to_hex(), revoked.to_hex()],
+            ),
+            ("issuer-revoked", true, vec![verified.to_hex()]),
+        ] {
+            if revoke {
+                state
+                    .db
+                    .unbind_nip_fi_issuer(
+                        Scope::Home(community),
+                        "https://retired-issuer.example.org",
+                        false,
+                    )
+                    .await
+                    .expect("revoke issuer");
+            }
+            let id = execute_send_message_workflow(
+                &database_state,
+                community,
+                channel.id,
+                &author_bytes,
+                name,
+                "@alex @retired",
+                "",
+            )
+            .await;
+            let event = load_event(&id).await;
+            assert_eq!(
+                tag_values(&event, "p"),
+                [vec![author_hex.clone()], expected_mentions.clone()].concat(),
+                "{name}: recipient tags follow current issuer bindings"
+            );
+            assert_eq!(
+                tag_values(&event, "buzz:workflow-mention"),
+                expected_mentions,
+                "{name}: delegated authority follows current issuer bindings"
+            );
+        }
+        state
+            .db
+            .ensure_user(Scope::Home(community), &verified.to_bytes())
             .await
             .expect("ensure ordinary profile user");
         for (name, text, ordinary_name) in [
@@ -1924,7 +2005,7 @@ mod postgres_tests {
             state
                 .db
                 .update_user_profile(
-                    community,
+                    Scope::Home(community),
                     &verified.to_bytes(),
                     Some(ordinary_name),
                     None,
@@ -1954,9 +2035,10 @@ mod postgres_tests {
         state
             .db
             .publish_verified_profile(
+                Scope::Home(community),
                 buzz_db::verified_profiles::ProfileAdmission {
                     community,
-                    issuer: "https://identity.example.org",
+                    issuer: "https://issuer.test",
                     pubkey: &twin.to_hex(),
                     issued_at: Utc::now(),
                     admitted_at: Utc::now(),
