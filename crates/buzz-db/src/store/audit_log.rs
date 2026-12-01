@@ -50,6 +50,20 @@ pub struct AuditLogHead {
     pub hash: Vec<u8>,
 }
 
+/// Why [`AuditLog::append`] failed. Nothing was written in any case.
+#[derive(Debug)]
+pub enum AuditAppendError<E> {
+    /// Community write admission failed. [`DbError::AccessDenied`] means the
+    /// community refused the write; any other error came from the admission
+    /// query itself (for example a lock or statement timeout).
+    Admission(DbError),
+    /// A chain query failed, or `build` returned a row that does not extend
+    /// the locked head ([`DbError::InvalidData`]).
+    Db(DbError),
+    /// `build` failed.
+    Build(E),
+}
+
 /// Handle to the audit log, over its own writer pool.
 ///
 /// The audit pool is separate from the serving writer pool, so a slow audit
@@ -92,27 +106,29 @@ impl AuditLog {
     ///
     /// In one transaction: admit the write to the community, take the
     /// community's chain lock, read the head, call `build` with it, and
-    /// insert the row `build` returns. `build` must return a row for
-    /// `community` with the next `seq`. Both locks are released on commit or
-    /// rollback, including when the future is dropped.
-    ///
-    /// Admission refusal is [`DbError::AccessDenied`]. A lock or statement
-    /// timeout surfaces as the database error, and nothing is written.
+    /// insert the row `build` returns. The row must extend the head: same
+    /// community, `seq` one past the head's (1 for an empty chain), and
+    /// `prev_hash` equal to the head's hash (`None` for an empty chain).
+    /// Both locks are released on commit or rollback, including when the
+    /// future is dropped.
     pub async fn append<E>(
         &self,
         community: CommunityId,
         build: impl FnOnce(Option<AuditLogHead>) -> std::result::Result<AuditLogRow, E>,
-    ) -> std::result::Result<AuditLogRow, E>
-    where
-        E: From<DbError>,
-    {
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
-        crate::deletion::guard_community_write(&mut tx, community).await?;
+    ) -> std::result::Result<AuditLogRow, AuditAppendError<E>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuditAppendError::Db(e.into()))?;
+        crate::deletion::guard_community_write(&mut tx, community)
+            .await
+            .map_err(AuditAppendError::Admission)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("{AUDIT_LOCK_NAMESPACE}{community}"))
             .execute(&mut *tx)
             .await
-            .map_err(DbError::from)?;
+            .map_err(|e| AuditAppendError::Db(e.into()))?;
 
         let head = sqlx::query_as::<_, (i64, Vec<u8>)>(
             "SELECT seq, hash FROM audit_log \
@@ -122,15 +138,23 @@ impl AuditLog {
         .bind(community.as_uuid())
         .fetch_optional(&mut *tx)
         .await
-        .map_err(DbError::from)?
+        .map_err(|e| AuditAppendError::Db(e.into()))?
         .map(|(seq, hash)| AuditLogHead { seq, hash });
 
-        let row = build(head)?;
+        let (next_seq, expected_prev) = match &head {
+            Some(head) => (head.seq + 1, Some(head.hash.clone())),
+            None => (1, None),
+        };
+        let row = build(head).map_err(AuditAppendError::Build)?;
         if row.community_id != *community.as_uuid() {
-            return Err(DbError::InvalidData(
+            return Err(AuditAppendError::Db(DbError::InvalidData(
                 "audit row belongs to another community's chain".into(),
-            )
-            .into());
+            )));
+        }
+        if row.seq != next_seq || row.prev_hash != expected_prev {
+            return Err(AuditAppendError::Db(DbError::InvalidData(
+                "audit row does not extend the chain head".into(),
+            )));
         }
 
         sqlx::query(
@@ -151,9 +175,11 @@ impl AuditLog {
         .bind(row.hash_version)
         .execute(&mut *tx)
         .await
-        .map_err(DbError::from)?;
+        .map_err(|e| AuditAppendError::Db(e.into()))?;
 
-        tx.commit().await.map_err(DbError::from)?;
+        tx.commit()
+            .await
+            .map_err(|e| AuditAppendError::Db(e.into()))?;
         Ok(row)
     }
 
@@ -257,6 +283,78 @@ mod postgres_tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn row(community: Uuid, seq: i64, prev_hash: Option<Vec<u8>>) -> AuditLogRow {
+        AuditLogRow {
+            community_id: community,
+            seq,
+            hash_version: 1,
+            hash: vec![seq as u8; 32],
+            prev_hash,
+            action: "event_created".into(),
+            actor_pubkey: None,
+            object_id: None,
+            detail: serde_json::json!({}),
+            created_at: Utc::now(),
+        }
+    }
+
+    /// `append` refuses a row that does not extend the locked head, and
+    /// writes nothing for it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn append_rejects_rows_that_do_not_extend_the_head() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&crate::test_support::database_url())
+            .await
+            .expect("connect test database");
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(id)
+            .bind(format!("audit-{id}.example"))
+            .execute(&pool)
+            .await
+            .expect("create community");
+        let community = CommunityId::from_uuid(id);
+        let log = AuditLog::from_pool(pool);
+
+        let first = row(id, 1, None);
+        let genesis_hash = first.hash.clone();
+        log.append(community, |head| {
+            assert_eq!(head, None);
+            Ok::<_, DbError>(first)
+        })
+        .await
+        .expect("append the first row");
+
+        let bad_rows = [
+            ("skipped seq", row(id, 3, Some(genesis_hash.clone()))),
+            ("repeated seq", row(id, 1, Some(genesis_hash.clone()))),
+            ("wrong prev_hash", row(id, 2, Some(vec![0xee; 32]))),
+            ("missing prev_hash", row(id, 2, None)),
+        ];
+        for (case, bad) in bad_rows {
+            let error = log
+                .append(community, |_| Ok::<_, DbError>(bad))
+                .await
+                .expect_err(case);
+            assert!(
+                matches!(error, AuditAppendError::Db(DbError::InvalidData(_))),
+                "{case}: {error:?}"
+            );
+        }
+
+        let rows = log.range(community, 1, i64::MAX).await.expect("read chain");
+        assert_eq!(rows.len(), 1, "a rejected row must not be written");
+        log.append(community, |head| {
+            let head = head.expect("chain head");
+            assert_eq!((head.seq, &head.hash), (1, &genesis_hash));
+            Ok::<_, DbError>(row(id, 2, Some(head.hash)))
+        })
+        .await
+        .expect("the next row still extends the chain");
+    }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]

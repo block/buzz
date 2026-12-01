@@ -3127,10 +3127,12 @@ async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::Ne
 /// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
 /// community refuses for good.
 fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    matches!(
-        error,
-        buzz_audit::AuditError::Database(e) if e.is_lock_timeout() || e.is_statement_cancelled()
-    )
+    match error {
+        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
+            e.is_lock_timeout() || e.is_statement_cancelled()
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -3965,7 +3967,7 @@ pub(crate) mod tests {
             detail: serde_json::json!({"test": "lock-timeout-retry"}),
         };
 
-        // Mirrors buzz_audit::service::AUDIT_LOCK_NAMESPACE.
+        // Mirrors buzz_db::audit_log::AUDIT_LOCK_NAMESPACE.
         let lock_key = format!("buzz_audit:{community_id}");
         let mut holder = observer.acquire().await.expect("acquire lock holder");
         match held {

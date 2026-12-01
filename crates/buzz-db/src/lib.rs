@@ -110,7 +110,7 @@ pub use store::{
 
 pub use allowlist::AllowlistEntry;
 pub use api_token::{ApiTokenRecord, TokenSummary};
-pub use audit_log::{AuditLog, AuditLogHead, AuditLogRow};
+pub use audit_log::{AuditAppendError, AuditLog, AuditLogHead, AuditLogRow};
 pub use community::{
     ArchivedCommunityRecord, CommunityRecord, CreateCommunityWithOwnerResult,
     CreatedCommunityRecord, EnsuredCommunityRecord, OwnedCommunityRecord, UnarchiveCommunityResult,

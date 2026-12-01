@@ -3,7 +3,7 @@ use tracing::{debug, warn};
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
-use buzz_db::{AuditLog, AuditLogRow};
+use buzz_db::{AuditAppendError, AuditLog, AuditLogRow};
 
 use crate::{
     action::AuditAction,
@@ -76,7 +76,12 @@ impl AuditService {
                 debug!(seq, "writing audit entry");
                 Ok::<_, AuditError>(AuditLogRow::from(audit_entry))
             })
-            .await?;
+            .await
+            .map_err(|error| match error {
+                AuditAppendError::Admission(e) => AuditError::Admission(e),
+                AuditAppendError::Db(e) => AuditError::Database(e),
+                AuditAppendError::Build(e) => e,
+            })?;
         audit_entry_from_row(row)
     }
 
@@ -194,7 +199,7 @@ mod postgres_tests {
     use crate::entry::NewAuditEntry;
     use buzz_db::AuditLog;
     use chrono::SubsecRound;
-    use sqlx::PgPool;
+    use sqlx::{Connection, PgPool};
     use std::sync::OnceLock;
     use tokio::sync::Mutex;
     use uuid::Uuid;
@@ -275,14 +280,29 @@ mod postgres_tests {
                 .execute(&pool)
                 .await
                 .expect("disable ordinary triggers");
-            let error = AuditService::new(AuditLog::from_pool(pool.clone()))
-                .log(new_entry(id, AuditAction::EventCreated))
+            // Hold the community's chain lock on another session. Admission
+            // runs first, so the refusal must arrive without waiting on it.
+            let mut chain_holder = sqlx::PgConnection::connect(&url)
                 .await
-                .expect_err("fenced audit append must reject before chain lock");
+                .expect("connect chain lock holder");
+            sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                .bind(format!("buzz_audit:{id}"))
+                .execute(&mut chain_holder)
+                .await
+                .expect("hold chain lock");
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                AuditService::new(AuditLog::from_pool(pool.clone()))
+                    .log(new_entry(id, AuditAction::EventCreated)),
+            )
+            .await
+            .expect("admission must refuse before waiting on the chain lock")
+            .expect_err("fenced audit append must reject before chain lock");
             assert!(
                 matches!(error, AuditError::Admission(buzz_db::DbError::AccessDenied(message)) if message.contains("write-fenced")),
                 "expected application admission failure"
             );
+            chain_holder.close().await.expect("release chain lock");
         }
         let entry = AuditService::new(AuditLog::from_pool(pool.clone()))
             .log(new_entry(active, AuditAction::EventCreated))

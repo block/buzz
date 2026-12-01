@@ -10,13 +10,17 @@ use thiserror::Error;
 /// community A's chain therefore cannot reveal a fact about community B.
 #[derive(Debug, Error)]
 pub enum AuditError {
-    /// A database operation failed. A lock or statement timeout means the
-    /// append rolled back and nothing was written.
-    #[error(transparent)]
-    Database(buzz_db::DbError),
+    /// A chain query failed, or a row did not extend the chain head. A lock
+    /// or statement timeout means the append rolled back and nothing was
+    /// written.
+    #[error("database error: {0}")]
+    Database(#[from] buzz_db::DbError),
 
-    /// The community refused the write ([`buzz_db::DbError::AccessDenied`]):
-    /// it is quiescing or fenced for deletion.
+    /// Community write admission failed before the chain lock was taken:
+    /// the community refused the write ([`buzz_db::DbError::AccessDenied`],
+    /// quiescing or fenced), or the admission query failed. The text is fixed
+    /// because the admission query reads `communities`; the inner error keeps
+    /// the type, so a lock or statement timeout can still be retried.
     #[error("audit write admission failed")]
     Admission(buzz_db::DbError),
 
@@ -74,36 +78,9 @@ impl buzz_db::error::DatastoreSpanError for AuditError {
     }
 }
 
-impl From<buzz_db::DbError> for AuditError {
-    fn from(error: buzz_db::DbError) -> Self {
-        match error {
-            buzz_db::DbError::AccessDenied(_) => Self::Admission(error),
-            other => Self::Database(other),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Only an admission refusal is `Admission`; the relay treats it as
-    /// terminal. Every other storage failure is `Database`, where the relay
-    /// looks for the timeouts it retries.
-    #[test]
-    fn db_errors_split_into_admission_and_database() {
-        let admission = AuditError::from(buzz_db::DbError::AccessDenied("fenced".into()));
-        assert!(matches!(
-            admission,
-            AuditError::Admission(buzz_db::DbError::AccessDenied(_))
-        ));
-
-        let database = AuditError::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
-        assert!(matches!(
-            database,
-            AuditError::Database(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))
-        ));
-    }
 
     /// The sanitization obligation for the conformance `audit_log` row: an error
     /// raised while verifying or appending to one community's chain must not let
@@ -134,6 +111,11 @@ mod tests {
             AuditError::Admission(buzz_db::DbError::AccessDenied(format!(
                 "community {community} is write-fenced"
             ))),
+            // A failed admission query: its database text names the
+            // `communities` table and must not reach the log line.
+            AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Protocol(format!(
+                "permission denied for table communities (community_id {community})"
+            )))),
         ];
 
         for err in &domain_errors {
