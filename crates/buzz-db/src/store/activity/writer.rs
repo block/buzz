@@ -455,7 +455,7 @@ fn enqueue(
 fn distrust_later(pool: sqlx::PgPool, community: CommunityId, channels: Vec<Uuid>) {
     tokio::spawn(async move {
         if let Err(error) = distrust(pool, community, channels).await {
-            tracing::warn!(%error, %community, "activity rows not marked unverified");
+            tracing::warn!(error_kind = %error.kind(), %community, "activity rows not marked unverified");
         }
     });
 }
@@ -489,7 +489,7 @@ async fn drain(draining: Draining) {
             let failed: Vec<(Uuid, bool)> = match write.await {
                 Ok(Ok(failed)) => failed,
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, %community, "activity rows not written");
+                    tracing::warn!(error_kind = %error.kind(), %community, "activity rows not written");
                     all(&channels)
                 }
                 Err(_) => {
@@ -685,7 +685,7 @@ async fn apply_staged(
                 sqlx::query("ROLLBACK TO SAVEPOINT activity_rows")
                     .execute(&mut *conn)
                     .await?;
-                tracing::warn!(%error, channel_id = %channel, people, "activity row update failed");
+                tracing::warn!(error_kind = %error.kind(), channel_id = %channel, people, "activity row update failed");
                 ok = false;
                 people_unwritten |= people;
             }
