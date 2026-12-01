@@ -1214,12 +1214,21 @@ fn target_readable_in_channel(
 }
 
 /// Resolve NIP-10 thread ancestry from e-tags.
+///
+/// A `root`/`reply` marked `e` tag whose id is not a full 64-hex event id is
+/// rejected rather than ignored: ignoring it would store an intended reply as
+/// a top-level post with no error to the sender.
 pub(crate) async fn resolve_nip10_thread_meta(
     community_id: CommunityId,
     event: &Event,
     channel_id: Uuid,
     state: &AppState,
 ) -> Result<Option<ThreadMetadataOwned>, IngestError> {
+    if let Some(marker) = buzz_core::nip10::first_malformed_thread_marker(&event.tags) {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {marker} e-tag must carry a full 64-character hex event id"
+        )));
+    }
     let markers = buzz_core::nip10::parse_thread_markers(&event.tags);
 
     let (root_hex, parent_hex) = match markers.resolve() {
