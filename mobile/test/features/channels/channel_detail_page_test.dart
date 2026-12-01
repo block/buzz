@@ -17322,6 +17322,39 @@ void main() {
       });
     }
 
+    testWidgets('opens links in the channel description', (tester) async {
+      final opened = <Object?>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/url_launcher'),
+        (call) async {
+          opened.add(call.arguments);
+          return true;
+        },
+      );
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [],
+          channel: _testChannel.copyWith(
+            description:
+                'Runbook https://example.com/runbook and [docs](https://example.org/docs)',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('dm-header-avatar')));
+      await tester.pumpAndSettle();
+
+      for (final (label, url) in [
+        ('https://example.com/runbook', 'https://example.com/runbook'),
+        ('docs', 'https://example.org/docs'),
+      ]) {
+        opened.clear();
+        await tester.tapAt(linkCenter(tester, label));
+        await tester.pumpAndSettle();
+        expect(opened.toString(), contains(url));
+      }
+    });
+
     testWidgets(
       'shows a tappable channel name and portraits without a member subtitle',
       (tester) async {
