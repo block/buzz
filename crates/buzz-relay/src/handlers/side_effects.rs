@@ -428,6 +428,12 @@ pub async fn handle_side_effects(
 /// the target exists.
 pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or not deletable by you";
 
+/// A deletion refused when its authority, rechecked at commit, no longer
+/// holds: the client's denial, not a relay failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{DELETION_TARGET_DENIED}")]
+pub(crate) struct DeletionRefused;
+
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
 /// is its effective author or that author's owning human; `None` when the
 /// target is missing or `actor` has no authority over it.
@@ -3669,7 +3675,7 @@ pub(crate) async fn persist_deletion(
         )
         .await
         .map_err(|e| match e {
-            buzz_db::DbError::AccessDenied(_) => anyhow::anyhow!(DELETION_TARGET_DENIED),
+            buzz_db::DbError::AccessDenied(_) => anyhow::Error::new(DeletionRefused),
             e => e.into(),
         })?;
     for list in &pin_lists {
