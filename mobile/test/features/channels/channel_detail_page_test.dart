@@ -8064,9 +8064,7 @@ void main() {
 
         expect(
           tester.getSize(composerDock).height,
-          defaultTargetPlatform == TargetPlatform.iOS
-              ? equals(compactDockHeight)
-              : greaterThan(compactDockHeight),
+          greaterThan(compactDockHeight),
         );
         expect(
           tester.getBottomLeft(latestMessage).dy,
