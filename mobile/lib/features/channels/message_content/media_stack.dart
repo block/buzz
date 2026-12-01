@@ -228,7 +228,9 @@ class _MessageImageStack extends HookConsumerWidget {
                     url: item.isVideo ? item.posterUrl! : item.url,
                     decodeWidth: decodeWidth,
                     fit: BoxFit.cover,
-                    semanticLabel: items[i].semanticLabel,
+                    semanticLabel: items.length == 1
+                        ? null
+                        : item.semanticLabel,
                     frameBuilder: (context, child, frame, synchronous) =>
                         frame != null || synchronous
                         ? child
@@ -291,6 +293,7 @@ class _MessageImageStack extends HookConsumerWidget {
               child: MessageLongPressTarget(
                 child: Semantics(
                   button: true,
+                  liveRegion: true,
                   label: items.single.semanticLabel,
                   child: InkWell(
                     key: ValueKey(
@@ -305,12 +308,10 @@ class _MessageImageStack extends HookConsumerWidget {
                       height: cardHeight + 2 * Grid.xs + Grid.half,
                       child: Align(
                         alignment: alignment,
-                        child: ExcludeSemantics(
-                          child: card(
-                            0,
-                            Matrix4.rotationZ(mirrored ? angle : -angle),
-                            1,
-                          ),
+                        child: card(
+                          0,
+                          Matrix4.rotationZ(mirrored ? angle : -angle),
+                          1,
                         ),
                       ),
                     ),

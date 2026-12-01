@@ -1,6 +1,36 @@
 part of 'message_content_test.dart';
 
 void stackJourneyTests() {
+  testWidgets('single photo announces loading and failure on its button', (
+    tester,
+  ) async {
+    final response = Completer<http.Response>();
+    await tester.pumpWidget(
+      _testable(
+        const MessageContent(
+          bubble: true,
+          content: '![Beach](https://example.com/state-test.jpg)',
+        ),
+        overrides: [
+          mediaHttpClientProvider.overrideWithValue(
+            MockClient((_) => response.future),
+          ),
+        ],
+      ),
+    );
+    void expectStatus(String status) {
+      final node = tester.getSemantics(find.bySemanticsLabel(RegExp(status)));
+      expect(node.label, contains('Beach'));
+      expect(node.flagsCollection.isLiveRegion, isTrue);
+      expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    }
+
+    expectStatus('Loading image');
+    response.complete(http.Response('', 404));
+    await tester.pumpAndSettle();
+    expectStatus('Image unavailable');
+  });
+
   testWidgets('single photo mirrors the tilt and opens from either side', (
     tester,
   ) async {
