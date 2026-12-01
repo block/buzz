@@ -6,6 +6,12 @@ use uuid::Uuid;
 
 use crate::{observability, CommunityTx, Db, Result, Scope};
 
+/// `carry_unread` intents ignored because the person's carryover had already
+/// closed. Each one is a scope that NIP-RS showed unread and the relay does
+/// not: a client that let another intent ahead of its carryover, a late
+/// retry, or a second device upgrading after the first.
+const CARRY_AFTER_CLOSE: &str = "buzz_db_carry_unread_after_close_total";
+
 pub(crate) fn event_id(value: &str) -> Option<Vec<u8>> {
     if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
         return None;
@@ -402,6 +408,8 @@ async fn apply_one(
         (ReadIntent::MarkUnread { .. }, None) => Change::Unread,
         (ReadIntent::CarryUnread { .. }, None) => {
             if !carry_open(tx, community, actor).await? {
+                // Still applied, so the client stops retrying it.
+                metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
                 return Ok(IntentOutcome::Applied);
             }
             Change::Unread

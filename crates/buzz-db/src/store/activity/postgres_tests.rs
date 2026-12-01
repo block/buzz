@@ -2289,8 +2289,25 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
     assert_eq!(f.intent(carry(unseen)).await, IntentOutcome::Blocked);
 
     // I read the conversation. A carryover that arrives after that, a late
-    // retry or another device's, changes nothing, here or anywhere else.
+    // retry or another device's, changes nothing, here or anywhere else, and
+    // each one ignored is counted.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let ignored = || {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == "buzz_db_carry_unread_after_close_total")
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(count) => count,
+                other => panic!("not a counter: {other:?}"),
+            })
+            .unwrap_or(0)
+    };
     assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+    assert_eq!(ignored(), 0);
     assert!(!f.conversation().await.unread);
     assert_eq!(
         f.intent(carry(f.target(None))).await,
@@ -2303,6 +2320,7 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
     };
     assert_eq!(f.intent(carry(elsewhere)).await, IntentOutcome::Applied);
     assert!(!f.row(&quiet.to_string()).await.unread);
+    assert_eq!(ignored(), 2);
     // The thread's flag from the carryover stands until the thread is read.
     assert!(f.row(&root.id.to_hex()).await.unread);
 }
