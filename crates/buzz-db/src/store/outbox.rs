@@ -15,12 +15,18 @@
 //! table, with no admission and no other table, that a worker runs on each
 //! shard to find work.
 //!
-//! Delivery is at least once. A claim leases its items: it moves each item's
+//! Delivery is at least once while a worker reaches the database within its
+//! lease. A lease that ends without a finish counts as an attempt, so an
+//! item with `max_attempts` 1 can be exhausted without a handler run if its
+//! worker stalls for a full lease. A claim leases its items: it moves each item's
 //! `next_attempt_at` to the end of the lease and stamps it with a new claim
 //! id. A worker that dies leaves its items due again when the lease ends.
 //! [`finish`] changes an item only while it still carries the claim id the
 //! worker was given and its lease has not ended, so a worker whose lease ran
-//! out changes nothing, whether or not another claim has taken the item.
+//! out changes nothing, whether or not another claim has taken the item. The
+//! one exception is a release, which reports no work: it hands back an item
+//! no other claim took, even after the lease ended, and the attempt is not
+//! counted.
 //!
 //! Every write runs under community admission (`docs/database.md`): writers
 //! pass their [`AdmittedTx`], and the claim, finish and prune paths admit the
@@ -482,6 +488,10 @@ type DueRow = (
 ///
 /// Returns an empty claim when the scope has no due items free to claim, or
 /// when the community's deletion has started.
+///
+/// A lease that ends without a finish or release counts as an attempt, the
+/// same as a crash; the worker releases a late batch at once, so this
+/// happens only when the release itself is delayed past the lease.
 pub async fn claim_due(
     pool: &PgPool,
     community: CommunityId,
@@ -604,9 +614,12 @@ async fn claim_in_scope(
 /// End `item`'s claim as `finish` says, in one admitted transaction.
 ///
 /// Changes nothing and returns [`Finished::Lost`] when the item no longer
-/// carries `item.claim_id`, when its lease has ended by the database clock
-/// at the moment the item's row is locked, or when the community's deletion
-/// has started.
+/// carries `item.claim_id` or is no longer pending, or when the community's
+/// deletion has started. Every finish but [`Finish::Release`] is also lost
+/// when its lease has ended by the database clock at the moment the item's
+/// row is locked. A release reports no work, so it may hand an item back
+/// after its lease ended, as long as no other claim took it; its attempt
+/// is then not counted.
 pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result<Finished> {
     let Some(mut tx) = crate::begin_community_sweep_transaction(
         pool,
@@ -617,11 +630,12 @@ pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result
     else {
         return Ok(Finished::Lost);
     };
-    // Lock the row, then check the lease in a second statement, against
-    // the clock at that moment. Postgres computes a locking SELECT's output
-    // before it waits for the lock and does not recompute it for a row the
-    // holder did not change, so a check in the locking statement would pass
-    // for a finish that waited past the end of the lease.
+    // Lock the row, then, except for a release, check the lease in a second
+    // statement against the clock at that moment. Postgres computes a
+    // locking SELECT's output before it waits for the lock and does not
+    // recompute it for a row the holder did not change, so a check in the
+    // locking statement would pass for a finish that waited past the end of
+    // the lease.
     let mut qb = QueryBuilder::<Postgres>::new("SELECT claim_id FROM outbox");
     push_scope(&mut qb, item.community, item.channel_id);
     qb.push(" AND id = ");
@@ -631,6 +645,7 @@ pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result
     qb.push(" AND state = 'pending' FOR UPDATE");
     let held: Option<Uuid> = qb.build_query_scalar().fetch_optional(tx.conn()).await?;
     let live = match held {
+        Some(_) if matches!(finish, Finish::Release { .. }) => true,
         Some(_) => {
             let mut qb = QueryBuilder::<Postgres>::new(
                 "SELECT COALESCE(next_attempt_at > clock_timestamp(), FALSE) FROM outbox",

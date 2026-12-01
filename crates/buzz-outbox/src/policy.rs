@@ -12,7 +12,11 @@ use crate::{ClaimedItem, Finish, Outcome};
 pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Shortest lease a worker takes.
-pub const MIN_LEASE: Duration = Duration::from_secs(1);
+pub const MIN_LEASE: Duration = Duration::from_secs(5);
+
+/// Shortest delay of a deferral. A deferral also waits at least the poll
+/// interval, so a handler that defers with no delay cannot spin the worker.
+pub const MIN_DEFER: Duration = Duration::from_secs(1);
 
 /// Longest gap a worker leaves between abandoning its handlers and the end
 /// of their lease.
@@ -52,6 +56,10 @@ pub struct Policy {
     /// Longest wait after repeated database errors. At least
     /// [`MIN_INTERVAL`].
     pub db_backoff_max: Duration,
+    /// How long the worker leaves out a community whose claims came back
+    /// empty, such as one whose deletion has started, so its due rows cannot
+    /// hide other scopes from the scan. At least [`MIN_INTERVAL`].
+    pub refused_skip: Duration,
 }
 
 impl Policy {
@@ -71,12 +79,14 @@ impl Policy {
             failed_retention: Duration::from_secs(7 * 24 * 60 * 60),
             prune_interval: Duration::from_secs(600),
             db_backoff_max: Duration::from_secs(60),
+            refused_skip: Duration::from_secs(60),
         }
     }
 
     /// This policy with its batch clamped to 1 to `MAX_BATCH`, its lease
     /// between [`MIN_LEASE`] and `MAX_INTERVAL`, and its poll interval,
-    /// prune interval and database backoff at least [`MIN_INTERVAL`]. A
+    /// prune interval, database backoff and refused-community skip at least
+    /// [`MIN_INTERVAL`]. A
     /// [`crate::Worker`] runs the normalized policy.
     pub fn normalized(self) -> Self {
         Self {
@@ -85,6 +95,7 @@ impl Policy {
             poll_interval: self.poll_interval.max(MIN_INTERVAL),
             prune_interval: self.prune_interval.max(MIN_INTERVAL),
             db_backoff_max: self.db_backoff_max.max(MIN_INTERVAL),
+            refused_skip: self.refused_skip.max(MIN_INTERVAL),
             ..self
         }
     }
@@ -125,7 +136,9 @@ impl Policy {
                 after: after.unwrap_or_else(|| self.retry_delay(item.id, item.attempt)),
                 error,
             },
-            Outcome::Defer { after } => Finish::Release { after },
+            Outcome::Defer { after } => Finish::Release {
+                after: after.max(self.poll_interval).max(MIN_DEFER),
+            },
             Outcome::Fail { error } => Finish::Fail { error },
         }
     }
@@ -183,6 +196,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             prune_interval: Duration::ZERO,
             db_backoff_max: Duration::ZERO,
+            refused_skip: Duration::ZERO,
             ..Policy::new("test.kind")
         }
         .normalized();
@@ -191,7 +205,8 @@ mod tests {
         assert_eq!(zero.poll_interval, MIN_INTERVAL);
         assert_eq!(zero.prune_interval, MIN_INTERVAL);
         assert_eq!(zero.db_backoff_max, MIN_INTERVAL);
-        assert_eq!(zero.lease_margin(), Duration::from_millis(100));
+        assert_eq!(zero.refused_skip, MIN_INTERVAL);
+        assert_eq!(zero.lease_margin(), Duration::from_millis(500));
 
         let huge = Policy {
             batch: i64::MAX,

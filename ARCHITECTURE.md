@@ -623,19 +623,30 @@ scope. It runs its `Handler` on every item of the batch at once, so the batch
 size is also the handler concurrency, and records each outcome: done
 (deleted, or kept as a record that holds its dedup key), retry with jittered
 exponential backoff, defer (due again later on the same attempt), or fail. A
-claim fails items that expired or used every attempt. The worker abandons
-handlers shortly before the lease ends and retries their items. A finish
-locks the item and changes it only while its claim still holds it and the
+claim fails items that expired or used every attempt. Each claim's deadline
+is its lease, less a margin, from just before the claim. The worker abandons
+a handler still running at its deadline and retries the item, and starts no
+handler after it: an item from a claim that came back late is released at
+once, which hands back its attempt. A finish locks the item and changes it
+only while its claim still holds it and, except for a release, while the
 lease has not ended by the database clock at that moment, so a worker whose
-lease ended changes nothing, whether or not another claim took the item.
-Delivery is at least once. Each `Policy` sets a kind's batch, lease, poll
-interval, backoff and record retention, with floors on every interval; the
-worker prunes old records itself, one scope at a time.
+lease ended records no work, whether or not another claim took the item. A
+release lands after the lease only if no other claim took the item. A lease
+that ends without a finish or release counts as an attempt, the same as a
+crash; the worker releases a late batch at once, so this happens only when
+the release itself is delayed past the lease. Delivery is at least once
+while a worker reaches the database within its lease; an item with
+`max_attempts` 1 can be exhausted without a handler run if its worker stalls
+for a full lease. Each `Policy` sets a kind's batch, lease, poll interval,
+backoff and record retention, with floors on every interval and the lease; a
+deferral waits at least the poll interval. The worker prunes old records
+itself, one scope at a time.
 
 Every claim, finish and prune runs under community admission, so a community
 whose deletion has started is refused and its rows go with the deletion
-purge. The scans apply no admission; the worker skips a community whose
-claims come back empty for a poll interval, so its rows cannot hide other
+purge. The scans apply no admission; the worker leaves a community whose
+claims come back empty out of its scans for a minute, and scans again at once
+when a full page of scopes yields nothing, so such rows cannot hide other
 scopes. The crate has no SQL: `Queue` is the storage seam, and `buzz_db::Db`
 implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
 `buzz_outbox_age_seconds{kind}`.

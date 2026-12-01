@@ -366,18 +366,25 @@ async fn retries_releases_and_defers_count_attempts() {
     assert!(!error.contains('\0') && error.contains('\u{FFFD}'));
 }
 
-/// A finish after its lease has ended changes nothing even when no other
-/// claim took the item, and the item stays claimable.
+/// A finish that reports work after its lease has ended changes nothing
+/// even when no other claim took the item. A release after the lease ended
+/// still hands the item back with its attempt, unless another claim took
+/// it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_finish_after_the_lease_is_lost_without_a_takeover() {
+async fn after_the_lease_only_an_untaken_release_lands() {
     let db = connect().await;
     let pool = db.pool();
     let kind = unique_kind();
     let community = create_community(pool).await;
+    let scope = (community, None);
     let payload = json!({});
-    assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
-    let expired = claim(pool, (community, None), &kind, Duration::ZERO)
+    let last_attempt = NewOutboxItem {
+        max_attempts: 1,
+        ..new_item(&kind, &payload)
+    };
+    assert!(enqueue(pool, community, &last_attempt).await);
+    let expired = claim(pool, scope, &kind, Duration::ZERO)
         .await
         .items
         .remove(0);
@@ -391,8 +398,9 @@ async fn a_finish_after_the_lease_is_lost_without_a_takeover() {
         Finish::Fail {
             error: "late".into(),
         },
-        Finish::Release {
+        Finish::Retry {
             after: Duration::ZERO,
+            error: "late".into(),
         },
     ] {
         assert_eq!(
@@ -403,11 +411,72 @@ async fn a_finish_after_the_lease_is_lost_without_a_takeover() {
         );
     }
     assert_eq!(row(pool, expired.id).await, before);
-    let again = claim(pool, (community, None), &kind, LEASE)
+
+    let release = Finish::Release {
+        after: Duration::ZERO,
+    };
+    assert_eq!(
+        outbox::finish(pool, &expired, release.clone())
+            .await
+            .expect("late release"),
+        Finished::Released
+    );
+    assert_eq!(
+        row(pool, expired.id).await,
+        ("pending".to_owned(), 0, None, None),
+        "the release restores the attempt"
+    );
+    let again = claim(pool, scope, &kind, Duration::ZERO).await;
+    assert!(again.abandoned.is_empty(), "{again:?}");
+    let again = again.items[0].clone();
+    assert_eq!((again.id, again.attempt), (expired.id, 1));
+
+    // The lease ended and another claim took the item: the release is lost.
+    sqlx::query("UPDATE outbox SET attempts = 0 WHERE id = $1")
+        .bind(again.id)
+        .execute(pool)
+        .await
+        .expect("leave an attempt for the takeover");
+    let taker = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    assert_eq!(taker.id, again.id);
+    assert_eq!(
+        outbox::finish(pool, &again, release)
+            .await
+            .expect("release after takeover"),
+        Finished::Lost
+    );
+    assert_eq!(
+        row(pool, taker.id).await,
+        ("pending".to_owned(), 1, Some(taker.claim_id), None)
+    );
+
+    // The lease of a last attempt ended and another claim exhausted the
+    // item: the release is lost and the item stays failed.
+    assert!(enqueue(pool, community, &last_attempt).await);
+    let stalled = claim(pool, scope, &kind, Duration::ZERO)
         .await
         .items
         .remove(0);
-    assert_eq!((again.id, again.attempt), (expired.id, 2));
+    let exhausted = claim(pool, scope, &kind, LEASE).await;
+    assert!(exhausted.items.is_empty(), "{exhausted:?}");
+    assert_eq!(exhausted.abandoned.len(), 1);
+    assert_eq!(exhausted.abandoned[0].reason, AbandonReason::Exhausted);
+    assert_eq!(
+        outbox::finish(
+            pool,
+            &stalled,
+            Finish::Release {
+                after: Duration::ZERO
+            }
+        )
+        .await
+        .expect("release after exhaustion"),
+        Finished::Lost
+    );
+    assert_eq!(
+        row(pool, stalled.id).await,
+        ("failed".to_owned(), 1, None, Some("exhausted".to_owned()))
+    );
 }
 
 /// A finish checks the lease after it locks the row, by the clock at that

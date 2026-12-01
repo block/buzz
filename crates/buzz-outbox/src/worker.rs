@@ -18,8 +18,11 @@ use crate::{
 /// records is removed over several passes instead of blocking the worker.
 const PRUNE_ROUNDS_PER_PASS: usize = 10;
 
-/// Scopes one tick, or one prune round, reads at most.
+/// Scopes one scan of a tick, or one prune round, reads at most.
 const SCOPES_PER_TICK: i64 = 16;
+
+/// Scans one tick makes at most, when full pages of scopes yield nothing.
+const SCANS_PER_TICK: usize = 4;
 
 /// Communities a worker skips at once.
 const MAX_SKIPPED: usize = 256;
@@ -35,7 +38,8 @@ pub struct TickReport {
     pub retried: usize,
     /// Items the handler deferred.
     pub deferred: usize,
-    /// Items released unattempted because the worker is stopping.
+    /// Items released unattempted because the worker is stopping or their
+    /// claim's deadline passed before their handler started.
     pub released: usize,
     /// Items failed by the handler or because their attempts ran out.
     pub failed: usize,
@@ -43,8 +47,9 @@ pub struct TickReport {
     pub abandoned: usize,
     /// Items whose claim was lost before they finished.
     pub lost: usize,
-    /// Whether more due items may be waiting: the tick took items, and the
-    /// batch ran out or a scope or the scan filled its limit.
+    /// Whether more due items may be waiting: the tick did work on items
+    /// (not only deferred or released them), and the batch ran out or a
+    /// scope or the scan filled its limit.
     pub more: bool,
 }
 
@@ -54,8 +59,9 @@ pub struct Worker<Q, H> {
     handler: H,
     policy: Policy,
     wake: Arc<Notify>,
-    /// Communities whose claims came back empty, skipped until the instant
-    /// beside each, so a fenced community's rows cannot hide other scopes.
+    /// Communities whose claims came back empty, left out of scans until
+    /// the instant beside each, so a fenced community's rows cannot hide
+    /// other scopes.
     skipped: Vec<(CommunityId, Instant)>,
 }
 
@@ -111,67 +117,86 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
     /// turn, run the handler on every claimed item at once, and record each
     /// outcome.
     ///
-    /// Handlers run until shortly before the lease ends, measured from just
-    /// before the first claim; a handler still running then is abandoned
-    /// and its item retried. On a database error the items already claimed
-    /// are still run and finished, then the first error is returned; items
-    /// a failed finish left behind wait out their lease and are claimed
-    /// again.
+    /// Each claim's deadline is its lease, less a margin, from just before
+    /// the claim. A handler still running at its deadline is abandoned and
+    /// its item retried; an item whose deadline passed before its handler
+    /// started, such as one from a claim that came back late, is released
+    /// with its attempt. A community whose claim comes back empty is left
+    /// out of scans for `refused_skip`, and when a full page of scopes
+    /// yields nothing because of such communities, the tick scans again at
+    /// once without them, a few times at most.
+    ///
+    /// On a database error the items already claimed are still run and
+    /// finished, then the first error is returned; items a failed finish
+    /// left behind wait out their lease and are claimed again.
     pub async fn tick(&mut self, shutdown: &CancellationToken) -> Result<TickReport, DbError> {
         let kind = self.policy.kind;
         let lease = self.policy.lease;
-        let started = Instant::now();
-        let deadline = started + lease - self.policy.lease_margin();
-        self.skipped.retain(|(_, until)| *until > started);
-        let skip: Vec<CommunityId> = self
-            .skipped
-            .iter()
-            .map(|(community, _)| *community)
-            .collect();
-        let scopes = self.queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await?;
+        let margin = self.policy.lease_margin();
+        let now = Instant::now();
+        self.skipped.retain(|(_, until)| *until > now);
 
         let mut report = TickReport::default();
         let mut error = None;
-        let mut items: Vec<ClaimedItem> = Vec::new();
-        let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
-        let share = (self.policy.batch / scope_count.max(1)).max(1);
+        let mut items: Vec<(ClaimedItem, Instant)> = Vec::new();
         let mut budget = self.policy.batch;
-        let mut filled = scope_count >= SCOPES_PER_TICK;
-        for scope in scopes {
-            if budget == 0 {
-                filled = true;
-                break;
-            }
-            let limit = share.min(budget);
-            let claim = match self.queue.claim(scope, kind, limit, lease).await {
-                Ok(claim) => claim,
-                Err(failure) => {
-                    error = Some(failure);
+        let mut filled = false;
+        for _ in 0..SCANS_PER_TICK {
+            let skip: Vec<CommunityId> = self
+                .skipped
+                .iter()
+                .map(|(community, _)| *community)
+                .collect();
+            let scopes = self.queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await?;
+            let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
+            let full_page = scope_count >= SCOPES_PER_TICK;
+            filled = full_page;
+            let share = (self.policy.batch / scope_count.max(1)).max(1);
+            let (mut took, mut refused) = (false, false);
+            for scope in scopes {
+                if budget == 0 {
+                    filled = true;
                     break;
                 }
-            };
-            let taken = claim.items.len() + claim.abandoned.len();
-            let taken_i64 = i64::try_from(taken).unwrap_or(i64::MAX);
-            budget = budget.saturating_sub(taken_i64);
-            filled |= taken_i64 >= limit;
-            if taken == 0 {
-                self.skip(scope.0, started + self.policy.poll_interval);
-            }
-            for abandoned in &claim.abandoned {
-                let outcome = match abandoned.reason {
-                    AbandonReason::Expired => "expired",
-                    AbandonReason::Exhausted => "exhausted",
+                let limit = share.min(budget);
+                let deadline = Instant::now() + lease - margin;
+                let claim = match self.queue.claim(scope, kind, limit, lease).await {
+                    Ok(claim) => claim,
+                    Err(failure) => {
+                        error = Some(failure);
+                        break;
+                    }
                 };
-                count(kind, outcome);
+                let taken = claim.items.len() + claim.abandoned.len();
+                let taken_i64 = i64::try_from(taken).unwrap_or(i64::MAX);
+                budget = budget.saturating_sub(taken_i64);
+                filled |= taken_i64 >= limit;
+                if taken == 0 {
+                    refused = true;
+                    self.skip(scope.0, Instant::now() + self.policy.refused_skip);
+                } else {
+                    took = true;
+                }
+                for abandoned in &claim.abandoned {
+                    let outcome = match abandoned.reason {
+                        AbandonReason::Expired => "expired",
+                        AbandonReason::Exhausted => "exhausted",
+                    };
+                    count(kind, outcome);
+                }
+                report.abandoned += claim.abandoned.len();
+                items.extend(claim.items.into_iter().map(|item| (item, deadline)));
             }
-            report.abandoned += claim.abandoned.len();
-            items.extend(claim.items);
+            // Scan again only when a full page held nothing but communities
+            // that are now skipped.
+            if error.is_some() || took || !full_page || !refused {
+                break;
+            }
         }
         report.claimed = items.len();
-        report.more = filled && report.claimed + report.abandoned > 0;
 
         let now = chrono::Utc::now();
-        for item in &items {
+        for (item, _) in &items {
             let age = (now - item.created_at).to_std().unwrap_or(Duration::ZERO);
             metrics::histogram!("buzz_outbox_age_seconds", "kind" => kind)
                 .record(age.as_secs_f64());
@@ -179,7 +204,7 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         let results = join_all(
             items
                 .iter()
-                .map(|item| self.run_item(item, deadline, shutdown)),
+                .map(|(item, deadline)| self.run_item(item, *deadline, shutdown)),
         )
         .await;
         for result in results {
@@ -202,22 +227,28 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
             *slot += 1;
             count(kind, outcome);
         }
+        // Deferred and released items are not due now, so they are no sign
+        // of more due work.
+        let progressed =
+            (report.claimed + report.abandoned).saturating_sub(report.deferred + report.released);
+        report.more = filled && progressed > 0;
         match error {
             Some(error) => Err(error),
             None => Ok(report),
         }
     }
 
-    /// Run the handler on `item` until `deadline`, unless the worker is
-    /// stopping, and finish the claim. Returns what the finish did and
-    /// whether the handler deferred the item.
+    /// Run the handler on `item` until `deadline` and finish the claim. An
+    /// item whose deadline has passed, or whose worker is stopping, is
+    /// released without calling the handler. Returns what the finish did
+    /// and whether the handler deferred the item.
     async fn run_item(
         &self,
         item: &ClaimedItem,
         deadline: Instant,
         shutdown: &CancellationToken,
     ) -> Result<(Finished, bool), DbError> {
-        let (finish, deferred) = if shutdown.is_cancelled() {
+        let (finish, deferred) = if shutdown.is_cancelled() || Instant::now() >= deadline {
             let release = Finish::Release {
                 after: Duration::ZERO,
             };

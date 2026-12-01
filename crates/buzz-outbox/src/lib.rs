@@ -8,10 +8,13 @@
 //! [`Policy`] sets the kind's batch size (which is also how many handlers
 //! run at once), lease, poll interval, backoff and retention.
 //!
-//! Delivery is at least once: a worker that stops or loses its lease mid-item
-//! leaves the item to be claimed again, so a handler must tolerate running
-//! the same item twice. The worker abandons a handler call before its lease
-//! ends, so it never finishes an item another claim may hold.
+//! Delivery is at least once while a worker reaches the database within its
+//! lease: a worker that stops or loses its lease mid-item leaves the item to
+//! be claimed again, so a handler must tolerate running the same item twice.
+//! A lease that ends without a finish counts as an attempt, so an item with
+//! `max_attempts` 1 can be exhausted without a handler run if its worker
+//! stalls for a full lease. The worker abandons a handler call before its
+//! lease ends, so it never finishes an item another claim may hold.
 //!
 //! The crate holds no SQL. [`Queue`] is the storage seam; [`buzz_db::Db`]
 //! implements it over `buzz_db::outbox`.
@@ -35,7 +38,7 @@ pub use buzz_db::DbError;
 mod policy;
 mod worker;
 
-pub use policy::{Policy, MIN_INTERVAL, MIN_LEASE};
+pub use policy::{Policy, MIN_DEFER, MIN_INTERVAL, MIN_LEASE};
 pub use worker::{TickReport, Worker};
 
 /// What a handler did with an item.
@@ -53,7 +56,8 @@ pub enum Outcome {
         after: Option<Duration>,
     },
     /// The work is not ready yet. The item is claimed again after `after`,
-    /// on the same attempt, so a deferral never uses up attempts.
+    /// on the same attempt, so a deferral never uses up attempts. The delay
+    /// is at least the policy's poll interval and [`MIN_DEFER`].
     Defer {
         /// Delay before the next claim.
         after: Duration,
@@ -69,7 +73,9 @@ pub enum Outcome {
 pub trait Handler: Send + Sync + 'static {
     /// Do the work `item` describes. Must tolerate seeing the same item
     /// again. The worker runs every item of a batch at once, and abandons
-    /// the call, retrying the item, shortly before the batch's lease ends.
+    /// the call, retrying the item, shortly before the claim's lease ends.
+    /// It starts no call once that deadline has passed; it releases the
+    /// item instead.
     fn handle(&self, item: &ClaimedItem) -> impl Future<Output = Outcome> + Send;
 }
 

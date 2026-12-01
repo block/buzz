@@ -22,6 +22,8 @@ struct FakeQueue {
     scans: Mutex<VecDeque<Result<Vec<Scope>, DbError>>>,
     /// `claim` answers in order; an empty claim once they run out.
     claims: Mutex<VecDeque<Claim>>,
+    /// How long each `claim` takes, in order; no time once they run out.
+    claim_delays: Mutex<VecDeque<Duration>>,
     /// When each scan ran, and the communities it skipped.
     scan_calls: Mutex<Vec<(Instant, Vec<CommunityId>)>>,
     /// The scope and limit of each claim.
@@ -99,6 +101,10 @@ impl Queue for Arc<FakeQueue> {
             .lock()
             .expect("claim calls")
             .push((scope, limit));
+        let delay = self.claim_delays.lock().expect("claim delays").pop_front();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self
             .claims
             .lock()
@@ -173,6 +179,9 @@ impl Handler for Arc<ScriptedHandler> {
             },
             Some("defer") => Outcome::Defer {
                 after: Duration::from_secs(7),
+            },
+            Some("defer0") => Outcome::Defer {
+                after: Duration::ZERO,
             },
             _ => Outcome::Fail { error: error() },
         }
@@ -421,8 +430,8 @@ async fn shutdown_releases_unstarted_items_and_lets_started_ones_finish() {
 }
 
 /// Claims take turns over the scanned scopes, each up to its share of the
-/// batch. A scope whose claim comes back empty, such as one in a fenced
-/// community, is skipped by the next scans until the poll interval passes.
+/// batch. A community whose claim comes back empty, such as a fenced one, is
+/// left out of later scans for `refused_skip`, across ticks.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn claims_share_the_batch_and_skip_empty_communities() {
     let full = |n: usize| Claim {
@@ -430,11 +439,7 @@ async fn claims_share_the_batch_and_skip_empty_communities() {
         abandoned: Vec::new(),
     };
     let queue = FakeQueue::new(
-        [
-            Ok(vec![scope(1), scope(2), scope(3)]),
-            Ok(vec![scope(1)]),
-            Ok(Vec::new()),
-        ],
+        [Ok(vec![scope(1), scope(2), scope(3)]), Ok(vec![scope(1)])],
         [full(3), Claim::default(), full(1), full(2)],
     );
     let policy = Policy {
@@ -454,8 +459,10 @@ async fn claims_share_the_batch_and_skip_empty_communities() {
     );
     let report = worker.tick(&shutdown).await.expect("second tick");
     assert_eq!((report.claimed, report.more), (2, false));
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
     worker.tick(&shutdown).await.expect("third tick");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    worker.tick(&shutdown).await.expect("fourth tick");
     let skips: Vec<Vec<CommunityId>> = queue
         .scan_calls
         .lock()
@@ -465,9 +472,210 @@ async fn claims_share_the_batch_and_skip_empty_communities() {
         .collect();
     assert_eq!(
         skips,
-        vec![Vec::new(), vec![scope(2).0], Vec::new()],
-        "the empty community is skipped until the poll interval passes"
+        vec![Vec::new(), vec![scope(2).0], vec![scope(2).0], Vec::new()],
+        "the empty community is skipped for a minute, across ticks"
     );
+}
+
+/// A claim that comes back after its deadline starts no handler: its items
+/// are released at once, so an item on its last attempt keeps that attempt
+/// and runs on the next claim instead of being exhausted.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_late_claim_releases_its_items_without_running_them() {
+    let first = item("done", 1);
+    let last = item("done", 3);
+    let queue = FakeQueue::new(
+        [Ok(vec![scope(1)]), Ok(vec![scope(1)])],
+        [
+            Claim {
+                items: vec![first.clone(), last.clone()],
+                abandoned: Vec::new(),
+            },
+            // The store hands the released item back on the same attempt.
+            Claim {
+                items: vec![last.clone()],
+                abandoned: Vec::new(),
+            },
+        ],
+    );
+    // The lease is 60 seconds and its margin 5, so a claim that takes the
+    // whole lease returns after the deadline.
+    queue
+        .claim_delays
+        .lock()
+        .expect("claim delays")
+        .push_back(Duration::from_secs(60));
+    let handler = Arc::new(ScriptedHandler::default());
+    let mut worker = Worker::new(Arc::clone(&queue), Arc::clone(&handler), policy());
+    let shutdown = CancellationToken::new();
+
+    let report = worker.tick(&shutdown).await.expect("late tick");
+    assert_eq!(
+        (report.claimed, report.released, report.more),
+        (2, 2, false)
+    );
+    assert!(
+        handler.starts.lock().expect("starts").is_empty(),
+        "no handler is polled after the deadline"
+    );
+    let release = Finish::Release {
+        after: Duration::ZERO,
+    };
+    assert_eq!(
+        queue.finishes(),
+        vec![(first.id, release.clone()), (last.id, release)]
+    );
+
+    let report = worker.tick(&shutdown).await.expect("next tick");
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert_eq!(handler.starts.lock().expect("starts").len(), 1);
+    assert_eq!(queue.finishes()[2], (last.id, Finish::Done { keep: true }));
+}
+
+/// A zero-delay deferral waits at least the poll interval and
+/// `MIN_DEFER`, and a batch of deferrals is no reason to claim again at
+/// once.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_deferral_waits_its_floor_and_does_not_hurry_the_loop() {
+    for (poll_interval, floor) in [
+        (Duration::from_secs(5), Duration::from_secs(5)),
+        (Duration::from_millis(100), crate::MIN_DEFER),
+    ] {
+        let items = vec![item("defer0", 1), item("defer0", 2)];
+        let queue = FakeQueue::serving(items.clone());
+        let policy = Policy {
+            batch: 2,
+            poll_interval,
+            ..policy()
+        };
+        let report = worker(&queue, policy)
+            .tick(&CancellationToken::new())
+            .await
+            .expect("tick");
+        assert_eq!((report.claimed, report.deferred), (2, 2));
+        assert!(!report.more, "a full batch of deferrals is not more work");
+        let release = Finish::Release { after: floor };
+        assert_eq!(
+            queue.finishes(),
+            vec![(items[0].id, release.clone()), (items[1].id, release)]
+        );
+    }
+}
+
+/// A queue whose 16 oldest due scopes belong to a fenced community, whose
+/// claims come back empty, and whose 17th scope, in another community,
+/// holds one due item. Scans honour `skip` and the page limit, as the store
+/// does.
+struct FencedQueue {
+    fenced: Vec<Scope>,
+    ready: Scope,
+    item: ClaimedItem,
+    finishes: Mutex<Vec<Uuid>>,
+}
+
+impl Queue for Arc<FencedQueue> {
+    async fn due_scopes(
+        &self,
+        _: &'static str,
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        let finished = !self.finishes.lock().expect("finishes").is_empty();
+        let ready = (!finished).then_some(self.ready);
+        Ok(self
+            .fenced
+            .iter()
+            .copied()
+            .chain(ready)
+            .filter(|(community, _)| !skip.contains(community))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    async fn claim(
+        &self,
+        scope: Scope,
+        _: &'static str,
+        _: i64,
+        _: Duration,
+    ) -> Result<Claim, DbError> {
+        let finished = !self.finishes.lock().expect("finishes").is_empty();
+        let items = if scope == self.ready && !finished {
+            vec![self.item.clone()]
+        } else {
+            Vec::new()
+        };
+        Ok(Claim {
+            items,
+            abandoned: Vec::new(),
+        })
+    }
+
+    async fn finish(&self, item: &ClaimedItem, _: Finish) -> Result<Finished, DbError> {
+        self.finishes.lock().expect("finishes").push(item.id);
+        Ok(Finished::Done)
+    }
+
+    async fn finished_scopes(
+        &self,
+        _: &'static str,
+        _: Duration,
+        _: Duration,
+        _: &[CommunityId],
+        _: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        Ok(Vec::new())
+    }
+
+    async fn prune(
+        &self,
+        _: Scope,
+        _: &'static str,
+        _: Duration,
+        _: Duration,
+        _: i64,
+    ) -> Result<u64, DbError> {
+        Ok(0)
+    }
+}
+
+/// A full page of scopes in a fenced community does not hide a ready scope
+/// behind it: the running worker scans again at once without the fenced
+/// community and runs the ready item while the fenced rows remain.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_fenced_community_does_not_starve_other_scopes() {
+    let fenced = scope(1).0;
+    let ready = (scope(2).0, Some(Uuid::from_u128(17)));
+    let mut ready_item = item("done", 1);
+    (ready_item.community, ready_item.channel_id) = ready;
+    let queue = Arc::new(FencedQueue {
+        fenced: (0..16)
+            .map(|n| (fenced, Some(Uuid::from_u128(n + 1))))
+            .collect(),
+        ready,
+        item: ready_item.clone(),
+        finishes: Mutex::new(Vec::new()),
+    });
+    let handler = Arc::new(ScriptedHandler::default());
+    let worker = Worker::new(Arc::clone(&queue), Arc::clone(&handler), policy());
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(worker.run(shutdown.clone()));
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *queue.finishes.lock().expect("finishes"),
+        vec![ready_item.id],
+        "the ready item runs in the first tick, with no time passing"
+    );
+    assert_eq!(handler.starts.lock().expect("starts").len(), 1);
+    assert_eq!(
+        queue.due_scopes(KIND, &[], 16).await.expect("scan"),
+        queue.fenced,
+        "the fenced rows remain due"
+    );
+    shutdown.cancel();
+    task.await.expect("worker stops");
 }
 
 /// Database errors back off exponentially up to the cap, and a wake does
