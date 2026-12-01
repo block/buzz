@@ -82,6 +82,11 @@ pub struct RelayInfo {
     /// [`crate::api::admin::admin_api_origin`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_api: Option<String>,
+    /// HTTPS origin of the webhook gateway's user API, advertised only when
+    /// configured. Lets clients discover where to configure provider
+    /// integrations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_gateway_api: Option<String>,
     /// Relay-owned GIF search integration. The descriptor is public and
     /// provider-agnostic; provider credentials remain server-side.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,6 +349,7 @@ impl RelayInfo {
             limitation: Some(relay_limitation(max_message_length, advertise_fi)),
             pairing_relay_url: pairing_relay_url.map(str::to_string),
             admin_api: admin_api.map(str::to_string),
+            webhook_gateway_api: None,
             gif,
             relay_self: relay_self.map(|s| s.to_string()),
             federated_identity,
@@ -494,6 +500,7 @@ pub(crate) async fn nip11_document(
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
@@ -1121,5 +1128,40 @@ mod tests {
     fn admin_api_advertised_as_https_for_non_loopback_host() {
         let advertised = admin_api_advertisement(Some(&admin_config("admin.example.com")));
         assert_eq!(advertised.as_deref(), Some("https://admin.example.com"));
+    }
+
+    #[test]
+    fn webhook_gateway_api_omitted_unless_set() {
+        let info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        assert!(info.webhook_gateway_api.is_none());
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert!(json.get("webhook_gateway_api").is_none());
+    }
+
+    #[test]
+    fn webhook_gateway_api_serialized_when_set() {
+        let mut info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        info.webhook_gateway_api = Some("https://gateway.example.org".to_string());
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(
+            json.get("webhook_gateway_api").and_then(|v| v.as_str()),
+            Some("https://gateway.example.org")
+        );
     }
 }
