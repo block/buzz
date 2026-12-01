@@ -101,6 +101,11 @@ a write that finishes under an already-admitted serving lease
 `guard_transaction_with_serving_lease`, which lets that exact unexpired lease
 complete while the community is `quiescing`. Keep it.
 
+A `CommunityTx` records the `Scope` it was admitted for. The begin helpers
+still take only a community, so they record that community's `Scope::Home`.
+That is a transitional default: it does not say which rows the transaction
+writes, and admission is still enforced by community.
+
 Helpers that take `&mut CommunityTx` reject a raw transaction at compile time,
 but crate code can still bypass the type, and no table has a database fence
 backstop (ARCHITECTURE.md § *Supported Writer Contract*). Every serving writer

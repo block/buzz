@@ -17,10 +17,17 @@ use crate::{DbError, Result};
 /// Its only constructors take the shared community admission lock (or
 /// validate a serving write lease) on the transaction they wrap, for the
 /// community of the scope they record, so construction and admission are one
-/// step. Write helpers take `&mut CommunityTx` and read the community and
-/// scope from it, so the compiler rejects a raw [`sqlx::Transaction`] or a
-/// transaction admitted for a different community. A [`Scope::Fleet`] scope
-/// names no community, so admission rejects it.
+/// step. Write helpers take `&mut CommunityTx` and read the community from
+/// it, so the compiler rejects a raw [`sqlx::Transaction`] or a transaction
+/// admitted for a different community. A [`Scope::Fleet`] scope names no
+/// community, so admission rejects it.
+///
+/// The constructors that take only a community, which today are all of them,
+/// record that community's [`Scope::Home`]. That is a default, not a
+/// statement about which rows the transaction writes: an event write admitted
+/// this way still writes its event's channel. Writers move to the scope they
+/// write one store area at a time. Until then, admission is enforced by
+/// community, as before.
 ///
 /// Outside this crate the value exposes neither the inner transaction nor its
 /// connection, so code there can't swap in another connection or run
@@ -69,11 +76,19 @@ use crate::{DbError, Result};
 /// }
 /// ```
 ///
-/// or by naming its private fields:
+/// Nor can it replace the transaction an admitted value wraps:
 ///
-/// ```compile_fail,E0451
-/// fn forge(tx: sqlx::Transaction<'static, sqlx::Postgres>, scope: buzz_db::Scope) -> buzz_db::CommunityTx {
-///     buzz_db::CommunityTx { tx, scope }
+/// ```compile_fail,E0616
+/// fn swap(admitted: &mut buzz_db::CommunityTx, raw: sqlx::Transaction<'static, sqlx::Postgres>) {
+///     admitted.tx = raw;
+/// }
+/// ```
+///
+/// or the scope it was admitted for:
+///
+/// ```compile_fail,E0616
+/// fn widen(admitted: &mut buzz_db::CommunityTx, scope: buzz_db::Scope) {
+///     admitted.scope = scope;
 /// }
 /// ```
 ///
@@ -183,7 +198,9 @@ impl CommunityTx {
     }
 
     /// The scope this transaction was admitted for. Its community is
-    /// [`CommunityTx::community`].
+    /// [`CommunityTx::community`]. A transaction opened with only a community
+    /// reports that community's [`Scope::Home`], whatever rows it writes; see
+    /// [`CommunityTx`].
     pub fn scope(&self) -> &Scope {
         &self.scope
     }

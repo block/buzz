@@ -150,6 +150,11 @@ async fn admission_records_the_scope_and_rejects_fleet() {
     assert_eq!(admitted.community(), community);
     admitted.rollback().await.unwrap();
 
+    // Community-only constructors record the community's home scope.
+    let event_write = db.begin_event_write_transaction(community).await.unwrap();
+    assert_eq!(event_write.scope(), &Scope::Home(community));
+    event_write.rollback().await.unwrap();
+
     let tx = db.pool().begin().await.unwrap();
     let fleet = CommunityTx::admit(tx, &store, Scope::Fleet).await;
     assert!(
