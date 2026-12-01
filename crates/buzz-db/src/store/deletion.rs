@@ -2613,9 +2613,9 @@ impl DeletionStore {
     /// own partition by `ctid` (see [`change_picked_rows`]). A unit with
     /// `lock_rows` locks what it picks; `FOR UPDATE` follows a row a
     /// concurrent write replaced to its newest version and holds it. Each
-    /// batch adds its rows to the unit's checkpoint, and a batch that changed
-    /// rows marks the attempt as one that made progress (see
-    /// `record_retry`). The unit is done, and its
+    /// batch adds its rows to the unit's checkpoint. A batch that changed
+    /// rows clears the request's retry streak and marks the attempt as one
+    /// that made progress (see `record_retry`). The unit is done, and its
     /// checkpoint completed, when the sweep finishes or an optional table is
     /// gone.
     async fn purge_in_batches(
@@ -2693,6 +2693,9 @@ impl DeletionStore {
             let full = picked >= limit;
             let done = !present || (walking.is_none() && !full);
             lock_lease_for_commit(&mut tx, token, generation).await?;
+            if changed > 0 {
+                reset_retry_streak_tx(&mut tx, token).await?;
+            }
             checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
             tx.commit().await?;
             tracing::info!(
@@ -2876,10 +2879,11 @@ impl DeletionStore {
     /// Persist a retryable unit failure and release the claim.
     ///
     /// The eighth consecutive failure at the same stage becomes a durable
-    /// block. A successful stage transition clears the streak, and a failed
-    /// attempt that committed a purge batch that changed rows starts it over
-    /// at zero, so only attempts without progress count; an operator may
-    /// use [`Self::unblock`] after remediating an exhausted dependency failure.
+    /// block. A successful stage transition clears the streak, and so does a
+    /// purge batch that changed rows. A failure in the stage and attempt that
+    /// committed such a batch records zero, so only attempts without progress
+    /// count; an operator may use [`Self::unblock`] after remediating an
+    /// exhausted dependency failure.
     pub async fn record_retry(
         &self,
         token: &LeaseToken,
@@ -2899,16 +2903,18 @@ impl DeletionStore {
         .fetch_one(&mut *tx)
         .await?;
         // Purge batches commit on their own, so a failed attempt may still
-        // have made progress (see `checkpoint_purge_progress_tx`).
+        // have made progress in this stage (see `checkpoint_purge_progress_tx`).
+        let stage_name = stage.to_string();
         let progressed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM community_deletion_checkpoints \
-             WHERE request_id = $1 AND (detail->>'progress_generation')::bigint = $2)",
+             WHERE request_id = $1 AND stage = $3 \
+               AND (detail->>'progress_generation')::bigint = $2)",
         )
         .bind(token.request_id)
         .bind(token.generation)
+        .bind(&stage_name)
         .fetch_one(&mut *tx)
         .await?;
-        let stage_name = stage.to_string();
         let consecutive_retries = if progressed {
             0
         } else if retry_stage.as_deref() == Some(stage_name.as_str()) {
@@ -4418,6 +4424,24 @@ async fn change_picked_rows(
         )));
     }
     Ok(affected)
+}
+
+/// Clear the request's retry streak after a purge batch that changed rows.
+/// The reset commits with the batch, so it holds even when the attempt ends
+/// without [`DeletionStore::record_retry`] (a lost lease or a shutdown). The
+/// caller holds the request row lock.
+async fn reset_retry_streak_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &LeaseToken,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE community_deletion_requests SET retry_count = 0 \
+         WHERE id = $1 AND retry_count <> 0",
+    )
+    .bind(token.request_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
@@ -10846,6 +10870,107 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             assert_eq!(observed.retry_count, attempt);
             assert_eq!(observed.blocked_reason.is_some(), attempt == 8);
         }
+    }
+
+    /// Purge progress clears the retry streak even when the attempt ends
+    /// without `record_retry`, and it counts only in its own stage. Seven
+    /// failures, then a productive batch and a lost lease: the successor's
+    /// failure records 1. Then a productive purge advances the stage, and a
+    /// failure at `postgres_purged` under the same lease records 1.
+    /// Mutation oracles: drop the batch's streak reset → the successor's
+    /// failure records 8 and blocks → RED; match progress in any stage → the
+    /// `postgres_purged` failure records 0 → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_progress_survives_a_lost_lease_and_stays_in_its_stage() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        seed_events_across_partitions(&db, community, 3).await;
+        sqlx::query("INSERT INTO search_backfill (community_id) VALUES ($1)")
+            .bind(community)
+            .execute(&db.pool)
+            .await
+            .expect("seed search backfill");
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let fence_generation = token.fence_generation;
+        let fail = |lease: LeaseToken, stage: DeletionStage| {
+            let store = store.clone();
+            async move {
+                store
+                    .record_retry(
+                        &lease,
+                        stage,
+                        "purge:users",
+                        "dependency unavailable",
+                        Duration::ZERO,
+                    )
+                    .await
+                    .expect("record retry");
+                store.get(lease.request_id).await.expect("load retry state")
+            }
+        };
+        let claim = |owner: String| {
+            let store = store.clone();
+            async move {
+                let claim = store
+                    .claim_specific(request.id, &owner, DEFAULT_LEASE_DURATION)
+                    .await
+                    .expect("claim retryable request")
+                    .expect("request remains claimable");
+                LeaseToken {
+                    fence_generation,
+                    ..claim.lease
+                }
+            }
+        };
+
+        let mut lease = token;
+        for attempt in 1..=7 {
+            let observed = fail(lease, DeletionStage::BindingsRemoved).await;
+            assert_eq!(observed.retry_count, attempt);
+            lease = claim(format!("executor-{attempt}")).await;
+        }
+        let unit = PurgeUnit {
+            action: PurgeAction::Delete,
+            table: "search_backfill",
+            predicate: "community_id = $1".to_owned(),
+            optional: false,
+            lock_rows: true,
+            checkpoint: "purge:search_backfill".to_owned(),
+        };
+        store
+            .purge_in_batches(&lease, fence_generation.expect("fenced"), &[], &unit, 2)
+            .await
+            .expect("search_backfill batch commits");
+        store
+            .stop_executor(Some(&lease), "executor-7")
+            .await
+            .expect("the lease is lost before record_retry");
+        let successor = claim("successor".to_owned()).await;
+        let observed = fail(successor, DeletionStage::BindingsRemoved).await;
+        assert_eq!(
+            observed.retry_count, 1,
+            "the committed batch cleared the streak"
+        );
+        assert!(observed.blocked_reason.is_none());
+
+        let lease = claim("purger".to_owned()).await;
+        let deleted = store
+            .purge_postgres_in_batches(&lease, 2)
+            .await
+            .expect("batched purge");
+        assert_eq!(deleted["events"], 3);
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::PostgresPurged
+        );
+        let observed = fail(lease, DeletionStage::PostgresPurged).await;
+        assert_eq!(
+            observed.retry_count, 1,
+            "purge progress does not count here"
+        );
+        assert_eq!(observed.retry_stage, Some(DeletionStage::PostgresPurged));
     }
 
     /// The search indexer's reset deletes every `search_backfill` row without
