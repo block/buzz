@@ -1,6 +1,17 @@
+import '../../shared/widgets/android_page_header.dart';
+import '../../shared/widgets/ios_glass_navigation_button.dart';
+
 import 'dart:async';
 
+import 'package:duo_kit/duo_kit.dart';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+
+import '../../shared/diagnostics/diagnostic_navigation_observer.dart';
+import '../../shared/widgets/adaptive_conversation_pane.dart';
+import '../../shared/widgets/duo_toolbar.dart';
+
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -14,6 +25,7 @@ import '../../shared/community/community_provider.dart';
 import '../../shared/me/default_agent.dart';
 import '../../shared/hosted/hosted_flow.dart';
 import '../../shared/hosted/hosted_flow_provider.dart';
+import '../../shared/identity_archives/identity_archives.dart';
 import '../../shared/identity_names/identity_names_provider.dart';
 import '../../shared/mentions/agent_identity_provider.dart';
 import '../../shared/profile/user_cache_provider.dart';
@@ -129,120 +141,185 @@ class _AgentsNavigation extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final communityId = ref.watch(activeCommunityProvider).asData?.value?.id;
     final heroController = useMemoized(HeroController.new);
+    final screenObserver = useMemoized(
+      ref.read(diagnosticScreenTrailProvider).observer,
+    );
+    useEffect(() => screenObserver.dispose, [screenObserver]);
     final navigator = useMemoized(() => GlobalKey<NavigatorState>(), [
       communityId,
     ]);
     if (identical(ModalRoute.of(context), _openAgentsRoute)) {
       _openAgentsNavigator = navigator;
     }
-    return NavigatorPopHandler<Channel>(
-      onPopWithResult: (result) {
-        if (navigator.currentState?.canPop() ?? false) {
-          navigator.currentState!.pop(result);
-        }
-      },
-      child: Navigator(
-        key: navigator,
-        observers: [heroController],
-        onGenerateRoute: (_) => MaterialPageRoute<void>(
-          builder: (listContext) => Material(
-            color: context.colors.surface,
-            child: AgentsPage(
-              controller: controller,
-              draft: draft,
-              createOnOpen: createOnOpen,
-              onClose: () => Navigator.of(context).pop(),
-              onCreated: (pubkey) async {
-                // Only a first agent becomes Bestie; continue into its chat.
-                final scope = ref.read(meSyncProvider);
-                bool current() =>
-                    context.mounted && ref.read(meSyncProvider) == scope;
-                final Channel channel;
-                try {
-                  if (await ref.read(defaultAgentProvider.future) != pubkey ||
-                      !current()) {
-                    return;
-                  }
-                  channel = await ref
-                      .read(channelActionsProvider)
-                      .openDm(pubkeys: [pubkey]);
-                } catch (error) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.maybeOf(context)?.showFeedbackSnackBar(
-                      SnackBar(
-                        content: Text(
-                          'Could not open the agent conversation. $error',
+    final toolbar = DuoToolbarScope.maybeOf(context);
+    return DuoToolbarScope(
+      strip: toolbar?.strip,
+      active:
+          (toolbar?.active ?? true) &&
+          (ModalRoute.isCurrentOf(context) ?? true),
+      child: NavigatorPopHandler<Channel>(
+        onPopWithResult: (result) {
+          if (navigator.currentState?.canPop() ?? false) {
+            navigator.currentState!.pop(result);
+          }
+        },
+        child: Navigator(
+          key: navigator,
+          observers: [heroController, screenObserver],
+          onGenerateRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => _AgentsWorkspace(
+              child: Builder(
+                builder: (listContext) => Material(
+                  color: context.colors.surface,
+                  child: AgentsPage(
+                    controller: controller,
+                    draft: draft,
+                    createOnOpen: createOnOpen,
+                    onClose: () => Navigator.of(context).pop(),
+                    onCreated: (pubkey) async {
+                      // Only a first agent becomes Bestie; continue into its chat.
+                      final scope = ref.read(meSyncProvider);
+                      bool current() =>
+                          context.mounted && ref.read(meSyncProvider) == scope;
+                      final Channel channel;
+                      try {
+                        if (await ref.read(defaultAgentProvider.future) !=
+                                pubkey ||
+                            !current()) {
+                          return;
+                        }
+                        channel = await ref
+                            .read(channelActionsProvider)
+                            .openDm(pubkeys: [pubkey]);
+                      } catch (error) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.maybeOf(
+                            context,
+                          )?.showFeedbackSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Could not open the agent conversation. $error',
+                              ),
+                            ),
+                            kind: ToastKind.error,
+                          );
+                        }
+                        return;
+                      }
+                      if (!current()) return;
+                      // The welcome is local decoration; never let it block the chat.
+                      try {
+                        await saveBestieWelcome(
+                          ref.read(savedPrefsProvider),
+                          scope,
+                          channel.id,
+                          pubkey,
+                        );
+                        ref.invalidate(bestieWelcomeProvider(channel.id));
+                      } catch (error) {
+                        debugPrint('agents: Bestie welcome not saved: $error');
+                      }
+                      // Close only the Agents stack, never a route opened above it.
+                      if (!context.mounted || !current()) return;
+                      if (ModalRoute.of(context)?.isCurrent ?? false) {
+                        Navigator.of(context).pop(channel);
+                      }
+                    },
+                    onSelect: (pubkey) async {
+                      final strip = DuoToolbarScope.maybeOf(listContext)?.strip;
+                      final wide =
+                          defaultTargetPlatform == TargetPlatform.iOS &&
+                          usesConversationPanes(
+                            listContext,
+                            strip: strip,
+                            windowSize:
+                                View.of(listContext).physicalSize /
+                                View.of(listContext).devicePixelRatio,
+                          );
+                      Widget profile({
+                        ValueChanged<Channel>? onOpenChannel,
+                        EdgeInsets contentPadding = EdgeInsets.zero,
+                      }) => UserProfileSheet(
+                        onOpenChannel: onOpenChannel,
+                        embedded: onOpenChannel != null,
+                        contentPadding: contentPadding,
+                        pubkey: pubkey,
+                        agentPresentation: true,
+                        agentSubtitleIcon:
+                            controller.agents.any(
+                              (agent) => agent['agent_pubkey'] == pubkey,
+                            )
+                            ? const AgentNavigationIcon(size: 16)
+                            : null,
+                        agentSubtitle:
+                            controller.agents.any(
+                              (agent) => agent['agent_pubkey'] == pubkey,
+                            )
+                            ? 'Builderbot agent'
+                            : agentLocationUnknown(
+                                ref.read(activeCommunityProvider).asData?.value,
+                                controller,
+                              )
+                            ? null
+                            : 'Manage on desktop',
+                        primaryActionsSpacing: Grid.md,
+                        contextualActions: (_) =>
+                            BestieAgentAction(pubkey: pubkey, compact: true),
+                        agentIdentity: (_) => AgentIdentitySections(
+                          pubkey: pubkey,
+                          controller: controller,
                         ),
-                      ),
-                      kind: ToastKind.error,
-                    );
-                  }
-                  return;
-                }
-                if (!current()) return;
-                // The welcome is local decoration; never let it block the chat.
-                try {
-                  await saveBestieWelcome(
-                    ref.read(savedPrefsProvider),
-                    scope,
-                    channel.id,
-                    pubkey,
-                  );
-                  ref.invalidate(bestieWelcomeProvider(channel.id));
-                } catch (error) {
-                  debugPrint('agents: Bestie welcome not saved: $error');
-                }
-                // Close only the Agents stack, never a route opened above it.
-                if (!context.mounted || !current()) return;
-                if (ModalRoute.of(context)?.isCurrent ?? false) {
-                  Navigator.of(context).pop(channel);
-                }
-              },
-              onSelect: (pubkey) async {
-                final channel = await showBuzzModalBottomSheet<Channel>(
-                  context: listContext,
-                  isScrollControlled: true,
-                  showDragHandle: false,
-                  showCloseButton: false,
-                  padBottom: false,
-                  builder: (_) => UserProfileSheet(
-                    pubkey: pubkey,
-                    agentPresentation: true,
-                    agentSubtitleIcon:
-                        controller.agents.any(
-                          (agent) => agent['agent_pubkey'] == pubkey,
-                        )
-                        ? const AgentNavigationIcon(size: 16)
-                        : null,
-                    agentSubtitle:
-                        controller.agents.any(
-                          (agent) => agent['agent_pubkey'] == pubkey,
-                        )
-                        ? 'Builderbot agent'
-                        : agentLocationUnknown(
-                            ref.read(activeCommunityProvider).asData?.value,
-                            controller,
-                          )
-                        ? null
-                        : 'Manage on desktop',
-                    primaryActionsSpacing: Grid.md,
-                    contextualActions: (_) =>
-                        BestieAgentAction(pubkey: pubkey, compact: true),
-                    agentIdentity: (_) => AgentIdentitySections(
-                      pubkey: pubkey,
-                      controller: controller,
-                    ),
-                    agentSettings: (_) => DeleteAgentAction(
-                      asSettingsRow: true,
-                      controller: controller,
-                      pubkey: pubkey,
-                    ),
+                        agentSettings: (_) => DeleteAgentAction(
+                          asSettingsRow: true,
+                          controller: controller,
+                          pubkey: pubkey,
+                        ),
+                      );
+                      if (wide) {
+                        await openConversationPane(listContext, pubkey, (
+                          paneContext,
+                        ) {
+                          final pane = DuoToolbarScope.maybeOf(paneContext)!;
+                          return DuoToolbarScope(
+                            strip: pane.strip,
+                            active: pane.active,
+                            child: FrostedScaffold(
+                              appBar: const FrostedAppBar(),
+                              body: SizedBox.expand(
+                                child: DuoSheetCloseScope(
+                                  inRail: true,
+                                  child: profile(
+                                    contentPadding: pane.contentInsets,
+                                    onOpenChannel: (channel) {
+                                      if (context.mounted) {
+                                        Navigator.of(context).pop(channel);
+                                      }
+                                    },
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        });
+                        return;
+                      }
+                      final channel = await showBuzzModalBottomSheet<Channel>(
+                        context: listContext,
+                        isScrollControlled: true,
+                        showDragHandle: false,
+                        showCloseButton: false,
+                        showRailCloseButton: true,
+                        padHorizontal: false,
+                        padBottom: false,
+                        builder: (_) => profile(),
+                      );
+                      if (channel != null && context.mounted) {
+                        Navigator.of(context).pop(channel);
+                      }
+                    },
                   ),
-                );
-                if (channel != null && context.mounted) {
-                  Navigator.of(context).pop(channel);
-                }
-              },
+                ),
+              ),
             ),
           ),
         ),
@@ -317,12 +394,22 @@ class AgentsPage extends HookConsumerWidget {
     final owned =
         registered.data ??
         (lastOwned.value?.$1 == scope ? lastOwned.value?.$2 : null);
-    final keys = {
-      ...?owned,
-      for (final entry
-          in ownedDirectory.asData?.value ?? <AgentDirectoryEntry>[])
-        entry.pubkey,
-    }.where((key) => !controller.deletedAgents.contains(key)).toList();
+    // Archived agents are not offered, as on desktop, where archiving an
+    // agent takes it out of the library.
+    final archived = ref.watch(hiddenArchivedIdentitiesProvider);
+    final keys =
+        {
+              ...?owned,
+              for (final entry
+                  in ownedDirectory.asData?.value ?? <AgentDirectoryEntry>[])
+                entry.pubkey,
+            }
+            .where(
+              (key) =>
+                  !controller.deletedAgents.contains(key) &&
+                  !archived.contains(key),
+            )
+            .toList();
     final names = watchIdentityNames(
       ref,
       keys,
@@ -363,6 +450,9 @@ class AgentsPage extends HookConsumerWidget {
       if (context.mounted) {
         attempt.value++;
         ref.invalidate(ownedAgentDirectoryProvider);
+        // A refresh also rereads archives: an agent restored elsewhere
+        // reappears, and one archived elsewhere leaves.
+        ref.invalidate(identityArchivesProvider);
       }
     }
 
@@ -565,17 +655,172 @@ class AgentsPage extends HookConsumerWidget {
       ],
     );
 
-    final headerStyle = context.textTheme.titleMedium?.copyWith(
-      fontSize: 22,
-      fontWeight: FontWeight.w600,
-      color: navigationPrimaryForeground(context),
+    final portrait = hasIosPortraitHeader(context);
+    final headerStyle = portrait
+        ? null
+        : context.textTheme.titleMedium?.copyWith(
+            fontSize: 22,
+            fontWeight: FontWeight.w600,
+            color: navigationPrimaryForeground(context),
+          );
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final topHeight = android
+        ? 0.0
+        : frostedAppBarHeight(
+            context,
+            nativeLargeTitle: !portrait,
+            useNativeNavigation: !portrait,
+            alignWithStatusRegion: portrait,
+            titleStyle: headerStyle,
+            bottomHeight: portrait ? 0 : Grid.xxs,
+          );
+    final body = SafeArea(
+      top: false,
+      child: Material(
+        color: Colors.transparent,
+        child: BeeRefreshIndicator(
+          edgeOffset: topHeight,
+          onRefresh: refresh,
+          child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: [
+              SliverToBoxAdapter(child: SizedBox(height: topHeight)),
+              if (signInNeeded)
+                SliverToBoxAdapter(
+                  child: ReconnectCapsule(
+                    inline: true,
+                    message: signingIn
+                        ? 'Finish sign-in in browser'
+                        : 'Reconnect to Builderlab',
+                    actionLabel: signingIn ? 'Cancel' : 'Sign in',
+                    destructiveAction: signingIn,
+                    onSignIn: () => unawaited(
+                      signingIn ? flow.leave() : flow.reconnectAccount(),
+                    ),
+                  ),
+                ),
+              SliverToBoxAdapter(
+                child: Column(
+                  children: [
+                    if (createOnOpen && (loading || signingIn))
+                      const LinearProgressIndicator(),
+                    if (createOnOpen &&
+                        supportsRemoteAgents(community) &&
+                        controller.failure.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(Grid.sm),
+                        child: Text(controller.failure),
+                      ),
+                    if (failed && keys.isEmpty)
+                      ListTile(
+                        title: const Text('Could not load agents'),
+                        trailing: TextButton(
+                          onPressed: refresh,
+                          child: const Text('Retry'),
+                        ),
+                      ),
+                    if (!loading && !failed && !needsSignIn && keys.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(Grid.sm),
+                        child: Text(
+                          'You haven’t added any agents yet.',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              AgentCardGrid(
+                itemCount: keys.length,
+                itemBuilder: (context, index) {
+                  final key = keys[index];
+                  final remote = controller.agents
+                      .where((row) => row['agent_pubkey'] == key)
+                      .firstOrNull;
+                  final editable =
+                      community != null &&
+                      supportsRemoteAgents(community) &&
+                      controller.owner == community.pubkey &&
+                      owned?.contains(key) == true &&
+                      controller.activeAgents.contains(key) &&
+                      remote != null;
+                  return AgentCard(
+                    key: ValueKey(key),
+                    name: names.labelFor(key),
+                    isBestie: key == bestie,
+                    imageUrl:
+                        profiles[key]?.avatarUrl ??
+                        ownedDirectory.asData?.value
+                            .where((entry) => entry.pubkey == key)
+                            .firstOrNull
+                            ?.avatarUrl,
+                    location: remote != null ? 'Remote' : null,
+                    onOpen: () => onSelect(key),
+                    footer: editable
+                        ? RemoteAgentModelControl(
+                            key: ValueKey('model-$key'),
+                            controller: controller,
+                            agent: remote,
+                            community: community,
+                            isCurrent: () =>
+                                ref
+                                    .read(activeCommunityProvider)
+                                    .asData
+                                    ?.value
+                                    ?.id ==
+                                community.id,
+                          )
+                        : null,
+                    subtitle: editable
+                        ? null
+                        : remote != null
+                        ? 'Builderbot agent'
+                        : needsSignIn
+                        ? null
+                        : 'Manage on desktop',
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
     );
-    final topHeight = frostedAppBarHeight(
-      context,
-      nativeLargeTitle: true,
-      titleStyle: headerStyle,
-      bottomHeight: Grid.xxs,
-    );
+    if (android) {
+      return Scaffold(
+        body: SafeArea(
+          top: true,
+          bottom: false,
+          child: Column(
+            children: [
+              SizedBox(
+                height: kToolbarHeight,
+                child: androidPageHeader(
+                  context,
+                  title: 'Agents',
+                  leading: IconButton(
+                    tooltip: 'Close agents',
+                    icon: const Icon(BuzzIcons.x),
+                    onPressed: onClose,
+                    style: androidNavigationButtonStyle(context),
+                  ),
+                  actions: [
+                    if (supportsRemoteAgents(community))
+                      IconButton(
+                        tooltip: 'Add agent',
+                        onPressed: addAgent,
+                        icon: const Icon(Icons.add),
+                        style: androidNavigationButtonStyle(context),
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(child: body),
+            ],
+          ),
+        ),
+      );
+    }
     return FrostedScaffold(
       backgroundColor: context.colors.surface,
       appBar: FrostedAppBar(
@@ -587,146 +832,50 @@ class AgentsPage extends HookConsumerWidget {
               onPressed: addAgent,
             ),
         ],
+        centerTitle: portrait,
         nativeTitle: 'Agents',
-        nativeLargeTitle: true,
+        nativeLargeTitle: !portrait,
+        useNativeNavigation: !portrait,
+        alignWithStatusRegion: portrait,
         automaticallyImplyLeading: false,
         nativeLeading: IosNavigationAction(
           label: 'Close agents',
           symbol: 'xmark',
           onPressed: onClose,
         ),
-        leading: IconButton(
-          tooltip: 'Close agents',
-          icon: const Icon(BuzzIcons.x),
-          onPressed: onClose,
-        ),
-        horizontalInset: Grid.gutter,
+        leading: portrait
+            ? IosGlassNavigationButton(
+                icon: IosGlassNavigationIcon.close,
+                semanticLabel: 'Close agents',
+                onPressed: onClose,
+              )
+            : IconButton(
+                tooltip: 'Close agents',
+                icon: const Icon(BuzzIcons.x),
+                onPressed: onClose,
+              ),
+        horizontalInset: portrait ? Grid.xxs : Grid.gutter,
 
         title: Text('Agents', style: headerStyle),
         titleStyle: headerStyle,
-        bottomHeight: Grid.xxs,
-        bottom: const SizedBox.expand(),
+        bottomHeight: portrait ? 0 : Grid.xxs,
+        bottom: portrait ? null : const SizedBox.expand(),
         actions: [
           if (supportsRemoteAgents(community))
-            IconButton(
-              tooltip: 'Add agent',
-              onPressed: addAgent,
-              icon: const Icon(Icons.add),
-            ),
+            portrait
+                ? IosGlassNavigationButton(
+                    icon: IosGlassNavigationIcon.plus,
+                    semanticLabel: 'Add agent',
+                    onPressed: addAgent,
+                  )
+                : IconButton(
+                    tooltip: 'Add agent',
+                    onPressed: addAgent,
+                    icon: const Icon(Icons.add),
+                  ),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: Material(
-          color: Colors.transparent,
-          child: BeeRefreshIndicator(
-            edgeOffset: topHeight,
-            onRefresh: refresh,
-            child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              slivers: [
-                SliverToBoxAdapter(child: SizedBox(height: topHeight)),
-                if (signInNeeded)
-                  SliverToBoxAdapter(
-                    child: ReconnectCapsule(
-                      inline: true,
-                      message: signingIn
-                          ? 'Finish sign-in in browser'
-                          : 'Reconnect to Builderlab',
-                      actionLabel: signingIn ? 'Cancel' : 'Sign in',
-                      destructiveAction: signingIn,
-                      onSignIn: () => unawaited(
-                        signingIn ? flow.leave() : flow.reconnectAccount(),
-                      ),
-                    ),
-                  ),
-                SliverToBoxAdapter(
-                  child: Column(
-                    children: [
-                      if (createOnOpen && (loading || signingIn))
-                        const LinearProgressIndicator(),
-                      if (createOnOpen &&
-                          supportsRemoteAgents(community) &&
-                          controller.failure.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.all(Grid.sm),
-                          child: Text(controller.failure),
-                        ),
-                      if (failed && keys.isEmpty)
-                        ListTile(
-                          title: const Text('Could not load agents'),
-                          trailing: TextButton(
-                            onPressed: refresh,
-                            child: const Text('Retry'),
-                          ),
-                        ),
-                      if (!loading && !failed && !needsSignIn && keys.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.all(Grid.sm),
-                          child: Text(
-                            'You haven’t added any agents yet.',
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                AgentCardGrid(
-                  itemCount: keys.length,
-                  itemBuilder: (context, index) {
-                    final key = keys[index];
-                    final remote = controller.agents
-                        .where((row) => row['agent_pubkey'] == key)
-                        .firstOrNull;
-                    final editable =
-                        community != null &&
-                        supportsRemoteAgents(community) &&
-                        controller.owner == community.pubkey &&
-                        owned?.contains(key) == true &&
-                        controller.activeAgents.contains(key) &&
-                        remote != null;
-                    return AgentCard(
-                      key: ValueKey(key),
-                      name: names.labelFor(key),
-                      isBestie: key == bestie,
-                      imageUrl:
-                          profiles[key]?.avatarUrl ??
-                          ownedDirectory.asData?.value
-                              .where((entry) => entry.pubkey == key)
-                              .firstOrNull
-                              ?.avatarUrl,
-                      location: remote != null ? 'Remote' : null,
-                      onOpen: () => onSelect(key),
-                      footer: editable
-                          ? RemoteAgentModelControl(
-                              key: ValueKey('model-$key'),
-                              controller: controller,
-                              agent: remote,
-                              community: community,
-                              isCurrent: () =>
-                                  ref
-                                      .read(activeCommunityProvider)
-                                      .asData
-                                      ?.value
-                                      ?.id ==
-                                  community.id,
-                            )
-                          : null,
-                      subtitle: editable
-                          ? null
-                          : remote != null
-                          ? 'Builderbot agent'
-                          : needsSignIn
-                          ? null
-                          : 'Manage on desktop',
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+      body: body,
     );
   }
 }
@@ -734,3 +883,29 @@ class AgentsPage extends HookConsumerWidget {
 /// Progress of opening a link's draft: waiting on gates, sign-in requested,
 /// sign-in seen running, or done.
 enum _DraftStep { wait, signInRequested, signingIn, done }
+
+class _AgentsWorkspace extends StatelessWidget {
+  const _AgentsWorkspace({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) =>
+      defaultTargetPlatform != TargetPlatform.iOS
+      ? child
+      : AdaptiveConversationDestination(
+          emptyLabel: 'Select an agent',
+          preferredListWidth:
+              (DuoToolbarScope.maybeOf(context)?.strip ??
+                      FoldGeometry.of(context).strip) !=
+                  null
+              ? 375
+              : null,
+          listWidthFraction:
+              (DuoToolbarScope.maybeOf(context)?.strip ??
+                      FoldGeometry.of(context).strip) !=
+                  null
+              ? null
+              : .5,
+          child: child,
+        );
+}

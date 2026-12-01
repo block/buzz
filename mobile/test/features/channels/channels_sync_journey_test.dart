@@ -1,7 +1,8 @@
 import 'dart:convert';
 
 import 'package:buzz/features/channels/channels_provider.dart';
-import 'package:buzz/features/channels/unread_badge/unread_badge_provider.dart';
+import 'package:buzz/features/channels/channel_unread.dart';
+import 'package:buzz/shared/read_state/read_state_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
 import 'package:fake_async/fake_async.dart';
@@ -15,6 +16,7 @@ import '../../helpers/fake_relay.dart';
 const _channel = '11111111-1111-4111-8111-111111111111';
 const _added = '22222222-2222-4222-8222-222222222222';
 const _third = '33333333-3333-4333-8333-333333333333';
+const _fourth = '55555555-5555-4555-8555-555555555555';
 const _dm = '44444444-4444-4444-8444-444444444444';
 
 void main() {
@@ -628,6 +630,13 @@ void main() {
         expect(channels.read().requireValue.single.name, 'general');
         expect(membershipReads(), 1);
 
+        // Control Center, Notification Center or a system alert passes
+        // through inactive without leaving the foreground: not a resume.
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        settle();
+        expect(membershipReads(), 1);
+
         // Backgrounded while the session is still connected through its
         // grace period: nothing is read until the app returns.
         async.elapse(const Duration(seconds: 58));
@@ -742,16 +751,45 @@ void main() {
         async.elapse(const Duration(minutes: 10));
         expect(membershipReads(), 7);
 
+        // The retry comes due while Control Center is open. That is still the
+        // foreground and no resume follows it, so the retry is not left to one.
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.paused);
+        async.elapse(const Duration(seconds: 1));
+        addChannel(_fourth, 'fourth');
+        failNextMembershipRead();
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        settle();
+        expect(membershipReads(), 8);
+        lifecycle(AppLifecycleState.inactive);
+        async.elapse(const Duration(seconds: 7));
+        lifecycle(AppLifecycleState.resumed);
+        settle();
+        expect(membershipReads(), 9);
+        expect(
+          names(),
+          unorderedEquals(['general', 'added', 'third', 'fourth']),
+        );
+        async.elapse(const Duration(minutes: 10));
+        expect(membershipReads(), 9);
+
         // The connection drops and a message lands in a quiet channel. The
         // unread catch-up after the reconnect fails, and is retried until the
         // channel shows as unread.
-        int unread() => container.read(unreadBadgeProvider).generalUnreadCount;
+        Set<String> unread() => computeUnreadChannelIds(
+          channels: container.read(channelsProvider).value!,
+          readState: container.read(readStateProvider),
+          channelsNotifier: container.read(channelsProvider.notifier),
+        );
         bool isCatchUp(Map<String, dynamic> f) =>
             f['since'] != null &&
             (f['kinds'] as List).contains(EventKind.streamMessage);
         int catchUps() =>
             relay.queries.where((filters) => filters.any(isCatchUp)).length;
-        expect(unread(), 0);
+        expect(unread(), isEmpty);
         final catchUpsBefore = catchUps();
         relay.failQuery(isCatchUp, body: '{"error":"query timed out"}');
         relay.drop();
@@ -767,10 +805,10 @@ void main() {
         ]);
         async.elapse(const Duration(seconds: 2));
         expect(catchUps(), catchUpsBefore + 1);
-        expect(unread(), 0);
+        expect(unread(), isEmpty);
         async.elapse(const Duration(seconds: 15));
         expect(catchUps(), catchUpsBefore + 2);
-        expect(unread(), 1);
+        expect(unread(), {_added});
         async.elapse(const Duration(minutes: 10));
         expect(catchUps(), catchUpsBefore + 2);
 
@@ -799,10 +837,10 @@ void main() {
           ]);
         async.elapse(const Duration(seconds: 2));
         expect(catchUps(), catchUpsBefore + 3);
-        expect(unread(), 1);
+        expect(unread(), {_added});
         async.elapse(const Duration(seconds: 15));
         expect(catchUps(), catchUpsBefore + 4);
-        expect(unread(), 2);
+        expect(unread(), {_added, _channel});
         async.elapse(const Duration(minutes: 10));
         expect(catchUps(), catchUpsBefore + 4);
       });

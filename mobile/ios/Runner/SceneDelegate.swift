@@ -14,10 +14,35 @@ class SceneDelegate: FlutterSceneDelegate {
     // URLs arrive here instead; warm links still use Flutter's forwarding.
     // Save the launch URL in the plugin before Dart subscribes to its stream.
     if let url = connectionOptions.urlContexts.first?.url {
-      AppLinks.shared.handleLink(url: url)
+      // A quick action link is for this bridge, not Dart.
+      if !HomeScreenShortcuts.shared.open(url) {
+        AppLinks.shared.handleLink(url: url)
+      }
     } else if let url = connectionOptions.userActivities
       .first(where: { $0.activityType == NSUserActivityTypeBrowsingWeb })?.webpageURL {
       AppLinks.shared.handleLink(url: url)
+    }
+    if let item = connectionOptions.shortcutItem {
+      HomeScreenShortcuts.shared.handle(item)
+    }
+  }
+
+  override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+    let links = URLContexts.filter { !HomeScreenShortcuts.shared.open($0.url) }
+    if !links.isEmpty {
+      super.scene(scene, openURLContexts: links)
+    }
+  }
+
+  override func windowScene(
+    _ windowScene: UIWindowScene,
+    performActionFor shortcutItem: UIApplicationShortcutItem,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    if HomeScreenShortcuts.shared.handle(shortcutItem) {
+      completionHandler(true)
+    } else {
+      super.windowScene(windowScene, performActionFor: shortcutItem, completionHandler: completionHandler)
     }
   }
 }

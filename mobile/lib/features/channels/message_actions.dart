@@ -23,10 +23,13 @@ import '../../shared/emoji/native_emoji_glyph.dart';
 import '../../shared/emoji/emoji_data_provider.dart';
 import '../../shared/widgets/sheet_action_section.dart';
 import '../../shared/widgets/modal_presentation.dart';
+import '../../shared/widgets/modal_scroll_handoff.dart';
 import '../../shared/reminders/remind_me_later_sheet.dart';
 import '../../shared/reminders/reminder_service.dart';
 import 'channel_management_provider.dart';
+import 'me/me_page.dart';
 import 'channels_provider.dart';
+import 'compose_bar.dart';
 import '../../shared/emoji/emoji_picker.dart';
 import 'reaction_row.dart';
 import '../../shared/emoji/recent_emoji_provider.dart';
@@ -36,6 +39,7 @@ import '../../shared/read_state/read_state_provider.dart';
 import 'thread_detail_page.dart';
 import 'thread_follows/thread_follows_provider.dart';
 import 'timeline_message.dart';
+import 'native_photo_zoom_preview.dart';
 import 'unread_badge/is_high_priority_event.dart';
 
 part 'message_actions/quick_reaction_row.dart';
@@ -70,6 +74,7 @@ Future<void> showMessageActions({
   required String channelId,
   required bool canManageMessage,
   List<TimelineMessage>? allMessages,
+  VoidCallback? onReply,
   List<TimelineReaction>? reactions,
   ValueChanged<String>? onToggleReaction,
   String? currentPubkey,
@@ -84,12 +89,18 @@ Future<void> showMessageActions({
   EdgeInsets popoverSpotlightPadding = const EdgeInsets.all(Grid.xxs),
 }) async {
   if (!context.mounted) return;
+  // A new message can rebuild the long-pressed row away while the sheet is
+  // up, so reactions go through the page rather than the row.
+  final pageContainer = ProviderScope.containerOf(context, listen: false);
+  final pickerContext = Navigator.of(context).context;
+  final stillCurrent = captureReactionCommunity(pageContainer);
   unawaited(HapticFeedback.mediumImpact());
   final restoreFocusOnCancel = composerFocusNode?.hasFocus ?? false;
   composerFocusNode?.unfocus();
 
   final selectedAction = await showBuzzModalBottomSheet<bool>(
     context: context,
+    nativeIosBarrier: true,
     isScrollControlled: true,
     showDragHandle: true,
     showCloseButton: false,
@@ -105,7 +116,7 @@ Future<void> showMessageActions({
           constraints: BoxConstraints(
             maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
           ),
-          child: SingleChildScrollView(
+          child: ModalScrollHandoff(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(
                 Grid.gutter,
@@ -121,8 +132,9 @@ Future<void> showMessageActions({
                     reactions: reactions ?? message.reactions,
                     onToggleReaction: onToggleReaction,
                     sheetContext: sheetContext,
-                    pageContext: context,
-                    pageRef: ref,
+                    pickerContext: pickerContext,
+                    pageContainer: pageContainer,
+                    stillCurrent: stillCurrent,
                   ),
                   SizedBox(height: message.isSystem ? Grid.xxs : Grid.xs),
                   if (!message.isSystem) ...[
@@ -131,6 +143,7 @@ Future<void> showMessageActions({
                       message: message,
                       channelId: channelId,
                       allMessages: allMessages,
+                      onReply: onReply,
                       currentPubkey: currentPubkey,
                       isMember: isMember,
                       isArchived: isArchived,
@@ -141,25 +154,45 @@ Future<void> showMessageActions({
                     // Triage: come back to this message later.
                     SheetActionSection(
                       children: [
-                        _MarkReadUnreadTile(
+                        _FollowThreadTile(
                           message: message,
                           channelId: channelId,
-                          currentPubkey: currentPubkey,
                         ),
-                        _FollowThreadTile(message: message),
                       ],
                     ),
                     SheetActionSection(
                       children: [
                         // Export: take the content out of the conversation.
                         ListTile(
-                          leading: const Icon(BuzzIcons.copy),
+                          leading: const AppListRowIcon(BuzzIcons.copy),
                           title: const Text('Copy text'),
                           onTap: () {
                             if (!_selectMessageAction(sheetContext)) return;
                             // Copy to clipboard
                             final data = ClipboardData(text: message.content);
                             Clipboard.setData(data);
+                          },
+                        ),
+                        ListTile(
+                          leading: const AppListRowIcon(
+                            BuzzIcons.messageCircle,
+                          ),
+                          title: const Text('Start Solo chat'),
+                          onTap: () {
+                            if (!_selectMessageAction(sheetContext)) return;
+                            unawaited(
+                              openSoloChatFromMessage(
+                                context,
+                                ref,
+                                channel: ref.read(
+                                  channelByIdProvider(channelId),
+                                ),
+                                channelId: channelId,
+                                messageId: message.id,
+                                threadRootId: message.rootId,
+                                content: message.content,
+                              ),
+                            );
                           },
                         ),
                       ],
@@ -169,20 +202,19 @@ Future<void> showMessageActions({
                     SheetActionSection(
                       children: [
                         ListTile(
-                          leading: const Icon(BuzzIcons.pencil),
+                          leading: const AppListRowIcon(BuzzIcons.pencil),
                           title: const Text('Edit message'),
                           onTap: () {
                             if (!_selectMessageAction(sheetContext)) return;
-                            _showEditSheet(
+                            showMessageEditSheet(
                               context: context,
-                              ref: ref,
                               message: message,
                               channelId: channelId,
                             );
                           },
                         ),
                         ListTile(
-                          leading: Icon(
+                          leading: AppListRowIcon(
                             BuzzIcons.trash2,
                             color: sheetContext.colors.error,
                           ),
@@ -227,6 +259,7 @@ void showImageActions({
 }) {
   showBuzzModalBottomSheet<void>(
     context: context,
+    nativeIosBarrier: true,
     isScrollControlled: true,
     showDragHandle: true,
     title: 'Image',
@@ -247,7 +280,7 @@ void showImageActions({
                 SheetActionSection(
                   children: [
                     ListTile(
-                      leading: const Icon(BuzzIcons.download),
+                      leading: const AppListRowIcon(BuzzIcons.download),
                       title: const Text('Save image'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();
@@ -255,7 +288,7 @@ void showImageActions({
                       },
                     ),
                     ListTile(
-                      leading: const Icon(BuzzIcons.share2),
+                      leading: const AppListRowIcon(BuzzIcons.share2),
                       title: const Text('Share image'),
                       onTap: () {
                         final renderBox =
@@ -276,7 +309,7 @@ void showImageActions({
                       },
                     ),
                     ListTile(
-                      leading: const Icon(BuzzIcons.link2),
+                      leading: const AppListRowIcon(BuzzIcons.link2),
                       title: const Text('Copy image link'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();
@@ -293,7 +326,7 @@ void showImageActions({
                   SheetActionSection(
                     children: [
                       ListTile(
-                        leading: Icon(
+                        leading: AppListRowIcon(
                           BuzzIcons.trash2,
                           color: sheetContext.colors.error,
                         ),
@@ -381,6 +414,42 @@ String downloadedImageFilename(String imageUrl, String? contentType) {
   return 'buzz-${DateTime.now().millisecondsSinceEpoch}$extension';
 }
 
+const _photoLibrarySaver = MethodChannel('buzz/photo_library_saver');
+
+Future<void> _saveImageToPhotos(WidgetRef ref, String imageUrl) async {
+  final needsPhotoLibraryPermission =
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      await requiresLegacyMediaStoragePermission();
+  if (needsPhotoLibraryPermission) {
+    final permission = await PhotoManager.requestPermissionExtend(
+      requestOption: const PermissionRequestOption(
+        iosAccessLevel: IosAccessLevel.addOnly,
+        androidPermission: AndroidPermission(
+          type: RequestType.image,
+          mediaLocation: false,
+        ),
+      ),
+    );
+    if (!permission.isAuth) {
+      throw const FileSystemException(
+        'Photo library permission was not granted.',
+      );
+    }
+  }
+  final image = await _downloadImage(ref, imageUrl);
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    // photo_manager reads the new asset back after writing it. Add-only access
+    // forbids that read, so iOS asks for full access and a completed save is
+    // reported as a failure. The native saver only writes.
+    await _photoLibrarySaver.invokeMethod<void>('saveImage', {
+      'bytes': image.bytes,
+      'filename': image.filename,
+    });
+  } else {
+    await PhotoManager.editor.saveImage(image.bytes, filename: image.filename);
+  }
+}
+
 Future<void> _saveImage(
   BuildContext context,
   WidgetRef ref,
@@ -388,27 +457,7 @@ Future<void> _saveImage(
 ) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   try {
-    final needsPhotoLibraryPermission =
-        defaultTargetPlatform == TargetPlatform.iOS ||
-        await requiresLegacyMediaStoragePermission();
-    if (needsPhotoLibraryPermission) {
-      final permission = await PhotoManager.requestPermissionExtend(
-        requestOption: const PermissionRequestOption(
-          iosAccessLevel: IosAccessLevel.addOnly,
-          androidPermission: AndroidPermission(
-            type: RequestType.image,
-            mediaLocation: false,
-          ),
-        ),
-      );
-      if (!permission.isAuth) {
-        throw const FileSystemException(
-          'Photo library permission was not granted.',
-        );
-      }
-    }
-    final image = await _downloadImage(ref, imageUrl);
-    await PhotoManager.editor.saveImage(image.bytes, filename: image.filename);
+    await _saveImageToPhotos(ref, imageUrl);
     messenger?.showFeedbackSnackBar(
       const SnackBar(content: Text('Saved to Photos')),
       kind: ToastKind.success,
@@ -421,6 +470,22 @@ Future<void> _saveImage(
   }
 }
 
+Future<void> _shareImageFile(
+  WidgetRef ref,
+  String imageUrl, {
+  Rect? shareOrigin,
+}) async {
+  final image = await _downloadImage(ref, imageUrl);
+  final directory = await getTemporaryDirectory();
+  final file = File(
+    '${directory.path}${Platform.pathSeparator}${image.filename}',
+  );
+  await file.writeAsBytes(image.bytes, flush: true);
+  await SharePlus.instance.share(
+    ShareParams(files: [XFile(file.path)], sharePositionOrigin: shareOrigin),
+  );
+}
+
 Future<void> _shareImage(
   BuildContext context,
   WidgetRef ref,
@@ -429,15 +494,7 @@ Future<void> _shareImage(
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   try {
-    final image = await _downloadImage(ref, imageUrl);
-    final directory = await getTemporaryDirectory();
-    final file = File(
-      '${directory.path}${Platform.pathSeparator}${image.filename}',
-    );
-    await file.writeAsBytes(image.bytes, flush: true);
-    await SharePlus.instance.share(
-      ShareParams(files: [XFile(file.path)], sharePositionOrigin: shareOrigin),
-    );
+    await _shareImageFile(ref, imageUrl, shareOrigin: shareOrigin);
   } catch (_) {
     messenger?.showFeedbackSnackBar(
       const SnackBar(content: Text('Could not share image')),
@@ -445,6 +502,53 @@ Future<void> _shareImage(
     );
   }
 }
+
+/// Reuses the gallery's downloads, permissions and message authority for UIKit.
+/// [canManageMessage] is read when the gallery opens and before a delete.
+NativePhotoActions nativeImageActions({
+  required BuildContext context,
+  required WidgetRef ref,
+  required TimelineMessage message,
+  required String channelId,
+  required bool Function() canManageMessage,
+}) => NativePhotoActions(
+  canDelete: canManageMessage,
+  perform: (action, url) async {
+    if (!context.mounted) return 'This message is no longer available';
+    try {
+      switch (action) {
+        case 'save':
+          await _saveImageToPhotos(ref, url);
+          return 'Saved to Photos';
+        case 'share':
+          final size = MediaQuery.sizeOf(context);
+          await _shareImageFile(
+            ref,
+            url,
+            shareOrigin: Rect.fromLTWH(
+              size.width - 60,
+              size.height - 100,
+              44,
+              44,
+            ),
+          );
+          return null;
+        case 'copy':
+          await Clipboard.setData(ClipboardData(text: url));
+          return 'Image link copied';
+        case 'delete':
+          if (!canManageMessage()) return 'You cannot delete this message';
+          await ref
+              .read(channelActionsProvider)
+              .deleteMessage(channelId: channelId, eventId: message.id);
+          return null;
+      }
+    } catch (_) {
+      return 'Could not $action image';
+    }
+    return null;
+  },
+);
 
 /// Whether the actions menu should offer **Mark read** for `message`.
 ///
@@ -467,7 +571,14 @@ bool messageActionShowsUnread(
       channel != null &&
       readByChannelCatchUp(
         isDm: channel.isDm,
-        isReply: message.parentId != null,
+        // A message also sent to the channel is read only by its own mark,
+        // with or without a parent.
+        isReply:
+            message.parentId != null ||
+            message.tags.any(
+              (tag) =>
+                  tag.length >= 2 && tag[0] == 'broadcast' && tag[1] == '1',
+            ),
         highPriority: isHighPriorityEvent(message.tags, readerPubkey),
       );
   return isMessageUnread(
@@ -496,18 +607,12 @@ String messageLinkFor({
 class _MarkReadUnreadTile extends ConsumerWidget {
   final TimelineMessage message;
   final String channelId;
-  final String? currentPubkey;
 
-  const _MarkReadUnreadTile({
-    required this.message,
-    required this.channelId,
-    required this.currentPubkey,
-  });
+  const _MarkReadUnreadTile({required this.message, required this.channelId});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final readState = ref.watch(readStateProvider);
-    if (!readState.isReady) return const SizedBox.shrink();
 
     final unread = messageActionShowsUnread(
       ref,
@@ -516,27 +621,44 @@ class _MarkReadUnreadTile extends ConsumerWidget {
       message: message,
     );
 
-    return ListTile(
-      leading: Icon(unread ? BuzzIcons.mailCheck : BuzzIcons.mailOpen),
-      title: Text(unread ? 'Mark read' : 'Mark unread'),
+    return _MessageQuickActionTile(
+      icon: unread ? BuzzIcons.mailCheck : BuzzIcons.mailOpen,
+      label: unread ? 'Mark read' : 'Mark unread',
       onTap: () {
         if (!_selectMessageAction(context)) return;
         final notifier = ref.read(readStateProvider.notifier);
         if (unread) {
-          // Advances the `msg:` marker and clears this message's own forced
-          // flag — a channel-level forced unread (channel tile) is a separate
-          // choice and stays untouched.
+          // Advances and publishes the `msg:` marker and clears this
+          // message's own forced flag — a channel-level manual unread
+          // (channel tile) is a separate choice and stays untouched.
           notifier.markContextRead(
             msgContextKey(message.id),
             message.createdAt,
+            explicit: true,
           );
         } else {
           // Read markers are monotonic and cannot move backward, so mark
-          // unread forces this message unread locally (session-local, does
-          // not survive relaunch). The channel surfaces it as unread too.
+          // unread forces this message unread on this device only (not
+          // synced, session-local). It ends when the message is read here
+          // or any device reads past it. The channel surfaces it as unread.
+          final readerPubkey = ref.read(myPubkeyProvider);
+          final channel = ref
+              .read(channelsProvider.notifier)
+              .channelById(channelId);
           notifier.markContextUnread(
             msgContextKey(message.id),
             channelId: channelId,
+            threadRootId: message.parentId == null
+                ? null
+                : message.rootId ?? message.parentId,
+            channelCatchUp:
+                readerPubkey != null &&
+                channel != null &&
+                readByChannelCatchUp(
+                  isDm: channel.isDm,
+                  isReply: message.parentId != null,
+                  highPriority: isHighPriorityEvent(message.tags, readerPubkey),
+                ),
           );
         }
       },
@@ -546,8 +668,9 @@ class _MarkReadUnreadTile extends ConsumerWidget {
 
 class _FollowThreadTile extends ConsumerWidget {
   final TimelineMessage message;
+  final String channelId;
 
-  const _FollowThreadTile({required this.message});
+  const _FollowThreadTile({required this.message, required this.channelId});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -558,15 +681,22 @@ class _FollowThreadTile extends ConsumerWidget {
     final following = follows.isFollowing(rootId);
 
     return ListTile(
-      leading: Icon(following ? BuzzIcons.bellOff : BuzzIcons.bellRing),
+      leading: AppListRowIcon(
+        following ? BuzzIcons.bellOff : BuzzIcons.bellRing,
+      ),
       title: Text(following ? 'Unfollow thread' : 'Follow thread'),
-      onTap: () {
+      onTap: () async {
         if (!_selectMessageAction(context)) return;
+        final messenger = ScaffoldMessenger.maybeOf(context);
         final notifier = ref.read(threadFollowsProvider.notifier);
-        if (following) {
-          notifier.unfollowThread(rootId);
-        } else {
-          notifier.followThread(rootId);
+        final saved = await (following
+            ? notifier.unfollowThread(channelId, rootId)
+            : notifier.followThread(channelId, rootId));
+        if (!saved) {
+          messenger?.showFeedbackSnackBar(
+            SnackBar(content: Text(notifier.failureMessage)),
+            kind: ToastKind.error,
+          );
         }
       },
     );
@@ -577,6 +707,9 @@ class _MessageQuickActionsRow extends ConsumerWidget {
   final TimelineMessage message;
   final String channelId;
   final List<TimelineMessage>? allMessages;
+
+  /// Replies without opening [message]'s thread, for a page that already is it.
+  final VoidCallback? onReply;
   final String? currentPubkey;
   final bool isMember;
   final bool isArchived;
@@ -589,6 +722,7 @@ class _MessageQuickActionsRow extends ConsumerWidget {
     required this.message,
     required this.channelId,
     required this.allMessages,
+    required this.onReply,
     required this.currentPubkey,
     required this.isMember,
     required this.isArchived,
@@ -598,15 +732,25 @@ class _MessageQuickActionsRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final messages = allMessages;
+    final ownMessage =
+        message.pubkey == (currentPubkey ?? ref.watch(myPubkeyProvider));
     final canRemind = ref.watch(reminderServiceProvider) != null;
+    final startsThreads = ref.watch(channelStartsThreadsProvider(channelId));
 
     final tiles = <Widget>[
-      if (messages != null)
+      if (!ownMessage &&
+          ref.watch(readStateProvider.select((state) => state.isReady)))
+        _MarkReadUnreadTile(message: message, channelId: channelId),
+      if (!ownMessage && messages != null && startsThreads)
         _MessageQuickActionTile(
           icon: BuzzIcons.messageSquareReply,
           label: 'Reply',
           onTap: () {
             if (!_selectMessageAction(context)) return;
+            if (onReply != null) {
+              onReply!();
+              return;
+            }
             Navigator.of(pageContext).push(
               MaterialPageRoute<void>(
                 builder: (_) => ThreadDetailPage(
@@ -704,12 +848,12 @@ class _MessageQuickActionTile extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(icon, size: 22, color: context.colors.onSurface),
+                Icon(icon, size: 22, color: context.colors.onSurfaceVariant),
                 const SizedBox(height: Grid.xxs),
                 Text(
                   label,
                   textAlign: TextAlign.center,
-                  style: context.textTheme.labelMedium?.copyWith(
+                  style: compactSheetActionTextStyle.copyWith(
                     color: context.colors.onSurface,
                   ),
                 ),
@@ -801,73 +945,6 @@ class _QuickReactionCircle extends StatelessWidget {
       ),
     );
   }
-}
-
-void _showEditSheet({
-  required BuildContext context,
-  required WidgetRef ref,
-  required TimelineMessage message,
-  required String channelId,
-}) {
-  final controller = TextEditingController(text: message.content);
-  showBuzzModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (sheetContext) => Padding(
-      padding: EdgeInsets.fromLTRB(
-        Grid.gutter,
-        0,
-        Grid.gutter,
-        MediaQuery.viewInsetsOf(sheetContext).bottom,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            controller: controller,
-            autofocus: true,
-            minLines: 1,
-            maxLines: 5,
-            decoration: const InputDecoration(hintText: 'Edit message'),
-          ),
-          const SizedBox(height: Grid.xxs),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(sheetContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              const SizedBox(width: Grid.half),
-              FilledButton(
-                onPressed: () {
-                  final text = controller.text.trim();
-                  if (text.isEmpty || text == message.content) {
-                    Navigator.of(sheetContext).pop();
-                    return;
-                  }
-                  ref
-                      .read(channelActionsProvider)
-                      .editMessage(
-                        channelId: channelId,
-                        eventId: message.id,
-                        content: text,
-                        mediaTags: buildCustomEmojiTags(
-                          text,
-                          ref.read(customEmojiListProvider),
-                        ),
-                      );
-                  Navigator.of(sheetContext).pop();
-                },
-                child: const Text('Save'),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
 }
 
 void _confirmDelete({

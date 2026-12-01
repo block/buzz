@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use nostr::JsonUtil;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 
+use crate::keepalive::Keepalive;
 use crate::topic::EventTopicKey;
 use crate::{ChannelEvent, LinkState};
 
@@ -51,6 +52,7 @@ pub(crate) async fn run_subscriber(
     broadcast_tx: broadcast::Sender<ChannelEvent>,
     desired_topics: DesiredTopics,
     mut subscription_rx: mpsc::Receiver<SubscriptionCommand>,
+    subscription_changed: Arc<Notify>,
     link: watch::Sender<LinkState>,
 ) {
     let mut backoff_secs = BACKOFF_INITIAL_SECS;
@@ -61,7 +63,9 @@ pub(crate) async fn run_subscriber(
             &broadcast_tx,
             desired_topics.clone(),
             &mut subscription_rx,
+            &subscription_changed,
             &link,
+            Keepalive::DEFAULT,
         )
         .await;
         if link.borrow().up {
@@ -95,11 +99,11 @@ async fn connect_and_subscribe(
     broadcast_tx: &broadcast::Sender<ChannelEvent>,
     desired_topics: DesiredTopics,
     subscription_rx: &mut mpsc::Receiver<SubscriptionCommand>,
+    subscription_changed: &Notify,
     link: &watch::Sender<LinkState>,
+    keepalive: Keepalive,
 ) -> Result<(), redis::RedisError> {
-    let client = redis::Client::open(redis_url)?;
-    let conn = client.get_async_pubsub().await?;
-    let (mut sink, mut stream) = conn.split();
+    let (mut sink, mut stream) = keepalive.connect(redis_url).await?;
     let mut active_topics = HashSet::new();
 
     let initial_topics: Vec<EventTopicKey> = {
@@ -112,7 +116,7 @@ async fn connect_and_subscribe(
 
     for topic in initial_topics {
         let channel = topic.redis_channel();
-        sink.subscribe(&channel).await?;
+        keepalive.bounded(sink.subscribe(&channel)).await?;
         active_topics.insert(channel);
     }
 
@@ -122,20 +126,33 @@ async fn connect_and_subscribe(
     );
     mark_loss(link, true);
 
+    let heartbeat = keepalive.heartbeat(sink.clone());
+    tokio::pin!(heartbeat);
     loop {
         tokio::select! {
+            err = &mut heartbeat => return Err(err),
+            () = subscription_changed.notified() => {
+                // Retains signal this besides their best-effort queue hint.
+                // Re-read the source of truth so a hint lost to a full queue
+                // cannot leave the live connection missing a topic.
+                for topic in missing_desired_topics(&desired_topics, &active_topics).await {
+                    let channel = topic.redis_channel();
+                    keepalive.bounded(sink.subscribe(&channel)).await?;
+                    active_topics.insert(channel);
+                }
+            }
             Some(command) = subscription_rx.recv() => {
                 match command {
                     SubscriptionCommand::Subscribe(topic) => {
                         let channel = topic.redis_channel();
                         if active_topics.insert(channel.clone()) {
-                            sink.subscribe(&channel).await?;
+                            keepalive.bounded(sink.subscribe(&channel)).await?;
                         }
                     }
                     SubscriptionCommand::Confirm(topic, reply) => {
                         let channel = topic.redis_channel();
                         if !active_topics.contains(&channel) {
-                            sink.subscribe(&channel).await?;
+                            keepalive.bounded(sink.subscribe(&channel)).await?;
                             active_topics.insert(channel);
                         }
                         let _ = reply.send(link.borrow().epoch);
@@ -144,7 +161,7 @@ async fn connect_and_subscribe(
                         if desired_refcount(&desired_topics, topic).await == 0 {
                             let channel = topic.redis_channel();
                             if active_topics.remove(&channel) {
-                                sink.unsubscribe(&channel).await?;
+                                keepalive.bounded(sink.unsubscribe(&channel)).await?;
                             }
                         }
                     }
@@ -187,7 +204,6 @@ async fn connect_and_subscribe(
                     community_id: topic_key.community_id,
                     topic: topic_key.topic,
                     event,
-                    received_at: tokio::time::Instant::now(),
                 };
 
                 if let Err(_e) = broadcast_tx.send(channel_event) {
@@ -200,6 +216,21 @@ async fn connect_and_subscribe(
             }
         }
     }
+}
+
+/// Retained topics the live connection has not subscribed yet.
+pub(crate) async fn missing_desired_topics(
+    desired_topics: &DesiredTopics,
+    active_topics: &HashSet<String>,
+) -> Vec<EventTopicKey> {
+    desired_topics
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(topic, count)| {
+            (*count > 0 && !active_topics.contains(&topic.redis_channel())).then_some(*topic)
+        })
+        .collect()
 }
 
 async fn desired_refcount(desired_topics: &DesiredTopics, topic: EventTopicKey) -> usize {
@@ -232,5 +263,77 @@ mod tests {
     async fn desired_refcount_reads_present_topic() {
         let desired = Arc::new(Mutex::new(HashMap::from([(topic(1), 3)])));
         assert_eq!(desired_refcount(&desired, topic(1)).await, 3);
+    }
+
+    mod keepalive {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use super::*;
+        use crate::keepalive::fake_redis::{FakeRedis, FAST};
+
+        const BOUND: Duration = Duration::from_secs(2);
+
+        #[tokio::test]
+        async fn stalled_dynamic_confirm_is_not_confirmed_and_drops_socket() {
+            let fake = FakeRedis::start().await;
+            let (tx, _rx) = broadcast::channel(8);
+            let desired = DesiredTopics::default();
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+            let changed = Notify::new();
+            let (link, _link_rx) = watch::channel(LinkState::default());
+            let sub =
+                connect_and_subscribe(&fake.url, &tx, desired, &mut cmd_rx, &changed, &link, FAST);
+            tokio::pin!(sub);
+
+            fake.hold_subscribe.store(true, Ordering::SeqCst);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_tx
+                .send(SubscriptionCommand::Confirm(topic(1), reply_tx))
+                .await
+                .unwrap();
+
+            let err = tokio::time::timeout(BOUND, &mut sub)
+                .await
+                .expect("stalled SUBSCRIBE must end the connection")
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::Io);
+            assert!(
+                reply_rx.await.is_err(),
+                "a stalled subscribe must not confirm"
+            );
+            tokio::time::timeout(BOUND, fake.closed.notified())
+                .await
+                .expect("old socket must be closed");
+        }
+
+        #[tokio::test]
+        async fn subscriber_drops_socket_when_pong_withheld() {
+            let fake = FakeRedis::start().await;
+            fake.hold_pong.store(true, Ordering::SeqCst);
+            let (tx, _rx) = broadcast::channel(8);
+            let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+            let changed = Notify::new();
+            let (link, _link_rx) = watch::channel(LinkState::default());
+            let err = tokio::time::timeout(
+                BOUND,
+                connect_and_subscribe(
+                    &fake.url,
+                    &tx,
+                    DesiredTopics::default(),
+                    &mut cmd_rx,
+                    &changed,
+                    &link,
+                    FAST,
+                ),
+            )
+            .await
+            .expect("withheld PONG must end the connection")
+            .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::Io);
+            tokio::time::timeout(BOUND, fake.closed.notified())
+                .await
+                .expect("old socket must be closed");
+        }
     }
 }

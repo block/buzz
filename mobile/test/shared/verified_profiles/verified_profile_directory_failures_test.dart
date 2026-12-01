@@ -33,6 +33,7 @@ class _ScriptedSession extends RelaySessionNotifier {
     void Function(NostrEvent) onEvent, {
     void Function(String message)? onClosed,
     required void Function(RelaySubscriptionStatus status) onStatusChanged,
+    bool resumeSince = true,
   }) async {
     subscriptions++;
     emit = onEvent;
@@ -70,7 +71,7 @@ void main() {
         relaySessionProvider.overrideWith(() => session),
         verifiedProfileDiscoveryFetchProvider.overrideWith(
           (ref) =>
-              () async => VerifiedProfilesEnabled(authority),
+              () async => discoveryDocument(authority),
         ),
         verifiedProfileProofCheckerProvider.overrideWithValue((events) async {
           proofCalls++;

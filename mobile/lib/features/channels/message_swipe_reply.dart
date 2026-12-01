@@ -9,8 +9,10 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/theme/buzz_icons.dart';
 import '../../shared/theme/theme.dart';
+import 'channels_provider.dart';
 import 'thread_detail_page.dart';
 import 'message_reply_drag_target.dart';
+import 'message_reply_semantics.dart';
 import 'timeline_message.dart';
 
 /// Reveals the existing reply action as a message is dragged to the left.
@@ -23,6 +25,9 @@ class MessageSwipeReply extends HookConsumerWidget {
   final String? currentPubkey;
   final bool isMember;
   final bool isArchived;
+
+  /// Replies without opening [message]'s thread, for a page that already is it.
+  final VoidCallback? onReply;
   final Widget child;
 
   /// The visible content, excluding author metadata and reply/reaction footers.
@@ -36,6 +41,7 @@ class MessageSwipeReply extends HookConsumerWidget {
     required this.currentPubkey,
     required this.isMember,
     required this.isArchived,
+    this.onReply,
     required this.child,
     required this.contentKey,
   });
@@ -55,7 +61,8 @@ class MessageSwipeReply extends HookConsumerWidget {
     final cancelled = useRef(false);
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final messages = allMessages;
-    if (messages == null || message.isSystem) return child;
+    final startsThreads = ref.watch(channelStartsThreadsProvider(channelId));
+    if (messages == null || message.isSystem || !startsThreads) return child;
 
     void reset() {
       pulse.stop();
@@ -76,9 +83,28 @@ class MessageSwipeReply extends HookConsumerWidget {
       }
     }
 
+    void openReply() {
+      if (onReply != null) {
+        onReply!();
+        return;
+      }
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ThreadDetailPage(
+            threadHead: message,
+            allMessages: messages,
+            channelId: channelId,
+            currentPubkey: currentPubkey,
+            isMember: isMember,
+            isArchived: isArchived,
+          ),
+        ),
+      );
+    }
+
     // Flutter ends an accepted drag on PointerCancel too. Preserve the raw
     // cancellation signal so an interrupted gesture cannot open a reply.
-    return Listener(
+    final swipe = Listener(
       onPointerCancel: (_) => cancelled.value = true,
       child: RawGestureDetector(
         behavior: HitTestBehavior.translucent,
@@ -148,19 +174,7 @@ class MessageSwipeReply extends HookConsumerWidget {
                   ..onEnd = (_) {
                     final reply = !cancelled.value && offset.value >= 72;
                     reset();
-                    if (!reply) return;
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => ThreadDetailPage(
-                          threadHead: message,
-                          allMessages: messages,
-                          channelId: channelId,
-                          currentPubkey: currentPubkey,
-                          isMember: isMember,
-                          isArchived: isArchived,
-                        ),
-                      ),
-                    );
+                    if (reply) openReply();
                   },
               ),
         },
@@ -259,6 +273,7 @@ class MessageSwipeReply extends HookConsumerWidget {
         ),
       ),
     );
+    return MessageReplySemantics(onReply: openReply, child: swipe);
   }
 }
 

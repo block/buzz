@@ -1,3 +1,4 @@
+import Flutter
 import ImageIO
 import SwiftUI
 import UIKit
@@ -5,6 +6,9 @@ import UIKit
 struct NativeEmojiPickerView: View {
   let data: NativeEmojiPickerData
   let appearance: NativeEmojiPickerAppearance
+  let showGifs: Bool
+  @State private var stagingGif = false
+  @State private var gifsSelected = false
   let largeEmoji: Bool
   let onSelect: (String) -> Void
   let onSkinToneChanged: (Int) -> Void
@@ -26,12 +30,14 @@ struct NativeEmojiPickerView: View {
   init(
     data: NativeEmojiPickerData,
     appearance: NativeEmojiPickerAppearance,
+    showGifs: Bool = false,
     largeEmoji: Bool = false,
     initialSkinTone: Int,
     onSelect: @escaping (String) -> Void,
     onSkinToneChanged: @escaping (Int) -> Void,
     onClose: @escaping () -> Void
   ) {
+    self.showGifs = showGifs
     self.data = data
     self.appearance = appearance
     self.largeEmoji = largeEmoji
@@ -51,16 +57,54 @@ struct NativeEmojiPickerView: View {
   var body: some View {
     ScrollViewReader { proxy in
       VStack(spacing: 0) {
+        if showGifs {
+          ContentSegments(selection: $gifsSelected)
+          .disabled(stagingGif)
+          .frame(height: 32)
+          .padding(.horizontal, 16)
+          .padding(.top, 20)
+        }
         header
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !showGifs && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           categoryRail(proxy)
         }
         Divider().overlay(Color(uiColor: appearance.divider))
-        pickerContent
+        if gifsSelected {
+          LiveGIFGrid(query: query.trimmingCharacters(in: .whitespacesAndNewlines), fallbackColor: appearance.secondaryText) { slug in
+            guard gifsSelected, !stagingGif else { return }
+            stagingGif = true
+            Task { @MainActor in
+              guard stagingGif, gifsSelected else { return }
+              let staged = await NativeEmojiPickerCoordinator.stageGif(slug)
+              if staged && stagingGif && gifsSelected { onClose() }
+              stagingGif = false
+            }
+          }
+          .disabled(stagingGif)
+        } else {
+          pickerContent.overlay(alignment: .bottom) {
+            if showGifs && query.isEmpty {
+              if #available(iOS 26, *) {
+                categoryRail(proxy).glassEffect(.regular, in: Capsule())
+                  .padding(.horizontal, 24)
+                  .padding(.bottom, 16)
+              } else {
+                categoryRail(proxy).background(.regularMaterial, in: Capsule())
+                  .padding(.horizontal, 24)
+                  .padding(.bottom, 16)
+              }
+            }
+          }
+        }
       }
+      .ignoresSafeArea(.container, edges: showGifs ? .bottom : [])
       .background(Color(uiColor: appearance.surface))
     }
+    .interactiveDismissDisabled(stagingGif)
+    .onDisappear { stagingGif = false }
   }
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var header: some View {
     HStack(spacing: 8) {
@@ -68,12 +112,12 @@ struct NativeEmojiPickerView: View {
         TablerNativeIcon(symbol: "magnifyingglass")
           .font(.system(size: 17, weight: .medium))
           .foregroundStyle(Color(uiColor: appearance.secondaryText))
-        TextField("Search emoji", text: $query)
+        TextField(gifsSelected ? "Search GIFs" : "Search emoji", text: $query)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled(true)
           .submitLabel(.search)
           .foregroundStyle(Color(uiColor: appearance.text))
-        if !query.isEmpty {
+        if !showGifs && !query.isEmpty {
           Button {
             query = ""
           } label: {
@@ -92,16 +136,21 @@ struct NativeEmojiPickerView: View {
           .stroke(Color(uiColor: appearance.divider), lineWidth: 1)
       }
 
-      Button(action: onClose) {
+      if !showGifs || !query.isEmpty {
+      Button(action: { if showGifs { query = "" } else { onClose() } }) {
         TablerNativeIcon(symbol: "xmark")
           .font(.system(size: 17, weight: .semibold))
           .foregroundStyle(Color(uiColor: appearance.text))
           .frame(width: 44, height: 44)
           .background(Color(uiColor: appearance.control), in: Circle())
+          .overlay { Circle().strokeBorder(Color(uiColor: appearance.divider), lineWidth: 1) }
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Close sheet")
+      .accessibilityLabel(showGifs ? "Clear search" : "Close sheet")
+      .transition(.scale(scale: 0.75).combined(with: .opacity))
+      }
     }
+    .animation(showGifs && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: query.isEmpty)
     .padding(.horizontal, 16)
     .padding(.top, 16)
     .padding(.bottom, 8)
@@ -113,6 +162,9 @@ struct NativeEmojiPickerView: View {
         NativeEmojiCategoryButton(
           section: section,
           appearance: appearance,
+          highlightColor: showGifs ? appearance.surface : appearance.control,
+          outlineColor: showGifs ? appearance.neutral4 : nil,
+          selectedIconColor: showGifs ? appearance.text : appearance.accent,
           selection: categorySelection
         ) {
           categorySelection.select(section.id)
@@ -128,8 +180,9 @@ struct NativeEmojiPickerView: View {
       skinToneSelector
         .frame(maxWidth: .infinity)
     }
-    .padding(.horizontal, 16)
-    .frame(height: 44)
+    .frame(height: 36)
+    .padding(.vertical, 4)
+    .padding(.horizontal, showGifs ? 4 : 16)
   }
 
   private var skinToneSelector: some View {
@@ -284,7 +337,7 @@ struct NativeEmojiPickerView: View {
           }
         }
       }
-      .padding(.bottom, 8)
+      .padding(.bottom, showGifs && query.isEmpty ? 68 : 8)
       .background(contentBoundaryReporter())
     }
     .coordinateSpace(name: sectionListSpace)
@@ -379,6 +432,9 @@ struct NativeEmojiPickerView: View {
 private struct NativeEmojiCategoryButton: View {
   let section: NativeEmojiSection
   let appearance: NativeEmojiPickerAppearance
+  let highlightColor: UIColor
+  let outlineColor: UIColor?
+  let selectedIconColor: UIColor
   @ObservedObject var selection: NativeEmojiCategorySelection
   let onSelect: () -> Void
 
@@ -390,15 +446,20 @@ private struct NativeEmojiCategoryButton: View {
         .foregroundStyle(
           Color(
             uiColor: isSelected
-              ? appearance.accent : appearance.secondaryText
+              ? selectedIconColor : appearance.secondaryText
           )
         )
         .frame(maxWidth: .infinity)
         .frame(height: 36)
         .background(
-          isSelected ? Color(uiColor: appearance.control) : Color.clear,
+          isSelected ? Color(uiColor: highlightColor) : Color.clear,
           in: Circle()
         )
+        .overlay {
+          if isSelected, let outlineColor {
+            Circle().strokeBorder(Color(uiColor: outlineColor), lineWidth: 1)
+          }
+        }
     }
     .buttonStyle(.plain)
     .accessibilityLabel(section.title)
@@ -409,6 +470,7 @@ private struct NativeEmojiCategoryButton: View {
 struct NativeEmojiRemoteImage: View {
   let url: URL
   let fallbackColor: UIColor
+  var maximumPixelSize = 84
 
   @State private var phase: Phase = .loading
 
@@ -424,223 +486,120 @@ struct NativeEmojiRemoteImage: View {
       case .loading:
         ProgressView().controlSize(.mini)
       case .success(let image):
-        Image(uiImage: image).resizable().scaledToFit()
+        NativeEmojiAnimatedImage(image: image)
       case .failure:
         TablerNativeIcon(symbol: "sparkles")
           .foregroundStyle(Color(uiColor: fallbackColor))
       }
     }
-    .task(id: requestIdentity) {
+    .task(id: url) {
       do {
-        let requestHeaders = try await NativeEmojiPickerCoordinator.mediaHeaders(
-          for: url
-        )
-        var request = URLRequest(url: url)
-        for (name, value) in requestHeaders {
-          request.setValue(value, forHTTPHeaderField: name)
-        }
-        phase = .success(
-          try await NativeEmojiRemoteImageLoader.shared.image(for: request)
-        )
+        phase = .success(try await NativeEmojiRemoteImageLoader.image(for: url, maximumPixelSize: maximumPixelSize))
       } catch {
         if !Task.isCancelled { phase = .failure }
       }
     }
+    // Keep only the first frame of a cell scrolled away, as before animation:
+    // reappearing decodes every frame again anyway.
+    .onDisappear {
+      if case .success(let image) = phase, let first = image.images?.first {
+        phase = .success(first)
+      }
+    }
+  }
+}
+
+/// SwiftUI's `Image` draws only the first frame of an animated `UIImage`;
+/// a `UIImageView` plays every frame.
+/// With Reduce Motion on it shows the first frame, following the setting live.
+private struct NativeEmojiAnimatedImage: UIViewRepresentable {
+  let image: UIImage
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func makeUIView(context: Context) -> UIImageView {
+    let view = UIImageView()
+    view.contentMode = .scaleAspectFit
+    view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    return view
   }
 
-  private var requestIdentity: String {
-    url.absoluteString
+  func updateUIView(_ view: UIImageView, context: Context) {
+    let shown = reduceMotion ? image.images?.first ?? image : image
+    if view.image !== shown { view.image = shown }
+  }
+}
+
+/// Custom emoji, decoded at the picker's glyph size. Flutter serves the bytes
+/// from its memory and disk caches, so a reopen never downloads again.
+enum NativeEmojiRemoteImageLoader {
+  /// The picker's 28-point custom emoji glyph at 3x.
+  private static let maximumPixelSize = 84
+
+  @MainActor
+  static func image(for url: URL, maximumPixelSize: Int = 84) async throws -> UIImage {
+    let bytes = try await NativeEmojiPickerCoordinator.mediaBytes(for: url)
+    // Bytes can arrive after the cell left; don't decode for a dead view
+    // while visible cells wait for the decode threads.
+    try Task.checkCancellation()
+    // Cached bytes skip Flutter's download gate, so decodes have their own.
+    try await NativeEmojiDecodeGate.acquire()
+    defer { NativeEmojiDecodeGate.release() }
+    let decode = Task.detached(priority: .userInitiated) {
+      NativeMessageImageLoader.decode(bytes, maximumPixelSize: maximumPixelSize) {
+        Task.isCancelled
+      }
+    }
+    // A cell that leaves stops its decode between frames.
+    let decoded = await withTaskCancellationHandler {
+      await decode.value
+    } onCancel: {
+      decode.cancel()
+    }
+    try Task.checkCancellation()
+    guard let decoded else { throw NativeEmojiRemoteImageError.invalidImage }
+    return decoded
+  }
+}
+
+/// Admits four custom emoji decodes at a time, in request order. A waiter
+/// whose cell leaves gives up its place.
+@MainActor
+enum NativeEmojiDecodeGate {
+  static let limit = 4
+  private static var active = 0
+  private static var waiting: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+  static func acquire() async throws {
+    if active < limit {
+      active += 1
+      return
+    }
+    let id = UUID()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        waiting.append((id, continuation))
+      }
+    } onCancel: {
+      Task { @MainActor in
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).continuation.resume(throwing: CancellationError())
+      }
+    }
+  }
+
+  /// Hands the slot to the next waiter, if any.
+  static func release() {
+    if waiting.isEmpty {
+      active -= 1
+    } else {
+      waiting.removeFirst().continuation.resume()
+    }
   }
 }
 
 enum NativeEmojiRemoteImageError: Error {
-  case invalidResponse
-  case responseTooLarge
   case invalidImage
-}
-
-actor NativeEmojiRemoteImageLoader {
-  typealias Downloader = (URLRequest) async throws -> UIImage
-
-  static let shared = NativeEmojiRemoteImageLoader()
-  static let defaultMaximumConcurrentDownloads = 4
-
-  private static let maximumDownloadBytes = 10 * 1024 * 1024
-  private static let maximumThumbnailPixels = 84
-  private static let defaultCacheByteLimit = 8 * 1024 * 1024
-
-  private struct Waiter {
-    let id: UUID
-    let continuation: CheckedContinuation<Void, Error>
-  }
-
-  private let maximumConcurrentDownloads: Int
-  private let downloader: Downloader
-  private let admissionAttemptForTesting: (() -> Void)?
-  private let cache = NSCache<NSURLRequest, UIImage>()
-  private var activeDownloadCount = 0
-  private var waiters: [Waiter] = []
-
-  init(
-    maximumConcurrentDownloads: Int = defaultMaximumConcurrentDownloads,
-    cacheByteLimit: Int = defaultCacheByteLimit,
-    admissionAttemptForTesting: (() -> Void)? = nil,
-    downloader: @escaping Downloader = NativeEmojiRemoteImageLoader.download
-  ) {
-    precondition(maximumConcurrentDownloads > 0)
-    precondition(cacheByteLimit >= 0)
-    self.maximumConcurrentDownloads = maximumConcurrentDownloads
-    self.admissionAttemptForTesting = admissionAttemptForTesting
-    self.downloader = downloader
-    cache.totalCostLimit = cacheByteLimit
-  }
-
-  func image(for request: URLRequest) async throws -> UIImage {
-    let cacheKey = request as NSURLRequest
-    if let cached = cache.object(forKey: cacheKey) {
-      return cached
-    }
-
-    recordAdmissionAttemptForTesting()
-    try await acquireDownloadSlot()
-    defer { releaseDownloadSlot() }
-
-    try Task.checkCancellation()
-    if let cached = cache.object(forKey: cacheKey) {
-      return cached
-    }
-
-    let image = try await downloader(request)
-    cache.setObject(image, forKey: cacheKey, cost: Self.cacheCost(for: image))
-    return image
-  }
-
-  private func recordAdmissionAttemptForTesting() {
-    admissionAttemptForTesting?()
-  }
-
-  private func acquireDownloadSlot() async throws {
-    try Task.checkCancellation()
-    guard activeDownloadCount >= maximumConcurrentDownloads else {
-      activeDownloadCount += 1
-      return
-    }
-
-    let waiterID = UUID()
-    try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation {
-        (continuation: CheckedContinuation<Void, Error>) in
-        if Task.isCancelled {
-          continuation.resume(throwing: CancellationError())
-        } else {
-          waiters.append(Waiter(id: waiterID, continuation: continuation))
-        }
-      }
-    } onCancel: {
-      Task { await self.cancelWaiter(id: waiterID) }
-    }
-  }
-
-  private func cancelWaiter(id: UUID) {
-    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-    let waiter = waiters.remove(at: index)
-    waiter.continuation.resume(throwing: CancellationError())
-  }
-
-  private func releaseDownloadSlot() {
-    while !waiters.isEmpty {
-      let waiter = waiters.removeFirst()
-      waiter.continuation.resume()
-      return
-    }
-    activeDownloadCount -= 1
-  }
-
-  private static func download(_ request: URLRequest) async throws -> UIImage {
-    let (bytes, response) = try await URLSession.shared.bytes(
-      for: request,
-      delegate: NativeEmojiRedirectPolicy.shared
-    )
-    guard
-      let httpResponse = response as? HTTPURLResponse,
-      (200..<300).contains(httpResponse.statusCode)
-    else {
-      throw NativeEmojiRemoteImageError.invalidResponse
-    }
-    if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length"),
-      let byteCount = Int(contentLength),
-      byteCount > maximumDownloadBytes
-    {
-      throw NativeEmojiRemoteImageError.responseTooLarge
-    }
-
-    var data = Data()
-    let expected = httpResponse.expectedContentLength
-    if expected > 0 {
-      data.reserveCapacity(Int(min(expected, Int64(maximumDownloadBytes))))
-    }
-    for try await byte in bytes {
-      guard data.count < maximumDownloadBytes else {
-        throw NativeEmojiRemoteImageError.responseTooLarge
-      }
-      data.append(byte)
-    }
-    try Task.checkCancellation()
-    guard let image = thumbnail(from: data) else {
-      throw NativeEmojiRemoteImageError.invalidImage
-    }
-    return image
-  }
-
-  private static func thumbnail(from data: Data) -> UIImage? {
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-      return nil
-    }
-    let options: [CFString: Any] = [
-      kCGImageSourceCreateThumbnailFromImageAlways: true,
-      kCGImageSourceCreateThumbnailWithTransform: true,
-      kCGImageSourceThumbnailMaxPixelSize: maximumThumbnailPixels,
-      kCGImageSourceShouldCacheImmediately: true,
-    ]
-    guard
-      let image = CGImageSourceCreateThumbnailAtIndex(
-        source,
-        0,
-        options as CFDictionary
-      )
-    else {
-      return nil
-    }
-    return UIImage(cgImage: image)
-  }
-
-  private static func cacheCost(for image: UIImage) -> Int {
-    guard let cgImage = image.cgImage else { return 0 }
-    let (cost, overflow) = cgImage.bytesPerRow.multipliedReportingOverflow(
-      by: cgImage.height
-    )
-    return overflow ? Int.max : cost
-  }
-}
-
-/// Mirrors the Dart hosted HTTP client, which disables redirects for requests
-/// carrying the relay assertion: a redirect must not forward that bearer token
-/// to another host. The 3xx then fails the load like any non-2xx response.
-final class NativeEmojiRedirectPolicy: NSObject, URLSessionTaskDelegate {
-  static let shared = NativeEmojiRedirectPolicy()
-  static let relayAssertionHeader = "Nostr-Federated-Identity"
-
-  func urlSession(
-    _ session: URLSession,
-    task: URLSessionTask,
-    willPerformHTTPRedirection response: HTTPURLResponse,
-    newRequest request: URLRequest,
-    completionHandler: @escaping (URLRequest?) -> Void
-  ) {
-    let carriesAssertion =
-      task.originalRequest?.value(forHTTPHeaderField: Self.relayAssertionHeader) != nil
-    completionHandler(carriesAssertion ? nil : request)
-  }
 }
 
 private struct TablerNativeIcon: View {
@@ -648,6 +607,87 @@ private struct TablerNativeIcon: View {
   var body: some View {
     if let image = NativeTabler.image(symbol) {
       Image(uiImage: image).renderingMode(.template)
+    }
+  }
+}
+
+private struct ContentSegments: UIViewRepresentable {
+  @Binding var selection: Bool
+
+  func makeUIView(context: Context) -> UISegmentedControl {
+    let control = UISegmentedControl(items: ["Emoji", "GIFs"])
+    control.addAction(UIAction { [weak control] _ in
+      selection = control?.selectedSegmentIndex == 1
+    }, for: .valueChanged)
+    return control
+  }
+
+  func updateUIView(_ control: UISegmentedControl, context: Context) {
+    let index = selection ? 1 : 0
+    if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+  }
+}
+
+private struct LiveGIFGrid: View {
+  let query: String
+  let fallbackColor: UIColor
+  let onSelect: (String) -> Void
+  @State private var rows: [[String: String]] = []
+  @State private var loading = true
+  @State private var failed = false
+
+
+  var body: some View {
+    VStack {
+      ScrollView {
+        if loading {
+          ProgressView().padding()
+        } else if failed {
+          Text("GIF search unavailable").padding()
+        } else if rows.isEmpty {
+          Text("No GIFs found").padding()
+        } else {
+          LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
+            ForEach(rows.indices, id: \.self) { index in
+              if let raw = rows[index]["url"], let url = URL(string: raw) {
+                Button {
+                  if let slug = rows[index]["slug"] { onSelect(slug) }
+                } label: {
+                  NativeEmojiRemoteImage(url: url, fallbackColor: fallbackColor, maximumPixelSize: 300)
+                    .id(url)
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 136)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(rows[index]["title"] ?? "GIF")
+                .accessibilityIdentifier("gif-result")
+              }
+            }
+          }
+          .padding(16)
+        }
+      }
+      Text("Powered by KLIPY")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .padding(.bottom, 16)
+    }
+    .task(id: query) {
+      loading = true
+      do {
+        if !query.isEmpty { try await Task.sleep(nanoseconds: 400_000_000) }
+        let result = try await NativeEmojiPickerCoordinator.searchGifs(query)
+        try Task.checkCancellation()
+        rows = result
+        failed = false
+      } catch {
+        guard !Task.isCancelled else { return }
+        failed = true
+      }
+      loading = false
     }
   }
 }

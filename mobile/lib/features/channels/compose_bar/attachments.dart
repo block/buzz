@@ -44,6 +44,20 @@ bool _queueComposerAttachment(
   return true;
 }
 
+final _pickedVideoExtension = RegExp(
+  r'\.(mp4|mov|m4v|webm|3gp|3gpp|3g2|avi|mkv)$',
+  caseSensitive: false,
+);
+
+bool _isPickedVideo(XFile file) {
+  final mime = file.mimeType;
+  if (mime != null && mime != 'application/octet-stream') {
+    return mime.startsWith('video/');
+  }
+  return _pickedVideoExtension.hasMatch(file.name) ||
+      _pickedVideoExtension.hasMatch(file.path);
+}
+
 bool _queueComposerImages(
   List<XFile> images,
   _ComposerVoiceNote voiceNote,
@@ -63,7 +77,9 @@ bool _queueComposerImages(
     for (final image in images)
       _PendingAttachment(
         file: image,
-        kind: _PendingAttachmentKind.image,
+        kind: _isPickedVideo(image)
+            ? _PendingAttachmentKind.video
+            : _PendingAttachmentKind.image,
         deleteAfterUse: deleteAfterUse,
       ),
   ];
@@ -71,6 +87,27 @@ bool _queueComposerImages(
 }
 
 enum _AttachmentSurface { closed, menu, camera, photos }
+
+void _toggleComposerAttachments(
+  ValueNotifier<_AttachmentSurface> surface,
+  ValueNotifier<_InputTool?> tool,
+) {
+  surface.value = switch (surface.value) {
+    _AttachmentSurface.closed => _AttachmentSurface.menu,
+    _AttachmentSurface.menu => _AttachmentSurface.closed,
+    _AttachmentSurface.camera ||
+    _AttachmentSurface.photos => _AttachmentSurface.menu,
+  };
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    tool.value = surface.value == _AttachmentSurface.closed
+        ? null
+        : _InputTool.attachments;
+  }
+}
+
+bool get _hasCombinedMediaPicker =>
+    defaultTargetPlatform == TargetPlatform.iOS ||
+    defaultTargetPlatform == TargetPlatform.android;
 
 const _attachmentMenuWidth = 216.0;
 const _attachmentMenuPadding = Grid.xs;
@@ -94,7 +131,7 @@ class _AttachmentMenuLayout {
 
   factory _AttachmentMenuLayout.from(BuildContext context) {
     final textPainter = TextPainter(
-      text: TextSpan(text: 'Camera', style: context.textTheme.titleMedium),
+      text: TextSpan(text: 'Camera', style: channelTitleTextStyle),
       textDirection: Directionality.of(context),
       textScaler: MediaQuery.textScalerOf(context),
       maxLines: 1,
@@ -104,10 +141,11 @@ class _AttachmentMenuLayout {
       textPainter.height + (Grid.xxs * 2),
     );
     textPainter.dispose();
+    final itemCount = (_hasCombinedMediaPicker ? 4 : 5);
     final contentHeight =
         (_attachmentMenuPadding * 2) +
-        (itemHeight * 5) +
-        (_attachmentMenuItemSpacing * 4);
+        (itemHeight * itemCount) +
+        (_attachmentMenuItemSpacing * (itemCount - 1));
 
     return _AttachmentMenuLayout(
       itemHeight: itemHeight,
@@ -245,6 +283,21 @@ class _AttachmentSurfacePanel extends HookWidget {
         ? const Cubic(0.22, 1, 0.36, 1).transform(rawProgress)
         : Curves.easeInOutCubic.transform(rawProgress);
 
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      if (surface != _AttachmentSurface.menu) {
+        return SizedBox.expand(child: expandedContent);
+      }
+      return _AttachmentMenu(
+        tiled: !_ComposerGlassScope.of(context),
+        layout: menuLayout,
+        onCamera: onCamera,
+        onPhotos: onPhotos,
+        onVideo: onVideo,
+        onVoiceNote: onVoiceNote,
+        onFiles: onFiles,
+      );
+    }
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final expandedWidth = constraints.maxWidth;
@@ -352,19 +405,32 @@ class _PendingAttachment {
   static var _nextId = 0;
 
   final int id;
-  final XFile file;
+  final XFile? localFile;
+  XFile get file => localFile!;
+  final ComposerGif? gif;
   final _PendingAttachmentKind kind;
   final bool deleteAfterUse;
   final Duration? duration;
   final List<double> waveform;
 
   _PendingAttachment({
-    required this.file,
+    required XFile file,
     required this.kind,
     this.deleteAfterUse = false,
     this.duration,
     this.waveform = const [],
-  }) : id = _nextId++;
+  }) : id = _nextId++,
+       localFile = file,
+       gif = null;
+
+  _PendingAttachment.gif(ComposerGif selected)
+    : id = _nextId++,
+      localFile = null,
+      gif = selected,
+      kind = _PendingAttachmentKind.image,
+      deleteAfterUse = false,
+      duration = null,
+      waveform = const [];
 }
 
 Future<void> _deleteXFile(XFile file) async {
@@ -451,9 +517,14 @@ Future<BlobDescriptor> _uploadPendingAttachment(
 class _AttachmentTrigger extends StatelessWidget {
   final _AttachmentSurface surface;
   final bool formattingOpen;
+  final double size;
+  final bool enabled;
   final ValueChanged<BuildContext> onTap;
 
   const _AttachmentTrigger({
+    super.key,
+    this.size = 36,
+    this.enabled = true,
     required this.surface,
     required this.formattingOpen,
     required this.onTap,
@@ -461,12 +532,40 @@ class _AttachmentTrigger extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return IosGlassNavigationButton(
+        icon: switch (surface) {
+          _AttachmentSurface.closed =>
+            formattingOpen
+                ? IosGlassNavigationIcon.close
+                : IosGlassNavigationIcon.plus,
+          _AttachmentSurface.menu => IosGlassNavigationIcon.close,
+          _AttachmentSurface.camera ||
+          _AttachmentSurface.photos => IosGlassNavigationIcon.back,
+        },
+        semanticLabel: switch (surface) {
+          _AttachmentSurface.closed =>
+            formattingOpen ? 'Close formatting' : 'Add attachment',
+          _AttachmentSurface.menu => 'Close attachments',
+          _AttachmentSurface.camera ||
+          _AttachmentSurface.photos => 'Back to attachment options',
+        },
+        width: size,
+        height: size,
+        controlSize: size,
+        iconSize: 20,
+        foregroundColor: context.colors.onSurfaceVariant,
+        onPressed: enabled
+            ? () => _runComposerAction(() => onTap(context))
+            : null,
+      );
+    }
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 240);
 
     return SizedBox.square(
-      dimension: 36,
+      dimension: size,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: context.colors.surface,
@@ -484,7 +583,9 @@ class _AttachmentTrigger extends StatelessWidget {
             _AttachmentSurface.camera ||
             _AttachmentSurface.photos => 'Back to attachment options',
           },
-          onPressed: () => _runComposerAction(() => onTap(context)),
+          onPressed: enabled
+              ? () => _runComposerAction(() => onTap(context))
+              : null,
           padding: EdgeInsets.zero,
           visualDensity: VisualDensity.compact,
           icon: AnimatedRotation(
@@ -524,6 +625,7 @@ class _AttachmentTrigger extends StatelessWidget {
 }
 
 class _AttachmentMenu extends StatelessWidget {
+  final bool tiled;
   final _AttachmentMenuLayout layout;
   final VoidCallback onCamera;
   final VoidCallback onPhotos;
@@ -532,6 +634,7 @@ class _AttachmentMenu extends StatelessWidget {
   final VoidCallback onFiles;
 
   const _AttachmentMenu({
+    this.tiled = false,
     required this.layout,
     required this.onCamera,
     required this.onPhotos,
@@ -545,10 +648,45 @@ class _AttachmentMenu extends StatelessWidget {
     final items = <(IconData, String, VoidCallback)>[
       (BuzzIcons.camera, 'Camera', onCamera),
       (BuzzIcons.images, 'Photos', onPhotos),
-      (BuzzIcons.video, 'Video', onVideo),
+      if (!_hasCombinedMediaPicker) (BuzzIcons.video, 'Video', onVideo),
       (BuzzIcons.mic, 'Voice note', onVoiceNote),
       (BuzzIcons.file, 'Files', onFiles),
     ];
+    if (tiled) {
+      return Padding(
+        key: const ValueKey('attachment-menu'),
+        padding: const EdgeInsets.all(Grid.md),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Wrap(
+            spacing: Grid.xs,
+            runSpacing: Grid.xs,
+            children: [
+              for (final (icon, label, onTap) in items)
+                SizedBox(
+                  width: (constraints.maxWidth - Grid.xs) / 2,
+                  child: FilledButton.icon(
+                    key: ValueKey(
+                      'attachment-menu-item-${label.toLowerCase()}',
+                    ),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 80),
+                      padding: const EdgeInsets.all(Grid.md),
+                      backgroundColor: context.colors.surfaceContainerHighest,
+                      foregroundColor: context.colors.onSurface,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(Radii.dialog),
+                      ),
+                    ),
+                    onPressed: () => _runComposerAction(onTap),
+                    icon: Icon(icon, size: _attachmentMenuIconSize),
+                    label: Text(label, textAlign: TextAlign.center),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
     return SizedBox(
       key: const ValueKey('attachment-menu'),
       width: _attachmentMenuWidth,
@@ -556,7 +694,7 @@ class _AttachmentMenu extends StatelessWidget {
       child: ListView.separated(
         key: const ValueKey('attachment-menu-scroll'),
         padding: const EdgeInsets.all(_attachmentMenuPadding),
-        physics: layout.isScrollable
+        physics: layout.isScrollable || _ComposerGlassScope.of(context)
             ? null
             : const NeverScrollableScrollPhysics(),
         itemCount: items.length,
@@ -622,9 +760,8 @@ class _AttachmentMenuItem extends StatelessWidget {
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: context.textTheme.titleMedium?.copyWith(
+                    style: channelTitleTextStyle.copyWith(
                       color: context.colors.onSurface,
-                      fontWeight: FontWeight.w400,
                     ),
                   ),
                 ),
@@ -683,25 +820,23 @@ class _AttachmentStrip extends StatelessWidget {
               key: ValueKey('compose-attachment:${attachment.id}'),
               width: thumbWidth,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(Radii.md),
+                borderRadius: BorderRadius.circular(Radii.dialog),
                 border: Border.all(color: context.colors.outlineVariant),
               ),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
                   ClipRRect(
-                    borderRadius: BorderRadius.circular(Radii.md),
-                    child: attachment.kind == _PendingAttachmentKind.video
-                        ? ColoredBox(
-                            color: Colors.black,
-                            child: Center(
-                              child: Icon(
-                                BuzzIcons.video,
-                                color: Colors.white,
-                                size: 24,
-                              ),
-                            ),
+                    borderRadius: BorderRadius.circular(Radii.dialog),
+                    child: attachment.gif != null
+                        ? MediaImage(
+                            url: attachment.gif!.preview,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) =>
+                                const Icon(BuzzIcons.image),
                           )
+                        : attachment.kind == _PendingAttachmentKind.video
+                        ? _PendingVideoThumbnail(file: attachment.file)
                         : attachment.kind == _PendingAttachmentKind.image &&
                               attachment.file.path.isNotEmpty
                         ? Image.file(
@@ -729,18 +864,18 @@ class _AttachmentStrip extends StatelessWidget {
                                     color: context.colors.onSurfaceVariant,
                                   ),
                                   const SizedBox(height: Grid.quarter),
-                                  Text(
-                                    attachment.file.name.isEmpty
-                                        ? 'File'
-                                        : attachment.file.name,
-                                    maxLines: 2,
-                                    textAlign: TextAlign.center,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: context.textTheme.labelSmall
-                                        ?.copyWith(
-                                          color:
-                                              context.colors.onSurfaceVariant,
-                                        ),
+                                  Flexible(
+                                    child: Text(
+                                      attachment.file.name.isEmpty
+                                          ? 'File'
+                                          : attachment.file.name,
+                                      maxLines: 2,
+                                      textAlign: TextAlign.center,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: messageBylineTextStyle.copyWith(
+                                        color: context.colors.onSurfaceVariant,
+                                      ),
+                                    ),
                                   ),
                                 ],
                               ),
@@ -825,4 +960,50 @@ Future<T> _prepareComposerAttachment<T>(
   } finally {
     if (context.mounted) pending.value--;
   }
+}
+
+bool Function(ComposerGif) _stageComposerGif(
+  bool Function() rejects,
+  ValueNotifier<List<_PendingAttachment>> attachments,
+  ObjectRef<int> revision,
+  ObjectRef<_ComposerVoiceNote> voiceNote,
+  ValueNotifier<String?> error,
+) => (gif) {
+  if (rejects()) return false;
+  // Dismiss the picker to reveal the voice-note error in the composer.
+  if (_rejectsNonVoiceAttachment(voiceNote.value, attachments.value, error)) {
+    return true;
+  }
+  attachments.value = [...attachments.value, _PendingAttachment.gif(gif)];
+  revision.value++;
+  return true;
+};
+
+String _withGifMarkdown(String text, List<_PendingAttachment> attachments) => [
+  if (text.isNotEmpty) text,
+  for (final attachment in attachments)
+    if (attachment.gif case final gif?) gif.markdown,
+].join('\n');
+
+void _reportSentGifs(List<_PendingAttachment> attachments) {
+  for (final item in attachments) {
+    if (item.gif case final gif?) unawaited(gif.reportShare());
+  }
+}
+
+void _queuePastedImage(
+  KeyboardInsertedContent content,
+  void Function(XFile, _PendingAttachmentKind) queueAttachment,
+  ValueNotifier<String?> uploadError,
+) {
+  final bytes = content.data;
+  if (bytes == null || bytes.isEmpty) {
+    uploadError.value = 'Unable to read pasted image';
+    return;
+  }
+
+  queueAttachment(
+    XFile.fromData(bytes, name: 'Pasted image'),
+    _PendingAttachmentKind.image,
+  );
 }

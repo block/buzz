@@ -1,8 +1,10 @@
 CREATE TABLE community_serving_write_leases (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    community_id UUID NOT NULL REFERENCES communities(id),
+    community_id UUID NOT NULL,
     operation TEXT NOT NULL,
     owner TEXT NOT NULL,
+    -- Verified media signer and its community owner at admission; owner above is the executor.
+    actor_pubkey BYTEA CHECK (actor_pubkey IS NULL OR octet_length(actor_pubkey) = 32),
     generation BIGINT NOT NULL DEFAULT 1 CHECK (generation > 0),
     -- Community fence generation observed when this lease was acquired.
     fence_generation BIGINT NOT NULL CHECK (fence_generation >= 0),

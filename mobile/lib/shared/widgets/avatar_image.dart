@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -27,6 +28,9 @@ class AvatarImage extends StatelessWidget {
   final Widget fallback;
   final bool isAgent;
 
+  /// See [AvatarImageContent.fallbackWhileLoading].
+  final bool fallbackWhileLoading;
+
   const AvatarImage({
     super.key,
     required this.imageUrl,
@@ -34,6 +38,7 @@ class AvatarImage extends StatelessWidget {
     required this.fallback,
     this.backgroundColor,
     this.isAgent = false,
+    this.fallbackWhileLoading = false,
   });
 
   @override
@@ -46,6 +51,7 @@ class AvatarImage extends StatelessWidget {
         imageUrl: animatedAvatar?.posterUrl ?? imageUrl,
         fallback: fallback,
         preferThumbnail: true,
+        fallbackWhileLoading: fallbackWhileLoading,
       ),
     );
     final clipped = AvatarClip(
@@ -84,12 +90,19 @@ class AvatarImageContent extends ConsumerStatefulWidget {
   /// thumbnail renders transparent areas black.
   final bool preferThumbnail;
 
+  /// Show [fallback] until a network image's first frame. Off by default:
+  /// [Image] resets its frame when its provider changes, so a loaded avatar
+  /// would drop to the fallback on every size or picture change instead of
+  /// keeping the old picture.
+  final bool fallbackWhileLoading;
+
   const AvatarImageContent({
     super.key,
     required this.imageUrl,
     required this.fallback,
     this.fit = BoxFit.cover,
     this.preferThumbnail = false,
+    this.fallbackWhileLoading = false,
   });
 
   @override
@@ -141,6 +154,10 @@ class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
         url: url,
         fit: widget.fit,
         preferThumbnail: widget.preferThumbnail,
+        frameBuilder: widget.fallbackWhileLoading
+            ? (_, child, frame, synchronous) =>
+                  synchronous || frame != null ? child : centeredFallback
+            : null,
         errorBuilder: (_, _, _) => centeredFallback,
       ),
       null => centeredFallback,
