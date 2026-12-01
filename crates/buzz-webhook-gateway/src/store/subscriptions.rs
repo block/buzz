@@ -201,6 +201,11 @@ pub enum FanoutOutcome {
     /// Store messages selected from a current relay snapshot. The database's
     /// subscription revisions do not govern this source.
     FannedFromRelay { messages: Vec<NewMessage> },
+    /// One destination selected by the integration, independent of subscriptions.
+    Directed {
+        message: NewMessage,
+        author: nostr::PublicKey,
+    },
     /// The delivery can never be fanned out.
     Failed(String),
 }
@@ -253,6 +258,8 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
+    /// A caller-selected destination on an owner registration must publish as its bound agent.
+    pub required_author: Option<nostr::PublicKey>,
     /// Action and accepted root event for a follow-up in this group.
     pub target: Option<(super::GroupKeyAction, String)>,
     pub key: MessageKey,

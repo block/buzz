@@ -16,6 +16,7 @@ fn t0() -> DateTime<Utc> {
 
 fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
+        required_author: None,
         target: None,
         key: MessageKey {
             integration_id: Uuid::nil(),
@@ -503,3 +504,5 @@ async fn unavailable_signer_retries_without_contacting_the_relay() {
     );
     assert!(relay.seen.lock().unwrap().is_empty());
 }
+
+mod caller_routing;

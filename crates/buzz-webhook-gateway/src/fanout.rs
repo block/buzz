@@ -14,6 +14,9 @@
 //!   only if those are still the live subscriptions (else due again now)
 //! ```
 //!
+//! Caller-selected deliveries evaluate `channel_expr` once to create one message
+//! in the destination channel, independently of subscriptions.
+//!
 //! CEL runs on a blocking thread: each expression is parsed and evaluated on a
 //! scoped thread with a large stack, and that must not stall the runtime.
 use crate::channel_subscriptions::{ChannelSubscriptions, Snapshot};
@@ -57,8 +60,8 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
     format!("{}: {}", delivery.provider.as_str(), delivery.event_type)
 }
 
-/// Evaluate every subscription's filter against one delivery, and render the
-/// integration's message once for all the subscriptions that match.
+/// Resolve the caller-selected destination or evaluate the live subscriptions,
+/// rendering the message once for this delivery.
 pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> Evaluation {
     evaluate_routes(
         delivery,
@@ -102,6 +105,18 @@ fn evaluate_routes<'a>(
         ));
     };
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
+    if delivery.config.delivery_mode == DeliveryMode::CallerSelectsChannel {
+        let Some(author) = delivery.source_agent else {
+            return Evaluation::Settled(FanoutOutcome::Failed(
+                "caller-selected routing requires a registered source-agent".into(),
+            ));
+        };
+        return match directed_message(delivery, &input) {
+            Ok(message) => Evaluation::Settled(FanoutOutcome::Directed { message, author }),
+            Err(EvalError::Unavailable(error)) => Evaluation::Retry(error),
+            Err(error) => Evaluation::Settled(FanoutOutcome::Failed(storable(&error.to_string()))),
+        };
+    }
     let mut rendered = None;
     let mut messages = Vec::new();
     for route in routes {
@@ -116,15 +131,7 @@ fn evaluate_routes<'a>(
         };
         let (content, group) = match result {
             Ok((text, key)) => {
-                let group = key.as_ref().map(|key| {
-                    // UUIDs are fixed-width, so each integration, channel and CEL key
-                    // selects an unambiguous group without indexing provider data.
-                    let mut hash = Sha256::new();
-                    hash.update(delivery.integration_id.as_bytes());
-                    hash.update(channel_id.as_bytes());
-                    hash.update(key.as_bytes());
-                    (hex::encode(hash.finalize()), delivery.group_key_action)
-                });
+                let group = message_group(delivery, channel_id, key.as_deref());
                 (Ok(text.clone()), group)
             }
             Err(EvalError::Unavailable(error)) => return Evaluation::Retry(error),
@@ -138,6 +145,51 @@ fn evaluate_routes<'a>(
         });
     }
     Evaluation::Settled(finish(messages))
+}
+
+fn directed_message(delivery: &ClaimedDelivery, input: &Delivery) -> Result<NewMessage, EvalError> {
+    let source = delivery
+        .config
+        .channel_expr
+        .as_deref()
+        .ok_or_else(|| EvalError::Failed("missing channel_expr".into()))?;
+    let value = render(source, input)?;
+    let channel = uuid::Uuid::parse_str(&value)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| {
+            EvalError::Failed("channel_expr must return a non-nil channel UUID".into())
+        })?;
+    let (content, key) = message_for(delivery, input)?;
+    Ok(NewMessage {
+        // One direct outbox row per delivery. The store records its routing origin separately.
+        subscription_id: channel,
+        channel_id: channel,
+        group: message_group(delivery, channel, key.as_deref()),
+        content: Ok(content),
+    })
+}
+
+fn message_group(
+    delivery: &ClaimedDelivery,
+    channel: uuid::Uuid,
+    key: Option<&str>,
+) -> Option<(String, crate::store::GroupKeyAction)> {
+    let key = key?;
+    let mut hash = Sha256::new();
+    hash.update(delivery.integration_id.as_bytes());
+    hash.update(channel.as_bytes());
+    hash.update(key.as_bytes());
+    Some((
+        hex::encode(hash.finalize()),
+        delivery.config.group_key_action,
+    ))
+}
+
+fn render(source: &str, input: &Delivery) -> Result<String, EvalError> {
+    compile_message_expr(source)
+        .map_err(compile_failure)?
+        .render(input, &BUDGET)
 }
 
 /// An expression that compiled when it was written can still fail to compile
@@ -165,19 +217,19 @@ fn message_for(
     delivery: &ClaimedDelivery,
     input: &Delivery,
 ) -> Result<(String, Option<String>), EvalError> {
-    let render = |source: &str| {
-        compile_message_expr(source)
-            .map_err(compile_failure)?
-            .render(input, &BUDGET)
-    };
-    let text = match delivery.message_expr.as_deref() {
-        Some(source) => render(source)?,
+    let text = match delivery.config.message_expr.as_deref() {
+        Some(source) => render(source, input)?,
         None => default_message(delivery),
     };
     if text.contains('\0') {
         return Err(EvalError::Failed("message contains a NUL character".into()));
     }
-    let key = delivery.group_key_expr.as_deref().map(render).transpose()?;
+    let key = delivery
+        .config
+        .group_key_expr
+        .as_deref()
+        .map(|expr| render(expr, input))
+        .transpose()?;
     if key.as_deref() == Some("") {
         return Err(EvalError::Failed(
             "group_key_expr returned an empty key".into(),
@@ -294,6 +346,7 @@ async fn fan_out(
         FanoutOutcome::Fanned { messages, .. } | FanoutOutcome::FannedFromRelay { messages } => {
             FanoutResult::Fanned(u64::try_from(messages.len()).unwrap_or(u64::MAX))
         }
+        FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
     match store
@@ -345,7 +398,12 @@ async fn evaluate_delivery(
         })
         .await
     } else {
-        let subscriptions = store.live_subscriptions(delivery.integration_id).await?;
+        let subscriptions = match delivery.config.delivery_mode {
+            DeliveryMode::ChannelSubscriptions => {
+                store.live_subscriptions(delivery.integration_id).await?
+            }
+            DeliveryMode::CallerSelectsChannel => Vec::new(),
+        };
         tokio::task::spawn_blocking(move || evaluate(&delivery, &subscriptions)).await
     };
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
