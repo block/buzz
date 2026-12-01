@@ -1,5 +1,5 @@
 //! The channel-owned webhook subscription record (NIP-AR kind 45010).
-use crate::filter::{compile_filter, compile_transform, CompileError, Filter, Transform};
+use crate::filter::{compile_filter, compile_message_expr, CompileError, Filter, MessageExpr};
 use nostr::{Event, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,7 +44,8 @@ pub(crate) struct Rule {
     pub id: Uuid,
     pub channel: Uuid,
     pub filter: Filter,
-    _transform: Option<Transform>,
+    /// Renders this channel's message text in place of the integration's.
+    pub transform: Option<MessageExpr>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,13 +69,13 @@ impl Rule {
         let transform = content
             .transform
             .as_deref()
-            .map(compile_transform)
+            .map(compile_message_expr)
             .transpose()?;
         Ok(Self {
             id: artifact,
             channel,
             filter,
-            _transform: transform,
+            transform,
         })
     }
 }

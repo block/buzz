@@ -321,9 +321,12 @@ The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
 kind 45010, the receiving channel as `h`, and the posting agent's lowercase
 hex public key in `p`. Its deterministic UUIDv8 uses the channel, type, and
 the same public key as the derivation key. The payload is
-`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. The transform is optional
-and is compiled and cached for the spike. Delivery uses the integration's
-existing message expression. Anyone who can post in the channel can write
+`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. The transform is optional:
+a CEL expression that reads `event` and `payload` and returns the message text
+for that channel, in place of the integration's message expression. Grouping
+and message data stay the integration's. A transform that fails for one
+delivery fails that channel's message only; a transform that does not compile
+makes the gateway skip the rule. Anyone who can post in the channel can write
 its record, including other community members in an open channel.
 
 ### Verify with a local relay
