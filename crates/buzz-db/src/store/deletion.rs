@@ -2481,9 +2481,11 @@ impl DeletionStore {
         // Staff enforcement rows are operator-global, so the scoped loop never
         // sees them. They go before moderation_reports (child before parent),
         // and the scoped tables go child before parent (see PURGE_SCOPED_TABLES).
-        // Relay-admin rows are operator-global and outside the fence, so
-        // those batches lock the rows they pick. The fence stops serving
-        // writes to the scoped tables, so their batches do not.
+        // A batch locks the rows it picks when someone else can change them
+        // during the purge: relay-admin rows are operator-global and outside
+        // the fence, and the search indexer's reset deletes every
+        // search_backfill row without community admission. The fence stops
+        // all other writes to the scoped tables, so their batches do not lock.
         let units = RELAY_ADMIN_TABLES
             .iter()
             .map(|(table, predicate)| (*table, *predicate, false, true))
@@ -2492,11 +2494,14 @@ impl DeletionStore {
                     .iter()
                     .map(|table| (*table, "community_id = $1", true, false)),
             )
-            .chain(
-                PURGE_SCOPED_TABLES
-                    .iter()
-                    .map(|table| (*table, "community_id = $1", false, false)),
-            );
+            .chain(PURGE_SCOPED_TABLES.iter().map(|table| {
+                (
+                    *table,
+                    "community_id = $1",
+                    false,
+                    *table == "search_backfill",
+                )
+            }));
         for (table, predicate, optional, lock_rows) in units {
             let unit = PurgeUnit {
                 action: PurgeAction::Delete,
@@ -2687,9 +2692,6 @@ impl DeletionStore {
             let full = picked >= limit;
             let done = !present || (walking.is_none() && !full);
             lock_lease_for_commit(&mut tx, token, generation).await?;
-            if changed > 0 {
-                reset_retry_streak_tx(&mut tx, token).await?;
-            }
             checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
             tx.commit().await?;
             tracing::info!(
@@ -2873,8 +2875,9 @@ impl DeletionStore {
     /// Persist a retryable unit failure and release the claim.
     ///
     /// The eighth consecutive failure at the same stage becomes a durable
-    /// block. A successful stage transition, or a purge batch that changed
-    /// rows, clears the streak; an operator may
+    /// block. A successful stage transition clears the streak, and a failed
+    /// attempt that committed a purge batch that changed rows starts it over
+    /// at zero, so only attempts without progress count; an operator may
     /// use [`Self::unblock`] after remediating an exhausted dependency failure.
     pub async fn record_retry(
         &self,
@@ -2894,8 +2897,20 @@ impl DeletionStore {
         .bind(token.request_id)
         .fetch_one(&mut *tx)
         .await?;
+        // Purge batches commit on their own, so a failed attempt may still
+        // have made progress (see `checkpoint_purge_progress_tx`).
+        let progressed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND (detail->>'progress_generation')::bigint = $2)",
+        )
+        .bind(token.request_id)
+        .bind(token.generation)
+        .fetch_one(&mut *tx)
+        .await?;
         let stage_name = stage.to_string();
-        let consecutive_retries = if retry_stage.as_deref() == Some(stage_name.as_str()) {
+        let consecutive_retries = if progressed {
+            0
+        } else if retry_stage.as_deref() == Some(stage_name.as_str()) {
             retry_count.saturating_add(1)
         } else {
             1
@@ -4399,25 +4414,10 @@ async fn change_picked_rows(
     Ok(affected)
 }
 
-/// Clear the request's retry streak after a purge batch that changed rows,
-/// so the block after eight failures counts only attempts that made no
-/// progress. The caller holds the request row lock.
-async fn reset_retry_streak_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    token: &LeaseToken,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE community_deletion_requests SET retry_count = 0 \
-         WHERE id = $1 AND retry_count <> 0",
-    )
-    .bind(token.request_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
-/// until `done`.
+/// until `done`. A batch that changed rows also records the lease generation
+/// as `progress_generation`, so [`DeletionStore::record_retry`] does not count
+/// that attempt's failure toward the retry block.
 async fn checkpoint_purge_progress_tx(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,
@@ -4430,13 +4430,18 @@ async fn checkpoint_purge_progress_tx(
         INSERT INTO community_deletion_checkpoints
             (request_id, stage, unit_key, status, lease_generation, detail, completed_at)
         VALUES ($1, $2, $3, CASE WHEN $6 THEN 'completed' ELSE 'started' END, $4,
-                jsonb_build_object('rows', $5::bigint), CASE WHEN $6 THEN now() END)
+                jsonb_build_object('rows', $5::bigint)
+                    || CASE WHEN $5::bigint > 0
+                            THEN jsonb_build_object('progress_generation', $4::bigint)
+                            ELSE '{}'::jsonb END,
+                CASE WHEN $6 THEN now() END)
         ON CONFLICT (request_id, stage, unit_key) DO UPDATE
         SET status = EXCLUDED.status, lease_generation = EXCLUDED.lease_generation,
             attempts = community_deletion_checkpoints.attempts
                 + (EXCLUDED.lease_generation <> community_deletion_checkpoints.lease_generation)::int,
-            detail = jsonb_build_object('rows',
-                COALESCE((community_deletion_checkpoints.detail->>'rows')::bigint, 0) + $5::bigint),
+            detail = community_deletion_checkpoints.detail || EXCLUDED.detail
+                || jsonb_build_object('rows',
+                    COALESCE((community_deletion_checkpoints.detail->>'rows')::bigint, 0) + $5::bigint),
             error = NULL, completed_at = EXCLUDED.completed_at
         "#,
     )
@@ -10723,14 +10728,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .expect("count partitions");
         assert_eq!(partitions, 2, "the seed spans two partitions");
         let token = fence_and_drain(&store, &request, &inventory).await;
-        sqlx::query(
-            "UPDATE community_deletion_requests \
-             SET retry_count = 5, retry_stage = 'bindings_removed' WHERE id = $1",
-        )
-        .bind(request.id)
-        .execute(&db.pool)
-        .await
-        .expect("seed a retry streak");
 
         let deleted = store
             .purge_postgres_in_batches(&token, 2)
@@ -10738,7 +10735,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("batched purge");
 
         assert_eq!(deleted["events"], 7);
-        assert_eq!(store.get(request.id).await.expect("request").retry_count, 0);
         assert_eq!(deleted["relay_admin_outbox"], 2);
         assert_eq!(deleted["relay_admin_actions"], 2);
         let events = |owner: Uuid| {
@@ -10761,7 +10757,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .fetch_one(&db.pool)
         .await
         .expect("events checkpoint");
-        assert_eq!(detail, serde_json::json!({"rows": 7}));
+        assert_eq!(
+            detail,
+            serde_json::json!({"rows": 7, "progress_generation": token.generation})
+        );
         assert_eq!(
             store.get(request.id).await.expect("request").stage,
             DeletionStage::PostgresPurged
@@ -10774,6 +10773,121 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("no tenant rows remain");
+    }
+
+    /// A failed purge attempt that committed a batch made progress, so it
+    /// does not count toward the block; the eighth attempt after it without
+    /// progress blocks. Mutation oracle: ignore `progressed` in
+    /// `record_retry` → the productive attempt counts 1 and the seventh
+    /// progress-free attempt blocks → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_attempt_that_made_progress_does_not_count_toward_the_block() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        seed_events_across_partitions(&db, *request.community_id.as_uuid(), 3).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let fence_generation = token.fence_generation;
+        let unit = PurgeUnit {
+            action: PurgeAction::Delete,
+            table: "events",
+            predicate: "community_id = $1".to_owned(),
+            optional: false,
+            lock_rows: false,
+            checkpoint: "purge:events".to_owned(),
+        };
+        store
+            .purge_in_batches(&token, fence_generation.expect("fenced"), &unit, 2)
+            .await
+            .expect("events batches commit");
+        let fail = |lease: LeaseToken| {
+            let store = store.clone();
+            async move {
+                store
+                    .record_retry(
+                        &lease,
+                        DeletionStage::BindingsRemoved,
+                        "purge:users",
+                        "dependency unavailable",
+                        Duration::ZERO,
+                    )
+                    .await
+                    .expect("record retry");
+                store.get(lease.request_id).await.expect("load retry state")
+            }
+        };
+
+        let productive = fail(token).await;
+        assert_eq!(productive.retry_count, 0);
+        assert_eq!(productive.retry_stage, Some(DeletionStage::BindingsRemoved));
+        assert!(productive.blocked_reason.is_none());
+
+        for attempt in 1..=8 {
+            let claim = store
+                .claim_specific(
+                    request.id,
+                    &format!("executor-{attempt}"),
+                    DEFAULT_LEASE_DURATION,
+                )
+                .await
+                .expect("claim retryable request")
+                .expect("request remains claimable before exhaustion");
+            let observed = fail(LeaseToken {
+                fence_generation,
+                ..claim.lease
+            })
+            .await;
+            assert_eq!(observed.retry_count, attempt);
+            assert_eq!(observed.blocked_reason.is_some(), attempt == 8);
+        }
+    }
+
+    /// The search indexer's reset deletes every `search_backfill` row without
+    /// community admission. A purge batch that picks a row the reset holds
+    /// waits for it and finishes without a shortfall. Mutation oracle: pick
+    /// `search_backfill` without a row lock → the batch's DELETE finds the
+    /// row gone → `InvalidData` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_waits_for_a_concurrent_search_backfill_reset() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        sqlx::query("INSERT INTO search_backfill (community_id) VALUES ($1)")
+            .bind(request.community_id.as_uuid())
+            .execute(&db.pool)
+            .await
+            .expect("seed search backfill");
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let mut reset = db.pool.begin().await.expect("begin reset");
+        sqlx::query("DELETE FROM search_backfill")
+            .execute(&mut *reset)
+            .await
+            .expect("reset holds the row");
+        let release = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let parked: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                    )
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("inspect lock waiters");
+                    if parked {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the purge never waited on the reset");
+            reset.commit().await.expect("commit reset");
+        };
+
+        let (purged, ()) = tokio::join!(store.purge_postgres_in_batches(&token, 2), release);
+
+        let deleted = purged.expect("purge finishes without a shortfall");
+        assert_eq!(deleted.get("search_backfill").copied().unwrap_or(0), 0);
     }
 
     /// The key walk visits every tenant row once and no other community's
