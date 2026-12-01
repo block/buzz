@@ -3459,7 +3459,7 @@ void main() {
           final controller = await pumpComposer(tester);
           await tester.enterText(find.byType(TextField), 'hello');
           await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(BuzzIcons.smilePlus));
+          await tester.tap(find.byTooltip('Emoji'));
           await tester.pumpAndSettle();
           expect(presented, isTrue);
           for (final key in [

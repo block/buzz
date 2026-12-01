@@ -1229,7 +1229,14 @@ void iosControlsTests() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('Photos'), findsNothing);
     await tester.tap(find.text(hint));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final openingHeight = tester.getSize(surface).height;
     await tester.pumpAndSettle();
+    expect(
+      openingHeight,
+      inExclusiveRange(closedBounds.height, tester.getSize(surface).height),
+    );
     expect(tester.widget<ConcentricSheetSurface>(surface).fixedRadius, isTrue);
     expect(tester.getSize(find.text(hint)).height, lessThan(30));
     final plus = find.byKey(const ValueKey('ios-composer-plus'));
@@ -1246,8 +1253,8 @@ void iosControlsTests() {
     expect(tester.getCenter(plus).dy, dictateCenter.dy);
     expect(tester.getCenter(find.byTooltip('Emoji')).dy, dictateCenter.dy);
     expect(
-      tester.getCenter(find.byType(EditableText)).dy,
-      closeTo(dictateCenter.dy, 1),
+      tester.getRect(find.byType(EditableText)).bottom,
+      lessThanOrEqualTo(tester.getRect(plus).top - 4),
     );
     expect(find.byTooltip('Send'), findsNothing);
     expect(find.byTooltip('Emoji'), findsOneWidget);
@@ -1258,23 +1265,33 @@ void iosControlsTests() {
     await tester.enterText(find.byType(TextField), 'Hi');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
-    expect(
-      tester.getSize(composer).width,
-      inExclusiveRange(emptyComposerSize.width - 52, emptyComposerSize.width),
-    );
-    expect(find.byTooltip('Dictate'), findsOneWidget);
+    final micMidway = tester.getCenter(find.byTooltip('Dictate')).dx;
     await tester.pumpAndSettle();
-    expect(tester.getSize(composer).width, emptyComposerSize.width - 52);
     expect(
-      tester.getRect(find.byTooltip('Send')).left,
-      tester.getRect(composer).right + 8,
+      micMidway,
+      inExclusiveRange(
+        tester.getCenter(find.byTooltip('Dictate')).dx,
+        dictateCenter.dx,
+      ),
+    );
+    expect(tester.getSize(composer).width, emptyComposerSize.width);
+    expect(tester.getCenter(find.byTooltip('Send')), dictateCenter);
+    expect(
+      tester.getRect(find.byTooltip('Emoji')).left,
+      tester.getRect(plus).right + Grid.xxs,
+    );
+    expect(find.byIcon(BuzzIcons.smile), findsOneWidget);
+    expect(
+      tester.getRect(find.byTooltip('Send')).left -
+          tester.getRect(find.byTooltip('Dictate')).right,
+      Grid.xxs + 6,
     );
     expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
     expect(find.byTooltip('Dictate').hitTestable(), findsOneWidget);
     final editor = find.byType(EditableText);
     final send = find.byTooltip('Send');
-    expect(tester.getSize(send).height, tester.getSize(composer).height);
-    expect(tester.getRect(send).bottom, tester.getRect(composer).bottom);
+    expect(tester.getSize(send), const Size.square(32));
+    expect(tester.getRect(send).bottom, tester.getRect(plus).bottom);
     final inlineWidth = tester.getSize(editor).width;
     for (final draft in [
       'First line\nSecond line',
@@ -1290,24 +1307,21 @@ void iosControlsTests() {
       final midwayLeft = tester.getTopLeft(editor).dx;
       final midwayHeight = tester.getSize(composer).height;
       final midwayWidth = tester.getSize(editor).width;
-      expect(midwayWidth, greaterThan(inlineWidth));
+      expect(midwayWidth, inlineWidth);
       await tester.pumpAndSettle();
       expect(
         tester.getRect(editor).bottom,
-        lessThanOrEqualTo(tester.getRect(plus).top),
+        lessThanOrEqualTo(tester.getRect(plus).top - 4),
       );
-      expect(tester.getRect(send).bottom, tester.getRect(composer).bottom);
-      expect(tester.getSize(send).height, emptyComposerSize.height);
+      expect(tester.getRect(send).bottom, tester.getRect(plus).bottom);
+      expect(tester.getSize(send).height, 32);
       expect(midwayWidth, tester.getSize(editor).width);
-      expect(
-        midwayLeft,
-        inExclusiveRange(tester.getTopLeft(editor).dx, inlineLeft),
-      );
+      expect(midwayLeft, inlineLeft);
       expect(
         midwayHeight,
         inExclusiveRange(inlineHeight, tester.getSize(composer).height),
       );
-      expect(tester.getSize(editor).width, greaterThan(inlineWidth + 70));
+      expect(tester.getSize(editor).width, inlineWidth);
       expect(tester.widget<ConcentricSheetSurface>(surface).minimumRadius, 22);
       expect(
         tester.widget<ConcentricSheetSurface>(surface).fixedRadius,

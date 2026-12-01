@@ -423,6 +423,18 @@ class _ComposeBarLayout extends HookWidget {
             ),
             child: showIosControls
                 ? _IosComposerControls(
+                    isExpanded: isExpanded,
+                    expansion: progress,
+                    showSend:
+                        hasDraft ||
+                        attachments.isNotEmpty ||
+                        hasPendingUploads ||
+                        isSending,
+                    isSending: isSending,
+                    onSend:
+                        canSend && !isSending && !readOnly && !hasPendingUploads
+                        ? onSend
+                        : null,
                     hasAttachments: attachments.isNotEmpty,
                     textStyle: textStyle,
                     dictationTurns: dictationTurns,
@@ -529,68 +541,7 @@ class _ComposeBarLayout extends HookWidget {
             );
           },
         );
-        const sendSize = 44.0;
-        final showSend =
-            showIosControls &&
-            (hasDraft ||
-                attachments.isNotEmpty ||
-                hasPendingUploads ||
-                isSending);
-        return TweenAnimationBuilder<double>(
-          tween: Tween(end: showSend ? 1.0 : 0.0),
-          duration: resizeDuration == Duration.zero
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          child: surface,
-          builder: (context, fraction, glass) => Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: _IosSendSpace(
-                  widthAdjustment:
-                      (fraction - (showSend ? 1.0 : 0.0)) *
-                      (sendSize + Grid.xxs),
-                  child: glass!,
-                ),
-              ),
-              if (fraction > 0)
-                ClipRect(
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    widthFactor: fraction,
-                    child: Padding(
-                      padding: const EdgeInsets.only(left: Grid.xxs),
-                      child: Transform.scale(
-                        scale: fraction,
-                        child: TextFieldTapRegion(
-                          child: IosGlassNavigationButton(
-                            icon: IosGlassNavigationIcon.send,
-                            semanticLabel: 'Send',
-                            width: sendSize,
-                            height: sendSize,
-                            controlSize: sendSize,
-                            iconSize: 22,
-                            backgroundColor: context.colors.primary,
-                            foregroundColor: context.colors.onPrimary,
-                            isBusy: isSending,
-                            onPressed:
-                                showSend &&
-                                    canSend &&
-                                    !isSending &&
-                                    !readOnly &&
-                                    !hasPendingUploads
-                                ? onSend
-                                : null,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        );
+        return surface;
       },
     );
   }
@@ -694,7 +645,7 @@ class _IosEditingContent extends HookWidget {
     final safeTop = view.viewPadding.top / view.devicePixelRatio;
     final gutter = MediaQuery.viewPaddingOf(context).bottom + Grid.xxs;
     final available = size.height - keyboardInset.value - safeTop - gutter;
-    // The stacked controls and glass consume 44 points outside the editor.
+    const stackedInsets = 44 + _iosComposerRowGap;
     final scaler = MediaQuery.textScalerOf(context);
     final direction = Directionality.of(context);
     final minEditor = useMemoized(() {
@@ -711,8 +662,8 @@ class _IosEditingContent extends HookWidget {
     final maxHeight = !keyboardOpen
         ? double.infinity
         : landscape
-        ? math.max(minEditor, available - 44)
-        : math.max(minEditor, available / 2 - 44);
+        ? math.max(minEditor, available - stackedInsets)
+        : math.max(minEditor, available / 2 - stackedInsets);
     final inlineAttachment =
         keyboardOpen &&
         attachmentStrip != null &&

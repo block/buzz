@@ -1,21 +1,19 @@
 part of '../compose_bar.dart';
 
-/// Keeps text wrapped at its destination width while the glass resizes.
-class _IosSendSpace extends InheritedWidget {
-  const _IosSendSpace({required this.widthAdjustment, required super.child});
-  final double widthAdjustment;
-  @override
-  bool updateShouldNotify(_IosSendSpace oldWidget) =>
-      widthAdjustment != oldWidget.widthAdjustment;
-}
+const _iosComposerRowGap = 4.0;
 
 /// Actions share the glass surface with the message field.
 class _IosComposerControls extends StatelessWidget {
   const _IosComposerControls({
+    required this.isExpanded,
+    required this.expansion,
     required this.dictationTurns,
     required this.reducedMotion,
     required this.child,
     required this.draft,
+    required this.showSend,
+    required this.onSend,
+    required this.isSending,
     required this.hasAttachments,
     required this.textStyle,
     required this.onEmoji,
@@ -27,7 +25,12 @@ class _IosComposerControls extends StatelessWidget {
   final _AttachmentSurface attachmentSurface;
   final Widget child;
   final String draft;
+  final bool showSend;
+  final bool isSending;
+  final VoidCallback? onSend;
   final bool hasAttachments;
+  final bool isExpanded;
+  final double expansion;
   final TextStyle textStyle;
   final VoidCallback onEmoji;
   final Animation<double> dictationTurns;
@@ -44,14 +47,12 @@ class _IosComposerControls extends StatelessWidget {
             ? Duration.zero
             : const Duration(milliseconds: 160);
         const buttonWidth = 32.0;
-        const leading = buttonWidth + 2;
-        const trailing = 2 * buttonWidth + Grid.xxs + 2;
-        final adjustment =
-            context
-                .dependOnInheritedWidgetOfExactType<_IosSendSpace>()
-                ?.widthAdjustment ??
-            0;
-        final fieldWidth = math.max(0.0, constraints.maxWidth + adjustment);
+        // The smile outline sits 6 pt inside its button. Send fills its circle.
+        const leadingStep = buttonWidth + Grid.xxs;
+        const trailingStep = leadingStep + 6;
+        const leading = leadingStep + buttonWidth + 2;
+        final trailing = buttonWidth + 2 + (showSend ? trailingStep : 0);
+        final fieldWidth = constraints.maxWidth;
         final inlineWidth = math.max(
           0.0,
           fieldWidth - leading - trailing - Grid.half * 2,
@@ -60,7 +61,7 @@ class _IosComposerControls extends StatelessWidget {
           builder: (context) {
             final direction = Directionality.of(context);
             final scaler = MediaQuery.textScalerOf(context);
-            final stacked = useMemoized(
+            final wraps = useMemoized(
               () =>
                   hasAttachments ||
                   _draftWraps(draft, inlineWidth, direction, scaler, textStyle),
@@ -73,6 +74,8 @@ class _IosComposerControls extends StatelessWidget {
                 textStyle,
               ],
             );
+            final rowProgress = wraps ? 1.0 : expansion;
+            final stacked = isExpanded || rowProgress > 0;
             final field = Padding(
               key: useMemoized(() => GlobalKey()),
               // Lay out at the destination width once. Animating the width
@@ -80,16 +83,10 @@ class _IosComposerControls extends StatelessWidget {
               padding: EdgeInsets.only(
                 left: stacked ? 0 : leading,
                 right: stacked ? 0 : trailing,
-                bottom: stacked ? buttonWidth : 0,
+                bottom: (buttonWidth + _iosComposerRowGap) * rowProgress,
               ),
-              child: TweenAnimationBuilder<double>(
-                tween: Tween(end: stacked ? 0.0 : leading),
-                duration: transitionDuration,
-                curve: Curves.easeOutCubic,
-                builder: (context, x, field) => Transform.translate(
-                  offset: Offset(x - (stacked ? 0 : leading), 0),
-                  child: field,
-                ),
+              child: Transform.translate(
+                offset: Offset(stacked ? leading * (1 - rowProgress) : 0, 0),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: buttonWidth),
                   child: Align(alignment: Alignment.centerLeft, child: child),
@@ -105,10 +102,13 @@ class _IosComposerControls extends StatelessWidget {
                     alignment: Alignment.topLeft,
                     minWidth: fieldWidth,
                     maxWidth: fieldWidth,
-                    child: reducedMotion || hasAttachments
+                    child:
+                        reducedMotion ||
+                            hasAttachments ||
+                            (expansion > 0 && expansion < 1)
                         ? field
                         : AnimatedSize(
-                            duration: transitionDuration,
+                            duration: const Duration(milliseconds: 240),
                             curve: Curves.easeOutCubic,
                             alignment: Alignment.topCenter,
                             child: field,
@@ -131,7 +131,7 @@ class _IosComposerControls extends StatelessWidget {
                   ),
                 ),
                 Positioned(
-                  right: buttonWidth + Grid.xxs,
+                  left: leadingStep,
                   bottom: 0,
                   width: buttonWidth,
                   child: Center(
@@ -140,14 +140,16 @@ class _IosComposerControls extends StatelessWidget {
                       child: IconButton(
                         tooltip: 'Emoji',
                         style: _composerIconStyle,
-                        icon: const Icon(BuzzIcons.smilePlus, size: 22),
+                        icon: const Icon(BuzzIcons.smile, size: 24),
                         onPressed: enabled ? onEmoji : null,
                       ),
                     ),
                   ),
                 ),
-                Positioned(
-                  right: 0,
+                AnimatedPositioned(
+                  duration: transitionDuration,
+                  curve: Curves.easeOutCubic,
+                  right: showSend ? trailingStep : 0,
                   bottom: 0,
                   width: buttonWidth,
                   child: Center(
@@ -156,9 +158,38 @@ class _IosComposerControls extends StatelessWidget {
                       child: IconButton(
                         tooltip: 'Dictate',
                         style: _composerIconStyle,
-                        icon: const Icon(BuzzIcons.mic, size: 22),
+                        icon: const Icon(BuzzIcons.mic, size: 24),
                         onPressed: enabled ? onVoiceNote : null,
                       ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: IgnorePointer(
+                    ignoring: !showSend,
+                    child: AnimatedSwitcher(
+                      duration: transitionDuration,
+                      switchInCurve: Curves.easeOutCubic,
+                      transitionBuilder: (child, animation) => FadeTransition(
+                        opacity: animation,
+                        child: ScaleTransition(scale: animation, child: child),
+                      ),
+                      child: showSend
+                          ? IosGlassNavigationButton(
+                              icon: IosGlassNavigationIcon.send,
+                              semanticLabel: 'Send',
+                              width: buttonWidth,
+                              height: buttonWidth,
+                              controlSize: buttonWidth,
+                              iconSize: 24,
+                              backgroundColor: context.colors.primary,
+                              foregroundColor: context.colors.onPrimary,
+                              isBusy: isSending,
+                              onPressed: onSend,
+                            )
+                          : const SizedBox.shrink(),
                     ),
                   ),
                 ),
