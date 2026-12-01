@@ -2076,6 +2076,10 @@ impl Db {
             }
             return Ok(RouteDecision::Writer);
         }
+        // From here the read waits on the reader (admission, checkout,
+        // proof). If it is cancelled before deciding, the span still names
+        // the reader; every decision below replaces this.
+        crate::datastore_span::set_pending_pool(DbPoolRole::Reader);
         let history = operation == observability::ReaderOperation::SubscriptionHistory;
         let permit = if history {
             let Some(permit) = self.history_reads.admit(history_reads::PERMIT_WAIT).await else {
@@ -2470,7 +2474,9 @@ mod span_route_tests {
     }
 
     /// Run `operation` and return what each of its spans recorded.
-    async fn named_records<T>(operation: impl std::future::Future<Output = T>) -> (T, NamedFields) {
+    pub(super) async fn named_records<T>(
+        operation: impl std::future::Future<Output = T>,
+    ) -> (T, NamedFields) {
         let records = NamedRecords::default();
         let subscriber =
             tracing_subscriber::registry().with(NamedSpanRecords(Arc::clone(&records)));
@@ -2480,12 +2486,12 @@ mod span_route_tests {
         (output, NamedFields(records))
     }
 
-    struct NamedFields(Vec<(String, String, String)>);
+    pub(super) struct NamedFields(Vec<(String, String, String)>);
 
     impl NamedFields {
         /// The single value `field` was given on `span`; panics if it was
         /// recorded twice.
-        fn once(&self, span: &str, field: &str) -> Option<&str> {
+        pub(super) fn once(&self, span: &str, field: &str) -> Option<&str> {
             let mut values = self
                 .0
                 .iter()
@@ -2556,6 +2562,35 @@ mod span_route_tests {
         db.fence().force_open_for_tests(chrono::Utc::now());
         db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
         db
+    }
+
+    /// A production routed read dropped while it waits on its reader
+    /// checkout names the reader it was waiting on, with no route decision,
+    /// rather than the macro's `writer` default. Fails if the reader role is
+    /// recorded only once the route is decided.
+    #[tokio::test(flavor = "current_thread")]
+    async fn routed_read_cancelled_in_reader_checkout_names_the_reader() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+        let mut query = crate::EventQuery::for_community(buzz_core::CommunityId::from_uuid(
+            uuid::Uuid::new_v4(),
+        ));
+        query.kinds = Some(vec![1]);
+        let ((), fields) = named_records(async {
+            let mut read = Box::pin(db.query_events_routed("cancel_test", &query));
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            drop(read);
+        })
+        .await;
+        // It was in the reader checkout when dropped.
+        assert_eq!(
+            fields.once("acquire_reader", "db.pool.role"),
+            Some("reader")
+        );
+        let span = "query_events_routed";
+        assert_eq!(fields.once(span, "db.pool.role"), Some("reader"));
+        assert_eq!(fields.once(span, "db.route.decision"), None);
+        assert_eq!(fields.once(span, "db.route.reason"), None);
+        assert_eq!(fields.once(span, "error.type"), None);
     }
 
     #[datastore_span(name = "history_admission_test", system = "postgresql")]

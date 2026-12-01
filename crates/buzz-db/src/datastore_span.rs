@@ -25,8 +25,9 @@ pub const ADMISSION_TIMED_OUT: &str = "admission_timed_out";
 #[derive(Clone, Copy)]
 pub struct Route {
     pool: DbPoolRole,
-    decision: &'static str,
-    reason: &'static str,
+    /// `None` while the operation is on `pool` but has not decided a route
+    /// yet (waiting on admission, checkout or proof).
+    decided: Option<(&'static str, &'static str)>,
     admission_expired: bool,
 }
 
@@ -56,8 +57,23 @@ pub(crate) fn set_route(pool: DbPoolRole, decision: &'static str, reason: &'stat
         update_slot(slot, |_| {
             Some(Route {
                 pool,
-                decision,
-                reason,
+                decided: Some((decision, reason)),
+                admission_expired: false,
+            })
+        })
+    });
+}
+
+/// Record that the innermost enclosing `#[datastore_span]` is now waiting on
+/// or working in `pool` without having decided its route, so an operation
+/// cancelled in that wait exports the pool it was using rather than the
+/// macro's default. A later [`set_route`] replaces it.
+pub(crate) fn set_pending_pool(pool: DbPoolRole) {
+    let _ = ROUTE.try_with(|slot| {
+        update_slot(slot, |_| {
+            Some(Route {
+                pool,
+                decided: None,
                 admission_expired: false,
             })
         })
@@ -126,13 +142,16 @@ impl Drop for RouteOnDrop {
 
 /// Record `db.pool.role`, and for a routed operation `db.route.decision`
 /// and `db.route.reason`, on `span`. `default_pool` is the macro's `pool`
-/// argument, used when no route was recorded.
+/// argument, used when no route was recorded. An operation that ended
+/// before deciding its route records only its pool.
 fn record_route(span: &tracing::Span, default_pool: &'static str, route: Option<Route>) {
     match route {
         Some(route) => {
             span.record("db.pool.role", route.pool.as_str());
-            span.record("db.route.decision", route.decision);
-            span.record("db.route.reason", route.reason);
+            if let Some((decision, reason)) = route.decided {
+                span.record("db.route.decision", decision);
+                span.record("db.route.reason", reason);
+            }
         }
         None => {
             span.record("db.pool.role", default_pool);

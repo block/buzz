@@ -89,9 +89,11 @@ impl Parse for DatastoreArgs {
 /// that trait for the function to compile.
 ///
 /// `db.pool.role` is the `pool` argument (default `writer`) unless the
-/// operation took a replica route, which records the serving pool with
-/// `db.route.decision` and `db.route.reason` instead. Each is recorded once,
-/// when the operation finishes (see `buzz_db::datastore_span`).
+/// operation took a route, which records the serving pool with
+/// `db.route.decision` and `db.route.reason` instead. A routed read dropped
+/// while it waits on the reader records the reader with no decision. Each is
+/// recorded once, when the operation finishes or is dropped (see
+/// `buzz_db::datastore_span`).
 ///
 /// The literal `name` also labels a logical-operation duration histogram. Slow
 /// completions are sampled and logged with only that name, outcome, and elapsed
