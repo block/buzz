@@ -29,6 +29,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:image/image.dart' as image;
 import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/widget_helpers.dart';
 
@@ -249,9 +250,14 @@ void main() {
     tester.view.padding = const FakeViewPadding(right: 84);
     tester.view.viewPadding = const FakeViewPadding(right: 84);
     addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
     await tester.pumpWidget(
       WidgetHelpers.testable(
-        overrides: [profileProvider.overrideWith(_FakeProfileNotifier.new)],
+        overrides: [
+          profileProvider.overrideWith(_FakeProfileNotifier.new),
+          savedPrefsProvider.overrideWithValue(prefs),
+        ],
         child: SettingsPage(
           profileHeader: const SizedBox(),
           identityRecoveryPageBuilder: (_) => const SizedBox(),

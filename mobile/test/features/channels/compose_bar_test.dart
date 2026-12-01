@@ -50,6 +50,7 @@ import '../../shared/community/community_storage_test.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/queued_follow_up_row.dart';
 import 'package:buzz/features/channels/mentions/mention_candidates_provider.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
@@ -231,6 +232,9 @@ Future<void> _sendNativeAttachmentPopoverCall(
 late SharedPreferences _testPrefs;
 
 Widget _buildComposeBar({
+  Widget? aboveComposer,
+  String? queuedEditText,
+  VoidCallback? removeEmptyEdit,
   String? hintText,
   required MediaUploadService uploadService,
   required ComposeBarOnSend onSend,
@@ -274,6 +278,9 @@ Widget _buildComposeBar({
         child: Builder(
           builder: (context) {
             final composeBar = ComposeBar(
+              queuedEditText: queuedEditText,
+              removeEmptyEdit: removeEmptyEdit,
+              aboveComposer: aboveComposer,
               hintText: hintText,
               key: ValueKey(composeBarKey),
               channelId: 'channel-1',
@@ -953,6 +960,130 @@ void main() {
       expect(find.byIcon(BuzzIcons.smilePlus), findsOneWidget);
       expect(find.byIcon(BuzzIcons.aLargeSmall), findsOneWidget);
     });
+
+    testWidgets('opens a queued edit in the composer with its text focused', (
+      tester,
+    ) async {
+      var removed = false;
+      await tester.pumpWidget(
+        _buildComposeBar(
+          queuedEditText: 'Original queued text',
+          removeEmptyEdit: () => removed = true,
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          onSend: (text, mentions, {mediaTags = const []}) async {},
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = tester.widget<TextField>(find.byType(TextField));
+      expect(field.controller!.text, 'Original queued text');
+      expect(field.focusNode!.hasFocus, isTrue);
+      final remove = find.text('Remove queued message');
+      expect(remove, findsNothing);
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      expect(remove, findsOneWidget);
+      final pill = tester.getRect(
+        find.ancestor(of: remove, matching: find.byType(TextButton)),
+      );
+      final composer = tester.getRect(
+        find.byKey(const ValueKey('composer-surface')),
+      );
+      expect(pill.center.dx, closeTo(composer.center.dx, 0.5));
+      expect(pill.bottom, lessThanOrEqualTo(composer.top + 0.5));
+      await tester.enterText(find.byType(TextField), 'Keep editing');
+      await tester.pumpAndSettle();
+      expect(remove, findsNothing);
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      await tester.tap(remove);
+      expect(removed, isTrue);
+    });
+
+    testWidgets(
+      'queued pill follows the right edge throughout composer expansion',
+      (tester) async {
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _testUploadService(nostr.Keys.generate().nsec),
+            onSend: (text, mentions, {mediaTags = const []}) async {},
+            aboveComposer: const QueuedFollowUpRow(
+              text: 'Later',
+              edit: null,
+              remove: null,
+              send: null,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        double checkEdge() {
+          final pill = find.descendant(
+            of: find.byType(QueuedFollowUpRow),
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is DecoratedBox &&
+                  w.decoration is BoxDecoration &&
+                  (w.decoration as BoxDecoration).borderRadius ==
+                      BorderRadius.circular(24),
+            ),
+          );
+          final surface = find
+              .descendant(
+                of: find.byKey(const ValueKey('ios-composer-controls')),
+                matching: find.byType(IosGlassNavigationButton),
+              )
+              .last;
+          expect(
+            tester.getTopRight(pill).dx,
+            closeTo(tester.getTopRight(surface).dx, .01),
+          );
+          final decoration =
+              tester.widget<DecoratedBox>(pill).decoration as BoxDecoration;
+          expect(
+            decoration.color,
+            Theme.of(tester.element(pill)).scaffoldBackgroundColor,
+          );
+          expect(decoration.color!.a, 1);
+          final options = find.byKey(const ValueKey('queue-action-menu'));
+          final send = find.widgetWithIcon(IconButton, BuzzIcons.arrowUp);
+          Rect circle(Finder control) => tester.getRect(
+            find.descendant(
+              of: control,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is Container &&
+                    w.decoration is BoxDecoration &&
+                    (w.decoration as BoxDecoration).shape == BoxShape.circle,
+              ),
+            ),
+          );
+          expect(circle(send).left - circle(options).right, 8);
+          expect(tester.getSize(send), const Size(44, 48));
+          expect(tester.getSize(options), const Size(44, 48));
+          final nativeMenu = tester.widget<UiKitView>(
+            find.descendant(of: options, matching: find.byType(UiKitView)),
+          );
+          final params = nativeMenu.creationParams as Map;
+          expect(
+            (params['menu'] as List).map((e) => [e['label'], e['symbol']]),
+            [
+              ['Send now', 'arrow.up'],
+              ['Edit', 'tabler-pencil'],
+              ['Cancel', 'xmark'],
+            ],
+          );
+          return tester.getTopRight(surface).dx;
+        }
+
+        final collapsed = checkEdge();
+        await tester.tap(find.text('Message'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        checkEdge();
+        await tester.pumpAndSettle();
+        expect(checkEdge(), greaterThan(collapsed));
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('notifies focus intent before attaching the focused field', (
       tester,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:buzz/features/channels/queued_event_journal.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -9,6 +10,47 @@ import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 void main() {
+  test(
+    'retry publishes the journaled signature after a lost acknowledgement',
+    () async {
+      final nsec = nostr.Keys.generate().nsec;
+      NostrEvent? saved;
+      Future<void> attempt(_PendingPublishRelaySession session) {
+        final sender = SendMessage(
+          signedEventRelay: SignedEventRelay(session: session, nsec: nsec),
+          fetchMembers: (_) async => const [],
+          readUserCache: () => const {},
+          addLocalMessage: (_, _) {},
+          completeLocalMessage: (_, _) {},
+          removeLocalMessage: (_, _) {},
+        );
+        return QueuedEventJournal(saved, (event) async {
+          expect(saved, isNull);
+          saved = event;
+        }).run(() => sender(channelId: _channelId, content: 'retry me'));
+      }
+
+      final first = _PendingPublishRelaySession();
+      final failed = attempt(first);
+      await first.published;
+      expect(saved?.toJson(), first.event.toJson());
+      first.reject();
+      await expectLater(failed, throwsException);
+      final second = _PendingPublishRelaySession();
+      final retried = attempt(second);
+      await second.published;
+      expect(second.event.toJson(), first.event.toJson());
+      second.accept();
+      await retried;
+      final expired = _PendingPublishRelaySession();
+      final uncertain = attempt(expired);
+      await expired.published;
+      expired.reject('invalid: event timestamp too far from server time');
+      await expectLater(uncertain, throwsA(isA<QueuedDeliveryUnconfirmed>()));
+      expect(expired.event.id, saved!.id);
+    },
+  );
+
   test(
     'adds the signed message locally before relay acknowledgement',
     () async {
@@ -282,5 +324,11 @@ class _PendingPublishRelaySession extends RelaySessionNotifier {
 
   void accept() => _result.complete(event);
 
-  void reject() => _result.completeError(Exception('relay rejected event'));
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => [];
+  void reject([String reason = 'relay rejected event']) =>
+      _result.completeError(Exception(reason));
 }
