@@ -39,20 +39,22 @@ class PushWakeFixture {
 
   /// A store as another isolate or process would open it: its own instance
   /// over the same files.
-  ShownMessageStore openStore() =>
-      DirectoryShownMessageStore(directory, now: () => pushWakeClock);
+  ShownMessageStore openStore({DateTime? at}) =>
+      DirectoryShownMessageStore(directory, now: () => at ?? pushWakeClock);
 
+  /// A wake at [at], [pushWakeClock] by default.
   Future<PushWakeResult> wake({
+    DateTime? at,
     ShownMessageStore? store,
     PushWakeTimeouts timeouts = const PushWakeTimeouts(),
     Future<List<Community>> Function()? loadCommunities,
   }) => resolvePushWake(
-    store: store ?? openStore(),
+    store: store ?? openStore(at: at),
     loadCommunities:
         loadCommunities ?? () async => [for (final r in relays) r.community],
     httpClient: client,
     timeouts: timeouts,
-    now: () => pushWakeClock,
+    now: () => at ?? pushWakeClock,
   );
 }
 
@@ -310,6 +312,13 @@ class SlowShownMessageStore implements ShownMessageStore {
     await Future<void>.delayed(delay);
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store that holds the claim for [eventId] until [release] completes, then
@@ -347,6 +356,13 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
     _recorded.complete(won);
     return won;
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] fail after [succeed] of them, as when
@@ -369,6 +385,13 @@ class FailingShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] never answer after [succeed] of them,
@@ -391,4 +414,11 @@ class StalledShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }

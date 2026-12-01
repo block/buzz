@@ -69,8 +69,9 @@ internal object PushWake {
     }
 
     private fun begin(context: Context, handled: CountDownLatch) {
-        // Declined permission costs nothing else: nothing is fetched, so
-        // nothing is recorded as shown, and a later grant sees new messages.
+        // Declined permission costs nothing else: nothing is fetched, the
+        // app's own record of what it showed stays bounded, and a later grant
+        // sees new messages.
         val foreground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         // A confirmed age restriction skips the wake the same way, and also
         // keeps a run already going from posting (see WakeNotifier). The log

@@ -1,9 +1,7 @@
-import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../community/community.dart';
 import '../hosted/builderlab_account.dart';
@@ -84,7 +82,7 @@ Future<void> runAndroidPushWake() async {
   // Each wake runs in a new engine, and a Cronet engine opened in it would
   // outlive it.
   useDartIoHttpOnly();
-  final store = await _openShownMessageStore();
+  final store = await openShownMessageStore();
   final relayHeaders = _headlessRelayHeaders();
   final handler = PushWakeChannelHandler(
     PushWakeRunner(
@@ -102,13 +100,6 @@ Future<void> runAndroidPushWake() async {
     },
   );
   await androidPushWakeChannel.invokeMethod<void>(wakeReadyMethod);
-}
-
-Future<ShownMessageStore> _openShownMessageStore() async {
-  final support = await getApplicationSupportDirectory();
-  return DirectoryShownMessageStore(
-    Directory('${support.path}/shown_messages'),
-  );
 }
 
 /// Headers for the relays that require the account's federated identity

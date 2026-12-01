@@ -1,6 +1,12 @@
 part of '../compose_bar.dart';
 
 class ComposeBar extends HookConsumerWidget {
+  final Widget? aboveComposer;
+  final VoidCallback? removeEmptyEdit;
+  final String? queuedEditText;
+  final List<dynamic> queuedBindings;
+  final ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged;
+  final ValueChanged<String>? onQueuedEditChanged;
   final String channelId;
   final String channelName;
   final String? hintText;
@@ -39,6 +45,12 @@ class ComposeBar extends HookConsumerWidget {
   const ComposeBar({
     super.key,
     required this.channelId,
+    this.queuedEditText,
+    this.queuedBindings = const [],
+    this.onQueuedBindingsChanged,
+    this.onQueuedEditChanged,
+    this.aboveComposer,
+    this.removeEmptyEdit,
     this.interactionLocked = false,
     this.channelName = '',
     this.hintText,
@@ -59,10 +71,10 @@ class ComposeBar extends HookConsumerWidget {
     final controller = useMemoized(_MarkdownEditingController.new);
     final draftText = useListenableSelector(controller, () => controller.text);
     useEffect(() => controller.dispose, [controller]);
-    final draftKey = composeDraftKey(channelId, threadHeadId: threadHeadId);
+    final draftKey = _composeEditorKey(channelId, threadHeadId, queuedEditText);
     final draftRevision = useRef(0);
     final draftIdentity = _composerDraftIdentity(ref);
-    final isComposerExpanded = useState(false);
+    final isComposerExpanded = useState(queuedEditText != null);
     final androidImeTransitionStarted = useState(
       defaultTargetPlatform != TargetPlatform.android,
     );
@@ -147,6 +159,11 @@ class ComposeBar extends HookConsumerWidget {
     );
     final prefillText = useRef<String?>(null);
     _useComposeDraftLifecycle(
+      queuedEditText: queuedEditText,
+      queuedBindings: queuedBindings,
+      onQueuedBindingsChanged: onQueuedBindingsChanged,
+      onQueuedEditChanged: onQueuedEditChanged,
+      focusNode: focusNode,
       context: context,
       voiceNote: voiceNoteRef,
       prefillText: prefillText,
@@ -182,17 +199,7 @@ class ComposeBar extends HookConsumerWidget {
       isComposerExpanded.value = false;
     }
 
-    useEffect(() {
-      void collapseWhenUnfocused() {
-        if (!focusNode.hasFocus && !isEmojiPickerOpen.value) {
-          collapseComposer();
-        }
-      }
-
-      focusNode.addListener(collapseWhenUnfocused);
-      return () => focusNode.removeListener(collapseWhenUnfocused);
-    }, [focusNode]);
-
+    _useCollapseWhenUnfocused(focusNode, isEmojiPickerOpen, collapseComposer);
     _useComposerKeyboardMetrics(
       context: context,
       focusNode: focusNode,
@@ -445,24 +452,15 @@ class ComposeBar extends HookConsumerWidget {
     void selectEmoji(_EmojiChoice choice) =>
         _selectComposerEmoji(controller, focusNode, emojiQuery, choice);
 
-    // Insert a selected channel into the text field.
-    void insertChannel(Channel channel) {
-      final start = channelStartIdx.value.clamp(0, controller.text.length);
-      isModifyingText.value = true;
-      try {
-        spliceAndMoveCursor(
-          controller,
-          focusNode,
-          start: start,
-          replacement: '#${channel.name} ',
-        );
-      } finally {
-        isModifyingText.value = false;
-      }
-      channelQuery.value = null;
-      inputTool.value = null;
-      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
-    }
+    void insertChannel(Channel channel) => _insertChannelSuggestion(
+      controller,
+      focusNode,
+      channelStartIdx.value,
+      isModifyingText,
+      channelQuery,
+      inputTool,
+      channel,
+    );
 
     // Insert `@` at the cursor to manually trigger mention mode.
     void triggerMention() => _insertTriggerAtCursor(controller, focusNode, '@');
@@ -516,13 +514,22 @@ class ComposeBar extends HookConsumerWidget {
       final mentions = controller.mentions;
       final code = controller._styledCodeRanges(draft);
       final submittedOrigin = ComposerSendOrigin.capture(sendSurfaceKey);
+      final bindings = [
+        for (final m in controller.bindings) m.toDraft().toJson(),
+      ];
+      late final String wireText;
       Future<void> sendWithOrigin(
         String content,
         List<String> mentionPubkeys, {
         List<List<String>> mediaTags = const [],
       }) => ComposerSendOrigin.run(
         submittedOrigin,
-        () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+        () => ComposerSendOrigin.withDraft(
+          draft,
+          bindings,
+          wireText,
+          () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+        ),
       );
       final submittedDraftRevision = draftRevision.value;
       final cleanupStoredDraft = ref
@@ -579,6 +586,7 @@ class ComposeBar extends HookConsumerWidget {
         mentions,
         nameEnds: nameEnds,
       ).trim();
+      wireText = text;
       final outgoing = _OutgoingMentions(selectedMentions);
       // Read before any await. These actions belong to this community and
       // refuse to run after a switch, so an Invite answered after a switch
@@ -678,7 +686,7 @@ class ComposeBar extends HookConsumerWidget {
         final draftAttachments = List<_PendingAttachment>.of(attachments.value);
         final draftMentions = controller.bindings;
         final draftMentionsInvalid = controller.mentionsInvalid;
-        clearComposer();
+        if (queuedEditText == null) clearComposer();
         final clearedDraftRevision = draftRevision.value;
         uploadingCount.value += 1;
         uploadProgress.value = 0;
@@ -1100,6 +1108,7 @@ class ComposeBar extends HookConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ?aboveComposer,
             _UploadProgressMotion(
               visible: uploadingCount.value > 0,
               progress: uploadProgress.value,
@@ -1128,6 +1137,9 @@ class ComposeBar extends HookConsumerWidget {
                     interactionLocked || (draftMembers != null && sending),
                 child: _ComposeBarLayout(
                   surfaceKey: sendSurfaceKey,
+                  removeEmptyEdit: preparingAttachments.value == 0
+                      ? removeEmptyEdit
+                      : null,
                   textStyle: textStyle ?? chatBodyTextStyle,
                   voiceNoteRecorder: voiceNote.recorder,
                   keyboardToolbar: defaultTargetPlatform == TargetPlatform.iOS,

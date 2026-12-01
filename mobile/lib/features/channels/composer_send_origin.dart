@@ -6,6 +6,27 @@ import 'package:flutter/widgets.dart';
 class ComposerSendOrigin {
   static final _zoneKey = Object();
 
+  static final _draftKey = Object();
+  static ({String text, List<Map<String, dynamic>> bindings, String wireText})?
+  get draft =>
+      Zone.current[_draftKey]
+          as ({
+            String text,
+            List<Map<String, dynamic>> bindings,
+            String wireText,
+          })?;
+  static Future<void> withDraft(
+    String text,
+    List<Map<String, dynamic>> bindings,
+    String wireText,
+    Future<void> Function() send,
+  ) => runZoned(
+    send,
+    zoneValues: {
+      _draftKey: (text: text, bindings: bindings, wireText: wireText),
+    },
+  );
+
   static final _insertionKey = Object();
 
   static Future<void> uponLocalInsertion(
