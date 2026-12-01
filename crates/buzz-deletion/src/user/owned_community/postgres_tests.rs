@@ -1,4 +1,5 @@
 use super::*;
+use crate::community::submit_and_prepare;
 use crate::user::summary::summarize_request;
 use buzz_db::entity_deletion::{inventory_digest, NewEntityStage, NextStage, StageTransition};
 use buzz_db::Db;
@@ -28,9 +29,14 @@ async fn fixture() -> Fixture {
         .unwrap()
         .id;
     let store = db.entity_deletion_store();
-    // Owned intake/routing intentionally remain disabled. Seed that future
-    // approved input, then use the real claim, stage and handler operations.
+    // Seed the approved stage directly to test independent child observations.
     let target = "11".repeat(32);
+    sqlx::query("INSERT INTO relay_members(community_id,pubkey,role) VALUES($1,$2,'owner')")
+        .bind(community.as_uuid())
+        .bind(&target)
+        .execute(db.pool())
+        .await
+        .unwrap();
     let item = json!({"community_id": community.as_uuid(), "relationship": "owner", "label": "owned.example"});
     let inventory = json!({"communities": [item, {
         "community_id": Uuid::new_v4(), "relationship": "participant", "label": "not-reached"
@@ -205,6 +211,11 @@ async fn stage_follows_replacement_child_for_the_same_community() {
     assert_eq!(store.get(b.id).await.unwrap(), b);
     assert!(store.inspect(b.id).await.unwrap().approval.is_none());
     // Model the separate community worker completing B, as in the main flow test.
+    sqlx::query("UPDATE communities SET deletion_state='tombstone', deleted_at=now() WHERE id=$1")
+        .bind(f.community.as_uuid())
+        .execute(f.db.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE community_deletion_requests SET stage = 'retention_pending', completed_at = now() WHERE id = $1")
         .bind(b.id).execute(f.db.pool()).await.unwrap();
     assert_eq!(
@@ -262,15 +273,15 @@ async fn operator_guidance_distinguishes_blocked_aborted_and_owner_submitted() {
             .submit(Some("owned.example"), "operator", None, None)
             .await
             .unwrap();
-    let observed = observation(&child, false);
+    let observed = observation(&child);
     assert_eq!(observed["reason"], "preparation_required");
     assert_eq!(observed["commands"][1][2], "submit");
     child.request_origin = DeletionRequestOrigin::Owner;
-    let observed = observation(&child, false);
+    let observed = observation(&child);
     assert_eq!(observed["reason"], "owner_preparation_pending");
     assert_eq!(observed["commands"].as_array().unwrap().len(), 1);
     child.blocked_reason = Some("unsafe inventory".into());
-    let observed = observation(&child, false);
+    let observed = observation(&child);
     assert_eq!(
         observed["commands"][1],
         json!([
@@ -285,7 +296,7 @@ async fn operator_guidance_distinguishes_blocked_aborted_and_owner_submitted() {
         ])
     );
     child.stage = DeletionStage::Aborted;
-    let observed = observation(&child, false);
+    let observed = observation(&child);
     assert_eq!(
         observed["commands"][1],
         json!([
@@ -370,6 +381,11 @@ async fn submit_wait_approve_observe_and_complete_without_advancing_parent() {
     );
     // Fixture the independent community worker's terminal result; this test
     // does not execute destructive community deletion.
+    sqlx::query("UPDATE communities SET deletion_state='tombstone', deleted_at=now() WHERE id=$1")
+        .bind(f.community.as_uuid())
+        .execute(f.db.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE community_deletion_requests SET stage = 'retention_pending', completed_at = now() WHERE id = $1")
         .bind(c.id).execute(f.db.pool()).await.unwrap();
     assert_eq!(
@@ -385,7 +401,7 @@ async fn submit_wait_approve_observe_and_complete_without_advancing_parent() {
     let row = &summary.saved.stage_history[0];
     assert!(row.is_current);
     assert!(row.metadata_json.get("waiting").is_none());
-    assert_eq!(row.metadata_json["result"]["retention_pending"], true);
+    assert_eq!(row.metadata_json["result"]["community_state"], "tombstone");
 }
 
 #[tokio::test]
@@ -796,4 +812,34 @@ async fn database_failure_is_not_hidden_by_an_existing_child() {
         Some(buzz_db::DbError::Sqlx(_))
     ));
     lock.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn approved_community_request_quiesces_after_a_new_owner_joins() {
+    let f = fixture().await;
+    let (media, server) = submission_media().await;
+    let store = f.db.deletion_store();
+    handle(&f.store, &f.lease, &f.row, &store, &media)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let id = child(&f).await.id;
+    store.approve(id, "approver", None).await.unwrap();
+    sqlx::query("INSERT INTO relay_members(community_id,pubkey,role) VALUES($1,$2,'owner')")
+        .bind(f.community.as_uuid())
+        .bind(nostr::Keys::generate().public_key().to_hex())
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let claim = store
+        .claim_specific(id, "child", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    store.begin_quiescing(&claim.lease).await.unwrap();
+    assert_eq!(
+        f.store.community_state(f.community).await.unwrap(),
+        "quiescing"
+    );
 }

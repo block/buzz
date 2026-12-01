@@ -200,6 +200,37 @@ async fn acquire_serving_write_with_heartbeat(
     let lease = store
         .acquire_serving_write_lease(community, operation, &owner, DEFAULT_LEASE_DURATION)
         .await?;
+    Ok(start_serving_write_guard(store, lease, heartbeat_period))
+}
+
+/// Register a media upload with its verified signer on the existing serving lease.
+/// The guard follows the ordinary serving lease lifetime.
+pub async fn acquire_media_upload(
+    db: &Db,
+    community: buzz_core::CommunityId,
+    actor: &nostr::PublicKey,
+) -> Result<ServingWriteGuard> {
+    let store = store(db);
+    let lease = store
+        .acquire_media_upload_lease(
+            community,
+            actor.as_bytes(),
+            &default_executor_id(),
+            DEFAULT_LEASE_DURATION,
+        )
+        .await?;
+    Ok(start_serving_write_guard(
+        store,
+        lease,
+        heartbeat_interval(),
+    ))
+}
+
+fn start_serving_write_guard(
+    store: DeletionStore,
+    lease: buzz_db::deletion::ServingWriteLease,
+    heartbeat_period: Duration,
+) -> ServingWriteGuard {
     let heartbeat_store = store.clone();
     let mut heartbeat_lease = lease.clone();
     let cancel = CancellationToken::new();
@@ -229,13 +260,13 @@ async fn acquire_serving_write_with_heartbeat(
             }
         }
     });
-    Ok(ServingWriteGuard {
+    ServingWriteGuard {
         store,
         lease,
         cancel,
         lost,
         finished: false,
-    })
+    }
 }
 
 /// CLI-only whole-community deletion commands.
@@ -2528,7 +2559,8 @@ mod postgres_tests {
     }
 
     async fn approved_stage_allows_post_inventory_row_churn_before_fencing() {
-        let (db, services, claim) = claimed_test_deletion("deletion-row-churn").await;
+        let (db, mut services, claim) = claimed_test_deletion("deletion-row-churn").await;
+        services.media = deletion_test_media_storage();
         let frozen: FrozenInventory = serde_json::from_value(
             claim
                 .request
@@ -3001,6 +3033,11 @@ mod postgres_tests {
             .id
             .as_uuid();
         for community in [target, bystander] {
+            sqlx::query("INSERT INTO search_backfill (community_id) VALUES ($1)")
+                .bind(community)
+                .execute(db.pool())
+                .await
+                .expect("seed search backfill");
             sqlx::query(
                 "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
                  VALUES ($1, $2, now())",
