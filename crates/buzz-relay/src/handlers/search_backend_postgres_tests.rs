@@ -84,7 +84,7 @@ impl Fixture {
         let flags = Arc::new(BackendFlags::default());
         state.search = Arc::new(
             SearchService::with_opensearch_switch(
-                state.db.pool().clone(),
+                buzz_db::SearchStore::from_pool(state.db.pool().clone()),
                 index.clone(),
                 Arc::clone(&flags) as Arc<dyn FlagEvaluator>,
             )
@@ -824,7 +824,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
             recorded.gauge("buzz_search_index_lag_seconds"),
         )
     };
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
@@ -849,7 +849,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("queue a change");
     }
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     let (depth, lag) = read(&mut recorded);
@@ -871,7 +871,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .drain()
         .await
         .expect("drain");
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));

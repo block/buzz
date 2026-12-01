@@ -849,7 +849,7 @@ mod db_read_error_tests {
     fn non_cancel_search_error_stays_generic_500() {
         let (status, body) = search_read_error(
             "ctx",
-            &buzz_search::SearchError::Db(sqlx::Error::PoolTimedOut),
+            &buzz_search::SearchError::Db(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)),
         );
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0["error"], "internal server error");

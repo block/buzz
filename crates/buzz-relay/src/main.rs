@@ -41,10 +41,7 @@ fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
 /// point in the first interval so a fleet restart does not sample in step.
 /// Only while `leading`: the relay holding the indexer lease samples for
 /// the fleet.
-async fn sample_search_outbox(
-    pool: sqlx::PgPool,
-    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
     tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
     let mut ticks = tokio::time::interval(interval);
@@ -54,7 +51,7 @@ async fn sample_search_outbox(
         if !leading.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        if let Err(error) = buzz_search::outbox_metrics::record(&pool).await {
+        if let Err(error) = buzz_search::outbox_metrics::record(&db).await {
             warn!(error_kind = %error.kind(), "search outbox sample failed");
         }
     }
@@ -65,17 +62,6 @@ async fn sample_search_outbox(
 /// that is down at boot fails searches, not startup, and it waits no longer
 /// than the writer pool for a connection, so a dead reader fails each search
 /// within that bound instead of sqlx's 30s default.
-fn connect_search_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let url = config
-        .read_database_url
-        .as_deref()
-        .unwrap_or(&config.database_url);
-    buzz_search::pool_options()
-        .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-        .connect_lazy(url)
-        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))
-}
-
 fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<nostr::Keys> {
     let hex = relay_private_key.ok_or_else(|| {
         anyhow::anyhow!(
@@ -670,9 +656,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
     // no external collection to provision — the search service just queries the
-    // same Postgres over its own pool (see `connect_search_pool`).
-    let search_pool = connect_search_pool(&db_config)?;
-    let search_metrics_pool = search_pool.clone();
+    // same Postgres over its own pool (see `buzz_db::SearchStore::connect`).
+    let search_store = buzz_db::SearchStore::connect(&db_config)
+        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))?;
+    let search_metrics_store = search_store.clone();
 
     // With an OpenSearch address, admission queues searchable events in the
     // search outbox, the indexer (spawned below) drains it, and the
@@ -693,11 +680,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     };
     let search = match &search_index {
         Some(index) => SearchService::with_opensearch_switch(
-            search_pool,
+            search_store,
             index.clone(),
             feature_flags.shared_evaluator(),
         ),
-        None => SearchService::new(search_pool),
+        None => SearchService::new(search_store),
     };
     info!(
         replica = config.read_database_url.is_some(),
@@ -1229,7 +1216,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
-        tokio::spawn(sample_search_outbox(state.db.pool().clone(), leading));
+        tokio::spawn(sample_search_outbox(state.db.clone(), leading));
     }
 
     // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
@@ -1505,7 +1492,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     audit: audit_metrics_log
                         .as_ref()
                         .map(buzz_db::AuditLog::pool_stats),
-                    search: buzz_db::DbPoolStats::from_pool(&search_metrics_pool),
+                    search: search_metrics_store.pool_stats(),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -2551,7 +2538,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        buzz_auto_migrate_enabled, connect_search_pool, counted_partition_audit, idle_timeout_secs,
+        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
         jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
         refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
@@ -2563,22 +2550,6 @@ mod tests {
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
-
-    #[tokio::test]
-    async fn search_pool_is_lazy_prefers_the_reader_and_bounds_acquire() {
-        // Unroutable per RFC 5737 TEST-NET-1: construction must not dial it.
-        let config = DbConfig {
-            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
-            ..DbConfig::default()
-        };
-        let pool = connect_search_pool(&config).expect("lazy construction must not dial");
-        assert_eq!(pool.connect_options().get_host(), "192.0.2.1");
-        assert_eq!(
-            pool.options().get_acquire_timeout(),
-            Duration::from_secs(config.acquire_timeout_secs),
-            "a dead reader must fail a search within the writer's acquire bound"
-        );
-    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {

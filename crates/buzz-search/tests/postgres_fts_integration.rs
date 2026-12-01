@@ -62,7 +62,7 @@ async fn profile_names(
     page: u32,
     per_page: u32,
 ) -> Vec<[u8; 32]> {
-    SearchService::new(pool.clone())
+    SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
         .search_profile_names(community, q, None, page, per_page)
         .await
         .expect("profile name search")
@@ -296,7 +296,7 @@ async fn people(
     page: u32,
     per_page: u32,
 ) -> Vec<[u8; 32]> {
-    SearchService::new(pool.clone())
+    SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
         .search_profile_names(community, q, verified_by, page, per_page)
         .await
         .expect("profile name search")
@@ -543,7 +543,7 @@ async fn profile_names_use_verified_name_index() {
         .expect("index statistics")
     };
     let before = scans().await;
-    let found = SearchService::new(pool.clone())
+    let found = SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
         .search_profile_names(c, "name1234", Some(relay), 1, 10)
         .await
         .expect("profile name search")
@@ -557,10 +557,10 @@ async fn profile_names_use_verified_name_index() {
     teardown(setup_pool, &schema).await;
 }
 
-/// Connect the way the relay does: [`buzz_search::pool_options`].
+/// Connect the way the relay does: [`buzz_db::search::pool_options`].
 async fn search_pool() -> PgPool {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
-    buzz_search::pool_options()
+    buzz_db::search::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -662,7 +662,7 @@ async fn abandoned_search_cancels_its_statement() {
         1_700_000_000,
     )
     .await;
-    let svc = SearchService::new(search_pool().await);
+    let svc = SearchService::new(buzz_db::SearchStore::from_pool(search_pool().await));
     let message_query = SearchQuery {
         community: c,
         q: "project".into(),

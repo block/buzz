@@ -8,13 +8,81 @@
 //!
 //! See conformance row 50.
 
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
-use crate::error::SearchError;
+use crate::{DbConfig, DbPoolStats, Result};
+
+pub mod cancel;
+
+/// Options for the search pool: every new connection's session
+/// `statement_timeout` is lowered to the event-read deadline
+/// ([`crate::event::READ_STATEMENT_TIMEOUT`]) unless it is already tighter.
+/// Searches cancel their statement when abandoned (see [`cancel`]); this
+/// bounds the ones a cancel cannot reach.
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_connect(|conn, _meta| {
+        Box::pin(crate::event::tighten_session_read_statement_timeout(conn))
+    })
+}
+
+/// Handle to Postgres full-text message and profile search, over its own
+/// pool. Clone is cheap.
+///
+/// The search pool is separate from the serving pools, so slow searches
+/// cannot take connections that event reads and writes need.
+#[derive(Debug, Clone)]
+pub struct SearchStore {
+    pool: PgPool,
+}
+
+impl SearchStore {
+    /// Build the search pool from [`pool_options`]: on the reader when
+    /// `config` has one, else the writer, with the writer's acquire timeout,
+    /// so a dead reader fails a search within the same bound. The pool
+    /// connects lazily: this never dials.
+    pub fn connect(config: &DbConfig) -> Result<Self> {
+        let url = config
+            .read_database_url
+            .as_deref()
+            .unwrap_or(&config.database_url);
+        let pool = pool_options()
+            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+            .connect_lazy(url)?;
+        Ok(Self { pool })
+    }
+
+    /// Create a handle over an existing pool. For tests.
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> DbPoolStats {
+        DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// See [`search`].
+    pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
+        search(&self.pool, query).await
+    }
+
+    /// See [`search_profile_names`].
+    pub async fn search_profile_names(
+        &self,
+        community: CommunityId,
+        q: &str,
+        verified_by: Option<[u8; 32]>,
+        page: u32,
+        per_page: u32,
+    ) -> Result<SearchResult> {
+        search_profile_names(&self.pool, community, q, verified_by, page, per_page).await
+    }
+}
 
 /// Channel-scope filter for a community-scoped FTS query.
 ///
@@ -188,7 +256,7 @@ pub struct ScoreParts {
 /// A hit with the parts of its score.
 #[derive(Debug, Clone)]
 pub struct ScoredHit {
-    /// The hit, as [`SearchService::search`](crate::SearchService::search)
+    /// The hit, as `buzz_search::SearchService::search`
     /// returns it.
     pub hit: SearchHit,
     /// How its rank was made.
@@ -316,17 +384,18 @@ fn push_tsquery(
 }
 /// The page a [`SearchQuery`] asks for, clamped the same way by every
 /// backend.
-pub(crate) struct PageBounds {
+pub struct PageBounds {
     /// 1-indexed page, at most [`PAGE_MAX`].
-    pub(crate) page: u32,
+    pub page: u32,
     /// Hits per page: `per_page` clamped to `1..=PER_PAGE_MAX`, or the
     /// default when it is 0.
-    pub(crate) per_page: u32,
+    pub per_page: u32,
     /// Hits before this page.
-    pub(crate) offset: i64,
+    pub offset: i64,
 }
 
-pub(crate) fn page_bounds(query: &SearchQuery) -> PageBounds {
+/// The page `query` asks for, clamped; see [`PageBounds`].
+pub fn page_bounds(query: &SearchQuery) -> PageBounds {
     let per_page = if query.per_page == 0 {
         PER_PAGE_DEFAULT
     } else {
@@ -340,7 +409,9 @@ pub(crate) fn page_bounds(query: &SearchQuery) -> PageBounds {
     }
 }
 
-pub(crate) fn normalized_search_text(q: &str) -> Option<String> {
+/// The search text every backend matches: trimmed, NUL bytes replaced, and
+/// capped in length; `None` when nothing is left to search.
+pub fn normalized_search_text(q: &str) -> Option<String> {
     let trimmed = q.trim();
     if trimmed.is_empty() {
         return None;
@@ -381,7 +452,7 @@ pub(crate) fn normalized_search_text(q: &str) -> Option<String> {
 /// `community_id = $ctx` is the first predicate and is non-negotiable. There
 /// is no code path through this function that omits it.
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -538,7 +609,7 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
 
     // Not a cached prepared statement: after five runs Postgres may switch a
     // cached statement to a generic plan, which cannot see the tsquery.
-    let rows = crate::cancel::fetch_all(pool, conn, qb.build().persistent(false)).await?;
+    let rows = cancel::fetch_all(pool, conn, qb.build().persistent(false)).await?;
 
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
@@ -605,7 +676,7 @@ pub async fn search_profile_names(
     verified_by: Option<[u8; 32]>,
     page: u32,
     per_page: u32,
-) -> Result<SearchResult, SearchError> {
+) -> Result<SearchResult> {
     let page = page.clamp(1, PAGE_MAX);
     let Some(search_text) = normalized_search_text(q) else {
         return Ok(SearchResult {
@@ -712,7 +783,7 @@ pub async fn search_profile_names(
          people.person, ev.kind",
     );
 
-    let rows = crate::cancel::fetch_all(pool, pool.acquire().await?, qb.build()).await?;
+    let rows = cancel::fetch_all(pool, pool.acquire().await?, qb.build()).await?;
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
         let id_bytes: Vec<u8> = row.try_get("id")?;
@@ -829,6 +900,22 @@ fn push_name_columns(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_pool_is_lazy_prefers_the_reader_and_bounds_acquire() {
+        // Unroutable per RFC 5737 TEST-NET-1: construction must not dial it.
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
+        assert_eq!(
+            store.pool.options().get_acquire_timeout(),
+            std::time::Duration::from_secs(config.acquire_timeout_secs),
+            "a dead reader must fail a search within the writer's acquire bound"
+        );
+    }
 
     #[test]
     fn normalized_search_text_trims_and_rejects_empty() {

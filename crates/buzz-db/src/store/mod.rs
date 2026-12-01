@@ -88,6 +88,8 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// Postgres full-text message and profile search.
+pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
 /// The durable queue between event admission and the search index.
