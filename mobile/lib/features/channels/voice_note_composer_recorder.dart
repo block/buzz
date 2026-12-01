@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -160,14 +162,39 @@ class VoiceNoteComposerRecorder extends HookConsumerWidget {
     return Row(
       key: const ValueKey('voice-note-recorder'),
       children: [
-        _RecorderButton(
-          key: const ValueKey('voice-note-recorder-close'),
-          tooltip: 'Discard voice note',
-          icon: BuzzIcons.x,
-          foreground: context.colors.onSurfaceVariant,
-          background: context.colors.surface,
-          onPressed: isStopping.value ? null : onCancel,
-        ),
+        if (defaultTargetPlatform == TargetPlatform.android)
+          SizedBox.square(
+            dimension: 32,
+            key: const ValueKey('voice-note-recorder-close'),
+            child: IconButton(
+              tooltip: 'Discard voice note',
+              padding: EdgeInsets.zero,
+              style: IconButton.styleFrom(
+                backgroundColor: Colors.transparent,
+                overlayColor: Colors.transparent,
+              ),
+              onPressed: isStopping.value ? null : onCancel,
+              icon: TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0, end: -0.125),
+                duration: reducedMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                builder: (context, turns, child) =>
+                    Transform.rotate(angle: turns * 2 * math.pi, child: child),
+                child: const Icon(BuzzIcons.plus, size: 24),
+              ),
+            ),
+          )
+        else
+          _RecorderButton(
+            key: const ValueKey('voice-note-recorder-close'),
+            tooltip: 'Discard voice note',
+            icon: BuzzIcons.x,
+            foreground: context.colors.onSurfaceVariant,
+            background: context.colors.surface,
+            onPressed: isStopping.value ? null : onCancel,
+          ),
         const SizedBox(width: Grid.half),
         if (error.value case final message?)
           Expanded(
