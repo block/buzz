@@ -16,6 +16,8 @@ pod overlap, `backoffLimit: 0` prevents Kubernetes Job retries, and the deletion
 store remains authoritative when a pod exits, reaches its deadline, or is
 replaced.
 
+For a request that starts with a **user's public key**, follow the [user deletion operator runbook](operator-user-deletion.md). It covers submission, read-only preview and independent approval. If that workflow creates a whole-community request, use the community ID and child request ID from the user's inspection to verify its scope and track it here.
+
 ## Enablement
 
 The CronJob is disabled by default. Production deployments should use an
@@ -48,7 +50,14 @@ operatorJobs:
 Set `s3.endpoint`, `s3.bucket`, `s3.region`, and `s3.addressingStyle` in chart
 values. The selected Secret must contain `DATABASE_URL` and `REDIS_URL`; it may
 contain `BUZZ_S3_ACCESS_KEY` and `BUZZ_S3_SECRET_KEY` when the object store uses
-static credentials. The pod receives only those connection values and the four
+static credentials. Deployments with OpenSearch message indexing enabled must
+also include `BUZZ_OPENSEARCH_URL` (and, as needed, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, and
+`BUZZ_OPENSEARCH_AWS_REGION`) in the Secret or process environment for
+`buzz-admin deletions`; the chart passes those five keys as optional
+`secretKeyRef` variables, and the executor fails closed if the database has a
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. The pod receives
+only those connection values and the four
 non-secret S3 settings. It does not receive `BUZZ_RELAY_PRIVATE_KEY`,
 `BUZZ_GIT_HOOK_HMAC_SECRET`, `RELAY_URL`, or the full Secret through `envFrom`.
 The pod also disables service-account token automounting and Kubernetes service

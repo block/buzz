@@ -2,9 +2,9 @@
 //!
 //! The shared [`search_suite`] cases run against OpenSearch, then sync tests
 //! write through the database layer's normal paths and wait for the indexer.
-//! Needs Postgres (run through `scripts/postgres-test-run.sh -p buzz-search
-//! --tests`) and an OpenSearch cluster at `BUZZ_TEST_OPENSEARCH_URL`
-//! (default `http://localhost:9200`; `docker compose up -d opensearch`).
+//! Run locally with `just test-search`, or through `scripts/postgres-test-run.sh
+//! -p buzz-search --tests` with OpenSearch at `BUZZ_TEST_OPENSEARCH_URL`
+//! (default `http://localhost:9200`; `docker compose --profile search up -d opensearch`).
 
 mod search_suite;
 
@@ -91,15 +91,22 @@ async fn unsynced_db() -> Db {
 
 /// A new index of the test's own, and its index-name prefix.
 async fn sync_index() -> (SearchIndex, String) {
+    let url = opensearch_url();
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
     let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
+        url: url.clone(),
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
     })
     .expect("OpenSearch client");
-    index.ensure().await.expect("create index");
+    index.ensure().await.unwrap_or_else(|err| {
+        panic!(
+            "create index on OpenSearch at {url}: {err}. \
+             Is OpenSearch running? Run `just test-search` or \
+             `docker compose --profile search up -d opensearch`."
+        )
+    });
     (index, prefix)
 }
 

@@ -86,6 +86,35 @@ impl UserDeletionStore {
         tx.commit().await?;
         Ok(request)
     }
+
+    /// Start an independent preview from the original request's frozen inventory.
+    pub async fn create_preview(&self, original_id: uuid::Uuid) -> Result<EntityRequest> {
+        let id = uuid::Uuid::new_v4();
+        // Targets are unique per entity type. Include both request IDs in the
+        // preview target so repeated previews retain their own stage history.
+        let mut tx = self.pool.begin().await?;
+        let preview: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO entity_deletion_requests
+                 (id, target, requested_by, reason, status, inventory_manifest, inventory_digest)
+             SELECT $2, 'read-only:' || id::text || '/' || $2::uuid::text || '/' || target,
+                    requested_by, reason, 'inventoried', inventory_manifest, inventory_digest
+             FROM entity_deletion_requests
+             WHERE id = $1 AND entity_type = 'user' AND target NOT LIKE 'read-only:%'
+               AND inventory_digest IS NOT NULL
+             RETURNING {REQUEST_COLUMNS}"
+        )))
+        .bind(original_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            DbError::DeletionSafety("preview requires an inventoried original user request".into())
+        })?;
+        super::UserDeletionInventory::read(&preview)?;
+        crate::store::entity_deletion::requests::validated_inventory_digest(&preview)?;
+        tx.commit().await?;
+        Ok(preview)
+    }
 }
 
 impl UserDeletionStore {
