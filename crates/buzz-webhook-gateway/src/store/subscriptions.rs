@@ -198,6 +198,9 @@ pub enum FanoutOutcome {
         messages: Vec<NewMessage>,
         evaluated: Vec<Evaluated>,
     },
+    /// Store messages selected from a current relay snapshot. The database's
+    /// subscription revisions do not govern this source.
+    FannedFromRelay { messages: Vec<NewMessage> },
     /// One destination selected by the integration, independent of subscriptions.
     Directed {
         message: NewMessage,

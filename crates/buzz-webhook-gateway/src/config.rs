@@ -1,7 +1,7 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::{Keys, PublicKey};
-use std::{collections::HashMap, net::SocketAddr};
+use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub struct Config {
     pub relay_pubkeys: Vec<PublicKey>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
+    /// Use channel-owned relay artifacts for subscription fan-out.
+    pub channel_subscriptions: bool,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
@@ -53,13 +55,28 @@ pub struct Config {
 pub enum RelayScheme {
     Https,
     Http,
+    /// Plain HTTP on a non-default port for local development.
+    HttpOnPort(NonZeroU16),
 }
 
 impl RelayScheme {
     pub fn as_str(self) -> &'static str {
         match self {
             RelayScheme::Https => "https",
-            RelayScheme::Http => "http",
+            RelayScheme::Http | RelayScheme::HttpOnPort(_) => "http",
+        }
+    }
+
+    /// The relay's HTTP or WebSocket origin for a bare community hostname.
+    pub(crate) fn origin(self, host: &str, websocket: bool) -> String {
+        let protocol = match (websocket, self) {
+            (true, Self::Https) => "wss",
+            (true, _) => "ws",
+            (false, _) => self.as_str(),
+        };
+        match self {
+            Self::HttpOnPort(port) => format!("{protocol}://{host}:{port}"),
+            _ => format!("{protocol}://{host}"),
         }
     }
 }
@@ -100,6 +117,14 @@ impl Config {
             return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PUBKEYS"));
         }
         let relay_scheme = scheme(env, "BUZZ_WEBHOOK_RELAY_SCHEME")?;
+        let relay_scheme = match (relay_scheme, env.get("BUZZ_WEBHOOK_RELAY_PORT")) {
+            (RelayScheme::Http, Some(port)) => RelayScheme::HttpOnPort(
+                port.parse()
+                    .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PORT"))?,
+            ),
+            (_, Some(_)) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PORT")),
+            (_, None) => relay_scheme,
+        };
         let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
@@ -126,6 +151,14 @@ impl Config {
             secret_keyring,
             relay_pubkeys,
             relay_scheme,
+            channel_subscriptions: match env
+                .get("BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS")
+                .map(String::as_str)
+            {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS")),
+            },
             public_scheme,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
@@ -256,6 +289,7 @@ mod tests {
         assert_eq!(c.listen_addr.port(), 8080);
         assert_eq!(c.private_addr.port(), 8081);
         assert_eq!(c.relay_scheme, RelayScheme::Https);
+        assert!(!c.channel_subscriptions);
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.max_body_bytes, 1 << 20);
         assert_eq!(c.timestamp_tolerance_seconds, 300);

@@ -19,18 +19,22 @@
 //!
 //! CEL runs on a blocking thread: each expression is parsed and evaluated on a
 //! scoped thread with a large stack, and that must not stall the runtime.
+use crate::channel_subscriptions::{ChannelSubscriptions, Snapshot};
 use crate::filter::{
     compile_filter, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
 use crate::metrics::{record_fanout, record_forwarder_failure, FanoutResult};
+use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, Evaluated, FanoutCommit, FanoutOutcome, NewMessage,
     Store, StoreError, Subscription,
 };
+use crate::subscription_artifact::Rule;
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 const CLAIM_LEASE: Duration = Duration::seconds(60);
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -59,6 +63,42 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
 /// Resolve the caller-selected destination or evaluate the live subscriptions,
 /// rendering the message once for this delivery.
 pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> Evaluation {
+    evaluate_routes(
+        delivery,
+        subscriptions.iter().map(Route::Stored),
+        |messages| FanoutOutcome::Fanned {
+            messages,
+            evaluated: Evaluated::of(subscriptions),
+        },
+    )
+}
+
+enum Route<'a> {
+    Stored(&'a Subscription),
+    Channel(&'a Rule),
+}
+
+impl Route<'_> {
+    fn destination(&self) -> (Uuid, Uuid) {
+        match self {
+            Self::Stored(subscription) => (subscription.id, subscription.channel_id),
+            Self::Channel(rule) => (rule.id, rule.channel),
+        }
+    }
+
+    fn matches(&self, input: &Delivery) -> Result<bool, EvalError> {
+        match self {
+            Self::Stored(subscription) => filter_matches(input, subscription),
+            Self::Channel(rule) => rule.filter.matches(input, &BUDGET),
+        }
+    }
+}
+
+fn evaluate_routes<'a>(
+    delivery: &ClaimedDelivery,
+    routes: impl Iterator<Item = Route<'a>>,
+    finish: impl FnOnce(Vec<NewMessage>) -> FanoutOutcome,
+) -> Evaluation {
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivery.body) else {
         return Evaluation::Settled(FanoutOutcome::Failed(
             "stored payload is not JSON".to_owned(),
@@ -79,8 +119,9 @@ pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> E
     }
     let mut rendered = None;
     let mut messages = Vec::new();
-    for subscription in subscriptions {
-        let result = match filter_matches(&input, subscription) {
+    for route in routes {
+        let (subscription_id, channel_id) = route.destination();
+        let result = match route.matches(&input) {
             Ok(false) => continue,
             Ok(true) => rendered
                 .get_or_insert_with(|| message_for(delivery, &input))
@@ -90,7 +131,7 @@ pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> E
         };
         let (content, group) = match result {
             Ok((text, key)) => {
-                let group = message_group(delivery, subscription.channel_id, key.as_deref());
+                let group = message_group(delivery, channel_id, key.as_deref());
                 (Ok(text.clone()), group)
             }
             Err(EvalError::Unavailable(error)) => return Evaluation::Retry(error),
@@ -98,15 +139,12 @@ pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> E
         };
         messages.push(NewMessage {
             group,
-            subscription_id: subscription.id,
-            channel_id: subscription.channel_id,
+            subscription_id,
+            channel_id,
             content,
         });
     }
-    Evaluation::Settled(FanoutOutcome::Fanned {
-        messages,
-        evaluated: Evaluated::of(subscriptions),
-    })
+    Evaluation::Settled(finish(messages))
 }
 
 fn directed_message(delivery: &ClaimedDelivery, input: &Delivery) -> Result<NewMessage, EvalError> {
@@ -214,6 +252,13 @@ pub struct Fanout {
 impl Fanout {
     /// Claim one batch and fan it out. Returns how many deliveries were claimed.
     pub async fn run_once(&self) -> Result<usize, StoreError> {
+        self.run_once_with(None).await
+    }
+
+    async fn run_once_with(
+        &self,
+        relay_subscriptions: Option<&Arc<ChannelSubscriptions>>,
+    ) -> Result<usize, StoreError> {
         let now = (self.now)();
         let batch = self
             .store
@@ -225,8 +270,17 @@ impl Fanout {
             let store = Arc::clone(&self.store);
             let retry_max_age = self.retry_max_age;
             let now_fn = self.now;
+            let relay_subscriptions = relay_subscriptions.cloned();
             tasks.spawn(async move {
-                if let Err(error) = fan_out(&*store, delivery, retry_max_age, now_fn).await {
+                if let Err(error) = fan_out(
+                    &*store,
+                    delivery,
+                    retry_max_age,
+                    now_fn,
+                    relay_subscriptions.as_deref(),
+                )
+                .await
+                {
                     record_forwarder_failure();
                     tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
                 }
@@ -238,8 +292,17 @@ impl Fanout {
 
     /// Poll the store until the task is aborted.
     pub async fn run(self) {
+        self.run_with(None).await;
+    }
+
+    /// Poll the store using relay-backed channel subscriptions when applicable.
+    pub async fn run_with_channel_subscriptions(self, subscriptions: Arc<ChannelSubscriptions>) {
+        self.run_with(Some(subscriptions)).await;
+    }
+
+    async fn run_with(self, relay_subscriptions: Option<Arc<ChannelSubscriptions>>) {
         loop {
-            match self.run_once().await {
+            match self.run_once_with(relay_subscriptions.as_ref()).await {
                 Ok(0) => tokio::time::sleep(IDLE_POLL).await,
                 Ok(_) => {}
                 Err(error) => {
@@ -257,22 +320,16 @@ async fn fan_out(
     delivery: ClaimedDelivery,
     retry_max_age: Duration,
     now: fn() -> DateTime<Utc>,
+    relay_subscriptions: Option<&ChannelSubscriptions>,
 ) -> Result<(), StoreError> {
-    let subscriptions = match delivery.config.delivery_mode {
-        DeliveryMode::ChannelSubscriptions => {
-            store.live_subscriptions(delivery.integration_id).await?
-        }
-        DeliveryMode::CallerSelectsChannel => Vec::new(),
-    };
     let (integration_id, delivery_id, received_at, attempts) = (
         delivery.integration_id,
         delivery.delivery_id.clone(),
         delivery.received_at,
         delivery.attempts,
     );
-    let evaluation = tokio::task::spawn_blocking(move || evaluate(&delivery, &subscriptions))
-        .await
-        .unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")));
+    let evaluation = evaluate_delivery(store, delivery, relay_subscriptions).await?;
+
     let outcome = match evaluation {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if received_at + retry_max_age <= now() => {
@@ -286,7 +343,7 @@ async fn fan_out(
         }
     };
     let result = match &outcome {
-        FanoutOutcome::Fanned { messages, .. } => {
+        FanoutOutcome::Fanned { messages, .. } | FanoutOutcome::FannedFromRelay { messages } => {
             FanoutResult::Fanned(u64::try_from(messages.len()).unwrap_or(u64::MAX))
         }
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
@@ -302,6 +359,59 @@ async fn fan_out(
         FanoutCommit::Lost => {}
     }
     Ok(())
+}
+
+async fn evaluate_delivery(
+    store: &dyn Store,
+    delivery: ClaimedDelivery,
+    relay_subscriptions: Option<&ChannelSubscriptions>,
+) -> Result<Evaluation, StoreError> {
+    let snapshot = if let Some(source) = relay_subscriptions {
+        let Some(integration) = store.integration(delivery.integration_id).await? else {
+            return Ok(Evaluation::Settled(FanoutOutcome::Failed(
+                "integration missing".into(),
+            )));
+        };
+        if integration.config.delivery_mode == DeliveryMode::ChannelSubscriptions {
+            match source
+                .snapshot(&integration.community_host, integration.id)
+                .await
+            {
+                Ok(snapshot) => Some(snapshot),
+                Err(SignerError::Unavailable(error)) => return Ok(Evaluation::Retry(error)),
+                Err(SignerError::Unconfigured(error)) => {
+                    return Ok(Evaluation::Settled(FanoutOutcome::Failed(error)));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let evaluation = if let Some(Snapshot { rules, .. }) = snapshot.as_ref() {
+        let rules = Arc::clone(rules);
+        tokio::task::spawn_blocking(move || {
+            evaluate_routes(&delivery, rules.rules().map(Route::Channel), |messages| {
+                FanoutOutcome::FannedFromRelay { messages }
+            })
+        })
+        .await
+    } else {
+        let subscriptions = match delivery.config.delivery_mode {
+            DeliveryMode::ChannelSubscriptions => {
+                store.live_subscriptions(delivery.integration_id).await?
+            }
+            DeliveryMode::CallerSelectsChannel => Vec::new(),
+        };
+        tokio::task::spawn_blocking(move || evaluate(&delivery, &subscriptions)).await
+    };
+    if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
+        return Ok(Evaluation::Retry(
+            "channel subscriptions changed during fan-out".into(),
+        ));
+    }
+    Ok(evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}"))))
 }
 
 #[cfg(test)]
