@@ -38,7 +38,11 @@ ud() { buzz-admin user-deletions "$@"; }
 ROW_DIR=$OUT
 ```
 
-**Kubernetes relay pod.** Authenticate with your deployment's operator access procedure. Use the context, namespace and Helm release for the environment named in the case. Confirm that the deployed CLI supports previews from the original ID and that its database migrations are current. In your workstation shell, list the relay pods and select a Ready pod.
+**Kubernetes relay pod.** Open the access guide for the deployment named in the case. Use it to authenticate and identify the Kubernetes context, namespace and Helm release. To see the contexts available after login, run `kubectl config get-contexts`. Set `CTX`, `NS` and `RELEASE` from the deployment record. See [Kubernetes contexts](https://kubernetes.io/docs/tasks/access-application-cluster/configure-access-multiple-clusters/), [running a command in a container](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_exec/) and the [Buzz chart’s deployment inputs](../deploy/charts/buzz/README.md#required-inputs).
+
+For step 3, identify where the deployment permits read-only SQL queries against the relay database, which storage role can list versions in the relay’s bucket, and where the requester can open the restricted evidence. Get the bucket, region and endpoint from the deployment record. If an input is missing, ask the deployment owner for the corresponding access guide and record its link in the restricted case.
+
+Confirm that the deployed CLI supports previews from the original ID and that its database migrations are current. In your workstation shell, list the relay pods and select a Ready pod.
 
 ```bash
 : "${CTX:?Set the Kubernetes context}" "${NS:?Set the namespace}" "${RELEASE:?Set the Helm release}"
@@ -135,11 +139,11 @@ verify_preview() {
 verify_preview || echo "Preview verification failed. Stop here and inspect the IDs, stages and report."
 ```
 
-Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Check a sample of selected event keys and storage versions against the source and confirm they still exist. Review any unexpected selection, omission, or shared-file decision before continuing. See the [SQL and storage verification commands](operator-user-deletion-preview.md).
+Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Use the [source checks for messages and shared files](operator-user-deletion-preview.md#check-ownership-and-expected-survivors) to compare the preview with examples chosen independently of the report.
 
 **Show the requester what you verified.** Before closing a live preview or seeking deletion approval, show the person who requested the operation the full output of `ud inspect "$PREVIEW"` saved in `$OUT/preview.json` and the contents of `$OUT/preview.ndjson`. For large reports, provide links the requester can open in the restricted case record. Limit raw evidence to authorized recipients.
 
-Explain what you checked against the source. For example, identify a message selected for removal and a shared file expected to survive, then state whether their ownership and reported actions match the intended scope. Ask the requester whether anything is missing or unexpectedly included. Resolve discrepancies before seeking independent approval.
+For each example, state what you expected, what you found in the source, and what the preview proposed. Identify any checks you could not complete. Ask the requester whether anything is missing or unexpectedly included. Resolve discrepancies before seeking independent approval.
 
 The preview copies the original requester. Record who actually ran each preview and who received its report in the restricted case record, using your deployment’s authenticated access logs where available.
 
