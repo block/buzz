@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:buzz/shared/verified_profiles/verified_profile.dart';
-import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
+import 'package:buzz/shared/relay/nip11_document.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -30,7 +30,7 @@ void main() {
       return http.StreamedResponse(body.stream, 200);
     });
     await expectLater(
-      fetchVerifiedProfileDiscovery(
+      fetchNip11Document(
         client,
         uri,
         deadline: const Duration(milliseconds: 200),
@@ -54,7 +54,9 @@ void main() {
         200,
       ),
     );
-    final result = await fetchVerifiedProfileDiscovery(client, uri);
+    final result = parseVerifiedProfileDiscovery(
+      await fetchNip11Document(client, uri),
+    );
     expect(result, isA<VerifiedProfilesEnabled>());
     expect((result as VerifiedProfilesEnabled).authority.pubkey, self);
   });

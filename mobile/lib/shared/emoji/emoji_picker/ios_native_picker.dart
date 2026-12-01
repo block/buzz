@@ -21,6 +21,7 @@ Future<void> _presentIosEmojiPicker({
   required void Function(String emoji) onSelect,
   VoidCallback? onDismiss,
   bool nativeEmojiOnly = false,
+  bool Function(ComposerGif)? onGifSelected,
 }) async {
   // Only one native sheet owns the handler at a time. Reject a reentrant open
   // without replacing the live sheet's callbacks, and complete the rejected
@@ -124,6 +125,7 @@ Future<void> _presentIosEmojiPicker({
   final mediaAuth = container.read(mediaGetAuthServiceProvider);
   final mediaClient = container.read(mediaHttpClientProvider);
   final mediaDiskCache = container.read(mediaDiskCacheProvider);
+  final customUrls = customEmoji.map((emoji) => emoji.url).toSet();
   final emojiBytes = container.read(customEmojiBytesCacheProvider);
   // Native cells cancel their image request when they scroll away.
   final mediaBytesCancels = <int, Completer<void>>{};
@@ -143,11 +145,35 @@ Future<void> _presentIosEmojiPicker({
 
   final prefs = container.read(savedPrefsProvider);
   final colors = context.colors;
+  final locale = Localizations.localeOf(context).toLanguageTag();
+  GifPickerSession? gifs;
+  final config = container.read(relayConfigProvider);
+  final base = Uri.parse(config.baseUrl);
+  final endpoints = container.read(gifCapabilityProvider(base)).endpoints;
+  if (onGifSelected != null && endpoints != null) {
+    final key = 'klipy-customer-id:${base.origin}';
+    final customer = prefs.getString(key) ?? const Uuid().v4();
+    if (!prefs.containsKey(key)) unawaited(prefs.setString(key, customer));
+    gifs = GifPickerSession(
+      endpoints,
+      mediaClient,
+      locale,
+      customer,
+      (url, bytes) => buildNip98AuthHeader(
+        method: 'POST',
+        url: url.toString(),
+        bodyBytes: bytes,
+        nsec: config.nsec,
+      ),
+    );
+  }
   var dismissed = false;
+  var gifStaged = false;
 
   void finish() {
     if (dismissed) return;
     dismissed = true;
+    gifs?.close();
     _iosEmojiPickerPresenting = false;
     _nativeEmojiPickerChannel.setMethodCallHandler(null);
     for (final cancel in mediaBytesCancels.values) {
@@ -159,6 +185,19 @@ Future<void> _presentIosEmojiPicker({
 
   _nativeEmojiPickerChannel.setMethodCallHandler((call) async {
     switch (call.method) {
+      case 'gifSearch':
+        final args = call.arguments as Map;
+        return gifs!.search(args['id'] as int, args['query'] as String);
+      case 'cancelGifSearch':
+        gifs?.cancelSearch(call.arguments as int);
+        return null;
+      case 'selectGif':
+        final gif = gifs?.selection(call.arguments as String);
+        if (gifStaged || gif == null || dismissed || !context.mounted) {
+          return false;
+        }
+        gifStaged = onGifSelected!(gif);
+        return gifStaged;
       case 'mediaBytes':
         // The sheet decodes custom emoji itself but loads their bytes here, so
         // each emoji downloads once into the media disk cache that chat
@@ -198,7 +237,7 @@ Future<void> _presentIosEmojiPicker({
             client: mediaClient,
             diskCache: mediaDiskCache,
           ).loadEncodedBytes(cancel: cancel.future);
-          emojiBytes.remember(url, bytes);
+          if (customUrls.contains(url)) emojiBytes.remember(url, bytes);
           return bytes;
         } finally {
           mediaBytesCancels.remove(id);
@@ -237,6 +276,7 @@ Future<void> _presentIosEmojiPicker({
             if (!nativeEmojiOnly || !entry.emoji.startsWith(':')) entry.emoji,
         ],
         'largeEmoji': nativeEmojiOnly,
+        'showGifs': gifs != null,
         'skinTone': _validSkinTone(prefs.getInt(_emojiSkinTonePrefsKey)),
         'surfaceColor': colors.surface.toARGB32(),
         'controlColor': colors.surfaceContainerHighest.toARGB32(),

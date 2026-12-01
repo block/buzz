@@ -184,7 +184,7 @@ async fn expired_and_superseded_workers_cannot_change_any_execution_state() {
         .await
         .unwrap();
     let next = next(&store, &new, Some(stage.id)).await;
-    assert_eq!(next.stage, "purge_media");
+    assert_eq!(next.stage, "wait_for_draining");
     assert_eq!(store.inspect(id).await.unwrap().stage_history.len(), 2);
 }
 
@@ -264,7 +264,7 @@ async fn transition_recovers_on_both_sides_of_commit_and_repeated_previous_id_is
     // Restart before transition: None finds the completed current row and advances.
     let second = claim(&store, id, "worker-b").await;
     let db_stage = next(&store, &second, None).await;
-    assert_eq!(db_stage.stage, "purge_media");
+    assert_eq!(db_stage.stage, "wait_for_draining");
     assert_eq!(
         db_stage.metadata_json["previous_stage_id"],
         gate.id.to_string()
@@ -303,7 +303,7 @@ async fn failed_transition_keeps_completed_current_row_and_retry_creates_only_on
         .save_stage_success(&lease, gate.id, serde_json::json!({"implemented":false}))
         .await
         .unwrap();
-    sqlx::query("ALTER TABLE entity_deletion_stage_history ADD CONSTRAINT reject_successor CHECK (stage <> 'purge_media') NOT VALID")
+    sqlx::query("ALTER TABLE entity_deletion_stage_history ADD CONSTRAINT reject_successor CHECK (stage <> 'wait_for_draining') NOT VALID")
         .execute(&store.pool).await.unwrap();
     let before = snapshot(&store, id).await;
     assert!(store.get_next_stage(&lease, Some(gate.id)).await.is_err());
@@ -393,7 +393,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
         let mut lease = claim(&store, request.id, "worker").await;
         let mut stages = Vec::new();
         let mut previous = None;
-        for _ in 0..13 {
+        for _ in 0..14 {
             let row = match store.get_next_stage(&lease, previous).await.unwrap() {
                 NextStage::Finished => break,
                 NextStage::Stage(row) => row,
@@ -405,7 +405,9 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
                 .save_stage_success(
                     &lease,
                     row.id,
-                    if row.stage == "purge_content" {
+                    if row.stage == "wait_for_draining" {
+                        serde_json::json!({"drained":true})
+                    } else if row.stage == "purge_content" {
                         serde_json::json!({"content": {"record": "delete_complete"}})
                     } else {
                         serde_json::json!({})
@@ -419,7 +421,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
             previous = None;
         }
         assert_eq!(store.get(request.id).await.unwrap().status, "completed");
-        assert_eq!(stages.len(), 3 + count as usize * 3);
+        assert_eq!(stages.len(), 4 + count as usize * 3);
         assert_eq!(
             stages.iter().filter(|(s, _)| s == "purge_profile").count(),
             count as usize
@@ -481,6 +483,12 @@ async fn corrupt_inventory_history_and_results_fail_without_inventing_progress()
         .bind(gate.id).bind(saved_transition).execute(&store.pool).await.unwrap();
     store.start_stage(&lease, media.id).await.unwrap();
     store
+        .save_stage_success(&lease, media.id, serde_json::json!({"drained":true}))
+        .await
+        .unwrap();
+    let media = next(&store, &lease, Some(media.id)).await;
+    store.start_stage(&lease, media.id).await.unwrap();
+    store
         .save_stage_success(&lease, media.id, serde_json::json!({}))
         .await
         .unwrap();
@@ -499,7 +507,7 @@ async fn corrupt_inventory_history_and_results_fail_without_inventing_progress()
         .await
         .unwrap();
     assert!(store.get_next_stage(&lease, None).await.is_err()); // never reinitialize gate
-    assert_eq!(store.inspect(id).await.unwrap().stage_history.len(), 2);
+    assert_eq!(store.inspect(id).await.unwrap().stage_history.len(), 3);
     sqlx::query("DELETE FROM entity_deletion_approvals WHERE request_id = $1")
         .bind(id)
         .execute(&store.pool)
@@ -566,7 +574,15 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
             "execution_mode": "delete", "implemented": false
         })
     );
-    let NextStage::Stage(media) = store.get_next_stage(&lease, Some(gate.id)).await.unwrap() else {
+    let NextStage::Stage(drain) = store.get_next_stage(&lease, Some(gate.id)).await.unwrap() else {
+        panic!("expected drain");
+    };
+    assert_eq!(drain.stage, "wait_for_draining");
+    super::super::handlers::dispatch(&store, &lease, &drain, &options)
+        .await
+        .unwrap();
+    let NextStage::Stage(media) = store.get_next_stage(&lease, Some(drain.id)).await.unwrap()
+    else {
         panic!("expected media");
     };
     assert_eq!(media.stage, "purge_media");
@@ -635,4 +651,29 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
             .unwrap()
             .contains(&name.into()));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn resumes_media_when_an_older_worker_committed_the_gate_transition() {
+    let (store, id) = fixture().await;
+    let lease = claim(&store, id, "worker").await;
+    let gate = start(&store, &lease).await.unwrap();
+    store
+        .save_stage_success(&lease, gate.id, serde_json::json!({"implemented":false}))
+        .await
+        .unwrap();
+    let successor = next(&store, &lease, Some(gate.id)).await;
+    let mut tx = store.pool.begin().await.unwrap();
+    sqlx::query("UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{transition,stage}', to_jsonb('purge_media'::text)) WHERE id=$1")
+        .bind(gate.id).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE entity_deletion_stage_history SET stage='purge_media' WHERE id=$1")
+        .bind(successor.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let resumed = next(&store, &lease, None).await;
+    assert_eq!(resumed.id, successor.id);
+    assert_eq!(resumed.stage, "purge_media");
 }

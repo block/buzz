@@ -95,8 +95,8 @@ enum NativeTabler {
     "sparkles": 0xf6d7, // sparkles
     "clock": 0xea70, // clock
     "leaf": 0xed4f, // leaf
-    "fork.knife": 0xeeff, // tools-kitchen-2
-    "figure.run": 0xec82, // run
+    "cup.and.saucer": 0xef0e, // coffee
+    "volleyball": 0xec2b, // ball-volleyball
     "airplane": 0xeb6f, // plane
     "lightbulb": 0xea51, // bulb
     "heart": 0xeabe, // heart
