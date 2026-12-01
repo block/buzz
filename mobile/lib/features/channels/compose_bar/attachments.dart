@@ -405,19 +405,32 @@ class _PendingAttachment {
   static var _nextId = 0;
 
   final int id;
-  final XFile file;
+  final XFile? localFile;
+  XFile get file => localFile!;
+  final ComposerGif? gif;
   final _PendingAttachmentKind kind;
   final bool deleteAfterUse;
   final Duration? duration;
   final List<double> waveform;
 
   _PendingAttachment({
-    required this.file,
+    required XFile file,
     required this.kind,
     this.deleteAfterUse = false,
     this.duration,
     this.waveform = const [],
-  }) : id = _nextId++;
+  }) : id = _nextId++,
+       localFile = file,
+       gif = null;
+
+  _PendingAttachment.gif(ComposerGif selected)
+    : id = _nextId++,
+      localFile = null,
+      gif = selected,
+      kind = _PendingAttachmentKind.image,
+      deleteAfterUse = false,
+      duration = null,
+      waveform = const [];
 }
 
 Future<void> _deleteXFile(XFile file) async {
@@ -815,7 +828,14 @@ class _AttachmentStrip extends StatelessWidget {
                 children: [
                   ClipRRect(
                     borderRadius: BorderRadius.circular(Radii.dialog),
-                    child: attachment.kind == _PendingAttachmentKind.video
+                    child: attachment.gif != null
+                        ? MediaImage(
+                            url: attachment.gif!.preview,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) =>
+                                const Icon(BuzzIcons.image),
+                          )
+                        : attachment.kind == _PendingAttachmentKind.video
                         ? _PendingVideoThumbnail(file: attachment.file)
                         : attachment.kind == _PendingAttachmentKind.image &&
                               attachment.file.path.isNotEmpty
@@ -940,4 +960,50 @@ Future<T> _prepareComposerAttachment<T>(
   } finally {
     if (context.mounted) pending.value--;
   }
+}
+
+bool Function(ComposerGif) _stageComposerGif(
+  bool Function() rejects,
+  ValueNotifier<List<_PendingAttachment>> attachments,
+  ObjectRef<int> revision,
+  ObjectRef<_ComposerVoiceNote> voiceNote,
+  ValueNotifier<String?> error,
+) => (gif) {
+  if (rejects()) return false;
+  // Dismiss the picker to reveal the voice-note error in the composer.
+  if (_rejectsNonVoiceAttachment(voiceNote.value, attachments.value, error)) {
+    return true;
+  }
+  attachments.value = [...attachments.value, _PendingAttachment.gif(gif)];
+  revision.value++;
+  return true;
+};
+
+String _withGifMarkdown(String text, List<_PendingAttachment> attachments) => [
+  if (text.isNotEmpty) text,
+  for (final attachment in attachments)
+    if (attachment.gif case final gif?) gif.markdown,
+].join('\n');
+
+void _reportSentGifs(List<_PendingAttachment> attachments) {
+  for (final item in attachments) {
+    if (item.gif case final gif?) unawaited(gif.reportShare());
+  }
+}
+
+void _queuePastedImage(
+  KeyboardInsertedContent content,
+  void Function(XFile, _PendingAttachmentKind) queueAttachment,
+  ValueNotifier<String?> uploadError,
+) {
+  final bytes = content.data;
+  if (bytes == null || bytes.isEmpty) {
+    uploadError.value = 'Unable to read pasted image';
+    return;
+  }
+
+  queueAttachment(
+    XFile.fromData(bytes, name: 'Pasted image'),
+    _PendingAttachmentKind.image,
+  );
 }
