@@ -33,6 +33,18 @@ pub struct EntityRequest {
     pub inventory_digest: Option<String>,
 }
 
+impl EntityRequest {
+    /// Read-only user intake persists the mode in the target, independently of CLI flags.
+    pub fn is_user_preview(&self) -> bool {
+        self.entity_type == "user" && self.target.starts_with("read-only:")
+    }
+
+    /// Whether this lifecycle state permits creating the first stage with empty history.
+    pub fn can_initialize(&self) -> bool {
+        self.status == "approved" || (self.status == "inventoried" && self.is_user_preview())
+    }
+}
+
 /// A consistent snapshot of a request, its approvals, and reached stages.
 #[derive(Debug, Serialize)]
 pub struct EntityInspection {
@@ -129,7 +141,7 @@ pub fn inventory_digest(inventory: &serde_json::Value) -> Result<String> {
     canonical.sort_all_objects();
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
 }
-pub(super) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
+pub(crate) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
     let inventory = request
         .inventory_manifest
         .as_ref()

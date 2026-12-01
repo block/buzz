@@ -16,6 +16,8 @@ pod overlap, `backoffLimit: 0` prevents Kubernetes Job retries, and the deletion
 store remains authoritative when a pod exits, reaches its deadline, or is
 replaced.
 
+For a request that starts with a **user's public key**, follow the [user deletion operator runbook](operator-user-deletion.md). It covers submission, read-only preview and independent approval. If that workflow creates a whole-community request, use the community ID and child request ID from the user's inspection to verify its scope and track it here.
+
 ## Enablement
 
 The CronJob is disabled by default. Production deployments should use an

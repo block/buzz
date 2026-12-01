@@ -184,8 +184,12 @@ class _IosComposerControls extends StatelessWidget {
                               height: buttonWidth,
                               controlSize: buttonWidth,
                               iconSize: 24,
-                              backgroundColor: context.colors.primary,
-                              foregroundColor: context.colors.onPrimary,
+                              backgroundColor: onSend != null
+                                  ? ChatColors.of(context).outgoing
+                                  : context.colors.surfaceContainerHighest,
+                              foregroundColor: onSend != null
+                                  ? ChatColors.of(context).foreground
+                                  : context.colors.onSurfaceVariant,
                               isBusy: isSending,
                               onPressed: onSend,
                             )
