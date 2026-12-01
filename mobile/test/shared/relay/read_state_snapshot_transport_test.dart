@@ -190,6 +190,8 @@ void main() {
     final posts = <Object?>[];
     var offersDelta = true;
     Object? next = envelope()..['cursor'] = 1000;
+    // Answers given before [next], in order, as (status, body).
+    final queued = <(int, String)>[];
     final h = harness(
       MockClient((request) async {
         if (request.method == 'GET') {
@@ -200,6 +202,10 @@ void main() {
           return http.Response(jsonEncode(info), 200);
         }
         posts.add((jsonDecode(request.body) as List).single);
+        if (queued.isNotEmpty) {
+          final (status, body) = queued.removeAt(0);
+          return http.Response(body, status);
+        }
         return http.Response(jsonEncode(next), 200);
       }),
     );
@@ -236,6 +242,38 @@ void main() {
         h.session.fetchReadStateSnapshot(after: delta.cursor),
         throwsFormatException,
       );
+    }
+
+    // Mid-deploy, a relay that predates deltas refuses the cursor; the read
+    // is retried once as a newly signed full query.
+    const oldRelay =
+        'read_state_snapshot requires one exact version-1 own-author '
+        'kind-30078 filter';
+    final before = posts.length;
+    queued.add((400, oldRelay));
+    next = envelope()..['cursor'] = 2500;
+    final retried = await h.session.fetchReadStateSnapshot(after: delta.cursor);
+    expect(retried.delta, isFalse);
+    expect(retried.cursor?.value, 2500);
+    expect(
+      [
+        for (final post in posts.skip(before))
+          (post as Map).containsKey('received_after'),
+      ],
+      [true, false],
+    );
+    // A second 400, any other status, or a 400 to a full read still fails.
+    for (final (after, refusals) in [
+      (delta.cursor, [(400, oldRelay), (400, oldRelay)]),
+      (delta.cursor, [(503, 'unavailable')]),
+      (null, [(400, oldRelay)]),
+    ]) {
+      queued.addAll(refusals);
+      await expectLater(
+        h.session.fetchReadStateSnapshot(after: after),
+        throwsA(isA<RelayQueryException>()),
+      );
+      expect(queued, isEmpty);
     }
 
     // A cursor from another scope, or a relay without deltas, reads it all.

@@ -84,40 +84,51 @@ extension on RelaySessionNotifier {
     final community = readStateSnapshotCommunity(descriptor);
     // A cursor from another origin, identity or community says nothing about
     // this one, so that read is complete.
-    final delta =
+    var delta =
         after != null &&
         after.origin == config.baseUrl &&
         after.viewer == viewer &&
         after.community == community &&
         readStateSnapshotOffersDelta(descriptor);
     final url = origin.resolve('/query');
-    final body = utf8.encode(
-      jsonEncode([
-        {
-          'kinds': [30078],
-          'authors': [viewer],
-          'read_state_snapshot': 1,
-          if (delta) 'received_after': after.value,
-        },
-      ]),
-    );
-    checkContext();
-    final request = http.Request('POST', url)
-      ..bodyBytes = body
-      ..headers.addAll({
-        'Content-Type': 'application/json',
-        'Authorization': buildNip98AuthHeader(
-          method: 'POST',
-          url: url.toString(),
-          bodyBytes: body,
-          nsec: nsec,
-        ),
-      });
-    final response = await send(
-      request,
-      readStateSnapshotMaxEnvelopeBytes,
-      query: true,
-    );
+    Future<http.Response> query({required bool delta}) {
+      final body = utf8.encode(
+        jsonEncode([
+          {
+            'kinds': [30078],
+            'authors': [viewer],
+            'read_state_snapshot': 1,
+            if (delta) 'received_after': after!.value,
+          },
+        ]),
+      );
+      checkContext();
+      final request = http.Request('POST', url)
+        ..bodyBytes = body
+        ..headers.addAll({
+          'Content-Type': 'application/json',
+          'Authorization': buildNip98AuthHeader(
+            method: 'POST',
+            url: url.toString(),
+            bodyBytes: body,
+            nsec: nsec,
+          ),
+        });
+      return send(request, readStateSnapshotMaxEnvelopeBytes, query: true);
+    }
+
+    http.Response response;
+    try {
+      response = await query(delta: delta);
+    } on RelayQueryException catch (error) {
+      // During a rolling deploy or rollback, discovery can reach a relay
+      // that offers deltas while this POST reaches one that predates them,
+      // which refuses the cursor with 400. Read the whole snapshot instead,
+      // once, with a newly signed request.
+      if (!delta || error.statusCode != 400) rethrow;
+      delta = false;
+      response = await query(delta: false);
+    }
     // Inflating, parsing and Schnorr verification must not block Flutter's
     // UI isolate.
     final ReadStateSnapshotEnvelope envelope;
