@@ -317,6 +317,12 @@ async fn handle_timeout(
     )
     .await
     .map_err(authz_denial)?;
+    let rule = super::moderation_authz::standing_rule(ModerationAction::Timeout, None);
+    let standing = buzz_db::relay_members::StandingCheck {
+        actor,
+        target: &target,
+        allows: &rule,
+    };
 
     let action_id = state
         .db
@@ -326,9 +332,10 @@ async fn handle_timeout(
             actor,
             muted_until,
             reason.as_deref(),
+            Some(&standing),
         )
         .await
-        .map_err(|e| error(format!("database error: {e}")))?;
+        .map_err(write_denial)?;
     state.invalidate_restrictions(tenant);
 
     let public_reason = reason.clone().unwrap_or_default();
@@ -373,12 +380,24 @@ async fn handle_untimeout(
     )
     .await
     .map_err(authz_denial)?;
+    let rule = super::moderation_authz::standing_rule(ModerationAction::Untimeout, None);
+    let standing = buzz_db::relay_members::StandingCheck {
+        actor,
+        target: &target,
+        allows: &rule,
+    };
 
     let cleared = state
         .db
-        .untimeout_community_member_with_audit(tenant.community(), &target, actor, "community")
+        .untimeout_community_member_with_audit(
+            tenant.community(),
+            &target,
+            actor,
+            "community",
+            Some(&standing),
+        )
         .await
-        .map_err(|e| error(format!("database error: {e}")))?;
+        .map_err(write_denial)?;
     if !cleared {
         return Err(invalid("member is not timed out"));
     }
@@ -544,6 +563,15 @@ async fn insert_audit(
 /// Map an authorization error to a client-safe `restricted:`-prefixed denial.
 fn authz_denial(e: anyhow::Error) -> String {
     format!("restricted: {e}")
+}
+
+/// A moderation write's failure: a standing that changed before it committed
+/// is a refusal, anything else a server error.
+fn write_denial(e: buzz_db::DbError) -> String {
+    match e {
+        buzz_db::DbError::AccessDenied(reason) => format!("restricted: {reason}"),
+        e => error(format!("database error: {e}")),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> String {

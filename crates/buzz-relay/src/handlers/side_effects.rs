@@ -461,12 +461,15 @@ pub(crate) async fn authorized_standard_deletion_target(
 /// the author while still a member or the channel is open (a removed member
 /// of a private channel loses this), the owning human of the author agent
 /// (even when that human is not a channel member), or anyone the community
-/// moderation policy authorizes to delete messages in this channel.
+/// moderation policy authorizes to delete messages in this channel. Authority
+/// that comes only from the community, not the channel, covers
+/// [`COMMUNITY_REMOVABLE_KINDS`](super::moderation_authz::COMMUNITY_REMOVABLE_KINDS).
 async fn may_delete_channel_event(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
     channel_id: Uuid,
+    target_kind: u32,
     author: &[u8],
     actor: &[u8],
 ) -> anyhow::Result<bool> {
@@ -504,7 +507,8 @@ async fn may_delete_channel_event(
     )
     .await
     {
-        Ok(_) => Ok(true),
+        Ok(super::moderation_authz::ModerationAuthority::ChannelRole) => Ok(true),
+        Ok(_) => Ok(super::moderation_authz::COMMUNITY_REMOVABLE_KINDS.contains(&target_kind)),
         Err(e) if e.is::<super::moderation_authz::ModerationDenied>() => Ok(false),
         Err(e) => Err(e),
     }
@@ -1000,6 +1004,7 @@ pub async fn validate_admin_event(
                     state,
                     event,
                     channel_id,
+                    event_kind_u32(&target_event.event),
                     &author,
                     &actor_bytes,
                 )
@@ -3598,6 +3603,28 @@ pub(crate) async fn persist_deletion(
         Some(p) if is_group_deletion => moderated_author(tenant, state, &actor, &p.target).await?,
         _ => None,
     };
+    // A moderated removal repeats its authorization with both standings
+    // locked in the deletion's transaction.
+    let channel_role = match (&removed_author, channel_id) {
+        (Some(_), Some(channel_id)) => {
+            state
+                .db
+                .get_member_role(tenant.community(), channel_id, &actor)
+                .await?
+        }
+        _ => None,
+    };
+    let rule = super::moderation_authz::standing_rule(
+        super::moderation_authz::ModerationAction::DeleteMessage,
+        channel_role,
+    );
+    let standing = removed_author
+        .as_deref()
+        .map(|author| buzz_db::relay_members::StandingCheck {
+            actor: &actor,
+            target: author,
+            allows: &rule,
+        });
     let reason_code = extract_tag_value(event, "reason_code");
     let public_reason = extract_tag_value(event, "public_reason");
     let audit = removed_author
@@ -3624,8 +3651,13 @@ pub(crate) async fn persist_deletion(
             &targets,
             &state.relay_keypair,
             audit,
+            standing.as_ref(),
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::AccessDenied(_) => anyhow::anyhow!(DELETION_TARGET_DENIED),
+            e => e.into(),
+        })?;
     for list in &pin_lists {
         super::pins::dispatch_list(tenant, state, list).await;
     }

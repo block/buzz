@@ -504,6 +504,64 @@ pub(crate) async fn community_authority_at_commit(
     })
 }
 
+/// A moderation write's authority, rechecked in the write's transaction: the
+/// actor's and target's roster rows are read `FOR SHARE`, so a grant change,
+/// demotion, promotion or removal either commits first and is judged here, or
+/// waits until the write commits.
+pub struct StandingCheck<'a> {
+    /// The member taking the action.
+    pub actor: &'a [u8],
+    /// The member the action applies to.
+    pub target: &'a [u8],
+    /// Whether the actor, with the target's standing, may still act.
+    pub allows: &'a (dyn Fn(
+        &buzz_core::community::CommunityAuthority,
+        &buzz_core::community::CommunityAuthority,
+    ) -> bool
+             + Send
+             + Sync),
+}
+
+/// Locks both roster rows of `check` `FOR SHARE`, in pubkey order like
+/// [`set_relay_member_grant`], and fails with [`DbError::AccessDenied`] when
+/// they no longer allow the action. A pubkey with no row has no authority.
+pub(crate) async fn require_standing_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    check: &StandingCheck<'_>,
+) -> Result<()> {
+    let actor = hex::encode(check.actor);
+    let target = hex::encode(check.target);
+    let rows = sqlx::query(
+        "SELECT pubkey, role, grants FROM relay_members \
+         WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind([actor.clone(), target.clone()])
+    .fetch_all(&mut *conn)
+    .await?;
+    let authority = |pubkey: &str| -> Result<buzz_core::community::CommunityAuthority> {
+        for row in &rows {
+            if row.try_get::<String, _>("pubkey")? == pubkey {
+                let role: String = row.try_get("role")?;
+                let grants: Vec<String> = row.try_get("grants")?;
+                return Ok(buzz_core::community::CommunityAuthority::new(
+                    Some(&role),
+                    &grants,
+                ));
+            }
+        }
+        Ok(buzz_core::community::CommunityAuthority::default())
+    };
+    if (check.allows)(&authority(&actor)?, &authority(&target)?) {
+        Ok(())
+    } else {
+        Err(DbError::AccessDenied(
+            "moderation authority changed before the action committed".into(),
+        ))
+    }
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {

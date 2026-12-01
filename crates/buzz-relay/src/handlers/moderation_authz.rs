@@ -155,6 +155,31 @@ pub async fn authorize_moderation_action(
     )
 }
 
+/// The kinds community-wide authority (owner, admin, moderator) may remove
+/// from a channel: messages, never structural channel state such as its
+/// relay-signed metadata. Channel owners and admins keep their channel-local
+/// scope.
+pub(crate) const COMMUNITY_REMOVABLE_KINDS: [u32; 5] = [
+    buzz_core::kind::KIND_STREAM_MESSAGE,
+    buzz_core::kind::KIND_STREAM_MESSAGE_V2,
+    buzz_core::kind::KIND_STREAM_MESSAGE_DIFF,
+    buzz_core::kind::KIND_FORUM_POST,
+    buzz_core::kind::KIND_FORUM_COMMENT,
+];
+
+/// The decision [`authorize_moderation_action`] made, for the write to repeat
+/// with the actor's and target's community standing read under its locks, so
+/// a revoked grant or a promoted target cannot commit on a stale read.
+/// `channel_role` is the actor's channel role as the caller resolved it.
+pub(crate) fn standing_rule(
+    action: ModerationAction,
+    channel_role: Option<String>,
+) -> impl Fn(&CommunityAuthority, &CommunityAuthority) -> bool + Send + Sync {
+    move |actor, target| {
+        decide_authority(actor, Some(target), channel_role.as_deref(), action).is_ok()
+    }
+}
+
 /// Pure authorization decision from resolved authorities — the policy,
 /// factored out of the I/O so it is exhaustively unit-testable.
 ///
