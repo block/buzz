@@ -268,8 +268,9 @@ impl SubscriptionStore for PostgresStore {
             sqlx::query(
                 "INSERT INTO webhook_gateway_messages
                      (integration_id, delivery_id, subscription_id, channel_id, content, state,
-                      next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent, caller_due_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                      next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent, caller_due_at,
+                      message_data)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                  ON CONFLICT (integration_id, delivery_id, subscription_id) DO NOTHING",
             )
             .bind(integration_id)
@@ -287,6 +288,7 @@ impl SubscriptionStore for PostgresStore {
             .bind(group.map(|(_, action)| *action))
             .bind(&author)
             .bind((queued && author.is_some()).then_some(received_at))
+            .bind(message.data.as_deref().filter(|_| queued))
             .execute(&mut *tx)
             .await?;
         }
@@ -327,8 +329,9 @@ impl SubscriptionStore for PostgresStore {
                    AND m.delivery_id = due.delivery_id
                    AND m.subscription_id = due.subscription_id
                  RETURNING m.integration_id, m.delivery_id, m.subscription_id, m.channel_id,
-                           m.content, m.received_at, m.attempts, m.signed_at, m.event_id,
-                           m.group_key_action, m.source_agent, m.signed_event, due.root_event_id
+                           m.content, m.message_data, m.received_at, m.attempts, m.signed_at,
+                           m.event_id, m.group_key_action, m.source_agent, m.signed_event,
+                           due.root_event_id
              )
              SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
@@ -359,6 +362,7 @@ impl SubscriptionStore for PostgresStore {
                 community_host: row.try_get("community_host")?,
                 channel_id: row.try_get("channel_id")?,
                 content: row.try_get("content")?,
+                data: row.try_get("message_data")?,
                 received_at: row.try_get("received_at")?,
                 attempts: row.try_get("attempts")?,
                 signed_at: row.try_get("signed_at")?,
@@ -571,7 +575,13 @@ mod postgres_tests {
             group_key_action: GroupKeyAction::UpdateMessage,
         };
         for (id, config) in [
-            (integration_id, IntegrationConfig::default()),
+            (
+                integration_id,
+                IntegrationConfig {
+                    message_data_expr: Some("{\"action\": payload.action}".to_owned()),
+                    ..IntegrationConfig::default()
+                },
+            ),
             (other_integration, configured.clone()),
         ] {
             let operation = Operation {
@@ -673,6 +683,16 @@ mod postgres_tests {
             (state.as_str(), content.as_str()),
             ("queued", "github: pull_request.opened")
         );
+        let data: Option<String> = sqlx::query_scalar(
+            "SELECT message_data FROM webhook_gateway_messages
+             WHERE integration_id = $1 AND delivery_id = 'd-1' AND subscription_id = $2",
+        )
+        .bind(integration_id)
+        .bind(all)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(data.as_deref(), Some(r#"{"action":"opened"}"#));
         let unmatched: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM webhook_gateway_messages WHERE subscription_id = $1",
         )
@@ -706,6 +726,10 @@ mod postgres_tests {
         assert_eq!(forwarder.run_once().await.unwrap(), 1);
         let (url, event) = relay.0.lock().unwrap()[0].clone();
         assert_eq!(url.as_str(), "https://acme.communities.example.org/events");
+        assert!(event
+            .tags
+            .iter()
+            .any(|tag| { tag.clone().to_vec() == ["message-data", r#"{"action":"opened"}"#] }));
         let (state, event_id, _, _) = message_row(&store, &key("d-1", all)).await;
         assert_eq!(state, "accepted");
         assert_eq!(event_id, Some(event.id.to_hex()));
@@ -755,6 +779,7 @@ mod postgres_tests {
                 subscription_id: all,
                 channel_id: channel,
                 content: Ok("late".to_owned()),
+                data: None,
             }],
             evaluated,
         };

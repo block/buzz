@@ -581,7 +581,7 @@ pub fn transition(
 }
 
 /// A queued delivery the fan-out stage has leased, joined with its
-/// integration's provider and message expression. `attempts` already counts
+/// integration's provider and message expressions. `attempts` already counts
 /// this attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedDelivery {

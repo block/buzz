@@ -187,6 +187,9 @@ pub struct NewMessage {
     /// failed.
     /// A failed message is stored terminal so the failure stays visible.
     pub content: Result<String, String>,
+    /// The rendered `message_data_expr` as compact JSON, when the integration
+    /// sets one and the message did not fail.
+    pub data: Option<String>,
 }
 
 /// Result of fanning out one claimed delivery.
@@ -266,6 +269,8 @@ pub struct ClaimedMessage {
     pub community_host: String,
     pub channel_id: Uuid,
     pub content: String,
+    /// Compact JSON the event carries in its `message-data` tag.
+    pub data: Option<String>,
     pub received_at: DateTime<Utc>,
     pub attempts: i32,
     /// The `created_at` every attempt signs with, set by the first claim and
