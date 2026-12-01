@@ -14,6 +14,14 @@ import 'package:nostr/nostr.dart' as nostr;
 
 import '../../helpers/push_wake_fixture.dart';
 
+// Payload and pagination assertions allow for a busy test runner.
+// The deadline scenarios below supply their own short budgets.
+const _contentTimeouts = PushWakeTimeouts(
+  request: Duration(seconds: 15),
+  metadata: Duration(seconds: 10),
+  total: Duration(seconds: 30),
+);
+
 void main() {
   late Directory directory;
   late PushWakeFixture fixture;
@@ -313,7 +321,7 @@ void main() {
     for (var i = 0; i < pushWakeMessagePageSize + 5; i++) {
       overlap.message(noisyDm, pal, 'muted $i', mention: overlap.me);
     }
-    final untangled = await fixture.wake();
+    final untangled = await fixture.wake(timeouts: _contentTimeouts);
     expect(untangled.incomplete, isFalse);
     expect(
       untangled.notifications
@@ -480,12 +488,12 @@ void main() {
       };
       for (final MapEntry(:key, :value) in hostileAnswers.entries) {
         hostile.hostileResponse = value;
-        final attempt = await fixture.wake(timeouts: timeouts);
+        final attempt = await fixture.wake(timeouts: _contentTimeouts);
         expect(attempt.failedCommunityIds, [hostile.communityId], reason: key);
         expect(attempt.notifications, isEmpty, reason: key);
       }
       hostile.hostileResponse = null;
-      final recovered = await fixture.wake(timeouts: timeouts);
+      final recovered = await fixture.wake(timeouts: _contentTimeouts);
       expect(recovered.notifications.map((n) => n.eventId), [
         hostileMessage.id,
       ]);

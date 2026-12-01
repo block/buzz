@@ -2,6 +2,7 @@ part of '../compose_bar.dart';
 
 class _ComposeBarLayout extends HookWidget {
   final GlobalKey surfaceKey;
+  final VoidCallback? removeEmptyEdit;
   final Widget? voiceNoteRecorder;
   final bool keyboardToolbar;
   final VoidCallback? onTextTap;
@@ -38,6 +39,7 @@ class _ComposeBarLayout extends HookWidget {
 
   const _ComposeBarLayout({
     required this.surfaceKey,
+    this.removeEmptyEdit,
     required this.textStyle,
     required this.voiceNoteRecorder,
     this.keyboardToolbar = false,
@@ -396,7 +398,9 @@ class _ComposeBarLayout extends HookWidget {
             child: child,
           ),
         );
-        if (!usesIosConcentricSurface) return composer;
+        if (!usesIosConcentricSurface) {
+          return _withRemoveAction(context, composer);
+        }
         final iosComposer = ConcentricSheetSurface(
           key: const ValueKey('composer-ios-concentric-surface'),
           animateGeometry: true,
@@ -426,11 +430,39 @@ class _ComposeBarLayout extends HookWidget {
           attachmentSurface: attachmentSurface,
           onSend: onSend,
           onVoiceNote: onVoiceNote,
-          child: iosComposer,
+          child: _withRemoveAction(context, iosComposer),
         );
       },
     );
   }
+
+  Widget _withRemoveAction(BuildContext context, Widget composer) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      AnimatedSwitcher(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 150),
+        transitionBuilder: (child, animation) => SizeTransition(
+          sizeFactor: animation,
+          alignment: Alignment.bottomCenter,
+          child: FadeTransition(opacity: animation, child: child),
+        ),
+        child:
+            removeEmptyEdit == null ||
+                canSend ||
+                hasPendingUploads ||
+                isSending ||
+                voiceNoteRecorder != null
+            ? const SizedBox.shrink()
+            : Center(
+                child: _RemoveQueuedMessageButton(onPressed: removeEmptyEdit!),
+              ),
+      ),
+      composer,
+    ],
+  );
 
   Widget _buildTextField(BuildContext context) {
     return Actions(
@@ -582,6 +614,51 @@ class _DragDownToDismissKeyboard extends HookWidget {
         dismissKeyboard(context);
       },
       child: child,
+    );
+  }
+}
+
+class _RemoveQueuedMessageButton extends StatelessWidget {
+  const _RemoveQueuedMessageButton({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    return TextButton(
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.zero,
+        foregroundColor: context.colors.onSurface,
+        minimumSize: const Size(0, 44),
+      ),
+      onPressed: onPressed,
+      child: ConcentricSheetSurface(
+        enabled: ios,
+        usesGlass: ios,
+        capsule: true,
+        minimumRadius: Radii.full,
+        padding: EdgeInsets.zero,
+        providesSheetSurface: false,
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: ios
+                ? Colors.transparent
+                : context.colors.surfaceContainerHighest,
+            shape: const StadiumBorder(),
+          ),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(10, 7, 12, 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(BuzzIcons.x, size: 16),
+                const SizedBox(width: 6),
+                const Flexible(child: Text('Remove queued message')),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

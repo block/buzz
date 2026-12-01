@@ -35,7 +35,7 @@ impl EntityDeletionStore {
     pub async fn start_stage(&self, lease: &EntityLease, stage_id: Uuid) -> Result<EntityStage> {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         let stage = current_stage(&mut tx, lease.request_id).await?;
         if stage.id != stage_id
             || !matches!(stage.status.as_str(), "pending" | "running" | "failed")
@@ -120,7 +120,7 @@ impl EntityDeletionStore {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         require_running_stage(&mut tx, lease, stage_id).await?;
         sqlx::query(
             "UPDATE entity_deletion_stage_history SET status = 'completed',
@@ -175,7 +175,7 @@ pub struct NewEntityStage {
 
 /// A workflow decision applied while the request's database lock is held.
 pub enum StageTransition {
-    /// Create the first stage of an approved request.
+    /// Create the first stage of a deletion or preview.
     Initialize(NewEntityStage),
     /// Return the current stage, or its retry deadline if not yet due.
     Resume(Uuid),
@@ -222,7 +222,7 @@ impl EntityDeletionStore {
     {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         let history: Vec<EntityStage> = sqlx::query_as(
             "SELECT id, request_id, target_community_id, stage, status, is_current,
                     started_at, finished_at, metadata_json, last_error, updated_at
@@ -246,9 +246,9 @@ impl EntityDeletionStore {
                 return Ok(NextStage::Finished);
             }
             StageTransition::Initialize(stage) => {
-                if request.status != "approved" || !history.is_empty() {
+                if !request.can_initialize() || !history.is_empty() {
                     return Err(invalid(
-                        "only an approved request without history can initialize",
+                        "only an inventoried preview or approved request without history can initialize",
                     ));
                 }
                 let row = insert_stage(&mut tx, request.id, None, stage).await?;

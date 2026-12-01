@@ -76,6 +76,25 @@ class SignedEventRelay {
   }
 }
 
+extension PublishExistingEvent on SignedEventRelay {
+  Future<bool> containsEvent(NostrEvent event) async {
+    final result = await _session.queryRelay([
+      NostrFilter(kinds: [event.kind], ids: [event.id]),
+    ]);
+    return result.any((candidate) => candidate.id == event.id);
+  }
+
+  Future<NostrEvent> publishExisting(
+    NostrEvent event, {
+    Future<bool> Function()? mayPublish,
+  }) {
+    if (event.pubkey != pubkey) {
+      throw StateError('Queued message belongs to another author.');
+    }
+    return _session.publish(event, mayPublish: mayPublish);
+  }
+}
+
 /// The EVENT went out on the socket but the relay's OK never came back, so the
 /// relay may or may not have stored it.
 class SignedEventUnacknowledged implements Exception {
