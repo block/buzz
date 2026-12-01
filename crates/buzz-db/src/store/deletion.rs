@@ -205,11 +205,21 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
     "operator_listener_outbox",
 ];
 
-/// Operator-global tables, with the column that names the source community,
-/// that the purge clears instead of deleting the row.
-const PROVENANCE_TABLES: [(&str, &str); 2] = [
-    ("product_feedback", "community_id"),
-    ("rate_limit_violations", "community_id"),
+/// Operator-global tables that the purge keeps, each with the column that
+/// names the source community and the `SET` clause that clears it. The clause
+/// is a literal so the event-floor source scan
+/// (`tests/observability_source.rs`) can read the column it assigns.
+const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
+    (
+        "product_feedback",
+        "community_id",
+        "SET community_id = NULL",
+    ),
+    (
+        "rate_limit_violations",
+        "community_id",
+        "SET community_id = NULL",
+    ),
 ];
 
 /// Tables the PostgreSQL purge deletes from, child before parent. No foreign
@@ -2410,9 +2420,9 @@ impl DeletionStore {
         let generation = require_fence_generation(token)?;
 
         // Preserve deployment-global operator evidence while severing tenant provenance.
-        for (table, column) in PROVENANCE_TABLES {
+        for (table, column, clear) in PROVENANCE_TABLES {
             let unit = PurgeUnit {
-                action: PurgeAction::ClearProvenance { column },
+                action: PurgeAction::ClearProvenance { clear },
                 table,
                 predicate: format!("{column} = $1"),
                 optional: false,
@@ -2465,7 +2475,7 @@ impl DeletionStore {
         // locked the community before this transaction did. A writer that
         // locks it later commits after the tombstone; this check cannot see
         // that one.
-        for (table, column) in PROVENANCE_TABLES {
+        for (table, column, _) in PROVENANCE_TABLES {
             let linked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = $1)"
             )))
@@ -2568,8 +2578,8 @@ impl DeletionStore {
              GROUP BY tableoid"
         );
         let (change, set) = match action {
-            PurgeAction::Delete => ("DELETE FROM", String::new()),
-            PurgeAction::ClearProvenance { column } => ("UPDATE", format!(" SET {column} = NULL")),
+            PurgeAction::Delete => ("DELETE FROM", ""),
+            PurgeAction::ClearProvenance { clear } => ("UPDATE", *clear),
         };
         let limit = u64::try_from(batch_rows).unwrap_or(0);
         loop {
@@ -2592,7 +2602,7 @@ impl DeletionStore {
                 for (relation, rows) in picked {
                     let expected = u64::try_from(rows.len()).unwrap_or(u64::MAX);
                     let sql = format!(
-                        "{change} {relation}{set} WHERE ctid = ANY($2::text[]::tid[]) AND {predicate}"
+                        "{change} {relation} {set} WHERE ctid = ANY($2::text[]::tid[]) AND {predicate}"
                     );
                     let affected = sqlx::query(AssertSqlSafe(sql))
                         .bind(token.community_id.as_uuid())
@@ -4171,9 +4181,9 @@ async fn checkpoint_purge_progress_tx(
 enum PurgeAction<'a> {
     /// Delete the row.
     Delete,
-    /// Keep the operator-global row and clear `column`, which names the
-    /// source community.
-    ClearProvenance { column: &'a str },
+    /// Keep the operator-global row and apply `clear`, the `SET` clause that
+    /// clears the column naming the source community.
+    ClearProvenance { clear: &'a str },
 }
 
 /// One table's purge, checkpointed under `checkpoint`.
@@ -4401,6 +4411,15 @@ fn bound_text(input: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each provenance `SET` clause clears the column the purge and the
+    /// final check match on.
+    #[test]
+    fn provenance_clear_clauses_name_their_column() {
+        for (table, column, clear) in PROVENANCE_TABLES {
+            assert_eq!(clear, format!("SET {column} = NULL"), "{table}");
+        }
+    }
 
     /// The key bytes are permanent: older replicas and operator repair
     /// scripts build the same string, so any change splits the lock.

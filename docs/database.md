@@ -194,10 +194,10 @@ PR follows this checklist. All in the same PR:
       `community_id NOT NULL` and key-leads-with-`community_id` lints fail.
 - [ ] Choose and implement its community-deletion disposition in
       `crates/buzz-db/src/store/deletion.rs`:
-  - **sever:** add the table and its provenance column to
-    `PROVENANCE_TABLES`, so `purge_postgres` sets that column to `NULL` and
-    checks that no row still names the community, as it does for
-    `product_feedback` and `rate_limit_violations`;
+  - **sever:** add the table, its provenance column and the `SET` clause
+    that clears it to `PROVENANCE_TABLES`, so `purge_postgres` sets that
+    column to `NULL` and checks that no row still names the community, as it
+    does for `product_feedback` and `rate_limit_violations`;
   - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a predicate,
     as the `relay_admin_*` tables are; or
   - **retain on purpose:** add no deletion code, and state the reason in a
