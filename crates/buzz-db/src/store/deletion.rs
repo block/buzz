@@ -11216,7 +11216,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             (
                 "started".to_owned(),
                 token.generation,
-                serde_json::json!({"rows": 7 - parked})
+                serde_json::json!({"rows": 7 - parked, "progress_generation": token.generation})
             ),
             "only the committed batches are recorded"
         );
@@ -11232,7 +11232,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             (
                 "completed".to_owned(),
                 successor.generation,
-                serde_json::json!({"rows": 7})
+                serde_json::json!({"rows": 7, "progress_generation": successor.generation})
             )
         );
         let tombstone: serde_json::Value = sqlx::query_scalar(
