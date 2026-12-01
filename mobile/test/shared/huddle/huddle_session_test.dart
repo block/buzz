@@ -161,6 +161,38 @@ void main() {
     expect(harness.state.phase, HuddleSessionPhase.idle);
   });
 
+  test('one failed side lookup recovers without another hint', () {
+    fakeAsync((time) {
+      final harness = _Harness();
+      harness.admissions.sideFailures = 1;
+      harness.admissions.side = _grant('side');
+      unawaited(harness.controller.join(_parameters));
+      time.flushMicrotasks();
+      expect(harness.state.issue, 'Agent audio is unavailable.');
+      expect(harness.side.connects, 0);
+
+      // Retry-After schedules recovery; no hint or reconnect is needed.
+      time.elapse(const Duration(seconds: 3));
+      expect(harness.admissions.sideLookups, 2);
+      expect(harness.side.connects, 1);
+      expect(harness.state.issue, isNull);
+      expect(harness.state.phase, HuddleSessionPhase.connected);
+      expect(harness.main.connects, 1);
+
+      // A terminal side close rediscovers on its own.
+      harness.side.emit(HuddleRoomChange.closed);
+      time.flushMicrotasks();
+      expect(harness.state.issue, 'Agent audio is unavailable.');
+      expect(harness.side.closed.isCompleted, isTrue);
+      time.elapse(const Duration(seconds: 1));
+      expect(harness.admissions.sideLookups, 3);
+      expect(harness.laterSides.single.connects, 1);
+      expect(harness.state.issue, isNull);
+      unawaited(harness.controller.leave());
+      time.flushMicrotasks();
+    });
+  });
+
   test(
     'confirmed age restriction tears down media and refuses a join',
     () async {
@@ -192,13 +224,19 @@ final class _Harness {
   final audio = _Audio();
   final main = _Room();
   final side = _Room();
+  final laterSides = <_Room>[];
+  var _sideRooms = 0;
   late final container = ProviderContainer(
     overrides: [
       ageSignalProvider.overrideWith(() => age),
       huddleAdmissionProvider.overrideWithValue(admissions),
       huddlePlatformAudioProvider.overrideWithValue(() => audio),
       huddleRoomFactoryProvider.overrideWithValue(
-        (publishOnly) => publishOnly ? side : main,
+        (publishOnly) => !publishOnly
+            ? main
+            : _sideRooms++ == 0
+            ? side
+            : (laterSides..add(_Room())).last,
       ),
     ],
   );
@@ -224,6 +262,8 @@ final class _Age extends AgeSignalNotifier {
 final class _Admissions implements HuddleAdmissionClient {
   HuddleGrant? side;
   Future<List<HuddleGrant>>? sideResponse;
+  int sideFailures = 0;
+  int sideLookups = 0;
   DateTime? mainDeadline;
   Future<DateTime>? renewResponse;
   int renewals = 0;
@@ -249,6 +289,14 @@ final class _Admissions implements HuddleAdmissionClient {
     HuddleGrant main,
   ) async {
     if (!sideRequested.isCompleted) sideRequested.complete();
+    sideLookups++;
+    if (sideFailures > 0) {
+      sideFailures--;
+      throw const HuddleAdmissionException(
+        'Unable to get a Huddle admission.',
+        retryAfter: Duration(seconds: 3),
+      );
+    }
     if (sideResponse case final response?) return response;
     return [?side];
   }
@@ -316,6 +364,7 @@ final class _Room implements HuddleRoom {
   @override
   Future<void> close() async {
     if (!closed.isCompleted) closed.complete();
-    unawaited(_changes.close());
+    // A room may close from its own synchronous change listener.
+    scheduleMicrotask(() => unawaited(_changes.close()));
   }
 }

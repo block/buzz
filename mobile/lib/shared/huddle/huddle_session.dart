@@ -22,6 +22,9 @@ enum HuddleSessionPhase {
 }
 
 const _notProvided = Object();
+const _agentAudioIssue = 'Agent audio is unavailable.';
+const _firstSideRetry = Duration(seconds: 1);
+const _lastSideRetry = Duration(seconds: 30);
 
 @immutable
 final class HuddleSessionState {
@@ -424,7 +427,7 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
           _setSideDeadline(call, grant.room, side, grant.deadline);
           side.changes = side.room.changes.listen((change) {
             if (change == HuddleRoomChange.closed) {
-              unawaited(_endSide(call, grant.room, side));
+              unawaited(_endSide(call, grant.room, side, retry: true));
             } else if (change == HuddleRoomChange.deadline ||
                 change == HuddleRoomChange.reconnected) {
               if (!_current(call) || call.sides[grant.room] != side) return;
@@ -452,14 +455,34 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
             rethrow;
           }
         }
+        call.sideBackoff = _firstSideRetry;
+        if (_current(call) && state.issue == _agentAudioIssue) {
+          state = state.copyWith(issue: null);
+        }
       }
-    } catch (_) {
+    } catch (error) {
       if (_current(call)) {
-        state = state.copyWith(issue: 'Agent audio is unavailable.');
+        state = state.copyWith(issue: _agentAudioIssue);
+        // A refusal without Retry-After is final for this admission.
+        if (error case HuddleAdmissionException(retryAfter: null)) return;
+        _retrySides(
+          call,
+          error is HuddleAdmissionException ? error.retryAfter : null,
+        );
       }
     } finally {
       call.sideRefreshRunning = false;
     }
+  }
+
+  /// Rediscover side rooms with bounded backoff while the call is current.
+  /// The retry also drains a hint that arrived during the failed attempt.
+  void _retrySides(_HuddleCall call, [Duration? retryAfter]) {
+    if (!_current(call) || (call.sideRetry?.isActive ?? false)) return;
+    final delay = retryAfter ?? call.sideBackoff;
+    final next = call.sideBackoff * 2;
+    call.sideBackoff = next < _lastSideRetry ? next : _lastSideRetry;
+    call.sideRetry = Timer(delay, () => _queueSideRefresh(call));
   }
 
   void _setSideDeadline(
@@ -479,9 +502,10 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
     String room,
     _HuddleSideRoom side, {
     bool refresh = false,
+    bool retry = false,
   }) async {
     if (!_current(call) || call.sides[room] != side) return;
-    state = state.copyWith(issue: 'Agent audio is unavailable.');
+    state = state.copyWith(issue: _agentAudioIssue);
     try {
       await call.closeSide(room);
     } catch (_) {
@@ -489,6 +513,7 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
       return;
     }
     if (refresh && _current(call)) _queueSideRefresh(call);
+    if (retry) _retrySides(call);
   }
 
   bool _current(_HuddleCall call) => ref.mounted && identical(_call, call);
@@ -535,6 +560,8 @@ final class _HuddleCall {
   final sides = <String, _HuddleSideRoom>{};
   bool sideRefreshRequested = false;
   bool sideRefreshRunning = false;
+  Timer? sideRetry;
+  Duration sideBackoff = _firstSideRetry;
 
   Future<void> closeSide(String key) async {
     final side = sides.remove(key);
@@ -547,6 +574,7 @@ final class _HuddleCall {
   Future<void> close() async {
     expiry?.cancel();
     renewal?.cancel();
+    sideRetry?.cancel();
     _cancel(mainChanges);
     try {
       await Future.wait([
