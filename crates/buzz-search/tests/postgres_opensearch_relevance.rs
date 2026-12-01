@@ -59,6 +59,7 @@ fn query(community: CommunityId, q: &str, mode: SearchMode, sort: SearchSort) ->
         per_page: 50,
         mode,
         sort,
+        from: None,
     }
 }
 

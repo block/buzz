@@ -23,6 +23,7 @@ search_suite_tests! {
     fn search_finds_event_in_same_community,
     fn search_does_not_return_other_community_events,
     fn authors_filter_restricts_results,
+    fn author_kind_filter_keeps_people_or_agents,
     fn channel_scope_restricts_results,
     fn channel_scope_of_thousands_of_channels,
     fn empty_query_returns_empty_result_no_roundtrip,
@@ -168,6 +169,7 @@ async fn search(
             per_page: 10,
             mode: SearchMode::FullText,
             sort: SearchSort::Newest,
+            from: None,
         })
         .await
 }
@@ -1602,7 +1604,7 @@ fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocument {
         created_at: signed_at(event),
         content: content.into(),
         channel_type: Some("stream".into()),
-        author_is_agent: false,
+        author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
     }
@@ -2324,7 +2326,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         created_at: chrono::DateTime::from_timestamp(stuck_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: stuck_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
@@ -2406,7 +2408,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         created_at: chrono::DateTime::from_timestamp(fail_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: fail_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
