@@ -1469,12 +1469,12 @@ fn validate_approved_schema(
     live: &buzz_db::deletion::SchemaManifest,
     frozen: &FrozenInventory,
 ) -> Result<()> {
-    // The approved catalog binds exactly, with two bounded exceptions. An
-    // expand migration between approval and execution may add a table listed
-    // in APPROVAL_FORWARD_TABLES, which this binary purges and verifies. A
-    // contract migration may drop a table listed in RETIRING_SCOPED_TABLES, which
-    // this binary purges and verifies only while it exists. The frozen manifest
-    // and its digest are never rewritten.
+    // The approved catalog binds exactly, with two bounded exceptions. A table
+    // may join the catalog after approval if this binary purges and verifies
+    // it: a migration added it, or an older release that did not list it froze
+    // the approval. A contract migration may drop a table listed in
+    // RETIRING_SCOPED_TABLES, which this binary purges and verifies only while
+    // it exists. The frozen manifest and its digest are never rewritten.
     let frozen_tables = frozen
         .schema
         .scoped_tables
@@ -1489,7 +1489,12 @@ fn validate_approved_schema(
         .any(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
     let unlisted_addition = live_tables
         .difference(&frozen_tables)
-        .any(|table| !buzz_db::deletion::APPROVAL_FORWARD_TABLES.contains(&table.as_str()));
+        .any(|table| {
+            !buzz_db::deletion::EXPECTED_SCOPED_TABLES
+                .iter()
+                .chain(buzz_db::deletion::PENDING_SCOPED_TABLES)
+                .any(|purged| purged == table)
+        });
     if removed || unlisted_addition {
         return Err(permanent(
             "approved structural catalog drifted before fencing",
@@ -2181,7 +2186,8 @@ mod postgres_tests {
 
     /// An approved catalog tolerates a retiring table vanishing before
     /// execution, and nothing else: any other frozen table that is gone, or a
-    /// table added after approval and not forward-listed, is still drift.
+    /// table added after approval that this binary does not purge, is still
+    /// drift.
     #[test]
     fn approved_schema_tolerates_only_retiring_tables_vanishing() {
         use buzz_db::deletion::{SchemaManifest, EXPECTED_SCOPED_TABLES, RETIRING_SCOPED_TABLES};
@@ -2882,25 +2888,21 @@ mod postgres_tests {
         validate_approved_schema(&dropped, &decoded)
             .expect("a dropped retiring table is not drift");
 
-        // Only a listed forward table may appear after approval. A required
-        // table the approval lacks is drift, and so is a removed frozen table.
-        let forward = buzz_db::deletion::APPROVAL_FORWARD_TABLES[0];
-        let mut expanded = live.clone();
-        expanded.scoped_tables.retain(|table| table != forward);
-        expanded.scoped_tables.push(forward.to_owned());
-        let mut approved_before_expand = decoded.clone();
-        approved_before_expand
-            .schema
-            .scoped_tables
-            .retain(|table| table != forward);
-        validate_approved_schema(&expanded, &approved_before_expand)
-            .expect("a listed forward table added after approval is not drift");
-        let mut lacks_required = decoded.clone();
-        lacks_required
-            .schema
-            .scoped_tables
-            .retain(|table| table != "workflows");
-        assert!(validate_approved_schema(&live, &lacks_required).is_err());
+        // A table this binary purges may appear after approval: an expand
+        // migration added it, or the approving release did not list it. A
+        // removed frozen table is drift.
+        for added in ["workflows", buzz_db::deletion::PENDING_SCOPED_TABLES[0]] {
+            let mut expanded = live.clone();
+            expanded.scoped_tables.retain(|table| table != added);
+            expanded.scoped_tables.push(added.to_owned());
+            let mut approved_before = decoded.clone();
+            approved_before
+                .schema
+                .scoped_tables
+                .retain(|table| table != added);
+            validate_approved_schema(&expanded, &approved_before)
+                .expect("a purged table added after approval is not drift");
+        }
         let mut removed = live.clone();
         removed.scoped_tables.retain(|table| table != "workflows");
         assert!(validate_approved_schema(&removed, &decoded).is_err());
