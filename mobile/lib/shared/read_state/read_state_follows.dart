@@ -47,20 +47,37 @@ extension ReadStateFollows on ReadStateManager {
   /// false, leaving the previous choice, before [threadFollowsReady], when the
   /// slots are full, no later timestamp can be reserved, or the journal write
   /// fails.
-  Future<bool> setThreadFollow(String channelId, String rootId, bool follow) =>
-      _setThreadFollow(channelId, rootId, follow, refreshed: false);
+  Future<bool> setThreadFollow(
+    String channelId,
+    String rootId,
+    bool follow,
+  ) async {
+    // Each tap takes the key's latest-tap token before any wait, so one left
+    // waiting on a capacity refresh can tell a newer tap superseded it.
+    final key = threadFollowKey(channelId, rootId);
+    final tap = _followTaps[key] = ++_followTapCount;
+    try {
+      return await _setThreadFollow(
+        channelId,
+        rootId,
+        follow,
+        tap: tap,
+        refreshed: false,
+      );
+    } finally {
+      if (_followTaps[key] == tap) _followTaps.remove(key);
+    }
+  }
 
   Future<bool> _setThreadFollow(
     String channelId,
     String rootId,
     bool follow, {
+    required int tap,
     required bool refreshed,
   }) async {
     final key = threadFollowKey(channelId, rootId);
     if (_disposed || !isValidThreadFollowKey(key)) return false;
-    final tap = refreshed
-        ? _followTaps[key]
-        : _followTaps[key] = (_followTaps[key] ?? 0) + 1;
     if (!threadFollowsReady) {
       syncError = StateError(threadFollowsNotReadyMessage);
       _onChanged();
@@ -114,10 +131,18 @@ extension ReadStateFollows on ReadStateManager {
       if (_capacityIncludesDelta && !refreshed) {
         final bases = _completeBases;
         await _requestSync(complete: true);
-        if (_disposed || _completeBases == bases) return false;
-        // A newer tap on this key during the read owns it now.
-        if (_followTaps[key] != tap) return false;
-        return _setThreadFollow(channelId, rootId, follow, refreshed: true);
+        if (_disposed) return false;
+        // A newer tap on this key during the read owns the choice now; this
+        // one is done, with nothing to write or report.
+        if (_followTaps[key] != tap) return true;
+        if (_completeBases == bases) return false;
+        return _setThreadFollow(
+          channelId,
+          rootId,
+          follow,
+          tap: tap,
+          refreshed: true,
+        );
       }
       syncError = StateError(threadFollowsFullMessage);
       _onChanged();

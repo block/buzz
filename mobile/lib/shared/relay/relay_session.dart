@@ -190,7 +190,8 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
     ReadStateCursor? after,
-  }) => _fetchReadStateSnapshot(timeout: timeout, after: after);
+    void Function()? onCompleteQuery,
+  }) => _fetchReadStateSnapshot(timeout, after, onCompleteQuery);
 
   /// Finds people by profile name, for typeahead surfaces.
   ///

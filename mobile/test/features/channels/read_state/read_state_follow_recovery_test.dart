@@ -706,6 +706,7 @@ class _HoldingRelay extends RelaySessionNotifier {
   Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
     ReadStateCursor? after,
+    void Function()? onCompleteQuery,
   }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
 
   Future<List<NostrEvent>> _fakeSnapshotEvents() async {

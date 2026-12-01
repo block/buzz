@@ -5,10 +5,11 @@ extension on RelaySessionNotifier {
   /// relay origin, identity and community and the relay offers deltas;
   /// otherwise reads a complete snapshot. Throws if discovery, completeness,
   /// scope or event validation fails.
-  Future<ReadStateRead> _fetchReadStateSnapshot({
-    required Duration timeout,
-    required ReadStateCursor? after,
-  }) async {
+  Future<ReadStateRead> _fetchReadStateSnapshot(
+    Duration timeout,
+    ReadStateCursor? after,
+    void Function()? onCompleteQuery,
+  ) async {
     if (_disposed || _ageRestricted) {
       throw StateError('Relay session is unavailable');
     }
@@ -113,6 +114,9 @@ extension on RelaySessionNotifier {
         ]),
       );
       checkContext();
+      // Reported before sending, so a failed complete read is known to be
+      // one even when this transport, not the caller, chose it.
+      if (!delta) onCompleteQuery?.call();
       return send(
         () => http.Request('POST', url)
           ..bodyBytes = body

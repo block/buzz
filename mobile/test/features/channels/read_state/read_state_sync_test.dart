@@ -600,6 +600,40 @@ void main() {
       expect(relay.followEvents(), hasLength(1));
     });
 
+    test('shares one complete read among the taps waiting on it', () async {
+      final phone = await nearlyFull();
+      // Fill the freed slot again, so every tap is refused.
+      relay.retained['other-0'] = NostrEvent(
+        id: 'other-0',
+        pubkey: keys.public,
+        createdAt: clock - 1000,
+        kind: EventKind.readState,
+        tags: [
+          ['d', 'other-0'],
+        ],
+        content: '',
+        sig: 'sig',
+      );
+      final release = Completer<void>();
+      relay.holdComplete = release.future;
+      final reads = relay.reads.length;
+      final taps = [
+        phone.setThreadFollow(channel, 'a' * 64, true),
+        phone.setThreadFollow(channel, 'a' * 64, true),
+        phone.setThreadFollow(channel, 'b' * 64, true),
+      ];
+      await pumpEventQueue();
+      relay.holdComplete = null;
+      release.complete();
+      await Future.wait(taps);
+      expect(await taps[2], isFalse);
+      expect(
+        (phone.syncError as StateError?)?.message,
+        threadFollowsFullMessage,
+      );
+      expect(relay.reads.skip(reads), [false]);
+    });
+
     test('leaves a newer tap on the thread in place', () async {
       final phone = await nearlyFull();
       final release = Completer<void>();
@@ -610,8 +644,10 @@ void main() {
       await pumpEventQueue();
       relay.holdComplete = null;
       release.complete();
-      expect(await followed, isFalse);
+      // The superseded tap finishes quietly, without writing.
+      expect(await followed, isTrue);
       expect(await unfollowed, isTrue);
+      expect(phone.syncError, isNull);
       expect(
         phone.threadFollows[threadFollowKey(channel, 'a' * 64)]?.follow,
         isFalse,
@@ -619,21 +655,24 @@ void main() {
     });
   });
 
-  test('a failed read the relay served in full drops the cursor', () async {
-    final phone = await device('phone');
-    await reconnect(phone);
-    expect(relay.reads.last, isTrue);
-    relay
-      ..ignoreCursor = true
-      ..failComplete = true;
-    await reconnect(phone);
-    expect(phone.syncError, isNotNull);
-    relay
-      ..ignoreCursor = false
-      ..failComplete = false;
-    await reconnect(phone);
-    expect(relay.reads.last, isFalse);
-  });
+  test(
+    'a failed fallback read after a refused delta drops the cursor',
+    () async {
+      final phone = await device('phone');
+      await reconnect(phone);
+      expect(relay.reads.last, isTrue);
+      relay
+        ..rejectDelta = true
+        ..failComplete = true;
+      await reconnect(phone);
+      expect(phone.syncError, isNotNull);
+      relay
+        ..rejectDelta = false
+        ..failComplete = false;
+      await reconnect(phone);
+      expect(relay.reads.last, isFalse);
+    },
+  );
 
   test('a follow is refused after a delta re-sync shows the snapshot '
       'filled', () async {
@@ -2309,9 +2348,9 @@ class _MemoryRelay extends RelaySessionNotifier {
   /// Holds complete reads only, so a delta can finish while one waits.
   Future<void>? holdComplete;
 
-  /// Reads in full whatever cursor is sent, as a relay that offers no delta
-  /// or refuses one does.
-  bool ignoreCursor = false;
+  /// Refuses every delta, so the transport reads in full instead, as after
+  /// a 400 from a relay that predates deltas.
+  bool rejectDelta = false;
 
   /// Fails every complete read, as a link too slow for the whole snapshot
   /// does, while deltas still succeed.
@@ -2326,15 +2365,17 @@ class _MemoryRelay extends RelaySessionNotifier {
   Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
     ReadStateCursor? after,
+    void Function()? onCompleteQuery,
   }) async {
     if (offline) throw TimeoutException('offline');
     fetches++;
     final held = hold;
     if (held != null) await held;
-    if (ignoreCursor) after = null;
+    if (rejectDelta) after = null;
     final heldComplete = holdComplete;
     if (after == null && heldComplete != null) await heldComplete;
     final seen = after == null ? null : _cursors[after.value];
+    if (seen == null) onCompleteQuery?.call();
     reads.add(seen != null);
     if (failComplete && seen == null) throw TimeoutException('slow link');
     _cursors.add({for (final event in retained.values) event.id});

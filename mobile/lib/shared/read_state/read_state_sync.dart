@@ -32,9 +32,13 @@ extension _ReadStateSync on ReadStateManager {
     final read = ++_snapshotsStarted;
     final heads = Map.of(_followHeads);
     final after = complete ? null : _deltaCursor;
+    var completeQuery = false;
     try {
       // Snapshot transport validates completeness and fences retired sessions.
-      final fetched = await _relaySession!.fetchReadStateSnapshot(after: after);
+      final fetched = await _relaySession!.fetchReadStateSnapshot(
+        after: after,
+        onCompleteQuery: () => completeQuery = true,
+      );
       if (_disposed || !_servesThisCommunity) return false;
       final events = fetched.events;
       final newest = _settleSnapshot(read, succeeded: true);
@@ -73,11 +77,11 @@ extension _ReadStateSync on ReadStateManager {
       _onChanged();
       return true;
     } catch (error) {
-      // The retry reads in full, so a delta that succeeds where this failed
-      // cannot reset its backoff. The transport may have read in full
-      // without a cursor having been asked for (no delta offered, or a 400
-      // fallback), so every failure drops the cursor.
-      _readCursor = null;
+      // After a failed complete read the retry reads in full too, so a delta
+      // that succeeds where this failed cannot reset its backoff. The
+      // transport may read in full on its own (no delta offered, or after a
+      // 400), so its report counts as well. A failed delta keeps the cursor.
+      if (after == null || completeQuery) _readCursor = null;
       if (_settleSnapshot(read, succeeded: false)) {
         syncError = error;
         _snapshotError = error;

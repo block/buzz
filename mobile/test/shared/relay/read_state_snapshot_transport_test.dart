@@ -253,8 +253,15 @@ void main() {
     final before = posts.length;
     queued.add((400, oldRelay));
     next = envelope()..['cursor'] = 2500;
-    final retried = await h.session.fetchReadStateSnapshot(after: delta.cursor);
+    var completeQueries = 0;
+    final retried = await h.session.fetchReadStateSnapshot(
+      after: delta.cursor,
+      onCompleteQuery: () => completeQueries++,
+    );
     expect(retried.delta, isFalse);
+    // The fallback is reported as a complete query, so a caller whose read
+    // fails knows to drop its cursor.
+    expect(completeQueries, 1);
     expect(retried.cursor?.value, 2500);
     expect(
       [
