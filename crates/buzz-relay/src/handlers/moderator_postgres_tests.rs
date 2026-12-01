@@ -107,9 +107,18 @@ impl Community {
         keys: &Keys,
         target: &Event,
     ) -> Result<(), String> {
+        self.remove_id(state, keys, &target.id.to_hex()).await
+    }
+
+    async fn remove_id(
+        &self,
+        state: &Arc<AppState>,
+        keys: &Keys,
+        target: &str,
+    ) -> Result<(), String> {
         let event = EventBuilder::new(Kind::Custom(9005), "")
             .tags([
-                Tag::parse(["e", &target.id.to_hex()]).unwrap(),
+                Tag::parse(["e", target]).unwrap(),
                 Tag::parse(["h", &self.channel.to_string()]).unwrap(),
                 Tag::parse(["public_reason", "spam"]).unwrap(),
             ])
@@ -217,6 +226,21 @@ async fn moderator_removes_messages_and_times_out_members_within_their_community
             .expect("privileged member posts");
         assert!(home.remove(&state, &moderator, &message).await.is_err());
     }
+    // Community authority removes messages, not the channel's own state.
+    let metadata: Vec<u8> = sqlx::query_scalar(
+        "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 \
+         AND kind = 39000 AND deleted_at IS NULL",
+    )
+    .bind(home.tenant.community().as_uuid())
+    .bind(home.channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("channel metadata");
+    assert!(home
+        .remove_id(&state, &moderator, &hex::encode(&metadata))
+        .await
+        .is_err());
+
     // An ordinary member still cannot remove someone else's message.
     let moderator_message = home
         .post(&state, &moderator)
@@ -300,4 +324,70 @@ async fn moderator_removes_messages_and_times_out_members_within_their_community
         "every moderator action is attributed with its reason, and refusals write nothing"
     );
     assert!(other.audit(&state).await.is_empty());
+}
+
+/// A moderator whose grant is revoked while their timeout waits for the roster
+/// lock is refused at commit, not on the standing read before the write.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-revoke-race",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+
+    let mut revoke = state.db.pool().begin().await.expect("begin revoke");
+    sqlx::query(
+        "UPDATE relay_members SET grants = array_remove(grants, 'moderator') \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(home.tenant.community().as_uuid())
+    .bind(moderator.public_key().to_hex())
+    .execute(&mut *revoke)
+    .await
+    .expect("revoke the grant");
+
+    let pending = {
+        let (state, home, moderator, member) =
+            (state.clone(), &home, moderator.clone(), member.clone());
+        async move { home.time_out(&state, &moderator, &member).await }
+    };
+    // The revoke commits once the timeout waits on the roster lock, or after
+    // a bound if it never does, which leaves the timeout to be judged.
+    let waiting = async {
+        let blocked = async {
+            loop {
+                let waits: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                     AND query LIKE '%ANY($2) ORDER BY pubkey FOR SHARE%'",
+                )
+                .fetch_one(state.db.pool())
+                .await
+                .expect("read lock waits");
+                if waits > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), blocked).await;
+        revoke.commit().await.expect("commit revoke");
+    };
+    let (outcome, ()) = tokio::join!(pending, waiting);
+
+    assert!(
+        outcome.is_err(),
+        "the revoked moderator's timeout is refused"
+    );
+    home.post(&state, &member)
+        .await
+        .expect("the member was never timed out");
+    assert!(home.audit(&state).await.is_empty());
 }

@@ -509,6 +509,7 @@ pub async fn untimeout_member_with_audit(
     pubkey: &[u8],
     actor: &[u8],
     actor_authority: &str,
+    standing: Option<&crate::relay_members::StandingCheck<'_>>,
 ) -> Result<bool> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -516,6 +517,9 @@ pub async fn untimeout_member_with_audit(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    if let Some(check) = standing {
+        crate::relay_members::require_standing_on(tx.conn(), community, check).await?;
+    }
 
     let result = sqlx::query(
         r#"
@@ -569,7 +573,16 @@ pub async fn timeout_member(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    write_timeout(tx.conn(), community, pubkey, actor, muted_until, reason).await?;
+    write_timeout(
+        tx.conn(),
+        community,
+        pubkey,
+        actor,
+        muted_until,
+        reason,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -583,6 +596,7 @@ pub async fn timeout_member_with_audit(
     actor: &[u8],
     muted_until: DateTime<Utc>,
     reason: Option<&str>,
+    standing: Option<&crate::relay_members::StandingCheck<'_>>,
 ) -> Result<Uuid> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -590,7 +604,16 @@ pub async fn timeout_member_with_audit(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    write_timeout(tx.conn(), community, pubkey, actor, muted_until, reason).await?;
+    write_timeout(
+        tx.conn(),
+        community,
+        pubkey,
+        actor,
+        muted_until,
+        reason,
+        standing,
+    )
+    .await?;
     let action_id = insert_action_on(
         tx.conn(),
         community,
@@ -619,8 +642,13 @@ async fn write_timeout(
     actor: &[u8],
     muted_until: DateTime<Utc>,
     reason: Option<&str>,
+    standing: Option<&crate::relay_members::StandingCheck<'_>>,
 ) -> Result<()> {
     crate::relay_invite::lock_admission(&mut *conn, community).await?;
+    // The roster rows after admission, the order other admission writers take.
+    if let Some(check) = standing {
+        crate::relay_members::require_standing_on(&mut *conn, community, check).await?;
+    }
     sqlx::query(
         r#"
         INSERT INTO community_bans (
@@ -1127,9 +1155,18 @@ impl Db {
         pubkey: &[u8],
         actor: &[u8],
         actor_authority: &str,
+        standing: Option<&crate::relay_members::StandingCheck<'_>>,
     ) -> Result<bool> {
         let community = scope.home_key()?;
-        untimeout_member_with_audit(&self.pool, community, pubkey, actor, actor_authority).await
+        untimeout_member_with_audit(
+            &self.pool,
+            community,
+            pubkey,
+            actor,
+            actor_authority,
+            standing,
+        )
+        .await
     }
 
     /// Upsert a community timeout/write-block for a member pubkey.
@@ -1158,8 +1195,18 @@ impl Db {
         actor: &[u8],
         muted_until: DateTime<Utc>,
         reason: Option<&str>,
+        standing: Option<&crate::relay_members::StandingCheck<'_>>,
     ) -> Result<Uuid> {
-        timeout_member_with_audit(&self.pool, community, pubkey, actor, muted_until, reason).await
+        timeout_member_with_audit(
+            &self.pool,
+            community,
+            pubkey,
+            actor,
+            muted_until,
+            reason,
+            standing,
+        )
+        .await
     }
 
     /// Clear a community timeout/write-block for a member pubkey.
