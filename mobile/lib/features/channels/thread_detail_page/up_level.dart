@@ -1,12 +1,11 @@
 part of '../thread_detail_page.dart';
 
-/// The thread title's way up one level. [icon] and [label] name the
+/// The thread title's way up one level. [label] names the
 /// conversation the thread lives in, the same for a sub-thread as for a
 /// top-level thread; [onPressed] goes up, to the parent thread or to that
 /// conversation, and [semanticLabel] says which. A null [onPressed] is a
 /// parent thread that is still loading.
 typedef _ThreadUpLevel = ({
-  IconData? icon,
   String label,
   String semanticLabel,
   VoidCallback? onPressed,
@@ -121,18 +120,13 @@ _ThreadUpLevel? _useThreadUpLevel(
     (below) => _openThreadHeads[below] == parent.id,
   );
 
-  // The Messages list's glyph stands where a "#" would be written. A DM has
-  // none there, only its people's avatars, so it is named in words.
-  final icon = conversationListIcon(
-    channel,
-    legacySoloChannels: legacySoloChannels,
-  );
-  final label = icon == null ? 'DM · $conversationName' : conversationName;
+  final label = channel.isDm && !channel.isSoloChat(legacySoloChannels)
+      ? 'DM · $conversationName'
+      : conversationName;
   // A sub-thread's title looks the same as its thread's; only what it says
   // aloud tells where a tap leads.
   if (parent != null) {
     return (
-      icon: icon,
       label: label,
       semanticLabel: 'Go to parent thread',
       onPressed: () => openParentThread(parent),
@@ -140,14 +134,12 @@ _ThreadUpLevel? _useThreadUpLevel(
   }
   if (parentId != null && !lookupSettled.value) {
     return (
-      icon: icon,
       label: label,
       semanticLabel: 'Loading parent thread',
       onPressed: null,
     );
   }
   return (
-    icon: icon,
     label: label,
     semanticLabel: 'Go to $label',
     onPressed: openConversation,

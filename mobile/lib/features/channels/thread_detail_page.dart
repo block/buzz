@@ -50,7 +50,6 @@ import 'open_channel_routes.dart';
 import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'compose_bar.dart';
-import 'conversation_list_icon.dart';
 import 'composer_dock_size_reporter.dart';
 import 'composer_geometry.dart';
 import 'date_formatters.dart';

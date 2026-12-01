@@ -8,12 +8,6 @@ double _threadUpLevelTitleHeight(BuildContext context) {
   return line(context.textTheme.titleSmall) + line(context.textTheme.bodySmall);
 }
 
-/// Layout gap between the title's icon and the name. The glyph's own margin
-/// adds as much again, so what shows is a little over a word space: the same
-/// clear space for the text size as the iOS capsule's
-/// `NavigationTitleView.subtitleIconGap` leaves around its smaller text.
-const _threadUpLevelIconGap = 3.0;
-
 /// The thread title wherever Flutter draws it: "Thread" over the place the
 /// thread lives in, which the whole title goes to. iOS shows the same in its
 /// native title capsule.
@@ -27,7 +21,6 @@ class _ThreadUpLevelTitle extends StatelessWidget {
     final enabled = up.onPressed != null;
     final muted = context.colors.onSurfaceVariant;
     final iconSize = MediaQuery.textScalerOf(context).scale(14);
-    final icon = up.icon;
     return Align(
       alignment: Alignment.centerLeft,
       child: Semantics(
@@ -62,16 +55,6 @@ class _ThreadUpLevelTitle extends StatelessWidget {
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (icon != null) ...[
-                          Icon(
-                            icon,
-                            key: const ValueKey('thread-up-level-icon'),
-                            size: iconSize,
-                            color: muted,
-                          ),
-                          // A prefix of the name, as a typed "#" would be.
-                          const SizedBox(width: _threadUpLevelIconGap),
-                        ],
                         Flexible(
                           child: Text(
                             up.label,
@@ -83,20 +66,14 @@ class _ThreadUpLevelTitle extends StatelessWidget {
                             ),
                           ),
                         ),
-                        const SizedBox(width: Grid.quarter),
-                        if (enabled)
-                          Icon(
-                            BuzzIcons.chevronRight,
-                            key: const ValueKey('thread-up-level-chevron'),
-                            size: iconSize,
-                            color: muted,
-                          )
-                        else
+                        if (!enabled) ...[
+                          const SizedBox(width: Grid.quarter),
                           BuzzLoadingIndicator(
                             key: const ValueKey('thread-up-level-loading'),
                             size: iconSize - 2,
                             color: muted,
                           ),
+                        ],
                       ],
                     ),
                   ],

@@ -44,17 +44,15 @@ class _PinRecordingMessagesNotifier extends _FakeMessagesNotifier {
 
 final _threadUpRow = find.byKey(const ValueKey('thread-up-level'));
 
-final _threadUpChevron = find.byKey(const ValueKey('thread-up-level-chevron'));
+final _threadTitleIcons = find.descendant(
+  of: _threadUpRow,
+  matching: find.byType(Icon),
+);
 final _threadUpLoading = find.byKey(const ValueKey('thread-up-level-loading'));
 
 String _threadUpLabel(WidgetTester tester) => tester
     .widget<Text>(find.byKey(const ValueKey('thread-up-level-label')))
     .data!;
-
-/// The glyph leading the label, or null when it has none.
-Icon? _threadUpIcon(WidgetTester tester) => tester
-    .widgetList<Icon>(find.byKey(const ValueKey('thread-up-level-icon')))
-    .firstOrNull;
 
 ThreadDetailPage _shownThread(WidgetTester tester) =>
     tester.widget<ThreadDetailPage>(find.byType(ThreadDetailPage));
@@ -154,22 +152,13 @@ enum _ThreadLanding {
 
 void threadUpLevelTests() {
   group('thread up one level', () {
-    for (final (kind, channel, legacySolo, icon, label, dark, textScale)
-        in <(String, Channel, bool, IconData?, String, bool, double)>[
-          (
-            'public channel',
-            _testChannel,
-            false,
-            BuzzIcons.hash,
-            'general',
-            false,
-            1,
-          ),
+    for (final (kind, channel, legacySolo, label, dark, textScale)
+        in <(String, Channel, bool, String, bool, double)>[
+          ('public channel', _testChannel, false, 'general', false, 1),
           (
             'private channel',
             _threadUpChannel(name: 'leads', visibility: 'private'),
             false,
-            BuzzIcons.lock,
             'leads',
             true,
             1,
@@ -183,8 +172,6 @@ void threadUpLevelTests() {
               participants: ['Me', 'Alice'],
             ),
             false,
-            // The Messages list leads a DM with avatars, not a glyph.
-            null,
             'DM · Alice',
             false,
             1,
@@ -193,7 +180,6 @@ void threadUpLevelTests() {
             'Solo chat in large text',
             _threadUpChannel(name: 'Research notes', labels: ['buzz.solo']),
             false,
-            BuzzIcons.messageCircle,
             'Research notes',
             true,
             2,
@@ -202,13 +188,12 @@ void threadUpLevelTests() {
             'Solo chat from before the Solo label',
             _threadUpChannel(name: 'Old notes', visibility: 'private'),
             true,
-            BuzzIcons.messageCircle,
             'Old notes',
             false,
             1,
           ),
         ]) {
-      testWidgets('names its $kind as the Messages list marks it, in a '
+      testWidgets('names its $kind without icons, in a '
           'sub-thread as in its thread, and is plain when that is '
           'unresolved', (tester) async {
         final semantics = tester.ensureSemantics();
@@ -261,8 +246,7 @@ void threadUpLevelTests() {
         // parent thread, which is where it goes.
         expect(_shownThread(tester).threadHead.id, threadIdParent);
         expect(_threadUpLabel(tester), label);
-        expect(_threadUpIcon(tester)?.icon, icon);
-        expect(_threadUpChevron, findsOneWidget);
+        expect(_threadTitleIcons, findsNothing);
         expect(
           tester.getSemantics(_threadUpRow),
           matchesSemantics(
@@ -280,32 +264,8 @@ void threadUpLevelTests() {
         await tester.pump(const Duration(seconds: 4));
         expect(_shownThread(tester).threadHead.id, threadIdRoot);
 
-        // The list's glyph stands where a "#" would otherwise be written,
-        // about as close to the name as one: a prefix, not a separate mark.
         expect(_threadUpLabel(tester), label);
-        expect(_threadUpIcon(tester)?.icon, icon);
-        expect(icon, conversationListIcon(channel, legacySoloChannels: legacy));
-        if (icon != null) {
-          expect(
-            tester
-                    .getRect(
-                      find.byKey(const ValueKey('thread-up-level-label')),
-                    )
-                    .left -
-                tester
-                    .getRect(find.byKey(const ValueKey('thread-up-level-icon')))
-                    .right,
-            3,
-          );
-        }
-        // It reads as "opens something", in the theme's own muted ink.
-        final theme = Theme.of(tester.element(_threadUpRow));
-        expect(theme.brightness, dark ? Brightness.dark : Brightness.light);
-        final muted = theme.colorScheme.onSurfaceVariant;
-        final chevron = tester.widget<Icon>(_threadUpChevron);
-        expect(chevron.icon, BuzzIcons.chevronRight);
-        expect(chevron.color, muted);
-        expect(_threadUpIcon(tester)?.color, icon == null ? null : muted);
+        expect(_threadTitleIcons, findsNothing);
         expect(_threadUpLoading, findsNothing);
         // One stop that says where it goes; the visible text is not a second.
         expect(
@@ -600,8 +560,7 @@ void threadUpLevelTests() {
       // A sub-thread shows its conversation, as its thread does, and says
       // aloud that it leads to the parent thread.
       expect(_threadUpLabel(tester), 'general');
-      expect(_threadUpIcon(tester)?.icon, BuzzIcons.hash);
-      expect(_threadUpChevron, findsOneWidget);
+      expect(_threadTitleIcons, findsNothing);
       expect(
         tester.getSemantics(_threadUpRow),
         matchesSemantics(
@@ -630,7 +589,6 @@ void threadUpLevelTests() {
               as BoxDecoration;
       expect(highlight.color!.a, closeTo(0.12, 0.001));
       expect(_threadUpLabel(tester), 'general');
-      expect(_threadUpIcon(tester)?.icon, BuzzIcons.hash);
 
       // A screen reader's activation takes the second step, once: a repeat
       // before the page has changed opens nothing more.
@@ -727,9 +685,8 @@ void threadUpLevelTests() {
         // It already shows its conversation, and that it is loading rather
         // than offering a tap that would do nothing.
         expect(_threadUpLabel(tester), channel.name);
-        expect(_threadUpIcon(tester)?.icon, BuzzIcons.hash);
         expect(_threadUpLoading, findsOneWidget);
-        expect(_threadUpChevron, findsNothing);
+        expect(_threadTitleIcons, findsNothing);
         expect(
           tester.getSemantics(_threadUpRow),
           matchesSemantics(
@@ -746,7 +703,6 @@ void threadUpLevelTests() {
         expect(session.requested, [threadIdRoot]);
         // What it shows has not changed; where it leads is said aloud.
         expect(_threadUpLabel(tester), channel.name);
-        expect(_threadUpIcon(tester)?.icon, BuzzIcons.hash);
         expect(_threadUpLoading, findsNothing);
         expect(
           tester.getSemantics(_threadUpRow),
@@ -758,15 +714,11 @@ void threadUpLevelTests() {
             hasTapAction: true,
           ),
         );
-        // A long name ends in an ellipsis inside the bar, chevron and all.
+        // A long name ends in an ellipsis inside the bar.
         final barRight =
             tester.view.physicalSize.width / tester.view.devicePixelRatio -
             Grid.gutter;
         expect(tester.getRect(_threadUpRow).right, lessThanOrEqualTo(barRight));
-        expect(
-          tester.getRect(_threadUpChevron).right,
-          lessThanOrEqualTo(barRight),
-        );
         expect(
           tester
               .renderObject<RenderParagraph>(
@@ -842,7 +794,7 @@ void threadUpLevelTests() {
 
       // The way up is ready at once, with nothing fetched or loading.
       expect(_threadUpLabel(tester), 'general');
-      expect(_threadUpChevron, findsOneWidget);
+      expect(_threadTitleIcons, findsNothing);
       expect(_threadUpLoading, findsNothing);
       expect(session.requested, isEmpty);
       expect(tester.takeException(), isNull);

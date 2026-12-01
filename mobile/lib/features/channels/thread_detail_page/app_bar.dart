@@ -55,8 +55,6 @@ FrostedAppBar _threadAppBar(
     // thread lives in, and the whole capsule goes up one level. Unresolved,
     // it only names the thread.
     nativeSubtitle: up?.label ?? channelDisplayName,
-    nativeSubtitleIcon: up?.icon,
-    nativeTitleDisclosure: up?.onPressed != null,
     nativeTitleRefreshing: up != null && up.onPressed == null,
     nativeTitleAccessibilityLabel: up?.semanticLabel,
     // A long name ends in an ellipsis instead of stretching the capsule

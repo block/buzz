@@ -72,9 +72,9 @@ void threadTitleCapsuleTests() {
       expect(params()['title'], 'Thread');
       // The Messages list's glyph stands in for a written "#"; a DM has none.
       expect(params()['subtitle'], dm ? 'DM · Alice' : 'engineering');
-      expect(_threadCapsuleIcon(tester), dm ? null : BuzzIcons.hash);
-      expect(params()['subtitleIcon'], !dm);
-      expect(params()['titleDisclosure'], true);
+      expect(_threadCapsuleIcon(tester), isNull);
+      expect(params()['subtitleIcon'], false);
+      expect(params()['titleDisclosure'], false);
       expect(params()['titleEnabled'], true);
       expect(params()['titleRefreshing'], false);
       // It says where it goes, not the capsule's "Open settings for …".
@@ -186,8 +186,8 @@ void threadTitleCapsuleTests() {
     // already showing the conversation as a top-level thread's capsule does.
     expect(session.requested, [threadIdRoot]);
     expect(params()['subtitle'], 'general');
-    expect(_threadCapsuleIcon(tester), BuzzIcons.hash);
-    expect(params()['subtitleIcon'], true);
+    expect(_threadCapsuleIcon(tester), isNull);
+    expect(params()['subtitleIcon'], false);
     expect(params()['titleEnabled'], false);
     expect(params()['titleRefreshing'], true);
     expect(params()['titleDisclosure'], false);
@@ -198,11 +198,11 @@ void threadTitleCapsuleTests() {
     session.gate.complete();
     await tester.pumpAndSettle();
     expect(params()['subtitle'], 'general');
-    expect(_threadCapsuleIcon(tester), BuzzIcons.hash);
-    expect(params()['subtitleIcon'], true);
+    expect(_threadCapsuleIcon(tester), isNull);
+    expect(params()['subtitleIcon'], false);
     expect(params()['titleEnabled'], true);
     expect(params()['titleRefreshing'], false);
-    expect(params()['titleDisclosure'], true);
+    expect(params()['titleDisclosure'], false);
     expect(params()['titleAccessibilityLabel'], 'Go to parent thread');
 
     // Tapping the native capsule goes up one level: to the parent thread,
