@@ -16,8 +16,10 @@ pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 /// `received_at` is stamped by a relay pod before its write transaction
 /// commits, so a write can become visible after a snapshot whose statement
 /// time is later than its `received_at`. A delta from a cursor this far back
-/// re-reads such writes. It covers any write transaction that commits within
-/// this window of its stamp, plus clock skew between relay pods and Postgres.
+/// re-sends such writes when their `received_at` is newer than the cursor,
+/// that is, when the transaction commits within this window of its stamp
+/// (less clock skew between relay pods and Postgres). A later commit is in
+/// neither read.
 pub const SNAPSHOT_CURSOR_OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 /// A complete view at one writer statement's MVCC cut, not a live-delivery fence.
@@ -40,9 +42,11 @@ impl Db {
     /// or with `received_after` (an earlier [`ReadStateSnapshot::cursor`]) only
     /// those the relay received after it.
     ///
-    /// A delta is complete only relative to its cursor: it carries every
-    /// current event received since, never a deletion or a replaced event's
-    /// absence. A single writer statement binds selection, resource preflight, and row
+    /// A delta reads and checks the same rows as a full read, so it fails
+    /// exactly when a full read would, then returns only those received
+    /// after the cursor; its [`ReadStateSnapshot::snapshot_id`] is the full
+    /// read's. A single
+    /// writer statement binds selection, resource preflight, and row
     /// retrieval to the same MVCC snapshot. No tag, horizon, replica, or ordinary
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
@@ -68,15 +72,13 @@ impl Db {
                 FROM events
                 WHERE community_id = $1 AND pubkey = $2 AND kind = $3
                   AND deleted_at IS NULL
-                  AND ($7::bigint IS NULL
-                       OR received_at > to_timestamp($7::double precision / 1000))
                 ORDER BY created_at DESC, id ASC LIMIT $4
              ), budget AS MATERIALIZED (
                 SELECT count(*) AS n, COALESCE(sum(bytes), 0)::bigint AS bytes FROM candidates
              )
              SELECT budget.n AS snapshot_count, budget.bytes AS snapshot_bytes,
                     (floor(extract(epoch FROM statement_timestamp()) * 1000))::bigint
-                        - $8 AS snapshot_cursor,
+                        - $7 AS snapshot_cursor,
                     e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig,
                     e.received_at, e.channel_id
              FROM budget
@@ -91,7 +93,6 @@ impl Db {
         .bind((MAX_SNAPSHOT_EVENTS + 1) as i64)
         .bind(MAX_SNAPSHOT_EVENTS as i64)
         .bind(MAX_SNAPSHOT_BYTES as i64)
-        .bind(received_after)
         .bind(SNAPSHOT_CURSOR_OVERLAP_MS)
         .fetch_all(&mut *conn)
         .await?;
@@ -106,6 +107,7 @@ impl Db {
             return Err(DbError::ReadStateSnapshotTooLarge);
         }
         let mut events = Vec::with_capacity(count as usize);
+        let mut read = 0usize;
         let mut encoded_bytes = 2usize; // JSON array brackets
         let mut hash = Sha256::new();
         hash.update(b"buzz-read-state-snapshot-v1\0");
@@ -128,14 +130,20 @@ impl Db {
                 DbError::InvalidData("invalid signed read-state snapshot event".into())
             })?;
             let value = serde_json::to_value(&event)?;
-            encoded_bytes += serde_json::to_vec(&value)?.len() + usize::from(!events.is_empty());
+            encoded_bytes += serde_json::to_vec(&value)?.len() + usize::from(read > 0);
             if encoded_bytes > MAX_SNAPSHOT_BYTES {
                 return Err(DbError::ReadStateSnapshotTooLarge);
             }
             hash.update(event.id.as_bytes());
-            events.push(value);
+            read += 1;
+            // A delta runs every check of a full read over every current
+            // event, so it fails exactly when a full read would; only then
+            // does it leave out those received at or before its cursor.
+            if received_after.is_none_or(|cursor| stored.received_at.timestamp_millis() > cursor) {
+                events.push(value);
+            }
         }
-        if events.len() != count as usize {
+        if read != count as usize {
             return Err(DbError::InvalidData(
                 "read-state snapshot row count mismatch".into(),
             ));
@@ -357,6 +365,14 @@ mod postgres_tests {
         assert!(matches!(
             routed
                 .read_state_snapshot(community, &key.public_key(), None)
+                .await,
+            Err(DbError::ReadStateSnapshotTooLarge)
+        ));
+        // A delta with nothing changed is refused like the full read, even
+        // from a cursor past any database timestamp.
+        assert!(matches!(
+            routed
+                .read_state_snapshot(community, &key.public_key(), Some(i64::MAX))
                 .await,
             Err(DbError::ReadStateSnapshotTooLarge)
         ));

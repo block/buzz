@@ -467,7 +467,11 @@ transactions. A snapshot does not reserve a coordinate, prevent another writer,
 or make subsequent live delivery lossless. Clients MUST NOT cache `complete:true`
 as a session-wide authority or use it to label live freshness. On reconnect,
 identity changes, or later canonical publication, acquire a new snapshot; merge
-arriving live state as evidence but do not infer a complete load from it.
+arriving live state as evidence but do not infer a complete load from it. For
+reconnect catch-up and override gating, a successful delta (see Delta reads)
+chained to a complete snapshot loaded earlier in the session counts as that new
+snapshot. Absence, capacity refusals, deletion decisions and canonical
+publication still require a complete snapshot.
 
 #### Delta reads
 
@@ -494,19 +498,30 @@ cursor of an earlier success from the same relay origin, community and author as
 }
 ```
 
-Its `events` are the current own-author kind-30078 events the relay received
-after the cursor, at one statement cut and under the same bounds and errors as a
-full snapshot. The cursor is opaque to clients. Buzz derives it from the relay's
-receive time, not `created_at`, so a writer's clock cannot hide its event, and it
-trails the statement by five minutes, so a write stamped before a snapshot but
-committed after it is read again by the next delta. A delta may therefore repeat
-events the client already has; merging them is idempotent.
+The relay reads and checks every current own-author kind-30078 event exactly as
+for a full snapshot, at one statement cut, so a delta fails with the same errors
+(including HTTP 413 for the event, stored-byte and encoded-byte budgets of the
+whole set) exactly when a full snapshot would. Its `events` are only those of
+them the relay received after the cursor. The cursor is opaque to clients. Buzz
+derives it from the relay's receive time, not `created_at`, so a writer's clock
+cannot hide its event, and it trails the statement by five minutes, so a write
+stamped before a snapshot but committed after it is read again by the next delta
+if it commits within those five minutes. A delta may therefore repeat events the
+client already has; merging them is idempotent.
 
-A delta is evidence to merge, never a complete load. It omits deletions and
-every coordinate received before its cursor, so clients MUST NOT use it for
-absence, capacity, or any decision the previous section requires a fresh
-snapshot for. Older relays reject `received_after` with HTTP 400 and omit
-`delta` from the descriptor; clients read a full snapshot from them.
+A delta omits deletions and every coordinate received before its cursor. Clients
+MUST NOT use it to prove absence. A client may fold its events into a capacity
+estimate by coordinate, which can then only overcount, but MUST read a complete
+snapshot before refusing an action for capacity. Buzz mobile reads a delta only
+within an hour of its last complete snapshot from the same relay origin,
+community and author, and after a failed complete read it reads complete
+snapshots until one succeeds.
+
+Older relays reject `received_after` with HTTP 400 and omit `delta` from the
+descriptor; clients read a full snapshot from them. During a rolling deploy or
+rollback, discovery can reach a relay that offers deltas while the query reaches
+one that does not, so a client that gets HTTP 400 to a delta request retries
+once with a newly signed full-snapshot query.
 
 ### Buzz Frontier-Only Retention Profile
 
