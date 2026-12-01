@@ -469,6 +469,45 @@ as a session-wide authority or use it to label live freshness. On reconnect,
 identity changes, or later canonical publication, acquire a new snapshot; merge
 arriving live state as evidence but do not infer a complete load from it.
 
+#### Delta reads
+
+A relay whose descriptor also carries `delta: 1` accepts the same filter with one
+more key, a non-negative integer `received_after`:
+
+```json
+[{"kinds":[30078],"authors":["<authenticated-self-hex>"],"read_state_snapshot":1,"received_after":1796140000000}]
+```
+
+Every success envelope, full or delta, carries an integer `cursor`. Pass the
+cursor of an earlier success from the same relay origin, community and author as
+`received_after`. A delta envelope has `delta: true` and no `complete` or
+`snapshot_id`:
+
+```json
+{
+  "read_state_snapshot": 1,
+  "delta": true,
+  "community_id": "<host-resolved-uuid>",
+  "pubkey": "<authenticated-self-hex>",
+  "cursor": 1796140300000,
+  "events": []
+}
+```
+
+Its `events` are the current own-author kind-30078 events the relay received
+after the cursor, at one statement cut and under the same bounds and errors as a
+full snapshot. The cursor is opaque to clients. Buzz derives it from the relay's
+receive time, not `created_at`, so a writer's clock cannot hide its event, and it
+trails the statement by five minutes, so a write stamped before a snapshot but
+committed after it is read again by the next delta. A delta may therefore repeat
+events the client already has; merging them is idempotent.
+
+A delta is evidence to merge, never a complete load. It omits deletions and
+every coordinate received before its cursor, so clients MUST NOT use it for
+absence, capacity, or any decision the previous section requires a fresh
+snapshot for. Older relays reject `received_after` with HTTP 400 and omit
+`delta` from the descriptor; clients read a full snapshot from them.
+
 ### Buzz Frontier-Only Retention Profile
 
 Buzz clients use the following frontier-only profile. This section takes

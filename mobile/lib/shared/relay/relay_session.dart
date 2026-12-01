@@ -186,11 +186,11 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   RelayConfig get _snapshotConfig => ref.read(relayConfigProvider);
   HostedRelayAuth get _snapshotAuth => ref.read(hostedRelayAuthProvider);
 
-  /// Fetches a complete, validated own-author kind-30078 snapshot.
-  /// Throws if discovery, completeness, scope or event validation fails.
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  /// Fetches a validated own-author kind-30078 snapshot (see the part file).
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) => _fetchReadStateSnapshot(timeout: timeout);
+    ReadStateCursor? after,
+  }) => _fetchReadStateSnapshot(timeout: timeout, after: after);
 
   /// Finds people by profile name, for typeahead surfaces.
   ///

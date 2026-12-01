@@ -6,6 +6,7 @@ import 'package:buzz/shared/read_state/read_state_format.dart';
 import 'package:buzz/shared/read_state/read_state_manager.dart';
 import 'package:buzz/shared/read_state/read_state_storage.dart';
 import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/shared/relay/read_state_snapshot.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -229,9 +230,12 @@ class _CapturingRelaySession extends RelaySessionNotifier {
   }) async => history;
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) async => history;
+    ReadStateCursor? after,
+  }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
+
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async => history;
 
   @override
   Future<void Function()> subscribeWithStatus(

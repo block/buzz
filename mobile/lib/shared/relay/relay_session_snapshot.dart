@@ -1,8 +1,13 @@
 part of 'relay_session.dart';
 
 extension on RelaySessionNotifier {
-  Future<List<NostrEvent>> _fetchReadStateSnapshot({
+  /// Reads only the changes since [after] when that cursor belongs to this
+  /// relay origin, identity and community and the relay offers deltas;
+  /// otherwise reads a complete snapshot. Throws if discovery, completeness,
+  /// scope or event validation fails.
+  Future<ReadStateRead> _fetchReadStateSnapshot({
     required Duration timeout,
+    required ReadStateCursor? after,
   }) async {
     if (_disposed || _ageRestricted) {
       throw StateError('Relay session is unavailable');
@@ -77,6 +82,14 @@ extension on RelaySessionNotifier {
         ? info['read_state_snapshot']
         : null;
     final community = readStateSnapshotCommunity(descriptor);
+    // A cursor from another origin, identity or community says nothing about
+    // this one, so that read is complete.
+    final delta =
+        after != null &&
+        after.origin == config.baseUrl &&
+        after.viewer == viewer &&
+        after.community == community &&
+        readStateSnapshotOffersDelta(descriptor);
     final url = origin.resolve('/query');
     final body = utf8.encode(
       jsonEncode([
@@ -84,6 +97,7 @@ extension on RelaySessionNotifier {
           'kinds': [30078],
           'authors': [viewer],
           'read_state_snapshot': 1,
+          if (delta) 'received_after': after.value,
         },
       ]),
     );
@@ -106,13 +120,14 @@ extension on RelaySessionNotifier {
     );
     // Inflating, parsing and Schnorr verification must not block Flutter's
     // UI isolate.
-    final List<NostrEvent> events;
+    final ReadStateSnapshotEnvelope envelope;
     try {
-      events = await _snapshotDecoder((
+      envelope = await _snapshotDecoder((
         bytes: response.bodyBytes,
         contentType: response.headers['content-type'],
         viewer: viewer,
         community: community,
+        delta: delta,
       ));
     } catch (error, stackTrace) {
       // A retired session reports that, not whatever its bytes decoded to.
@@ -125,7 +140,19 @@ extension on RelaySessionNotifier {
       rethrow;
     }
     checkContext();
-    return events;
+    final cursor = envelope.cursor;
+    return (
+      events: envelope.events,
+      cursor: cursor == null
+          ? null
+          : (
+              origin: config.baseUrl,
+              viewer: viewer,
+              community: community,
+              value: cursor,
+            ),
+      delta: delta,
+    );
   }
 
   void _activateRateLimitGateFromHttpError(String body) {

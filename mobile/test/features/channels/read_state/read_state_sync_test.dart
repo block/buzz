@@ -133,6 +133,43 @@ void main() {
     }
   }
 
+  test('a re-sync soon after a complete read downloads only changes', () async {
+    final key = threadFollowKey(channel, root);
+    final phone = await device('phone');
+    final desktop = await device('desktop');
+    expect(relay.reads, [false, false]);
+    desktop.setThreadFollow(channel, root, true);
+    await desktop.flush();
+    await reconnect(phone);
+    expect(relay.reads.last, isTrue);
+    expect(phone.threadFollows[key], isNotNull);
+
+    // Desktop reads the channel while a restarted phone is away. A new
+    // manager reads it all; its re-sync reads only the change, and keeps the
+    // peer follow that delta does not carry.
+    phone.dispose(flushPending: false);
+    final resumed = await device('phone');
+    expect(relay.reads.last, isFalse);
+    desktop.markContextRead(channel, clock - 10);
+    await desktop.flush();
+    final reads = relay.reads.length;
+    await reconnect(resumed);
+    expect(relay.reads.skip(reads), everyElement(isTrue));
+    expect(resumed.getEffectiveTimestamp(channel), clock - 10);
+    expect(resumed.threadFollows[key], isNotNull);
+
+    // An hour after the complete read, or with the clock set back, a
+    // re-sync reads everything again.
+    clock += readStateCompleteReadInterval.inSeconds;
+    await reconnect(resumed);
+    expect(relay.reads.last, isFalse);
+    await reconnect(resumed);
+    expect(relay.reads.last, isTrue);
+    clock -= 60;
+    await reconnect(resumed);
+    expect(relay.reads.last, isFalse);
+  });
+
   test('whole-channel mark unread round-trips between devices', () async {
     final phone = await device('phone');
     final desktop = await device('desktop');
@@ -612,6 +649,10 @@ void main() {
         relay.retained.removeWhere(
           (d, _) => d.startsWith(threadFollowsDTagPrefix),
         );
+        // A delta cannot show a deletion; the next complete read does.
+        await reconnect(phone);
+        expect(phone.threadFollows.containsKey(key), isTrue);
+        clock += readStateCompleteReadInterval.inSeconds;
         await reconnect(phone);
 
         expect(phone.threadFollows.containsKey(key), isFalse);
@@ -2122,15 +2163,39 @@ class _MemoryRelay extends RelaySessionNotifier {
       if (threadFollowsSlotOf(event) != null) event,
   ];
 
+  /// Whether each read was a delta, in order.
+  final reads = <bool>[];
+
+  /// The event ids retained when each cursor was issued. A delta from a
+  /// cursor carries what has been stored since, as the relay's receive-time
+  /// cursor does.
+  final _cursors = <Set<String>>[];
+
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
+    ReadStateCursor? after,
   }) async {
     if (offline) throw TimeoutException('offline');
     fetches++;
     final held = hold;
     if (held != null) await held;
-    return retained.values.toList();
+    final seen = after == null ? null : _cursors[after.value];
+    reads.add(seen != null);
+    _cursors.add({for (final event in retained.values) event.id});
+    return (
+      events: [
+        for (final event in retained.values)
+          if (seen == null || !seen.contains(event.id)) event,
+      ],
+      cursor: (
+        origin: 'https://relay.example',
+        viewer: '',
+        community: '',
+        value: _cursors.length - 1,
+      ),
+      delta: seen != null,
+    );
   }
 
   final List<void Function(RelaySubscriptionStatus)> _statusListeners = [];

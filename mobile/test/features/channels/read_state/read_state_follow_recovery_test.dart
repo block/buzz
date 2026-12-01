@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:buzz/shared/read_state/read_state_manager.dart';
 import 'package:buzz/shared/read_state/thread_follows_format.dart';
 import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/shared/relay/read_state_snapshot.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -702,9 +703,12 @@ class _HoldingRelay extends RelaySessionNotifier {
   ];
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) async {
+    ReadStateCursor? after,
+  }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
+
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async {
     if (offline) throw TimeoutException('relay unreachable');
     return retained.values.toList();
   }

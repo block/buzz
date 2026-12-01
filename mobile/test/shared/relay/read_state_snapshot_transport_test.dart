@@ -75,8 +75,9 @@ void main() {
           );
         }),
       );
-      final events = await h.session.fetchReadStateSnapshot();
-      expect(events.single.id, event()['id']);
+      final read = await h.session.fetchReadStateSnapshot();
+      expect(read.events.single.id, event()['id']);
+      expect(read.delta, isFalse);
       expect(requests, hasLength(2));
       expect(requests.first.url.toString(), 'https://relay.example/');
       expect(requests.first.headers['Accept'], 'application/nostr+json');
@@ -131,8 +132,8 @@ void main() {
         ),
       ),
     );
-    final events = await h.session.fetchReadStateSnapshot();
-    expect(events.single.id, event()['id']);
+    final read = await h.session.fetchReadStateSnapshot();
+    expect(read.events.single.id, event()['id']);
   });
 
   test('rejects a gzip body that inflates past the snapshot cap', () async {
@@ -170,20 +171,105 @@ void main() {
     'accepts complete empty state and unrelated own kind-30078 coordinates',
     () async {
       expect(
-        await harness(
+        (await harness(
           responseClient(envelope(events: [])),
-        ).session.fetchReadStateSnapshot(),
+        ).session.fetchReadStateSnapshot()).events,
         isEmpty,
       );
       final events = [event(), event(coordinate: 'other-application')];
       expect(
-        await harness(
+        (await harness(
           responseClient(envelope(events: events)),
-        ).session.fetchReadStateSnapshot(),
+        ).session.fetchReadStateSnapshot()).events,
         hasLength(2),
       );
     },
   );
+
+  test('reads only changes after a cursor from the same scope', () async {
+    final posts = <Object?>[];
+    var offersDelta = true;
+    Object? next = envelope()..['cursor'] = 1000;
+    final h = harness(
+      MockClient((request) async {
+        if (request.method == 'GET') {
+          final info = jsonDecode(discovery) as Map<String, dynamic>;
+          if (offersDelta) {
+            (info['read_state_snapshot'] as Map<String, dynamic>)['delta'] = 1;
+          }
+          return http.Response(jsonEncode(info), 200);
+        }
+        posts.add((jsonDecode(request.body) as List).single);
+        return http.Response(jsonEncode(next), 200);
+      }),
+    );
+    Map<String, dynamic> deltaEnvelope({int? cursor = 2000}) => {
+      'read_state_snapshot': 1,
+      'delta': true,
+      'community_id': _community,
+      'pubkey': keys.public,
+      'cursor': ?cursor,
+      'events': [event(coordinate: 'read-state:peer')],
+    };
+
+    final full = await h.session.fetchReadStateSnapshot();
+    expect(full.delta, isFalse);
+    expect(full.cursor?.value, 1000);
+    expect(posts.last, isNot(contains('received_after')));
+
+    next = deltaEnvelope();
+    final delta = await h.session.fetchReadStateSnapshot(after: full.cursor);
+    expect(delta.delta, isTrue);
+    expect(delta.cursor?.value, 2000);
+    expect(delta.events.single.id, event(coordinate: 'read-state:peer')['id']);
+    expect((posts.last as Map)['received_after'], 1000);
+
+    // A delta envelope that claims completeness or lacks a cursor is refused.
+    for (final bad in [
+      deltaEnvelope()..['complete'] = true,
+      deltaEnvelope(cursor: null),
+      deltaEnvelope()..remove('delta'),
+      envelope(),
+    ]) {
+      next = bad;
+      await expectLater(
+        h.session.fetchReadStateSnapshot(after: delta.cursor),
+        throwsFormatException,
+      );
+    }
+
+    // A cursor from another scope, or a relay without deltas, reads it all.
+    next = envelope()..['cursor'] = 3000;
+    final cursor = delta.cursor!;
+    for (final other in [
+      (
+        origin: 'https://other.example',
+        viewer: cursor.viewer,
+        community: cursor.community,
+        value: cursor.value,
+      ),
+      (
+        origin: cursor.origin,
+        viewer: 'b' * 64,
+        community: cursor.community,
+        value: cursor.value,
+      ),
+      (
+        origin: cursor.origin,
+        viewer: cursor.viewer,
+        community: 'fedcfedc-eeee-abcd-abcd-abcdefabcdef',
+        value: cursor.value,
+      ),
+    ]) {
+      final read = await h.session.fetchReadStateSnapshot(after: other);
+      expect(read.delta, isFalse);
+      expect(posts.last, isNot(contains('received_after')));
+    }
+    offersDelta = false;
+    final read = await h.session.fetchReadStateSnapshot(after: cursor);
+    expect(read.delta, isFalse);
+    expect(posts.last, isNot(contains('received_after')));
+  });
 
   for (final entry in <String, Object?>{
     'absent': {},
@@ -213,7 +299,10 @@ void main() {
 
   test('permits valid epoch-zero timestamps', () async {
     final h = harness(responseClient(envelope(events: [event(createdAt: 0)])));
-    expect((await h.session.fetchReadStateSnapshot()).single.createdAt, 0);
+    expect(
+      (await h.session.fetchReadStateSnapshot()).events.single.createdAt,
+      0,
+    );
   });
 
   final invalidEnvelopes = <String, Object? Function()>{
@@ -225,6 +314,9 @@ void main() {
     'other community': () =>
         envelope()..['community_id'] = 'fedcfedc-eeee-abcd-abcd-abcdefabcdef',
     'invalid snapshot id': () => envelope()..['snapshot_id'] = 'A' * 64,
+    'delta flag on a complete read': () => envelope()..['delta'] = true,
+    'non-integer cursor': () => envelope()..['cursor'] = '1',
+    'negative cursor': () => envelope()..['cursor'] = -1,
     'invalid event': () => envelope(events: [{}]),
     'non object event': () => envelope(events: [null]),
     'wrong kind': () => envelope(events: [event(kind: 1)]),
@@ -298,7 +390,7 @@ void main() {
         }),
       );
       _container(session, _Config(keys.nsec), auth: auth);
-      expect(await session.fetchReadStateSnapshot(), hasLength(1));
+      expect((await session.fetchReadStateSnapshot()).events, hasLength(1));
     });
 
     for (final retirement in ['dispose', 'context change', 'timeout']) {
@@ -504,7 +596,7 @@ void main() {
       );
       expect(canceled, isTrue);
       expect(clients.first.closed, isTrue);
-      expect(await session.fetchReadStateSnapshot(), isEmpty);
+      expect((await session.fetchReadStateSnapshot()).events, isEmpty);
       expect(created, 2);
       await stalled.close();
     },

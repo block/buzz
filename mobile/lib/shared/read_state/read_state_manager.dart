@@ -21,6 +21,7 @@ part 'read_state_journal.dart';
 part 'read_state_capacity.dart';
 part 'read_state_overrides.dart';
 part 'read_state_retry.dart';
+part 'read_state_sync.dart';
 
 class ReadStateCrypto {
   final Uint8List conversationKey;
@@ -177,6 +178,10 @@ class ReadStateManager {
   // late cannot clear the retry a newer failure needs.
   int _snapshotsStarted = 0;
   int _newestSettledSnapshot = 0;
+  // Where the newest merged read left off, and when (by [_now]) the newest
+  // complete read merged; see [_ReadStateSync._deltaCursor].
+  ReadStateCursor? _readCursor;
+  int? _completeReadAt;
   int _staleThrough = 0; // Reads up to this predate the live stream's ready.
   final int Function() _now;
   // Merged whole-channel override registers, from this installation and its
@@ -487,59 +492,6 @@ class ReadStateManager {
     return true;
   }
 
-  Future<bool> _fetchAndMerge() async {
-    final read = ++_snapshotsStarted;
-    final heads = Map.of(_followHeads);
-    try {
-      // Snapshot transport validates completeness and fences retired sessions.
-      final events = await _relaySession!.fetchReadStateSnapshot();
-      if (_disposed || !_servesThisCommunity) return false;
-      final newest = _settleSnapshot(read, succeeded: true);
-      _mergeEvents(events);
-      if (newest) _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
-      _followsLoaded = true;
-      _retryRefusedReadingClears();
-      await _persistLocalState();
-      _followsRecovered = true;
-      // Recheck after the save: a newer read may have failed meanwhile, and
-      // its retry and error are its own.
-      if (newest &&
-          !_disposed &&
-          _newestSettledSnapshot == read &&
-          _lastSnapshotSucceeded) {
-        // Hand outstanding marks to publication before the retry that would
-        // have sent them is cancelled, and retire the read error this
-        // success supersedes.
-        if (_hasUnpublishedState()) _schedulePublish();
-        _snapshotRetryAttempt = 0;
-        _snapshotRetryTimer?.cancel();
-        _snapshotRetryTimer = null;
-        if (identical(syncError, _snapshotError)) syncError = null;
-        _snapshotError = null;
-      }
-      _onChanged();
-      return true;
-    } catch (error) {
-      if (_settleSnapshot(read, succeeded: false)) {
-        syncError = error;
-        _snapshotError = error;
-      }
-      debugPrint('[ReadStateManager] snapshot failed: $error');
-      _scheduleSnapshotRetry();
-      _onChanged();
-      return false;
-    }
-  }
-
-  /// Records snapshot read [read]'s outcome unless a newer read already
-  /// settled. Returns whether it was recorded.
-  bool _settleSnapshot(int read, {required bool succeeded}) {
-    if (read < _newestSettledSnapshot) return false;
-    _newestSettledSnapshot = read;
-    _lastSnapshotSucceeded = succeeded;
-    return true;
-  }
-
   void _mergeEvents(List<NostrEvent> events) {
     if (!_servesThisCommunity) return;
     for (final event in events) {
@@ -778,9 +730,9 @@ class ReadStateManager {
       if (_relaySession != null) {
         final read = ++_snapshotsStarted;
         final heads = Map.of(_followHeads);
-        final List<NostrEvent> events;
+        final ReadStateRead fetched;
         try {
-          events = await _relaySession.fetchReadStateSnapshot();
+          fetched = await _relaySession.fetchReadStateSnapshot();
         } catch (error) {
           // Retry on the same backoff as a failed sync; the retry re-syncs
           // and publishes the journaled marks.
@@ -803,9 +755,13 @@ class ReadStateManager {
           return;
         }
         checkConnection?.call();
-        snapshot = events;
+        final events = snapshot = fetched.events;
         _mergeEvents(events);
-        if (newest) _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
+        if (newest) {
+          _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
+          _readCursor = fetched.cursor;
+          _completeReadAt = _now();
+        }
         _followsLoaded = recovered = true;
         _retryRefusedReadingClears();
         // Unchanged slots publish nothing, so no echo would announce marks

@@ -523,6 +523,7 @@ pub(crate) async fn nip11_document(
             "community_id": tenant.community().as_uuid(),
             "max_events": buzz_db::read_state::MAX_SNAPSHOT_EVENTS,
             "max_event_array_bytes": buzz_db::read_state::MAX_SNAPSHOT_BYTES,
+            "delta": 1,
         }));
     }
     let tenant_host = if state.config.push_enabled {

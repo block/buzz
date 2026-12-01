@@ -8,6 +8,7 @@ import 'package:buzz/shared/read_state/read_state_time.dart';
 import 'package:buzz/shared/community/community_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
+import 'package:buzz/shared/relay/read_state_snapshot.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -528,9 +529,12 @@ class _FakeRelaySession extends RelaySessionNotifier {
   }
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) async {
+    ReadStateCursor? after,
+  }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
+
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async {
     fetchCount++;
     if (failSnapshots) throw TimeoutException('offline');
     return retained.values.toList();

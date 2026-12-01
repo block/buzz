@@ -8,20 +8,45 @@ import '../crypto/event_signing.dart';
 import 'nostr_models.dart';
 import 'relay_query_response.dart';
 
-/// Snapshot bytes and the authenticated scope they must match.
+/// Snapshot bytes, the authenticated scope they must match, and whether a
+/// delta was requested.
 typedef ReadStateSnapshotInput = ({
   Uint8List bytes,
   String? contentType,
   String viewer,
   String community,
+  bool delta,
 });
 
-/// Decodes and validates a complete snapshot.
+/// A validated envelope's events and the relay's cursor (null from a relay
+/// that predates delta reads).
+typedef ReadStateSnapshotEnvelope = ({List<NostrEvent> events, int? cursor});
+
+/// Decodes and validates a complete snapshot or a delta.
 typedef ReadStateSnapshotDecoder =
-    Future<List<NostrEvent>> Function(ReadStateSnapshotInput input);
+    Future<ReadStateSnapshotEnvelope> Function(ReadStateSnapshotInput input);
+
+/// Where a read-state read left off, bound to the relay origin, author and
+/// community it came from: a later read in the same scope can ask for only
+/// what the relay received since.
+typedef ReadStateCursor = ({
+  String origin,
+  String viewer,
+  String community,
+  int value,
+});
+
+/// A read-state read. A delta carries only events received after the cursor
+/// it was asked from; it is evidence to merge, never a complete view, so it
+/// proves nothing absent.
+typedef ReadStateRead = ({
+  List<NostrEvent> events,
+  ReadStateCursor? cursor,
+  bool delta,
+});
 
 /// Keeps snapshot parsing and Schnorr verification off the UI isolate.
-Future<List<NostrEvent>> decodeReadStateSnapshot(
+Future<ReadStateSnapshotEnvelope> decodeReadStateSnapshot(
   ReadStateSnapshotInput input,
 ) => compute(validateReadStateSnapshot, input);
 
@@ -48,9 +73,16 @@ String readStateSnapshotCommunity(Object? descriptor) {
   return descriptor['community_id'] as String;
 }
 
-/// Validates the entire snapshot atomically, on a worker isolate via compute.
-/// No decryption or read-state namespace selection occurs in this transport.
-List<NostrEvent> validateReadStateSnapshot(ReadStateSnapshotInput input) {
+/// Whether a discovered descriptor offers delta reads (`received_after`).
+bool readStateSnapshotOffersDelta(Object? descriptor) =>
+    descriptor is Map<String, dynamic> && descriptor['delta'] == 1;
+
+/// Validates the entire snapshot or delta atomically, on a worker isolate via
+/// compute. No decryption or read-state namespace selection occurs in this
+/// transport.
+ReadStateSnapshotEnvelope validateReadStateSnapshot(
+  ReadStateSnapshotInput input,
+) {
   final raw = jsonDecode(
     relayResponseText(
       input.bytes,
@@ -60,11 +92,18 @@ List<NostrEvent> validateReadStateSnapshot(ReadStateSnapshotInput input) {
   );
   if (raw is! Map<String, dynamic> ||
       raw['read_state_snapshot'] != 1 ||
-      raw['complete'] != true ||
       raw['pubkey'] != input.viewer ||
       raw['community_id'] != input.community ||
-      raw['snapshot_id'] is! String ||
-      !_hex64.hasMatch(raw['snapshot_id'] as String) ||
+      !(input.delta
+          ? raw['delta'] == true &&
+                !raw.containsKey('complete') &&
+                raw['cursor'] is int
+          : raw['complete'] == true &&
+                !raw.containsKey('delta') &&
+                raw['snapshot_id'] is String &&
+                _hex64.hasMatch(raw['snapshot_id'] as String) &&
+                (raw['cursor'] == null || raw['cursor'] is int)) ||
+      (raw['cursor'] is int && (raw['cursor'] as int) < 0) ||
       raw['events'] is! List ||
       (raw['events'] as List).length > readStateSnapshotMaxEvents ||
       utf8.encode(jsonEncode(raw['events'])).length >
@@ -98,7 +137,7 @@ List<NostrEvent> validateReadStateSnapshot(ReadStateSnapshotInput input) {
       throw const FormatException('Invalid or duplicate snapshot event');
     }
   }
-  return events;
+  return (events: events, cursor: raw['cursor'] as int?);
 }
 
 /// Whether [event] is a well-formed read-state event that [viewer] signed:

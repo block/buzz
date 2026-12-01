@@ -11,6 +11,14 @@ use crate::{observability, Db, DbError, Result};
 pub const MAX_SNAPSHOT_EVENTS: usize = 4096;
 /// Maximum stored payload or encoded event-array bytes; overflow is an error.
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// How far a snapshot's [`ReadStateSnapshot::cursor`] trails its statement.
+///
+/// `received_at` is stamped by a relay pod before its write transaction
+/// commits, so a write can become visible after a snapshot whose statement
+/// time is later than its `received_at`. A delta from a cursor this far back
+/// re-reads such writes. It covers any write transaction that commits within
+/// this window of its stamp, plus clock skew between relay pods and Postgres.
+pub const SNAPSHOT_CURSOR_OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 /// A complete view at one writer statement's MVCC cut, not a live-delivery fence.
 #[derive(Debug)]
@@ -18,14 +26,23 @@ pub struct ReadStateSnapshot {
     /// Content identifier bound to community, author, and ordered event ids.
     /// Not a monotone revision, CAS token, or live-stream cursor.
     pub snapshot_id: String,
-    /// Every current own kind-30078 event, including unrelated application data.
+    /// Every current own kind-30078 event, including unrelated application
+    /// data; for a delta, only those received after its cursor.
     pub events: Vec<Value>,
+    /// Pass back as `received_after` to read only later writes: the
+    /// statement's time in Unix milliseconds, less
+    /// [`SNAPSHOT_CURSOR_OVERLAP_MS`]. Opaque to clients.
+    pub cursor: i64,
 }
 
 impl Db {
-    /// Load all current kind-30078 events for exactly one author and community.
+    /// Load all current kind-30078 events for exactly one author and community,
+    /// or with `received_after` (an earlier [`ReadStateSnapshot::cursor`]) only
+    /// those the relay received after it.
     ///
-    /// A single writer statement binds selection, resource preflight, and row
+    /// A delta is complete only relative to its cursor: it carries every
+    /// current event received since, never a deletion or a replaced event's
+    /// absence. A single writer statement binds selection, resource preflight, and row
     /// retrieval to the same MVCC snapshot. No tag, horizon, replica, or ordinary
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
@@ -33,6 +50,7 @@ impl Db {
         &self,
         community: CommunityId,
         author: &nostr::PublicKey,
+        received_after: Option<i64>,
     ) -> Result<ReadStateSnapshot> {
         let mut conn = observability::acquire_writer(
             &self.pool,
@@ -50,11 +68,15 @@ impl Db {
                 FROM events
                 WHERE community_id = $1 AND pubkey = $2 AND kind = $3
                   AND deleted_at IS NULL
+                  AND ($7::bigint IS NULL
+                       OR received_at > to_timestamp($7::double precision / 1000))
                 ORDER BY created_at DESC, id ASC LIMIT $4
              ), budget AS MATERIALIZED (
                 SELECT count(*) AS n, COALESCE(sum(bytes), 0)::bigint AS bytes FROM candidates
              )
              SELECT budget.n AS snapshot_count, budget.bytes AS snapshot_bytes,
+                    (floor(extract(epoch FROM statement_timestamp()) * 1000))::bigint
+                        - $8 AS snapshot_cursor,
                     e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig,
                     e.received_at, e.channel_id
              FROM budget
@@ -69,6 +91,8 @@ impl Db {
         .bind((MAX_SNAPSHOT_EVENTS + 1) as i64)
         .bind(MAX_SNAPSHOT_EVENTS as i64)
         .bind(MAX_SNAPSHOT_BYTES as i64)
+        .bind(received_after)
+        .bind(SNAPSHOT_CURSOR_OVERLAP_MS)
         .fetch_all(&mut *conn)
         .await?;
 
@@ -77,6 +101,7 @@ impl Db {
         })?;
         let count: i64 = first.try_get("snapshot_count")?;
         let stored_bytes: i64 = first.try_get("snapshot_bytes")?;
+        let cursor: i64 = first.try_get("snapshot_cursor")?;
         if count > MAX_SNAPSHOT_EVENTS as i64 || stored_bytes > MAX_SNAPSHOT_BYTES as i64 {
             return Err(DbError::ReadStateSnapshotTooLarge);
         }
@@ -118,6 +143,7 @@ impl Db {
         Ok(ReadStateSnapshot {
             snapshot_id: hex::encode(hash.finalize()),
             events,
+            cursor,
         })
     }
 }
@@ -188,7 +214,7 @@ mod postgres_tests {
         let reader = snapshot_db.clone();
         let pubkey = key.public_key();
         let pending =
-            tokio::spawn(async move { reader.read_state_snapshot(community, &pubkey).await });
+            tokio::spawn(async move { reader.read_state_snapshot(community, &pubkey, None).await });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -220,7 +246,7 @@ mod postgres_tests {
         let cut = pending.await.unwrap().unwrap();
         assert_eq!(cut.events, vec![serde_json::to_value(&before).unwrap()]);
         let next = snapshot_db
-            .read_state_snapshot(community, &key.public_key())
+            .read_state_snapshot(community, &key.public_key(), None)
             .await
             .unwrap();
         assert_eq!(next.events, vec![serde_json::to_value(&after).unwrap()]);
@@ -229,6 +255,79 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn read_state_delta_returns_writes_received_after_the_cursor_overlap() {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .unwrap();
+        let db = Db::from_pool(pool.clone());
+        let community = db
+            .ensure_configured_community(&format!("delta-{}.local", uuid::Uuid::new_v4().simple()))
+            .await
+            .unwrap()
+            .id;
+        let key = Keys::generate();
+        let event = |slot: &str| {
+            EventBuilder::new(Kind::Custom(30078), slot)
+                .tags([Tag::identifier(slot), Tag::hashtag("read-state")])
+                .sign_with_keys(&key)
+                .unwrap()
+        };
+        let age = |event: &nostr::Event, millis: i64| {
+            sqlx::query(
+                "UPDATE events SET received_at = now() - make_interval(secs => $3::double precision / 1000)
+                 WHERE community_id=$1 AND id=$2",
+            )
+            .bind(community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .bind(millis)
+            .execute(&pool)
+        };
+        // Settled long before the snapshot, and one stamped inside the
+        // overlap: a write that may have committed after the snapshot's cut.
+        let settled = event("read-state:settled");
+        let late_commit = event("read-state:late-commit");
+        for e in [&settled, &late_commit] {
+            db.insert_event(community, e, None).await.unwrap();
+        }
+        age(&settled, SNAPSHOT_CURSOR_OVERLAP_MS + 60_000)
+            .await
+            .unwrap();
+        age(&late_commit, SNAPSHOT_CURSOR_OVERLAP_MS - 60_000)
+            .await
+            .unwrap();
+        let full = db
+            .read_state_snapshot(community, &key.public_key(), None)
+            .await
+            .unwrap();
+        assert_eq!(full.events.len(), 2);
+        let now_ms: i64 = sqlx::query_scalar(
+            "SELECT (floor(extract(epoch FROM statement_timestamp()) * 1000))::bigint",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!((now_ms - SNAPSHOT_CURSOR_OVERLAP_MS - full.cursor).abs() < 5_000);
+
+        let fresh = event("read-state:fresh");
+        db.insert_event(community, &fresh, None).await.unwrap();
+        let delta = db
+            .read_state_snapshot(community, &key.public_key(), Some(full.cursor))
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = delta
+            .events
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        let mut expected = vec![late_commit.id.to_hex(), fresh.id.to_hex()];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(delta.cursor >= full.cursor);
     }
 
     #[tokio::test]
@@ -257,7 +356,7 @@ mod postgres_tests {
         let routed = Db::from_pools(pool.clone(), dead_replica);
         assert!(matches!(
             routed
-                .read_state_snapshot(community, &key.public_key())
+                .read_state_snapshot(community, &key.public_key(), None)
                 .await,
             Err(DbError::ReadStateSnapshotTooLarge)
         ));
@@ -267,7 +366,7 @@ mod postgres_tests {
             .await
             .unwrap();
         let empty = routed
-            .read_state_snapshot(community, &key.public_key())
+            .read_state_snapshot(community, &key.public_key(), None)
             .await
             .unwrap();
         assert!(empty.events.is_empty());

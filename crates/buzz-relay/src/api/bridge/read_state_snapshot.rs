@@ -20,20 +20,19 @@ pub(super) async fn query(
     filters: &[Value],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     // Exact raw shape: never silently drop constraints or unknown versions.
-    let expected = json!({
-        "kinds": [buzz_core::kind::KIND_READ_STATE],
-        "authors": [author.to_hex()],
-        "read_state_snapshot": 1,
-    });
-    if filters != [expected] {
+    let received_after = match filters {
+        [filter] => delta_cursor(filter, author),
+        _ => None,
+    };
+    let Some(received_after) = received_after else {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "read_state_snapshot requires one exact version-1 own-author kind-30078 filter",
         ));
-    }
+    };
     let snapshot = state
         .db
-        .read_state_snapshot(tenant.community(), author)
+        .read_state_snapshot(tenant.community(), author, received_after)
         .await
         .map_err(|error| match error {
             buzz_db::DbError::ReadStateSnapshotTooLarge => api_error(
@@ -48,14 +47,41 @@ pub(super) async fn query(
                 )
             }
         })?;
-    Ok(Json(json!({
+    let mut envelope = json!({
         "read_state_snapshot": 1,
-        "complete": true,
         "community_id": tenant.community().as_uuid(),
         "pubkey": author.to_hex(),
-        "snapshot_id": snapshot.snapshot_id,
+        "cursor": snapshot.cursor,
         "events": snapshot.events,
-    })))
+    });
+    // A delta never claims completeness: it omits deletions and every write
+    // received before its cursor.
+    if received_after.is_some() {
+        envelope["delta"] = json!(true);
+    } else {
+        envelope["complete"] = json!(true);
+        envelope["snapshot_id"] = json!(snapshot.snapshot_id);
+    }
+    Ok(Json(envelope))
+}
+
+/// The request's delta cursor: `Some(None)` for a full snapshot,
+/// `Some(Some(cursor))` for a delta, `None` for any other filter.
+fn delta_cursor(filter: &Value, author: &nostr::PublicKey) -> Option<Option<i64>> {
+    let expected = json!({
+        "kinds": [buzz_core::kind::KIND_READ_STATE],
+        "authors": [author.to_hex()],
+        "read_state_snapshot": 1,
+    });
+    if *filter == expected {
+        return Some(None);
+    }
+    let mut rest = filter.as_object()?.clone();
+    let cursor = rest
+        .remove("received_after")?
+        .as_i64()
+        .filter(|c| *c >= 0)?;
+    (Value::Object(rest) == expected).then_some(Some(cursor))
 }
 
 #[cfg(test)]
@@ -255,7 +281,26 @@ mod postgres_tests {
         assert_eq!(body["community_id"], community.as_uuid().to_string());
         assert_eq!(body["pubkey"], key.public_key().to_hex());
         assert_eq!(body["events"], json!([event]));
+        let cursor = body["cursor"]
+            .as_i64()
+            .expect("full snapshot carries a cursor");
+        let mut delta = filter(&key);
+        delta[0]["received_after"] = json!(cursor);
+        let (status, delta_body) = request(state.clone(), &host, Some(&key), delta).await;
+        assert_eq!(status, StatusCode::OK, "{delta_body}");
+        assert_eq!(delta_body["delta"], true);
+        assert_ne!(delta_body["complete"], true);
+        assert!(delta_body.get("snapshot_id").is_none());
+        // Inside the cursor overlap, so the delta re-reads it.
+        assert_eq!(delta_body["events"], json!([event]));
+        assert!(delta_body["cursor"].as_i64().unwrap() >= cursor);
+        let mut later = filter(&key);
+        later[0]["received_after"] =
+            json!(cursor + 2 * buzz_db::read_state::SNAPSHOT_CURSOR_OVERLAP_MS);
+        let (_, later_body) = request(state.clone(), &host, Some(&key), later).await;
+        assert_eq!(later_body["events"], json!([]));
         let info = crate::nip11::nip11_document(&state, &host).await.unwrap();
+        assert_eq!(info.read_state_snapshot.as_ref().unwrap()["delta"], 1);
         assert_eq!(
             info.read_state_snapshot.as_ref().unwrap()["community_id"],
             body["community_id"]
@@ -283,6 +328,10 @@ mod postgres_tests {
             ("read_state_snapshot", json!(2)),
             ("read_state_snapshot", json!(false)),
             ("read_state_snapshot", Value::Null),
+            ("received_after", json!(-1)),
+            ("received_after", json!("1")),
+            ("received_after", json!(1.5)),
+            ("received_after", Value::Null),
         ] {
             let mut bad = filter(&key);
             bad[0][name] = value;
@@ -290,6 +339,15 @@ mod postgres_tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
             assert_ne!(body["complete"], true);
         }
+        let mut delta_since = filter(&key);
+        delta_since[0]["received_after"] = json!(cursor);
+        delta_since[0]["since"] = json!(0);
+        assert_eq!(
+            request(state.clone(), &host, Some(&key), delta_since)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
         let mut mixed = filter(&key);
         mixed.as_array_mut().unwrap().push(json!({"kinds":[0]}));
         assert_eq!(

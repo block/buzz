@@ -2104,9 +2104,12 @@ class _SnapshotCountingSession extends RelaySessionNotifier {
   Future<void>? fetchGate;
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) async {
+    ReadStateCursor? after,
+  }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
+
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async {
     fetchCount++;
     await fetchGate;
     return [];
@@ -2281,9 +2284,13 @@ class _FakeRelaySession extends RelaySessionNotifier {
   final List<int> fetchCountAtSubscribe = [];
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
+  Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) => fetchHistory(const NostrFilter(kinds: [30078]));
+    ReadStateCursor? after,
+  }) async => (events: await _fakeSnapshotEvents(), cursor: null, delta: false);
+
+  Future<List<NostrEvent>> _fakeSnapshotEvents() =>
+      fetchHistory(const NostrFilter(kinds: [30078]));
 
   @override
   Future<List<NostrEvent>> fetchHistory(
@@ -2350,9 +2357,8 @@ class _JournalRelaySession extends _FakeRelaySession {
   bool failSecond = true;
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
-    Duration timeout = const Duration(seconds: 8),
-  }) async => retained.values.toList();
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async =>
+      retained.values.toList();
 
   @override
   Future<NostrEvent> publish(
@@ -2387,9 +2393,8 @@ class _RefusingRelaySession extends _FakeRelaySession {
   int refuseCreatedAtBefore = 0;
 
   @override
-  Future<List<NostrEvent>> fetchReadStateSnapshot({
-    Duration timeout = const Duration(seconds: 8),
-  }) async => retained.values.toList();
+  Future<List<NostrEvent>> _fakeSnapshotEvents() async =>
+      retained.values.toList();
 
   @override
   Future<NostrEvent> publish(
