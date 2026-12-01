@@ -889,9 +889,7 @@ async fn connect() -> Db {
     })
     .await
     .expect("connect database layer");
-    search_outbox::enable(db.pool())
-        .await
-        .expect("enable outbox");
+    db.enable_search_outbox().await.expect("enable outbox");
     db
 }
 

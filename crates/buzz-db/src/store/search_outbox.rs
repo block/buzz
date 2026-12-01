@@ -1,9 +1,9 @@
 //! The search outbox: the durable queue between Postgres and the search
 //! index.
 //!
-//! When [`enable`] has been called (the relay does so when it is configured
-//! with an OpenSearch address; account deletion calls [`enable_if_indexed`]
-//! instead), every write that changes what search should return queues a
+//! When [`crate::Db::enable_search_outbox`] has been called (the relay does
+//! so when it is configured with an OpenSearch address; account deletion
+//! calls [`enable_if_indexed`] instead), every write that changes what search should return queues a
 //! `search_outbox` row in the same transaction, so a change always has its
 //! index update queued and a rolled-back write never does. The write makes
 //! no call to the search engine.
@@ -72,7 +72,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Fails, leaving the outbox off, if migrations have not created the table
 /// and the version sequence: enabled without the table, every searchable
 /// insert would fail, and without the sequence, every batch.
-pub async fn enable(pool: &PgPool) -> Result<()> {
+pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
                     SELECT 1 FROM information_schema.columns \
@@ -115,7 +115,7 @@ pub async fn enable_if_indexed(conn: &mut sqlx::PgConnection) -> Result<bool> {
     Ok(maintained)
 }
 
-/// Whether an indexing relay has ever run against this database: [`enable`]
+/// Whether an indexing relay has ever run against this database: `enable`
 /// took a value from the version sequence, or (for a relay older than that)
 /// the outbox or the backfill holds rows. The sequence keeps its state while
 /// both tables are empty, as they are before the first backfill and after an

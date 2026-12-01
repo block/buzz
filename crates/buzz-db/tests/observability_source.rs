@@ -662,8 +662,8 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
 fn pool_level_insert_mentions_opens_the_tenant_local_chokepoint() {
     let runtime = include_str!("../src/runtime/mod.rs");
     let insert_mentions = runtime
-        .split_once("pub async fn insert_mentions(\n")
-        .expect("runtime must expose pool-level insert_mentions")
+        .split_once("pub(crate) async fn insert_mentions(\n")
+        .expect("runtime must define pool-level insert_mentions")
         .1
         .split_once("pub(crate) async fn insert_mentions_in_transaction(")
         .expect("pool-level insert_mentions must precede its transaction seam")

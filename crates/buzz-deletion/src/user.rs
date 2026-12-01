@@ -231,7 +231,7 @@ pub async fn run(command: Command) -> Result<i32> {
                     id,
                     &executor_id.unwrap_or_else(crate::default_executor_id),
                     &worker::RunOptions {
-                        db: buzz_db::Db::from_pool(db.pool().clone()),
+                        db: db.clone(),
                         media: None,
                         row_ids: write_row_ids,
                         delete,

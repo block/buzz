@@ -37,12 +37,14 @@ sha2 = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-sqlx = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 axum = { workspace = true }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+sqlx = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
