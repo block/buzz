@@ -48,10 +48,12 @@ void main() {
     final header = find.byType(FrostedAppBar);
     await page(phone, 0); // A covering route owns the window keyboard.
     expect(header, findsOneWidget);
+    final originalHeader = tester.element(header);
     await page(phone, 224);
     expect(header, findsNothing);
     await page(phone, 224, mayHide: false); // The header has a required picker.
     expect(header, findsOneWidget);
+    expect(tester.element(header), same(originalHeader));
     await page(const Size(1194, 834), 273);
     expect(header, findsOneWidget);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));

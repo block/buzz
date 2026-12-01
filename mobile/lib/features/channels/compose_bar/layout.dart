@@ -680,7 +680,10 @@ class _IosEditingContent extends HookWidget {
     final landscape = size.width > size.height;
     final safeTop = view.viewPadding.top / view.devicePixelRatio;
     final gutter = MediaQuery.viewPaddingOf(context).bottom + Grid.xxs;
-    final available = size.height - keyboardInset.value - safeTop - gutter;
+    final top = landscape
+        ? math.max(safeTop, FrostedScaffold.visibleHeaderHeightOf(context))
+        : safeTop;
+    final available = size.height - keyboardInset.value - top - gutter;
     const stackedInsets = 44 + _iosComposerRowGap;
     final scaler = MediaQuery.textScalerOf(context);
     final direction = Directionality.of(context);
@@ -695,7 +698,7 @@ class _IosEditingContent extends HookWidget {
       return height;
     }, [scaler, direction, textStyle]);
     final keyboardOpen = keyboardInset.value > 0;
-    final maxHeight = !keyboardOpen
+    final maxHeight = !keyboardOpen && !landscape
         ? double.infinity
         : landscape
         ? math.max(minEditor, available - stackedInsets)

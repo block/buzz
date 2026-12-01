@@ -8005,6 +8005,60 @@ void main() {
       );
     });
 
+    testWidgets('existing Solo with no agent keeps its landscape picker', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 224);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _buildTestable(personalChat: true, messages: [], members: []),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(FrostedAppBar), findsOneWidget);
+      expect(
+        tester
+            .widget<FrostedAppBar>(find.byType(FrostedAppBar))
+            .onNativeTitlePressed,
+        isNotNull,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    for (final (size, inset) in [
+      (const Size(667, 375), 0.0),
+      (const Size(800, 500), 200.0),
+      (const Size(1024, 596), 336.0),
+    ]) {
+      testWidgets('long landscape draft stays below the header at $size', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = size;
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pumpWidget(_buildTestable(messages: []));
+        await tester.pumpAndSettle();
+        final collapsed = find.byKey(
+          const ValueKey('collapsed-composer-input'),
+        );
+        if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField).first,
+          'long draft ' * 85,
+        );
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        final header = find.byType(FrostedAppBar).last;
+        expect(
+          tester.getRect(editor).top,
+          greaterThanOrEqualTo(tester.getRect(header).bottom),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+
     for (final host in ['channel', 'thread', 'forum']) {
       testWidgets(
         'landscape keyboard leaves the $host draft caret and Send reachable',

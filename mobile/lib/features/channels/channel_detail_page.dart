@@ -818,7 +818,9 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       onSend: submit,
     );
     return FrostedScaffold(
-      yieldHeaderToLandscapeKeyboard: showsComposer || resolvedChannel.isForum,
+      yieldHeaderToLandscapeKeyboard:
+          (showsComposer || resolvedChannel.isForum) &&
+          (!personalChat || assistant.selected != null),
       extendHeaderUnderRail: true,
       foreground:
           !resolvedChannel.isForum &&

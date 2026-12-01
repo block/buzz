@@ -16,6 +16,22 @@ import 'frosted_scroll_under_scope.dart';
 /// floating above it. The body is responsible for adding its own top spacing
 /// using [frostedAppBarHeight] so content starts below the bar.
 class FrostedScaffold extends HookWidget {
+  static double visibleHeaderHeightOf(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_HeaderVisibility>();
+    if (scope == null || scope.hidden) return 0;
+    final bar = scope.bar;
+    return frostedAppBarHeight(
+      context,
+      bottomHeight: bar.bottomHeight,
+      titleStyle: bar.titleStyle,
+      titleContentHeight: bar.titleContentHeight,
+      nativeLargeTitle: bar.nativeLargeTitle,
+      useNativeNavigation: bar.useNativeNavigation,
+      alignWithStatusRegion: bar.alignWithStatusRegion,
+    );
+  }
+
   /// The frosted app bar displayed at the top of the screen.
   final FrostedAppBar appBar;
 
@@ -260,6 +276,7 @@ class FrostedScaffold extends HookWidget {
                   ? MediaQuery.viewInsetsOf(context).bottom
                   : 0.0;
               return _HeaderVisibility(
+                bar: appBar,
                 hidden: keyboard > 0 && size.height - keyboard < 260,
                 child: scaffold,
               );
@@ -326,8 +343,7 @@ class FrostedScaffold extends HookWidget {
     return [
       ...backdrop,
       Padding(padding: bodyInsets, child: bodyMotion),
-      if (yieldHeaderToLandscapeKeyboard &&
-          defaultTargetPlatform == TargetPlatform.iOS)
+      if (defaultTargetPlatform == TargetPlatform.iOS)
         Positioned.fill(
           child: Builder(
             builder: (context) {
@@ -347,13 +363,18 @@ class FrostedScaffold extends HookWidget {
 }
 
 class _HeaderVisibility extends InheritedWidget {
-  const _HeaderVisibility({required this.hidden, required super.child});
+  final FrostedAppBar bar;
+  const _HeaderVisibility({
+    required this.bar,
+    required this.hidden,
+    required super.child,
+  });
 
   final bool hidden;
 
   @override
   bool updateShouldNotify(_HeaderVisibility oldWidget) =>
-      oldWidget.hidden != hidden;
+      oldWidget.hidden != hidden || oldWidget.bar != bar;
 }
 
 class _PinnedGradientBackground extends StatelessWidget {

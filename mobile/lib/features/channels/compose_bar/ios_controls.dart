@@ -104,6 +104,8 @@ class _IosComposerControls extends StatelessWidget {
                     maxWidth: fieldWidth,
                     child:
                         reducedMotion ||
+                            MediaQuery.orientationOf(context) ==
+                                Orientation.landscape ||
                             hasAttachments ||
                             (expansion > 0 && expansion < 1)
                         ? field
