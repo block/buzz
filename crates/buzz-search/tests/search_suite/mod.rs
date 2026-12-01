@@ -144,15 +144,22 @@ impl Searcher<'_> {
 
 /// A new, empty message index of the calling test's own on the test cluster.
 pub async fn test_index() -> SearchIndex {
+    let url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+        .unwrap_or_else(|_| "http://localhost:9200".to_string());
     let index = SearchIndex::new(&OpenSearchConfig {
-        url: std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://localhost:9200".to_string()),
+        url: url.clone(),
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
     })
     .expect("OpenSearch client");
-    index.ensure().await.expect("create test index");
+    index.ensure().await.unwrap_or_else(|err| {
+        panic!(
+            "create test index on OpenSearch at {url}: {err}. \
+             Is OpenSearch running? Run `just test-search` or \
+             `docker compose --profile search up -d opensearch`."
+        )
+    });
     index
 }
 
