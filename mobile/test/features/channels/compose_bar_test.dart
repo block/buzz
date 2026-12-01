@@ -7,6 +7,7 @@ import 'package:buzz/shared/transcription/device_transcription.dart';
 import 'package:buzz/shared/emoji/emoji_data.dart';
 import 'package:buzz/shared/emoji/emoji_data_provider.dart';
 import 'package:buzz/shared/emoji/emoji_picker.dart';
+import 'package:buzz/shared/relay/gif_capability.dart';
 import 'package:buzz/shared/widgets/concentric_sheet_surface.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
