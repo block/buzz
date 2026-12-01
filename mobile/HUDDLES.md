@@ -1,7 +1,7 @@
 # Mobile huddles
 
-A configured relay issues LiveKit admissions over the app’s authenticated
-Buzz WebSocket. Each phone connects directly to the returned LiveKit endpoint
+A relay configured with LiveKit issues admissions over signed HTTP requests;
+huddles are off on a relay without it. Each phone connects directly to the returned LiveKit endpoint
 for signaling and WebRTC. The app signs Buzz requests locally and keeps
 LiveKit tokens in memory.
 
@@ -20,16 +20,20 @@ history reconstructs the visible card without silently reopening a microphone.
 
 ## Connections
 
-The app sends a signed kind `24811` event scoped to the backing huddle channel.
-The relay replies on the requesting connection and correlates the result with
-the signed event ID. A successful join supplies the URL, exact room name,
-participant identity, admission ID, token, and admission deadline. A signed
-leave retires that admission after local capture stops.
+The app sends a NIP-98-signed HTTP `POST /huddle/<backing channel>` with a
+JSON `join`, `renew`, `side_rooms` or `leave` operation
+([contract](../docs/livekit-huddles.md)). Requests do not need the community
+WebSocket, so they work while it is paused. A successful join supplies the URL,
+exact room name, participant identity, admission ID, token, and admission
+deadline. The app renews the admission at half its remaining lease, and a
+signed leave retires it after local capture stops.
 
 The app owns the main Room and any microphone-only Rooms for the owner’s
 agents. A targeted LiveKit data hint can prompt a signed Buzz request for the
-current side-room grants. The app reconciles them on main-room reconnect too.
-A single mute control governs the microphone in every Room.
+current side-room grants. The app reconciles them on main-room reconnect too,
+and retries a failed reconciliation with bounded backoff while the call lasts.
+A single mute control governs the microphone in every Room, including while
+the main Room reconnects.
 
 Emoji reactions remain on the shared Nostr control plane. Mobile publishes the
 same ephemeral kind `24810` event as Desktop, scoped to the backing channel with
@@ -58,6 +62,6 @@ and LiveKit stack:
 - A side-room leave preserves the main call and the chosen receiver, speaker
   or connected headset route. A main-room leave stops both.
 - A locked phone in a call receives its own credential-free hint, reconnects
-  its Buzz socket, fetches the grant and publishes without unlocking.
+  fetches the grant over signed HTTP and publishes without unlocking.
 - Physical audio resumes after a network handoff or OS interruption and
   retains the prior mute intent.

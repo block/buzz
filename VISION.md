@@ -105,9 +105,9 @@ One model. TLS in transit. At-rest encryption delegated to the storage layer (e.
 
 ## Huddles
 
-Real-time voice runs over a WebSocket Opus relay built into `buzz-relay`. Buzz authenticates participants (NIP-42), admits them to a room, and forwards Opus frames between peers — no external SFU.
+Real-time voice and media run on a self-hosted [LiveKit](https://livekit.io) server, deployed separately from the relay. Buzz decides who may join: the relay authenticates each request (NIP-98), mints a short-lived room token from Buzz membership, and sweeps LiveKit to remove anyone whose authority lapses. Media flows directly between clients and LiveKit. Huddles are off until LiveKit is configured; see [docs/livekit-huddles.md](docs/livekit-huddles.md).
 
-- Agents join the same audio relay as humans — they bring their own STT/TTS
+- Agents join the same rooms as humans and bring their own STT/TTS; each agent's owner speaks to it in a private side room
 - Huddle lifecycle flows as Nostr events: started, joined, left, ended
 
 Voice, room lifecycle, and lifecycle events are wired. Recording and per-track publishing are planned.
@@ -229,7 +229,7 @@ Greenfield. Agent swarms build in parallel, integrating at the event store bound
 | ✅ | Agent CLI — `buzz-cli`, mirrors and extends the MCP surface |
 | ✅ | Agent personas and teams — desktop-managed, built-in defaults, operator-defined |
 | 🚧 | Workflow approval gates — infrastructure exists (DB, API, UI); executor doesn't persist/resume (WF-08) |
-| ✅ | Huddles — WebSocket Opus voice relay + lifecycle events (recording/tracks planned) |
+| ✅ | Huddles — self-hosted LiveKit with relay-minted grants + lifecycle events (recording/tracks planned) |
 | ✅ | Buzz Mesh — relay-gated shared AI compute (mesh-llm over iroh); members pool GPUs, agents consume via a local OpenAI-compatible endpoint |
 | 🚧 | Mobile client — Flutter app (channels, forum, search, profile, pairing); in active development |
 | 📋 | Remote agents — provider-based deployment to remote substrates (Kubernetes first); spec in review |
