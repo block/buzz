@@ -1,6 +1,44 @@
 part of 'message_content_test.dart';
 
 void stackJourneyTests() {
+  testWidgets('single photo mirrors the tilt and opens from either side', (
+    tester,
+  ) async {
+    for (final own in [false, true]) {
+      await tester.pumpWidget(
+        _testable(
+          MessageContent(
+            key: ValueKey(own),
+            bubble: true,
+            ownMessage: own,
+            content: 'Caption\n![Beach](https://example.com/beach.jpg)',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final card = find.byKey(const ValueKey('stack-card:0'));
+      expect(card, findsOneWidget);
+      expect(find.text('Caption'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('message-media-stack-count')),
+        findsNothing,
+      );
+      final rotation = tester
+          .widgetList<Transform>(
+            find.descendant(of: card, matching: find.byType(Transform)),
+          )
+          .elementAt(1)
+          .transform;
+      expect(rotation.entry(1, 0), closeTo(own ? .0973 : -.0973, .001));
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      final viewer = find.byType(MediaImageViewerPage);
+      expect(viewer, findsOneWidget);
+      Navigator.of(tester.element(viewer)).pop();
+      await tester.pumpAndSettle();
+    }
+  });
+
   testWidgets('mixed stacks keep video order and return from the fallback player', (
     tester,
   ) async {
