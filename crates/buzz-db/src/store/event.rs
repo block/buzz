@@ -3007,6 +3007,13 @@ impl Db {
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
         if let Some(check) = standing {
+            // The channel's TTL lock before the membership list: a settings
+            // edit holds the TTL lock while it reads roster rows, and the
+            // commit-time TTL refresh would otherwise wait under the list lock.
+            if let Some(channel_id) = channel_id {
+                crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
+                    .await?;
+            }
             crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
         }
         let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(

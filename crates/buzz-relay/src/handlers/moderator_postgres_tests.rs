@@ -369,6 +369,10 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
     home.appoint_moderator(&state, &moderator).await;
 
     let mut revoke = state.db.pool().begin().await.expect("begin revoke");
+    let revoker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revoke)
+        .await
+        .expect("revoke backend");
     sqlx::query(
         "UPDATE relay_members SET grants = array_remove(grants, 'moderator') \
          WHERE community_id = $1 AND pubkey = $2",
@@ -394,16 +398,17 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
             (state.clone(), &home, moderator.clone(), member.clone());
         async move { home.time_out(&state, &moderator, &member).await }
     };
-    // The revoke commits once the timeout waits on the membership list, or after
-    // a bound if it never does, which leaves the timeout to be judged.
+    // The revoke commits only once this timeout waits on the revoke's own
+    // membership-list lock, after its initial authorization passed.
     let waiting = async {
         let blocked = async {
             loop {
                 let waits: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) \
                      AND query LIKE '%pg_advisory_xact_lock%'",
                 )
+                .bind(revoker)
                 .fetch_one(state.db.pool())
                 .await
                 .expect("read lock waits");
@@ -413,7 +418,9 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), blocked).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+            .await
+            .expect("the timeout waits on the revoke's membership-list lock");
         revoke.commit().await.expect("commit revoke");
     };
     let (outcome, ()) = tokio::join!(pending, waiting);
