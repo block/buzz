@@ -1727,53 +1727,86 @@ pub async fn emit_group_discovery_events(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
+    emit_group_discovery_kinds(
+        tenant,
+        state,
+        channel_id,
+        &buzz_db::group_discovery::GROUP_DISCOVERY_KINDS,
+    )
+    .await
+}
+
+/// Emit only the discovery events of `kinds`, a subset of
+/// [`buzz_db::group_discovery::GROUP_DISCOVERY_KINDS`], as
+/// [`emit_group_discovery_events`] would. Republishing an event that is
+/// still live would give it a new `created_at`, which clients read: the
+/// kind:39000 timestamp places a chat in a list sorted by recency.
+pub(crate) async fn emit_group_discovery_kinds(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    kinds: &[i32],
+) -> anyhow::Result<()> {
+    if let Some(kind) = kinds
+        .iter()
+        .find(|kind| !buzz_db::group_discovery::GROUP_DISCOVERY_KINDS.contains(kind))
+    {
+        anyhow::bail!("kind:{kind} is not a channel discovery kind");
+    }
+    let wants = |kind: u32| kinds.contains(&(kind as i32));
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
-    emit_addressable_discovery_event(
-        tenant,
-        state,
-        channel_id,
-        KIND_NIP29_GROUP_METADATA,
-        &relay_pubkey_hex,
-        |channel, members| {
-            Ok(buzz_db::channel::group_metadata_tags(channel, members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?)
-        },
-    )
-    .await?;
-
-    emit_addressable_discovery_event(
-        tenant,
-        state,
-        channel_id,
-        KIND_NIP29_GROUP_ADMINS,
-        &relay_pubkey_hex,
-        |channel, members| {
-            Ok(buzz_db::channel::group_admins_tags(
-                &group_id,
-                &channel.identity(),
-                members,
-            )?)
-        },
-    )
-    .await?;
-
-    // The roster takes the same fence behind the channel's membership lock,
-    // which its replacement also validates against.
-    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
-    let mut member_snapshot = state
-        .db
-        .lock_member_snapshot(
-            Scope::Channel(tenant.community(), channel_id),
-            &relay_pubkey,
+    if wants(KIND_NIP29_GROUP_METADATA) {
+        emit_addressable_discovery_event(
+            tenant,
+            state,
+            channel_id,
+            KIND_NIP29_GROUP_METADATA,
+            &relay_pubkey_hex,
+            |channel, members| {
+                Ok(buzz_db::channel::group_metadata_tags(channel, members)
+                    .into_iter()
+                    .map(Tag::parse)
+                    .collect::<Result<Vec<_>, _>>()?)
+            },
         )
         .await?;
-    let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
-    member_snapshot.release().await?;
-    dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
+    }
+
+    if wants(KIND_NIP29_GROUP_ADMINS) {
+        emit_addressable_discovery_event(
+            tenant,
+            state,
+            channel_id,
+            KIND_NIP29_GROUP_ADMINS,
+            &relay_pubkey_hex,
+            |channel, members| {
+                Ok(buzz_db::channel::group_admins_tags(
+                    &group_id,
+                    &channel.identity(),
+                    members,
+                )?)
+            },
+        )
+        .await?;
+    }
+
+    if wants(KIND_NIP29_GROUP_MEMBERS) {
+        // The roster takes the same fence behind the channel's membership
+        // lock, which its replacement also validates against.
+        let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+        let mut member_snapshot = state
+            .db
+            .lock_member_snapshot(
+                Scope::Channel(tenant.community(), channel_id),
+                &relay_pubkey,
+            )
+            .await?;
+        let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+        member_snapshot.release().await?;
+        dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
+    }
 
     Ok(())
 }

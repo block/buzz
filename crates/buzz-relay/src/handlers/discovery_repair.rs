@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::side_effects::{emit_group_discovery_events, ReconcileSummary};
+use super::side_effects::{emit_group_discovery_kinds, ReconcileSummary};
 use crate::state::AppState;
 
 /// Channels the startup sweep reads per statement.
@@ -26,9 +26,10 @@ const SWEEP_PAGE: i64 = 200;
 /// publishing.
 const IN_FLIGHT_GRACE: chrono::Duration = chrono::Duration::minutes(1);
 
-/// Publish `channel_id`'s discovery events again if any of them is missing.
-/// Returns whether it published. Healthy channels cost one indexed read and
-/// no writes. `path` names the caller in the republish metric.
+/// Publish whichever of `channel_id`'s discovery events are missing, and
+/// only those: the live ones keep their `created_at`. Returns whether it
+/// published. Healthy channels cost one indexed read and no writes. `path`
+/// names the caller in the republish metric.
 pub async fn republish_missing_discovery(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -36,24 +37,25 @@ pub async fn republish_missing_discovery(
     path: &'static str,
 ) -> anyhow::Result<bool> {
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
-    if !state
+    let missing = state
         .db
         .channel_missing_discovery(
             Scope::Channel(tenant.community(), channel_id),
             &relay_pubkey,
         )
-        .await?
-    {
+        .await?;
+    if missing.is_empty() {
         return Ok(false);
     }
-    emit_group_discovery_events(tenant, state, channel_id).await?;
+    emit_group_discovery_kinds(tenant, state, channel_id, &missing).await?;
     metrics::counter!("buzz_channel_discovery_republished_total", "path" => path).increment(1);
-    info!(channel = %channel_id, path, "republished missing channel discovery events");
+    info!(channel = %channel_id, path, kinds = ?missing, "republished missing channel discovery events");
     Ok(true)
 }
 
-/// Republish discovery events for live channels in active communities that
-/// were created in the `lookback` before now and lack any of them.
+/// Republish the missing discovery events of live channels in active
+/// communities that were created in the `lookback` before now, as
+/// [`republish_missing_discovery`] does.
 ///
 /// The scan reads [`SWEEP_PAGE`] channels per statement and moves past a
 /// channel whose repair fails, so it ends after one pass over the window.
@@ -92,7 +94,14 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
             .await?;
         for channel in &page {
             let tenant = TenantContext::resolved(channel.community_id, channel.host.clone());
-            match emit_group_discovery_events(&tenant, state, channel.channel_id).await {
+            match emit_group_discovery_kinds(
+                &tenant,
+                state,
+                channel.channel_id,
+                &channel.missing_kinds,
+            )
+            .await
+            {
                 Ok(()) => summary.repaired += 1,
                 Err(error) => {
                     summary.failed += 1;
