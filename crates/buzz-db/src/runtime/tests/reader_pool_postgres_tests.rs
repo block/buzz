@@ -729,6 +729,33 @@ fn accumulate_counters(
     }
 }
 
+/// Wait until none of `pids` is still a backend, so every release hook that
+/// closes those connections has finished and emitted its counters.
+async fn wait_for_backends_gone(url: &str, pids: &[i32]) {
+    use sqlx::Connection as _;
+    let mut observer = sqlx::PgConnection::connect(url)
+        .await
+        .expect("observer connection");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)")
+                .bind(pids)
+                .fetch_one(&mut observer)
+                .await
+                .expect("count cohort backends");
+        if live == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{live} cohort connections were released but never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    observer.close().await.expect("close observer");
+}
+
 /// Acquire a reader connection, retrying the production 150ms budget, which
 /// a cold dial on a loaded test host can miss.
 async fn acquire_reader(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
@@ -835,7 +862,14 @@ async fn retiring_reader_release_skips_the_release_check() {
     }
     let warmed = Instant::now();
     tokio::time::sleep(Duration::from_secs(8)).await;
+    let mut pids = Vec::new();
     for conn in &mut held {
+        pids.push(
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("cohort backend pid"),
+        );
         sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut **conn)
             .await
@@ -847,19 +881,13 @@ async fn retiring_reader_release_skips_the_release_check() {
     );
     drop(held);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (retired, open) = loop {
-        accumulate_counters(&snapshotter, &mut totals);
-        let (retired, open, settled) = settle(&totals, u64::from(COHORT));
-        if settled {
-            break (retired, open);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "cohort releases never finished: retired={retired} open_transaction={open}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    // Every cohort connection closes on release, by retirement or by the
+    // check, so its backend exits only after its hook has counted it. Wait
+    // for all eight before the final snapshot rather than stopping at a sum
+    // that a double-counting release could reach early.
+    wait_for_backends_gone(scratch.url(), &pids).await;
+    accumulate_counters(&snapshotter, &mut totals);
+    let (retired, open, _) = settle(&totals, u64::from(COHORT));
     assert!(retired >= 1, "no connection retired; got {totals:?}");
     assert_eq!(
         retired + open,

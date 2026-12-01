@@ -431,9 +431,10 @@ one counter:
 Under steady load expect roughly pool size ÷ (lifetime − jitter/2) retirements
 per pod per second. A connection above the pool's floor
 (`BUZZ_DB_READ_POOL_MIN` for the reader, `min_connections` for the writer) is
-replaced only when a later checkout finds no idle connection, so that dial
-happens on the request path, spread across the window. Below the floor, sqlx
-dials the replacement in the background. Connections that are never released
+replaced only when a later checkout finds no idle connection, and that dial
+happens on the request path whenever demand calls for it; jitter changes when
+the old connection closes, not when or whether it is dialed again. Below the
+floor, sqlx dials the replacement in the background. Connections that are never released
 (an idle pool with no traffic) are closed by sqlx's reaper instead, all in one
 pass, which is not counted here. Set the jitter to `0` to restore a fixed
 lifetime; only the relay reads that variable.

@@ -707,8 +707,8 @@ pub struct DbConfig {
     /// which writer and reader connections retire (env
     /// `BUZZ_DB_MAX_LIFETIME_JITTER_SECS`). Each connection retires the first
     /// time it is released after its own point in the window, so connections
-    /// opened together in a burst do not all close, and get re-dialed, in the
-    /// same moment. `0` retires every connection at exactly
+    /// opened together in a burst do not all close in the same moment. It
+    /// does not schedule replacements. `0` retires every connection at exactly
     /// `max_lifetime_secs`. Clamped to `max_lifetime_secs`.
     pub max_lifetime_jitter_secs: u64,
     /// Seconds a connection may sit idle before being closed.

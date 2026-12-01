@@ -2,16 +2,15 @@
 //!
 //! sqlx 0.9 retires a connection once it outlives one fixed `max_lifetime`.
 //! A load burst opens many connections in the same few seconds, so with a
-//! fixed lifetime they all close in the same few seconds too, and the next
-//! burst re-dials them from cold (TCP+TLS+SCRAM per connection, on the
-//! request path). [`ConnectionLifetime`] gives each connection its own
+//! fixed lifetime they all close in the same few seconds too.
+//! [`ConnectionLifetime`] gives each connection its own
 //! retirement point in `[max_lifetime - jitter, max_lifetime]`, checked in
 //! the pools' `after_release` hooks: retiring on release closes a connection
 //! after its request is done. Below the pool's `min_connections` floor,
 //! sqlx's floor maintenance dials the replacement in the background. Above
 //! the floor nothing replaces it until a later checkout finds the idle queue
-//! empty and dials on the request path, which a spread of retirement points
-//! turns from one cliff into occasional dials across the window. sqlx's
+//! empty and dials on the request path; when that happens depends on demand,
+//! not on the retirement point, so jitter spreads closes, not dials. sqlx's
 //! `max_lifetime` still applies, but
 //! sqlx checks it only on release and in its reaper pass, not on idle
 //! checkout, so a connection past it is recycled on release or at the next
