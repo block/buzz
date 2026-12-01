@@ -211,7 +211,7 @@ void main() {
       expect(second.notifications, isEmpty);
       expect(messageQueries(relay).length - before, lessThanOrEqualTo(2));
       expect(
-        await fixture.openStore().newestShown(relay.communityId),
+        (await fixture.openStore().newestShown(relay.communityId))?.at,
         DateTime.fromMillisecondsSinceEpoch(
           received.last.createdAt * 1000,
           isUtc: true,
@@ -1359,6 +1359,217 @@ void main() {
         expect(result.unreported, isTrue);
       }
       expect(lostPasses, 2);
+    });
+  });
+
+  test('a first wake long after enrollment finds the message that caused it, '
+      'and nothing older than a wake can be', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    // Sent well before push was set up, and while the phone was unreachable.
+    final before = relay.message(
+      dm,
+      friend,
+      'before',
+      age: const Duration(hours: 5),
+    );
+    // Sent after enrollment, but its wake expired at the relay long ago.
+    final expired = relay.message(
+      dm,
+      friend,
+      'expired',
+      age: const Duration(hours: 2),
+    );
+    final missed = relay.message(
+      dm,
+      friend,
+      'while the phone was away',
+      age: const Duration(minutes: 50),
+    );
+    // Push was set up three hours ago, and no wake has run since.
+    await fixture.openStore().recordBaseline(
+      relay.communityId,
+      pushWakeClock.subtract(const Duration(hours: 3)),
+    );
+
+    final result = await fixture.wake();
+    expect(result.incomplete, isFalse);
+    expect(result.notifications.map((n) => n.eventId), [missed.id]);
+    expect(
+      result.notifications.map((n) => n.eventId),
+      isNot(anyOf(contains(before.id), contains(expired.id))),
+    );
+    // Shown now, so the next wake does not repeat it.
+    expect((await fixture.wake()).notifications, isEmpty);
+  });
+
+  test('a community whose messages never notify reads only the last hour '
+      'on every wake', () async {
+    final relay = fixture.addCommunity();
+    final dm = relay.dmChannel();
+    // Push was set up two days ago, and since then only I have written, from
+    // another device, more than the wake reads in its pages.
+    await fixture.openStore().recordBaseline(
+      relay.communityId,
+      pushWakeClock.subtract(const Duration(days: 2)),
+    );
+    for (var i = 0; i < 300; i++) {
+      relay.message(
+        dm,
+        relay.me,
+        'from my laptop $i',
+        at: pushWakeClock.subtract(Duration(hours: 2, minutes: i)),
+      );
+    }
+
+    for (var wake = 0; wake < 2; wake++) {
+      final before = relay.queries.length;
+      final result = await fixture.wake();
+      // Complete, so no generic alert is posted for it.
+      expect(result.incomplete, isFalse);
+      expect(result.notifications, isEmpty);
+      expect(relay.queries.length - before, lessThan(3));
+    }
+  });
+
+  group('a baseline written while the phone clock ran fast', () {
+    // Turned on while the clock was 40 minutes fast; it has since been
+    // corrected.
+    Future<void> enableFast(FakePushRelay relay) =>
+        DirectoryShownMessageStore(
+          fixture.directory,
+          now: () => pushWakeClock.add(const Duration(minutes: 40)),
+        ).recordBaseline(
+          relay.communityId,
+          pushWakeClock.add(const Duration(minutes: 40)),
+          restart: true,
+        );
+
+    test('does not hide the message that caused a wake', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      await enableFast(relay);
+      final cause = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [cause.id]);
+      expect((await fixture.wake()).notifications, isEmpty);
+    });
+
+    test('turned back on 90 seconds fast, through a wake that reaches no '
+        'relay, does not show a notified message again', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      final notified = relay.message(
+        dm,
+        friend,
+        'notified',
+        age: const Duration(minutes: 14),
+      );
+      expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+        notified.id,
+      ]);
+      // Push turned off and back on with the clock 90 seconds fast.
+      final ahead = pushWakeClock.add(const Duration(seconds: 90));
+      await DirectoryShownMessageStore(
+        fixture.directory,
+        now: () => ahead,
+      ).recordBaseline(relay.communityId, ahead, restart: true);
+      relay.unreachable = true;
+      await fixture.wake(at: ahead);
+      relay.unreachable = false;
+      // The clock has since been corrected.
+      final fresh = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [fresh.id]);
+    });
+
+    test('turned back on a few seconds fast does not bring back the earlier '
+        'opt-in', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      // Push was set up two days ago and nothing has been shown since.
+      await fixture.openStore().recordBaseline(
+        relay.communityId,
+        pushWakeClock.subtract(const Duration(days: 2)),
+      );
+      // Sent while push was off.
+      final whileOff = relay.message(
+        dm,
+        friend,
+        'while off',
+        age: const Duration(minutes: 40),
+      );
+      // Turned back on with the clock 3 seconds fast; it has since been
+      // corrected.
+      final ahead = pushWakeClock.add(const Duration(seconds: 3));
+      await DirectoryShownMessageStore(
+        fixture.directory,
+        now: () => ahead,
+      ).recordBaseline(relay.communityId, ahead, restart: true);
+      final fresh = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [fresh.id]);
+      expect(
+        result.notifications.map((n) => n.eventId),
+        isNot(contains(whileOff.id)),
+      );
+    });
+
+    test('does not outrank a message shown after the correction', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      await enableFast(relay);
+      // A wake after the correction showed this one.
+      final shown = relay.message(
+        dm,
+        friend,
+        'shown',
+        age: const Duration(minutes: 30),
+      );
+      expect(
+        await fixture.openStore().claim(
+          relay.communityId,
+          shown.id,
+          DateTime.fromMillisecondsSinceEpoch(
+            shown.createdAt * 1000,
+            isUtc: true,
+          ),
+        ),
+        isTrue,
+      );
+      // Its wake arrives 25 minutes late.
+      final delayed = relay.message(
+        dm,
+        friend,
+        'delayed',
+        age: const Duration(minutes: 25),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [delayed.id]);
     });
   });
 }

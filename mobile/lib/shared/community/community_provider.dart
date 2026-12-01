@@ -18,9 +18,11 @@ import '../channels/saved_message_store.dart';
 import '../diagnostics/diagnostic_reporter.dart';
 import '../profile/profile_snapshot.dart';
 import '../push/dev_push_lease.dart';
+import '../push/foreground_shown_recorder.dart';
 import '../push/push_bridge.dart';
 import '../push/push_lease_revocation_outbox.dart';
 import '../push/push_subscription.dart';
+import '../push/shown_message_store.dart';
 import '../relay/media_disk_cache.dart';
 import '../relay/nostr_models.dart';
 import '../relay/relay_session.dart';
@@ -797,6 +799,16 @@ class CommunityListNotifier extends AsyncNotifier<List<Community>> {
         final cursor =
             pushState.generationCursor ?? pushState.acceptedGeneration ?? 0;
         pushState = pushState.withPendingTombstone(cursor + 1);
+      }
+      if (enabled) {
+        // Before the switch is saved, so no publication can start from the
+        // old record: the first wake would reach back into the time push was
+        // off and notify for messages sent then.
+        await recordAndroidPushBaseline(
+          ref.read(shownMessageStoreOpenerProvider),
+          id,
+          restart: true,
+        );
       }
       final updated = community.copyWith(
         pushNotificationsEnabled: enabled,
