@@ -452,8 +452,9 @@ class _ComposeBarLayout extends HookWidget {
                 : child,
           ),
         );
-        if (!usesIosConcentricSurface)
+        if (!usesIosConcentricSurface) {
           return _withRemoveAction(context, composer);
+        }
         final transcribing = voiceNoteRecorder is ComposerTranscribingLabel;
         final surface = LayoutBuilder(
           builder: (context, constraints) {
