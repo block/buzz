@@ -357,6 +357,7 @@ Widget _buildTestable({
   RelayConfigNotifier? relayConfigNotifier,
   HuddlePlatformAudio Function()? huddlePlatformAudioFactory,
   HuddleRoom Function(bool)? huddleRoomFactory,
+  List<HuddleGrant> huddleSideGrants = const [],
   HuddleHumanCountLoader? huddleHumanCountLoader,
   List<NostrEvent> huddleLifecycle = const [],
   bool? huddleHistoryMembership,
@@ -578,7 +579,9 @@ Widget _buildTestable({
           huddlePlatformAudioFactory,
         ),
       if (huddleRoomFactory != null)
-        huddleAdmissionProvider.overrideWithValue(_FakeHuddleAdmission()),
+        huddleAdmissionProvider.overrideWithValue(
+          _FakeHuddleAdmission(huddleSideGrants),
+        ),
       if (huddleRoomFactory != null)
         huddleRoomFactoryProvider.overrideWithValue(huddleRoomFactory),
       if (huddleHumanCountLoader != null)
@@ -9788,6 +9791,57 @@ void main() {
         expect(ended.onPressed, isNotNull);
       },
     );
+
+    testWidgets('the call sheet keeps mute reachable while main reconnects', (
+      tester,
+    ) async {
+      final main = _HuddleTestRoom();
+      final side = _HuddleTestRoom();
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _huddleMsg(
+              id: 'reconnect-mute',
+              kind: EventKind.huddleStarted,
+              pubkey: 'self',
+              createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            ),
+          ],
+          relayConfigNotifier: _HuddleRelayConfigNotifier(),
+          huddleCurrentPubkey: 'self',
+          huddlePlatformAudioFactory: _HuddleTestAudio.new,
+          huddleRoomFactory: (publishOnly) => publishOnly ? side : main,
+          huddleSideGrants: [
+            HuddleGrant(
+              url: 'wss://livekit.example',
+              room: 'side',
+              token: 'test-grant',
+              identity: 'self:admission',
+              admission: 'admission',
+              deadline: DateTime.now().add(const Duration(hours: 1)),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Join'));
+      await tester.pumpAndSettle();
+      expect(side.connected, isTrue);
+      expect(side.muteChanges, [false]);
+
+      // The reconnecting indicator animates, so pump instead of settling.
+      main.emit(HuddleRoomChange.reconnecting);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('huddle-mute-toggle')));
+      await tester.pump();
+      expect(side.muteChanges, [false, true]);
+      expect(main.muteChanges, [false], reason: 'main is still resuming');
+
+      main.emit(HuddleRoomChange.reconnected);
+      await tester.pumpAndSettle();
+      expect(main.muteChanges, [false, true]);
+      expect(side.connected, isTrue);
+    });
 
     testWidgets(
       'offers a new Huddle when a stale invitation is no longer joinable',
@@ -23716,6 +23770,9 @@ final class _HuddleTestAudio implements HuddlePlatformAudio {
 }
 
 final class _FakeHuddleAdmission implements HuddleAdmissionClient {
+  _FakeHuddleAdmission([this.sides = const []]);
+  final List<HuddleGrant> sides;
+
   @override
   Future<HuddleGrant> join(HuddleConnectionParameters parameters) async =>
       HuddleGrant(
@@ -23737,7 +23794,7 @@ final class _FakeHuddleAdmission implements HuddleAdmissionClient {
   Future<List<HuddleGrant>> sideRooms(
     HuddleConnectionParameters parameters,
     HuddleGrant main,
-  ) async => [];
+  ) async => sides;
 
   @override
   Future<void> leave(
@@ -23758,7 +23815,10 @@ final class _HuddleTestRoom implements HuddleRoom {
   final Map<int, String> _peers;
   final _changes = StreamController<HuddleRoomChange>.broadcast(sync: true);
   final _speakers = <String, double>{};
+  final muteChanges = <bool>[];
   bool connected = false;
+
+  void emit(HuddleRoomChange change) => _changes.add(change);
 
   void emitPeerJoin(int admission, String pubkey) {
     _peers[admission] = pubkey;
@@ -23808,7 +23868,7 @@ final class _HuddleTestRoom implements HuddleRoom {
   }
 
   @override
-  Future<void> setMuted(bool muted) async {}
+  Future<void> setMuted(bool muted) async => muteChanges.add(muted);
 
   @override
   Future<void> close() async {

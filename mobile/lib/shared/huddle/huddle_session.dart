@@ -332,7 +332,11 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
 
   Future<void> setSpeakerEnabled(bool enabled) async {
     final call = _call;
-    if (call == null || !state.isConnected) return;
+    if (call == null ||
+        !(state.isConnected ||
+            state.phase == HuddleSessionPhase.reconnecting)) {
+      return;
+    }
     try {
       await call.audio.setSpeaker(enabled);
       if (_current(call)) state = state.copyWith(isSpeakerEnabled: enabled);

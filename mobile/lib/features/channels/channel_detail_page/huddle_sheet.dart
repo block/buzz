@@ -873,7 +873,9 @@ class _MobileHuddleCallPage extends ConsumerWidget {
               ),
             ],
           ),
-          controls: connected
+          // Side rooms stay live while main reconnects, so mute stays reachable.
+          controls:
+              connected || session.phase == HuddleSessionPhase.reconnecting
               ? _HuddleCallControls(
                   inRail: strip != null,
                   isMuted: session.isMuted,
