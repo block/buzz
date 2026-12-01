@@ -78,8 +78,9 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         retry_max_age: Duration::hours(1),
         now: one_second_later,
     };
-    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted, SubmitResult::Accepted]);
     let mut sender = Sender {
+        store: store.clone(),
         client: relay.clone(),
         signer: Arc::new(SelectedSigner {
             expected: agent.public_key(),
@@ -125,6 +126,61 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
             .any(|t| t.as_slice() == ["h", &channel_id.to_string()]));
     }
 
+    store.insert_delivery(item("journal")).await.unwrap();
+    fanout.run_once().await.unwrap();
+    let previous = claim().await.unwrap().pop().unwrap();
+    let now = one_second_later() + Duration::minutes(2);
+    let current = store
+        .claim_due_messages(now, Duration::seconds(1), 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let signer: Arc<dyn NostrSigner> = Arc::new(agent.clone());
+    let event = build_message_event(&signer, &current).await.unwrap();
+    assert!(!store.save_signed_event(&previous, &event).await.unwrap());
+    assert!(store.save_signed_event(&current, &event).await.unwrap());
+    assert!(!store.save_signed_event(&current, &event).await.unwrap());
+
+    let restamp = || ForwardOutcome::Restamp {
+        error: "expired".into(),
+    };
+    store
+        .complete_message(&previous, restamp(), now)
+        .await
+        .unwrap();
+    let now = now + Duration::seconds(2);
+    let leased = store
+        .claim_due_messages(now, Duration::seconds(1), 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(leased.signed_event, Some(event));
+    store
+        .complete_message(&leased, restamp(), now)
+        .await
+        .unwrap();
+    let fresh = store
+        .claim_due_messages(now, Duration::seconds(1), 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(fresh.signed_event.is_none());
+    let event = build_message_event(&signer, &fresh).await.unwrap();
+    assert!(store.save_signed_event(&fresh, &event).await.unwrap());
+    store
+        .complete_message(
+            &fresh,
+            ForwardOutcome::Accepted {
+                event_id: event.id.to_hex(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
     if let Some(pool) = pool {
         // A fixture stands in for future channel enrolment. Person authorization
         // cannot adopt the binding, and the worker still selects the same agent.
@@ -145,9 +201,13 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         );
         store.insert_delivery(item("channel")).await.unwrap();
         fanout.run_once().await.unwrap();
-        assert_eq!(
-            claim().await.unwrap()[0].required_author,
-            Some(agent.public_key())
-        );
+        let message = claim().await.unwrap().pop().unwrap();
+        assert_eq!(message.required_author, Some(agent.public_key()));
+        let outcome = sender.attempt(&message).await;
+        assert!(matches!(outcome, ForwardOutcome::Accepted { .. }));
+        store
+            .complete_message(&message, outcome, one_second_later())
+            .await
+            .unwrap();
     }
 }

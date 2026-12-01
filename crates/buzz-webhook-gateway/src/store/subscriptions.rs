@@ -271,6 +271,8 @@ pub struct ClaimedMessage {
     /// The `created_at` every attempt signs with, set by the first claim and
     /// kept until [`ForwardOutcome::Restamp`] or a new reply clears it.
     pub signed_at: DateTime<Utc>,
+    /// Signed wire event committed before the first remote publication.
+    pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.
     pub event_id: Option<String>,
 }
@@ -327,6 +329,13 @@ pub trait SubscriptionStore: Send + Sync {
         lease: Duration,
         limit: usize,
     ) -> Result<Vec<ClaimedMessage>, StoreError>;
+    /// Journal the signed event before publication, fenced by the active outbox claim.
+    /// Returns false if the message was cancelled or reclaimed.
+    async fn save_signed_event(
+        &self,
+        message: &ClaimedMessage,
+        event: &nostr::Event,
+    ) -> Result<bool, StoreError>;
     /// Record the result of a send attempt. A claim whose lease ended and
     /// was taken over, or a message cancelled meanwhile, is left alone.
     async fn complete_message(

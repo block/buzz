@@ -38,9 +38,16 @@ use uuid::Uuid;
 pub struct UserManagement {
     communities: HashMap<String, String>,
     relay_scheme: RelayScheme,
-    reader: Arc<dyn NostrSigner>,
-    client: reqwest::Client,
+    reader: ProfileReader,
     lookups: Semaphore,
+}
+
+enum ProfileReader {
+    Local {
+        signer: Arc<dyn NostrSigner>,
+        client: reqwest::Client,
+    },
+    Remote(crate::remote_signer::RemoteSigner),
 }
 
 impl UserManagement {
@@ -50,28 +57,58 @@ impl UserManagement {
         relay_scheme: RelayScheme,
         keys: Keys,
     ) -> Result<Self, reqwest::Error> {
-        Ok(Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self::with_reader(
             communities,
             relay_scheme,
-            reader: Arc::new(keys),
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            ProfileReader::Local {
+                signer: Arc::new(keys),
+                client,
+            },
+        ))
+    }
+
+    /// Read the signed profile as the source agent over an admitted WebSocket.
+    pub fn with_remote(
+        communities: HashMap<String, String>,
+        relay_scheme: RelayScheme,
+        remote: crate::remote_signer::RemoteSigner,
+    ) -> Self {
+        Self::with_reader(communities, relay_scheme, ProfileReader::Remote(remote))
+    }
+
+    fn with_reader(
+        communities: HashMap<String, String>,
+        relay_scheme: RelayScheme,
+        reader: ProfileReader,
+    ) -> Self {
+        Self {
+            communities,
+            relay_scheme,
+            reader,
             lookups: Semaphore::new(32),
-        })
+        }
     }
 
     async fn current_profile(&self, url: &Url, agent: PublicKey) -> Result<Option<Event>, ()> {
         let _permit = self.lookups.try_acquire().map_err(|_| ())?;
-        let body =
-            serde_json::to_vec(&serde_json::json!([{"kinds":[0],"authors":[agent],"limit":1}]))
-                .map_err(|_| ())?;
-        let proof = authorization(url, &body, &self.reader)
-            .await
-            .map_err(|_| ())?;
-        let response = self
-            .client
+        let filter = serde_json::json!({"kinds":[0],"authors":[agent],"limit":1});
+        let (reader, client) = match &self.reader {
+            ProfileReader::Local { signer, client } => (signer, client),
+            ProfileReader::Remote(remote) => {
+                let host = url.host_str().ok_or(())?;
+                return remote
+                    .query(&self.relay_scheme.origin(host, true), agent, filter)
+                    .await
+                    .map_err(|_| ());
+            }
+        };
+        let body = serde_json::to_vec(&[filter]).map_err(|_| ())?;
+        let proof = authorization(url, &body, reader).await.map_err(|_| ())?;
+        let response = client
             .post(url.clone())
             .header(header::AUTHORIZATION, proof)
             .header(header::CONTENT_TYPE, "application/json")
