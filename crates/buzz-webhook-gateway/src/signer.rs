@@ -34,6 +34,19 @@ pub enum SignerError {
 /// Resolves the identity that authors a message and signs its submission.
 #[async_trait]
 pub trait MessageSigner: Send + Sync {
+    /// Resolve the posting identity before a destination channel is known.
+    /// Relay-backed subscription routing needs the same identity for all
+    /// destinations of an integration.
+    async fn signer_for_integration(
+        &self,
+        _community_host: &str,
+        _integration_id: Uuid,
+    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
+        Err(SignerError::Unconfigured(
+            "relay-backed subscriptions require an integration-wide signer".into(),
+        ))
+    }
+
     /// The signer for the kind-9 event bound for `target`, also used for the
     /// NIP-98 authorization of the request that submits it.
     async fn signer_for(
@@ -65,6 +78,14 @@ impl GatewayKeySigner {
 
 #[async_trait]
 impl MessageSigner for GatewayKeySigner {
+    async fn signer_for_integration(
+        &self,
+        _community_host: &str,
+        _integration_id: Uuid,
+    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
+        Ok(Arc::clone(&self.signer))
+    }
+
     async fn signer_for(
         &self,
         _target: &SigningTarget<'_>,

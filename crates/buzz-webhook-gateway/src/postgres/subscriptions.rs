@@ -208,6 +208,9 @@ impl SubscriptionStore for PostgresStore {
                 }
                 (DeliveryState::Accepted, None, messages, None)
             }
+            FanoutOutcome::FannedFromRelay { messages } => {
+                (DeliveryState::Accepted, None, messages, None)
+            }
             FanoutOutcome::Directed { message, author } => (
                 DeliveryState::Accepted,
                 None,

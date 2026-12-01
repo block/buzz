@@ -22,6 +22,7 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { workspace = true }
 base64 = "0.22"
+buzz-ws-client = { workspace = true }
 buzz-sdk = { workspace = true }
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 chrono = { workspace = true }
@@ -31,6 +32,9 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 nostr = { workspace = true }
 reqwest = { workspace = true }
+# reqwest and the WebSocket client compile in both ring and aws-lc-rs, so
+# rustls cannot pick a provider by itself; main() installs ring.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -43,4 +47,6 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tower = { workspace = true }

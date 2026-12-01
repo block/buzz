@@ -454,7 +454,8 @@ impl SubscriptionStore for MemoryStore {
                 row.next_attempt_at = Some(now);
                 return Ok(FanoutCommit::Stale);
             }
-            FanoutOutcome::Fanned { messages, .. } => (messages, None),
+            FanoutOutcome::Fanned { messages, .. }
+            | FanoutOutcome::FannedFromRelay { messages } => (messages, None),
             FanoutOutcome::Directed { message, author } => (vec![message], Some(author)),
         };
         row.state = DeliveryState::Accepted;
