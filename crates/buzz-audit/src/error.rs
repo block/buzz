@@ -13,7 +13,7 @@ pub enum AuditError {
     /// A chain query failed, or a row did not extend the chain head. A lock
     /// or statement timeout means the append rolled back and nothing was
     /// written.
-    #[error("database error: {0}")]
+    #[error(transparent)]
     Database(#[from] buzz_db::DbError),
 
     /// Community write admission failed before the chain lock was taken:
@@ -81,6 +81,16 @@ impl buzz_db::error::DatastoreSpanError for AuditError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Database` shows the database error as-is, with one "database error"
+    /// prefix, so chain-query failures keep their diagnostics.
+    #[test]
+    fn database_error_text_has_one_prefix() {
+        let error = AuditError::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let text = error.to_string();
+        assert_eq!(text.matches("database error").count(), 1, "{text:?}");
+        assert!(text.contains("pool timed out"), "{text:?}");
+    }
 
     /// The sanitization obligation for the conformance `audit_log` row: an error
     /// raised while verifying or appending to one community's chain must not let

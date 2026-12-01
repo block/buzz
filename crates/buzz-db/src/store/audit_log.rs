@@ -50,7 +50,11 @@ pub struct AuditLogHead {
     pub hash: Vec<u8>,
 }
 
-/// Why [`AuditLog::append`] failed. Nothing was written in any case.
+/// Why [`AuditLog::append`] failed.
+///
+/// A failure before the commit rolls back and writes nothing. If the
+/// connection fails during the commit itself, the error is [`Self::Db`] and
+/// the row may or may not have been written.
 #[derive(Debug)]
 pub enum AuditAppendError<E> {
     /// Community write admission failed. [`DbError::AccessDenied`] means the
