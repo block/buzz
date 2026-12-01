@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io' show SocketException;
+import 'package:http/http.dart' as http;
 
 import 'package:flutter/foundation.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -60,8 +62,7 @@ class ChannelSectionsManager {
   Timer? _filingRetry;
   final _backgroundFilings = <String>{};
   final NostrEvent? Function()? latestSolo;
-  bool _checkingLegacy = false;
-  bool _checkingCapability = false;
+  final filingErrors = <String, String>{};
   bool supportsFiling = false;
   final SharedPreferences _prefs;
   WorkspaceRecord? _workspace;
@@ -136,7 +137,6 @@ class ChannelSectionsManager {
       return;
     }
 
-    unawaited(_discoverFiling());
     await _syncWithRelay();
     _resumeFilings();
     _onChanged();
@@ -147,7 +147,6 @@ class ChannelSectionsManager {
   /// pending and discarded if one lands before the read returns.
   void refreshFromRelay() {
     if (_disposed || !_remoteEnabled) return;
-    if (!supportsFiling) unawaited(_discoverFiling());
     final revision = _localRevision;
     final legacyCurrent = !_publishPending;
     unawaited(
@@ -524,12 +523,12 @@ class ChannelSectionsManager {
     }
     try {
       final plaintext = _crypto.decrypt(event.content);
+      final first = _workspace == null;
       _workspace = WorkspaceRecord.decode(plaintext);
-      final first = _workspacePlaintext == null;
       _workspacePlaintext = plaintext;
-      if (first) unawaited(_discoverFiling());
       _workspaceCreatedAt = event.createdAt;
       _workspaceEventId = event.id;
+      if (first) _resumeFilings();
       // Desktop never saw an unpublished Team edit, so its layout omits it.
       _publishDebounce?.cancel();
       _publishDebounce = null;

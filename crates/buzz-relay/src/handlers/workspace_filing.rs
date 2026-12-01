@@ -43,7 +43,10 @@ pub(super) async fn persist(
             .map(|tag| tag.as_slice())
             .filter(|tag| tag.first().is_some_and(|k| k == tag_name));
         let invalid = || IngestError::Rejected("invalid: malformed workspace dependency".into());
-        let Some([_, coordinate, revision]) = tags.next() else {
+        let Some(tag) = tags.next() else {
+            continue;
+        };
+        let [_, coordinate, revision] = tag else {
             return Err(invalid());
         };
         let valid_coordinate = if team {

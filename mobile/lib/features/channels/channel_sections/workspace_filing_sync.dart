@@ -1,35 +1,10 @@
 part of 'channel_sections_manager.dart';
 
 extension WorkspaceFilingSync on ChannelSectionsManager {
-  Future<void> _discoverFiling() async {
-    final session = _relaySession;
-    if (_disposed ||
-        !_remoteEnabled ||
-        session == null ||
-        _workspace == null ||
-        _checkingCapability ||
-        supportsFiling) {
-      return;
-    }
-    _checkingCapability = true;
-    try {
-      supportsFiling =
-          await session.supportsWorkspaceFiling() &&
-          !_disposed &&
-          _servesThisCommunity;
-      if (supportsFiling) {
-        _onChanged();
-        _resumeFilings();
-      }
-    } catch (_) {
-      if (!_disposed) {
-        _filingRetry?.cancel();
-        _filingRetry = Timer(const Duration(seconds: 30), _discoverFiling);
-      }
-      // Without positive discovery the picker stays read-only.
-    } finally {
-      _checkingCapability = false;
-    }
+  void setFilingSupport(bool supported) {
+    supportsFiling = supported;
+    _onChanged();
+    _resumeFilings();
   }
 
   Set<String> get pendingFilings => _pending.keys.toSet();
@@ -81,108 +56,74 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   }
 
   void _resumeFilings() {
-    if (_disposed || !_remoteEnabled) return;
-    if (_workspace == null) {
-      if (_pending.isNotEmpty && !_checkingLegacy) {
-        unawaited(_confirmLegacyFilings());
-      }
+    if (_disposed || !_remoteEnabled || _workspace == null || !supportsFiling) {
       return;
     }
-    if (!supportsFiling) return;
+    _filingRetry?.cancel();
+    int? earliest;
+    final now = currentUnixSeconds();
     for (final entry in _pending.entries) {
-      _startFiling(entry.key, entry.value['target'] as String?);
-    }
-  }
-
-  // Creation already filed these chats in Solo. Before retiring the handoff,
-  // verify that an unseen unified record has not taken ownership.
-  Future<void> _confirmLegacyFilings() async {
-    _checkingLegacy = true;
-    final pending = _pending;
-    var confirmed = false;
-    try {
-      final events = await _relaySession!.queryRelay([
-        NostrFilter(
-          kinds: const [EventKind.readState],
-          authors: [pubkey],
-          tags: const {
-            '#d': [workspaceCoordinate],
-          },
-          limit: 1,
-          extensions: const {'consistency': 'strong'},
-        ),
-      ]);
-      if (_disposed || !_servesThisCommunity) return;
-      if (events.isNotEmpty) {
-        _mergeWorkspace(events.single);
-        if (_workspace == null) {
-          throw StateError('Could not verify workspaces.');
-        }
-        _onChanged();
-      } else if (_workspace == null) {
-        await _updatePending((moves) {
-          for (final entry in pending.entries) {
-            if (moves[entry.key]?['token'] == entry.value['token']) {
-              moves.remove(entry.key);
-            }
-          }
-        }, current: () => _workspace == null);
-        confirmed = true;
+      final due = entry.value['retryAt'] as int? ?? 0;
+      if (due > now) {
+        earliest = earliest == null ? due : min(earliest, due);
+        continue;
       }
-    } catch (_) {
-      if (!_disposed && _filingRetry?.isActive != true) {
-        _filingRetry = Timer(const Duration(seconds: 30), _resumeFilings);
-      }
-    } finally {
-      _checkingLegacy = false;
+      final token = entry.value['token'] as String;
+      if (!_backgroundFilings.add(token)) continue;
+      unawaited(
+        _submitPending(
+              entry.key,
+              entry.value['target'] as String?,
+              token,
+              recovering: true,
+            )
+            .catchError((Object error) {
+              debugPrint('[Workspace] $error');
+            })
+            .whenComplete(() => _backgroundFilings.remove(token)),
+      );
     }
-    if (confirmed || supportsFiling) _resumeFilings();
-  }
-
-  void _startFiling(String id, String? target) {
-    final token = _pending[id]?['token'] as String?;
-    if (token == null || !_backgroundFilings.add(token)) return;
-    unawaited(
-      _submitPending(id, target)
-          .catchError((Object error) {
-            debugPrint('[Workspace] pending filing: $error');
-            // A deleted destination needs a new choice in Chat settings.
-            if (_disposed ||
-                error is WorkspaceUnavailable ||
-                error is WorkspaceFilingConflict ||
-                _filingRetry?.isActive == true) {
-              return;
-            }
-            _filingRetry = Timer(const Duration(seconds: 30), _resumeFilings);
-          })
-          .whenComplete(() => _backgroundFilings.remove(token)),
-    );
+    if (earliest != null) {
+      _filingRetry = Timer(Duration(seconds: earliest - now), _resumeFilings);
+    }
   }
 
   Future<void> enqueueFiling(String id, String target) async {
-    await _rememberFiling(id, target);
+    await _rememberFiling(id, target, null, _uuid.v4());
     _resumeFilings();
   }
 
-  Future<void> _rememberFiling(String id, String? target) {
+  Future<void> _rememberFiling(
+    String id,
+    String? target,
+    String? previous,
+    String token,
+  ) {
     if (_disposed || !_servesThisCommunity) {
       throw StateError('Your community changed.');
     }
+    filingErrors.remove(id);
     return _updatePending(
-      (moves) => moves[id] = {'target': target, 'token': _uuid.v4()},
+      (moves) =>
+          moves[id] = {'target': target, 'previous': previous, 'token': token},
     );
   }
 
-  Future<void> fileSoloChat(String id, String? target) async {
+  Future<void> fileSoloChat(String id, String? target, String? previous) async {
     if (!supportsFiling) {
       throw StateError('Workspace changes are unavailable on this relay.');
     }
-    await _rememberFiling(id, target);
-    await _submitPending(id, target);
+    final token = _uuid.v4();
+    await _rememberFiling(id, target, previous, token);
+    await _submitPending(id, target, token, recovering: false);
   }
 
-  Future<void> _submitPending(String id, String? target) {
-    final token = _pending[id]?['token'];
+  Future<void> _submitPending(
+    String id,
+    String? target,
+    String token, {
+    required bool recovering,
+  }) {
     final next = _filing.then((_) async {
       await _journal;
       bool active() {
@@ -194,7 +135,33 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       }
 
       if (!active()) return;
-      await _saveFiling(id, target, active);
+      if ((_pending[id]['retryAt'] as int? ?? 0) > currentUnixSeconds()) return;
+      try {
+        await _saveFiling(id, target, active, recovering: recovering);
+      } catch (error) {
+        if (!active()) rethrow;
+        final failures = (_pending[id]['failures'] as int? ?? 0) + 1;
+        final transient =
+            error is TimeoutException ||
+            error is SignedEventUnacknowledged ||
+            error is SocketException ||
+            error is http.ClientException ||
+            (error is RelayException &&
+                (error.statusCode >= 500 || error.statusCode == 429));
+        if (transient && failures < 4) {
+          await _updatePending((moves) {
+            moves[id]['failures'] = failures;
+            moves[id]['retryAt'] =
+                currentUnixSeconds() + (30 << (failures - 1));
+          }, current: active);
+          _resumeFilings();
+        } else {
+          filingErrors[id] =
+              'Workspace change failed. Choose a workspace to retry.';
+          await _updatePending((moves) => moves.remove(id), current: active);
+        }
+        rethrow;
+      }
       await _updatePending((moves) => moves.remove(id), current: active);
     });
     _filing = next.catchError((Object _) {});
@@ -204,8 +171,9 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   Future<void> _saveFiling(
     String id,
     String? target,
-    bool Function() active,
-  ) async {
+    bool Function() active, {
+    required bool recovering,
+  }) async {
     final session = _relaySession!;
     final community = Uri.parse(relayUrl).origin;
     Future<NostrEvent?> head(String coordinate) async {
@@ -231,11 +199,9 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     }
 
     final intent = _pending[id] as Map;
-    final uncertainRevision = intent['revision'] as String?;
-    var recovering = uncertainRevision != null;
+    if (!intent.containsKey('previous')) throw WorkspaceFilingConflict();
+    final previous = intent['previous'] as String?;
     var conflict = recovering;
-    var previous = intent['previous'] as String?;
-    var hasPrevious = conflict;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (conflict) {
         conflict = false;
@@ -244,13 +210,18 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
           throw StateError('Workspace layout is unavailable.');
         }
         _mergeWorkspace(latest);
+        if (_workspaceEventId != latest.id) throw WorkspaceFilingConflict();
       }
 
-      final legacy = await Future.wait([
-        head('channel-sections'),
-        head(MeGroups.coordinate(community)),
-      ]);
+      final importsLegacy = _workspace!.importsLegacy;
+      final legacy = !importsLegacy
+          ? <NostrEvent?>[null, null]
+          : await Future.wait([
+              head('channel-sections'),
+              head(MeGroups.coordinate(community)),
+            ]);
       bool legacyCurrent() {
+        if (!importsLegacy) return true;
         final observed = latestSolo?.call();
         final solo = legacy.last;
         final team = legacy.first;
@@ -284,14 +255,11 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
         team: team,
         solo: solo,
       ).assignments[id];
-      if (hasPrevious && placement == target) return;
-      if ((recovering && uncertainRevision != revision) ||
-          (hasPrevious && placement != previous)) {
+      if (placement == target) return;
+      if (placement != previous ||
+          (intent['revision'] != null && intent['revision'] != revision)) {
         throw WorkspaceFilingConflict();
       }
-      recovering = false;
-      previous = placement;
-      hasPrevious = true;
       final payload = workspaceFilingPayload(
         _workspacePlaintext!,
         id,
@@ -299,18 +267,12 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
         team,
         solo,
       );
-      // After an uncertain ACK a restart must inspect the retained head before
-      // rebasing. A newer explicit choice for this chat takes precedence.
-      await _updatePending((moves) {
-        moves[id]['previous'] = previous;
-        moves[id]['revision'] = revision;
-      }, current: active);
       if (!active()) return;
       try {
         final accepted = await session.publishWorkspace(
           content: _crypto.encrypt(payload, maxBytes: 128 * 1024),
           revision: revision,
-          soloCoordinate: MeGroups.coordinate(community),
+          soloCoordinate: importsLegacy ? MeGroups.coordinate(community) : null,
           teamRevision: legacy.first?.id,
           soloRevision: legacy.last?.id,
           createdAt: max(currentUnixSeconds(), _workspaceCreatedAt + 1),
@@ -320,7 +282,19 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
         _mergeWorkspace(accepted);
         _onChanged();
         return;
+      } on SignedEventUnacknowledged {
+        await _updatePending(
+          (moves) => moves[id]['revision'] = revision,
+          current: active,
+        );
+        rethrow;
       } on RelayEventRejectedException catch (error) {
+        if (intent.remove('revision') != null) {
+          await _updatePending(
+            (moves) => moves[id].remove('revision'),
+            current: active,
+          );
+        }
         if (error.message.endsWith('conflict: workspace dependency changed')) {
           continue;
         }

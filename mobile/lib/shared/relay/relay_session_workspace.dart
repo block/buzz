@@ -1,51 +1,27 @@
 part of 'relay_session.dart';
 
-extension WorkspaceRelay on RelaySessionNotifier {
-  Future<bool> supportsWorkspaceFiling() async {
-    final config = _snapshotConfig;
-    final response = await _httpQueryClient.sendBounded(
-      http.Request('GET', Uri.parse(config.baseUrl).resolve('/'))
-        ..headers['Accept'] = 'application/nostr+json',
-      maxBytes: 64 * 1024,
-      call: null,
-      timeout: const Duration(seconds: 8),
-      decorate: (client, active) => HostedRelayHttpClient(
-        _snapshotAuth,
-        config,
-        inner: client,
-        canSend: () =>
-            active() &&
-            !_disposed &&
-            !_ageRestricted &&
-            config.isSameCommunity(_snapshotConfig),
-      ),
+final workspaceCapabilitiesProvider =
+    NotifierProvider<WorkspaceCapabilities, Map<String, bool>>(
+      WorkspaceCapabilities.new,
     );
-    if (response.statusCode >= 500 || response.statusCode == 429) {
-      throw StateError('Relay discovery is unavailable.');
-    }
-    if (response.statusCode != 200 ||
-        _disposed ||
-        !config.isSameCommunity(_snapshotConfig)) {
-      return false;
-    }
-    final info = jsonDecode(
-      relayResponseText(
-        response.bodyBytes,
-        response.headers['content-type'],
-        maxInflatedBytes: 64 * 1024,
-      ),
-    );
-    return info is Map &&
-        info['supported_extensions'] is List &&
-        (info['supported_extensions'] as List).contains(
-          'buzz-workspace-cas-v1',
-        );
-  }
 
+class WorkspaceCapabilities extends Notifier<Map<String, bool>> {
+  @override
+  Map<String, bool> build() => {};
+
+  void observe(String origin, dynamic info) {
+    final extensions = info is Map ? info['supported_extensions'] : null;
+    final supported =
+        extensions is List && extensions.contains('buzz-workspace-cas-v1');
+    if (state[origin] != supported) state = {...state, origin: supported};
+  }
+}
+
+extension WorkspaceRelay on RelaySessionNotifier {
   Future<NostrEvent> publishWorkspace({
     required String content,
     required String revision,
-    required String soloCoordinate,
+    required String? soloCoordinate,
     required String? teamRevision,
     required String? soloRevision,
     required int createdAt,
@@ -66,8 +42,10 @@ extension WorkspaceRelay on RelaySessionNotifier {
         ['d', 'channel-workspaces'],
         ['t', 'channel-workspaces'],
         ['expected-revision', revision],
-        ['expected-team', 'channel-sections', teamRevision ?? '-'],
-        ['expected-solo', soloCoordinate, soloRevision ?? '-'],
+        if (soloCoordinate != null)
+          ['expected-team', 'channel-sections', teamRevision ?? '-'],
+        if (soloCoordinate != null)
+          ['expected-solo', soloCoordinate, soloRevision ?? '-'],
       ],
       createdAt: createdAt,
       returnSignedEvent: true,

@@ -190,7 +190,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   /// Throws if discovery, completeness, scope or event validation fails.
   Future<List<NostrEvent>> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) => _fetchReadStateSnapshot(timeout: timeout);
+  }) => _fetchReadStateSnapshot(ref, timeout);
 
   /// Finds people by profile name, for typeahead surfaces.
   ///

@@ -150,10 +150,20 @@ Future<Channel> _createMeChat(
   (head == null ? const MeGroups() : sync.decode(head))
       .place(channelId, group: filing())
       .encode(sync.community);
+  var filedInLegacy = false;
+  MeGroups placeChat(MeGroups current) {
+    final group = filing();
+    filedInLegacy = group != null;
+    return current.place(channelId, group: group);
+  }
+
   return intent.complete<Channel>(
     sync,
     rememberWorkspace: () async {
-      if (project != null) {
+      if (project != null &&
+          !filedInLegacy &&
+          !container.read(channelSectionsProvider).editable &&
+          container.read(channelSectionsProvider).supportsFiling) {
         sync.check();
         await container
             .read(channelSectionsProvider.notifier)
@@ -193,6 +203,8 @@ Future<Channel> _createMeChat(
       if (latest == null) return false;
       final groups = sync.decode(latest);
       final group = filing();
+      filedInLegacy =
+          project != null && groups.assignments[channelId] == project;
       return groups.channels.contains(channelId) &&
           (group == null || groups.assignments[channelId] == group);
     },
@@ -200,16 +212,10 @@ Future<Channel> _createMeChat(
     place: () async {
       bool mayFile() => ref.read(channelSectionsProvider).editable;
       try {
-        await sync.update(
-          mayFile: mayFile,
-          (current) => current.place(channelId, group: filing()),
-        );
+        await sync.update(placeChat, mayFile: mayFile);
       } on MeFilingClosed {
         // The lock landed mid-send. Place the chat without the filing.
-        await sync.update(
-          mayFile: mayFile,
-          (current) => current.place(channelId, group: filing()),
-        );
+        await sync.update(placeChat, mayFile: mayFile);
       }
     },
   );

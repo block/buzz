@@ -49,6 +49,11 @@ useMeWorkspace(
           (s) => s.pendingFilings.contains(channelId),
         ),
       );
+  final error = unified
+      ? ref.watch(
+          channelSectionsProvider.select((s) => s.filingErrors[channelId]),
+        )
+      : null;
   final layout = unified ? ref.watch(sidebarLayoutProvider) : null;
   final current = channelId == null
       ? selected
@@ -79,12 +84,13 @@ useMeWorkspace(
     try {
       sync.check();
       final project = picked.isEmpty ? null : picked;
+      if (unified && project == current && !pending) return;
       if (channelId == null) {
         onSelected?.call(project);
       } else if (unified) {
         await ref
             .read(channelSectionsProvider.notifier)
-            .fileSoloChat(channelId, project);
+            .fileSoloChat(channelId, project, current);
       } else {
         await sync.update(
           mayFile: () => ref.read(channelSectionsProvider).editable,
@@ -119,11 +125,13 @@ useMeWorkspace(
       (unified || groups != null || groupState?.hasError == true);
   return (
     busy: busy.value,
-    name: pending
-        ? 'Workspace change pending'
-        : current == null
-        ? 'No workspace'
-        : name ?? 'Unavailable workspace',
+    name:
+        error ??
+        (pending
+            ? 'Workspace change pending'
+            : current == null
+            ? 'No workspace'
+            : name ?? 'Unavailable workspace'),
     openPicker: !available
         ? null
         : ({MeSettingsPresenter? present}) async {

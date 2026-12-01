@@ -543,7 +543,20 @@ void main() {
       relay.writerQueries.where((c) => c == 'channel-workspaces'),
       hasLength(1),
     );
+    expect(relay.published.last.getTagValue('expected-team'), isNull);
+    expect(relay.published.last.getTagValue('expected-solo'), isNull);
+    final reads = relay.writerQueries.length;
+    final writes = relay.published.length;
+    await tester.longPress(inList('solo-plan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Change workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Later').last);
+    await tester.pumpAndSettle();
+    expect(relay.writerQueries, hasLength(reads));
+    expect(relay.published, hasLength(writes));
     relay.supportsWorkspaceFiling = false;
+    await relay.session.fetchReadStateSnapshot();
     container.invalidate(channelSectionsProvider);
     await tester.pumpAndSettle();
     expect(container.read(channelSectionsProvider).supportsFiling, false);
@@ -554,8 +567,22 @@ void main() {
       container.read(channelSectionsProvider).pendingFilings,
       contains('solo-scratch'),
     );
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('another', 'later');
+    final newer = relay.decrypt(relay.published.last) as Map;
+    newer['assignments']['another'] = 'launch';
+    relay.stored.removeWhere((e) => e.getTagValue('d') == 'channel-workspaces');
+    relay.stored.add(
+      relay.event(
+        'channel-workspaces',
+        newer,
+        relay.published.last.createdAt + 1,
+      ),
+    );
     final sends = relay.published.length;
     relay.supportsWorkspaceFiling = true;
+    await relay.session.fetchReadStateSnapshot();
     container.invalidate(channelSectionsProvider);
     await tester.pumpAndSettle();
     expect(container.read(channelSectionsProvider).supportsFiling, true);
@@ -564,6 +591,14 @@ void main() {
       (relay.decrypt(relay.published.last)
           as Map)['assignments']['solo-scratch'],
       'later',
+    );
+    expect(
+      (relay.decrypt(relay.published.last) as Map)['assignments']['another'],
+      'launch',
+    );
+    expect(
+      container.read(channelSectionsProvider).filingErrors,
+      contains('another'),
     );
     expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
     await tester.pumpWidget(const SizedBox());
