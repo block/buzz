@@ -48,6 +48,30 @@ async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
         .map_err(Into::into)
 }
 
+/// Publish the search outbox's depth and index lag every
+/// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
+/// point in the first interval so a fleet restart does not sample in step.
+/// Only while `leading`: the relay holding the indexer lease samples for
+/// the fleet.
+async fn sample_search_outbox(
+    pool: sqlx::PgPool,
+    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
+    tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if !leading.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        if let Err(error) = buzz_search::outbox_metrics::record(&pool).await {
+            warn!(error_kind = %error.kind(), "search outbox sample failed");
+        }
+    }
+}
+
 /// The search pool. Search is lag-tolerant, so it prefers the read replica
 /// when one is configured. Like the main read pool it is lazy, so a reader
 /// that is down at boot fails searches, not startup, and it waits no longer
@@ -311,6 +335,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         push_enabled = config.push_enabled,
         "Config loaded"
     );
+    info!(
+        mode = buzz_relay::nip_fi_config::mode_name(config.nip_fi.mode),
+        enforce_percent = config.nip_fi.enforce_percent,
+        "NIP-FI config loaded"
+    );
 
     let usage_interval_secs = usage_metrics_interval_secs();
     let metrics_refresh_interval_secs =
@@ -410,26 +439,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     info!("Community deletion serving fences verified");
     step.finish();
 
-    // Freshness fence probe: cursor pages route to the replica only for
-    // history the probe has verified as fully replayed. Deliberately AFTER
-    // the migration decision: spawn_fence_probe first verifies the
-    // commit-time floor guard (catalog shape + observed behavior through the
-    // armed pool) against the live schema, so a relay running with
-    // BUZZ_AUTO_MIGRATE off and migration 0021 unapplied can never open the
-    // fence over an unenforced floor. Verification failure is loud but
-    // non-fatal: the fence stays closed and every cursor page routes to the
-    // writer.
-    let mut step = StepTimer::start(StartupStep::ReplicaFenceProbe);
-    match db.spawn_fence_probe().await {
-        Ok(true) => info!("Replica fence probe started (floor guard verified)"),
-        Ok(false) => {}
-        Err(e) => {
-            step.degrade();
-            error!(
-                "Replica fence disabled — floor guard verification failed: {e}. \
-                 All cursor reads stay on the writer."
-            );
-        }
+    // The ordered heartbeat probe opens replica routing only after a
+    // successful sample. Errors keep cursor reads on the writer.
+    let step = StepTimer::start(StartupStep::ReplicaFenceProbe);
+    if db.spawn_fence_probe() {
+        info!("Replica fence probe started");
     }
     step.finish();
 
@@ -642,10 +656,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // command; every pod merges the deny entry and closes matching sessions.
     // Subscribe before the Redis subscriber starts so messages buffer (up to the
     // channel capacity) instead of being dropped until the consumer below runs.
-    let mut nip_fi_disconnect_rx = pubsub.subscribe_nip_fi_disconnect();
+    let nip_fi_disconnect_rx = pubsub.subscribe_nip_fi_disconnect();
+    let nip_fi_subscription = pubsub.watch_nip_fi_subscription();
     let pubsub_for_nip_fi = Arc::clone(&pubsub);
-    let nip_fi_channels =
-        buzz_relay::api::nip_fi::disconnect_subscribe_channels(config.nip_fi.mode);
+    let nip_fi_channels = buzz_relay::api::nip_fi::disconnect_subscribe_channels(
+        config.nip_fi.mode,
+        config.nip_fi.accept_shadow_disconnects,
+    );
     tokio::spawn(async move {
         pubsub_for_nip_fi
             .run_nip_fi_disconnect_subscriber(nip_fi_channels)
@@ -660,11 +677,41 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // same Postgres over its own pool (see `connect_search_pool`).
     let search_pool = connect_search_pool(&db_config)?;
     let search_metrics_pool = search_pool.clone();
-    let search = SearchService::new(search_pool);
+
+    // With an OpenSearch address, admission queues searchable events in the
+    // search outbox, the indexer (spawned below) drains it, and the
+    // `search.backend` flag chooses for the whole relay whether searches use
+    // Postgres, shadow OpenSearch, or OpenSearch. Without one, Postgres
+    // serves every search and the flag is never read.
+    let search_index = match &config.opensearch {
+        Some(opensearch) => {
+            let index = buzz_search::opensearch::SearchIndex::new(opensearch)
+                .map_err(|e| anyhow::anyhow!("OpenSearch client: {}", e.kind()))?;
+            buzz_db::search_outbox::enable(db.pool())
+                .await
+                .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
+            info!(url = %opensearch.url, "search outbox enabled");
+            Some(index)
+        }
+        None => None,
+    };
+    let search = match &search_index {
+        Some(index) => SearchService::with_opensearch_switch(
+            search_pool,
+            index.clone(),
+            feature_flags.shared_evaluator(),
+        ),
+        None => SearchService::new(search_pool),
+    };
     info!(
         replica = config.read_database_url.is_some(),
-        "Search service ready (Postgres FTS)"
+        opensearch = search_index.is_some(),
+        "Search service ready"
     );
+    let search_indexer = search_index.map(|index| {
+        buzz_search::indexer::Indexer::new(db.clone(), index)
+            .with_workers(config.search_indexer_workers)
+    });
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -708,6 +755,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 &nip_fi.command_configs,
             )
             .map_err(|e| anyhow::anyhow!("NIP-FI startup failed: {e}"))?;
+            // Closed until the consumer below restores it from Redis.
+            if let Some(deny_map) = app_state.nip_fi_deny_map.as_deref() {
+                deny_map.begin_restore();
+            }
         } else if nip_fi.mode.evaluates() {
             return Err(anyhow::anyhow!(
                 "NIP-FI: failed to construct JWKS key source \
@@ -1151,6 +1202,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("storage-usage delivery worker started");
     }
 
+    if let Some(indexer) = search_indexer {
+        let leading = indexer.leading();
+        tokio::spawn(indexer.run());
+        info!("search indexer started");
+        tokio::spawn(sample_search_outbox(state.db.pool().clone(), leading));
+    }
+
     // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
     // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
     // run the worker concurrently without double-delivery.
@@ -1381,46 +1439,23 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         tokio::spawn(Arc::clone(&state).run_conn_control_consumer(rx));
     }
 
-    // Cross-pod NIP-FI disconnect consumer: receive deny entries from remote
-    // pods, merge them into the local deny map (same max(until) rule), and
-    // close any matching sessions.  Every pod subscribes; the publishing pod
-    // also receives its own message and applies it — this is idempotent because
-    // the deny entry was already inserted locally before the publish.
-    //
-    // The consumer delegates to `apply_nip_fi_disconnect` which owns all
-    // validation, merge, and session-close logic.  This keeps the loop body
-    // minimal and makes the exact production path testable end-to-end.
+    // NIP-FI deny restoration + cross-pod consumer.  One task owns both: it
+    // keeps admission closed until the deny map is restored from Redis for
+    // the current subscription, applies remote deny entries (same max(until)
+    // rule, closing matching sessions), and restores again after any lost
+    // subscription or lag.  See `run_nip_fi_disconnect_consumer`.
     {
-        let state_for_nip_fi = Arc::clone(&state);
-        let nip_fi_mode = state.config.nip_fi.mode;
-        tokio::spawn(async move {
-            loop {
-                match nip_fi_disconnect_rx.recv().await {
-                    Ok(msg) => {
-                        let now = chrono::Utc::now();
-                        buzz_relay::api::nip_fi::apply_nip_fi_disconnect(
-                            &state_for_nip_fi,
-                            &msg,
-                            now,
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        buzz_relay::api::nip_fi::count_disconnect_event(
-                            nip_fi_mode,
-                            "buzz_nip_fi_disconnect_lag_total",
-                            "cross_pod",
-                            "lag",
-                            n,
-                        );
-                        tracing::warn!("NIP-FI disconnect consumer lagged by {n} messages");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::error!("NIP-FI disconnect broadcast channel closed");
-                        break;
-                    }
-                }
-            }
-        });
+        let sources = buzz_relay::api::nip_fi::restore_sources(
+            state.redis_pool.clone(),
+            state.config.nip_fi.mode,
+            state.config.nip_fi.accept_shadow_disconnects,
+        );
+        tokio::spawn(buzz_relay::api::nip_fi::run_nip_fi_disconnect_consumer(
+            Arc::clone(&state),
+            nip_fi_disconnect_rx,
+            nip_fi_subscription,
+            sources,
+        ));
     }
 
     let router = build_router(Arc::clone(&state));
@@ -2332,7 +2367,8 @@ fn emit_in_memory_usage_metrics(state: &AppState) {
 }
 
 /// Run one usage-metrics tick. Every pod emits its own in-memory gauges, while
-/// one leader reaps expired invites and publishes the stored storage snapshot.
+/// one leader reaps expired invites and erased pin command records and
+/// publishes the stored storage snapshot.
 async fn run_usage_metrics_tick(
     state: &AppState,
     leader: &mut Option<buzz_db::SessionLeader>,
@@ -2369,6 +2405,15 @@ async fn run_usage_metrics_tick(
             Ok(_) => {}
             Err(error) => {
                 warn!(error = %error, "failed to reap expired relay invites");
+            }
+        }
+        match state.db.reap_expired_pin_command_records().await {
+            Ok(removed) if removed > 0 => {
+                info!(removed, "reaped expired pin command records");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(error = %error, "failed to reap expired pin command records");
             }
         }
         run_storage_sweep_tick(state).await;
@@ -2766,18 +2811,16 @@ mod tests {
         assert_eq!(aggregate_audit_failures(&counters), 1);
         // Each per-table attempt, including the one inside maintenance, still has
         // its own error outcome.
-        for table in ["events", "delivery_log"] {
-            let errors: u64 = counters
-                .iter()
-                .filter(|(name, labels, _)| {
-                    name == "buzz_partition_audit_runs_total"
-                        && labels.contains(&("table".to_string(), table.to_string()))
-                        && labels.contains(&("outcome".to_string(), "error".to_string()))
-                })
-                .map(|(_, _, value)| value)
-                .sum();
-            assert_eq!(errors, 2, "{table}");
-        }
+        let errors: u64 = counters
+            .iter()
+            .filter(|(name, labels, _)| {
+                name == "buzz_partition_audit_runs_total"
+                    && labels.contains(&("table".to_string(), "events".to_string()))
+                    && labels.contains(&("outcome".to_string(), "error".to_string()))
+            })
+            .map(|(_, _, value)| value)
+            .sum();
+        assert_eq!(errors, 2, "events");
     }
 
     #[test]

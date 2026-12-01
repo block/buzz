@@ -34,6 +34,8 @@ import '../channels/channel_management_provider.dart';
 import '../channels/channels_provider.dart';
 import '../channels/small_avatar.dart';
 import '../channels/message_content.dart';
+import '../channels/message_content/preview_text.dart'
+    show messagePreviewIdentityKeys;
 import '../channels/date_formatters.dart';
 import '../forum/forum_thread_page.dart';
 import '../profile/profile_provider.dart';
@@ -46,24 +48,9 @@ part 'search_page/message_tile.dart';
 
 enum _SearchFilter { all, messages, channels, people }
 
-const _searchIdleFieldHeight = 48.0;
-const _searchIdleTextSize = 15.0;
-const _searchFieldVerticalPadding = Grid.xxs;
 const _searchFilterChipVerticalPadding = Grid.xxs;
 const _searchFilterBarVerticalPadding = Grid.xxs;
 const _searchHeaderFiltersMinHeight = Grid.xl;
-
-double _idleSearchFieldHeight(BuildContext context) {
-  final scaledFontSize = MediaQuery.textScalerOf(
-    context,
-  ).scale(_searchIdleTextSize);
-  final contentHeight =
-      scaledFontSize * (20 / _searchIdleTextSize) +
-      _searchFieldVerticalPadding * 2;
-  return contentHeight > _searchIdleFieldHeight
-      ? contentHeight
-      : _searchIdleFieldHeight;
-}
 
 double _searchHeaderFiltersHeight(BuildContext context) {
   const style = filterChipTextStyle;
@@ -99,7 +86,7 @@ class SearchPage extends HookConsumerWidget {
     final searchSurfaceColor = navigationSearchSurface(context);
     final searchPrimaryColor = navigationPrimaryForeground(context);
     final searchPlaceholderColor = navigationSecondaryForeground(context);
-    final fieldHeight = _idleSearchFieldHeight(context);
+    final fieldHeight = buzzSearchPageFieldHeight(context);
     final filtersHeight = nativeIos
         ? (MediaQuery.textScalerOf(context).scale(16) * 1.4 + 16).clamp(
                 48.0,
@@ -153,6 +140,14 @@ class SearchPage extends HookConsumerWidget {
     final toolbar = DuoToolbarScope.maybeOf(context);
     final hasStrip = toolbar?.strip != null;
     final compactDuo = hasStrip && isCompactDuoWindow(context);
+    final expandedIos =
+        nativeIos &&
+        usesConversationPanes(
+          context,
+          strip: toolbar?.strip,
+          windowSize:
+              View.of(context).physicalSize / View.of(context).devicePixelRatio,
+        );
     return DuoToolbarPortal(
       strip: toolbar?.strip,
       active:
@@ -192,7 +187,11 @@ class SearchPage extends HookConsumerWidget {
                       Padding(
                         padding: EdgeInsets.fromLTRB(
                           Grid.gutter,
-                          compactDuo ? Grid.xs : Grid.half,
+                          expandedIos
+                              ? Grid.twelve
+                              : compactDuo
+                              ? Grid.xs
+                              : Grid.half,
                           Grid.gutter,
                           Grid.xxs,
                         ),
@@ -216,6 +215,7 @@ class SearchPage extends HookConsumerWidget {
                                     tooltip: 'Close search',
                                     onPressed: closeSearch,
                                     style: IconButton.styleFrom(
+                                      side: context.navigationControlStroke,
                                       backgroundColor: searchSurfaceColor,
                                       foregroundColor: searchPrimaryColor,
                                     ),

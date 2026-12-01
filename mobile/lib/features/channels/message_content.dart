@@ -3,6 +3,7 @@ import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 
 import 'dart:async';
 import 'dart:convert';
+
 import '../../shared/widgets/ios_media_carousel.dart';
 import '../../shared/widgets/message_attachment_corners.dart';
 
@@ -54,6 +55,7 @@ import 'message_content/edited_marker.dart';
 import 'message_content/buzz_link_label.dart';
 import 'message_content/channel_token_pattern.dart';
 import 'message_mention_pill.dart';
+import 'mentions/mention_candidates_provider.dart';
 import 'message_gallery.dart';
 import 'message_gallery_frame.dart';
 import 'message_long_press_region.dart';
@@ -71,6 +73,7 @@ part 'message_content/inline_components.dart';
 part 'message_content/token_pill.dart';
 part 'message_content/video_preview.dart';
 part 'message_content/link_actions.dart';
+part 'message_content/code_block.dart';
 
 typedef OpenDownloadedFile =
     Future<void> Function(
@@ -232,7 +235,13 @@ class MessageContent extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final markdownTheme = GptMarkdownTheme.of(context);
-    final chatColors = ChatColors.of(context);
+    final resolvedChatColors = ChatColors.of(context);
+    // The fallback palette is newly allocated; keep the nested theme stable so
+    // unchanged messages do not reparse their Markdown on parent rebuilds.
+    final chatColors = useMemoized(() => resolvedChatColors, [
+      resolvedChatColors.outgoing,
+      resolvedChatColors.foreground,
+    ]);
     final ownTextColor = chatColors.foreground;
     // Own-bubble links share the bubble ink; markdown marks them by underline.
     final linkColor = ownMessage ? ownTextColor : context.colors.tertiary;
@@ -269,9 +278,9 @@ class MessageContent extends HookConsumerWidget {
                   color: context.colors.onSurface,
                 ))
             ?.copyWith(color: bubble && ownMessage ? ownTextColor : null);
-    final resolvedMentionNames = mentionNames;
     final signedMentionPubkeys = mentionedPubkeysFromTags(tags);
-    final mentionBindings = renderedMentionBindings(
+    final (resolvedMentionNames, mentionBindings) = _resolveTaggedMentions(
+      ref,
       content,
       mentionNames,
       signedMentionPubkeys,
@@ -363,6 +372,10 @@ class MessageContent extends HookConsumerWidget {
             height: kEmojiOnlyHeight,
           )
         : baseTextStyle;
+    // Sized from the body before any emoji-only scaling.
+    final codeFontSize =
+        (baseTextStyle?.fontSize ?? messageBodyTextStyle.fontSize!) *
+        CodeStyle.fontSizeFactor;
     final inlineCustomEmojiSize = emojiOnly
         ? kEmojiOnlyCustomEmojiSize
         : kCustomEmojiInlineSize;
@@ -393,9 +406,10 @@ class MessageContent extends HookConsumerWidget {
         }
         return segment;
       });
-    }, [markdownContent, mentionPresentationKey]);
+    }, [markdownContent, mentionPresentationKey, mentionLabels]);
 
     final inlinePatterns = _useMessageInlinePatterns(
+      ownBubble: bubble && ownMessage,
       content: content,
       finalContent: finalContent,
       mentionNames: resolvedMentionNames,
@@ -452,12 +466,14 @@ class MessageContent extends HookConsumerWidget {
           codeBuilder: (context, name, code, closed) => _MessageCodeBlock(
             name: name,
             code: code,
+            // Inline code scales with the body text, so the fence does too.
+            fontSize: codeFontSize,
             bubble: bubble,
             ink: bubble && ownMessage ? ownTextColor : null,
           ),
           // Chips, media links and taps are handled in _buildLink, so the
           // package's own tap is not used.
-          inlineLinkBuilder: (link) => _buildLink(
+          inlineLinkBuilder: (link) => _buildMentionOrLink(
             link,
             ref,
             unmaskInlinePatterns(link.url),
@@ -545,15 +561,19 @@ class MessageContent extends HookConsumerWidget {
                           shape: const _MessageBubbleShape(),
                           child: Padding(
                             padding: EdgeInsets.fromLTRB(
-                              Grid.xs,
-                              Grid.xxs,
-                              Grid.xs,
+                              messageBubbleHorizontalInset,
+                              messageBubbleVerticalInset,
+                              messageBubbleHorizontalInset,
                               hasReactions && index == segments.length - 1
                                   ? Grid.xs
-                                  : Grid.xxs,
+                                  : messageBubbleVerticalInset,
                             ),
                             child: Theme(
                               data: Theme.of(context).copyWith(
+                                extensions: [
+                                  ...Theme.of(context).extensions.values,
+                                  chatColors,
+                                ],
                                 colorScheme: context.colors.copyWith(
                                   primary: linkColor,
                                 ),
@@ -586,19 +606,12 @@ class MessageContent extends HookConsumerWidget {
           : CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (bubble)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Grid.xs),
-            child: Text(
-              '${trailingGallery.items.length} ${trailingGallery.items.any((item) => item.isVideo) ? 'attachments' : 'photos'}',
-              key: const ValueKey('message-media-stack-count'),
-              style: context.textTheme.labelSmall?.copyWith(
-                color: context.colors.onSurfaceVariant,
-              ),
-            ),
-          ),
+        if (bubble) _MessageImageStackCount(items: trailingGallery.items),
         if (trailingGallery.content.trim().isNotEmpty) markdown,
         MessageReplyDragTarget(
+          // The photo stack is narrower than the row it aligns itself in, so
+          // it marks its own deck for the long press.
+          opensActions: !bubble,
           child: MessageAttachmentCorners(
             borderRadius: _attachmentCorners(
               start: bubbleStart && trailingGallery.content.trim().isEmpty,
@@ -1046,138 +1059,6 @@ class _MediaPreviewFallback extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _MessageCodeBlock extends HookWidget {
-  final String name;
-  final String code;
-
-  /// Whether the block sits inside a message bubble.
-  final bool bubble;
-
-  /// Text color on an accent bubble; null keeps the neutral highlighted card.
-  final Color? ink;
-
-  const _MessageCodeBlock({
-    required this.name,
-    required this.code,
-    this.bubble = false,
-    this.ink,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isCopied = useState(false);
-
-    Future<void> handleCopy() async {
-      await copyToClipboard(context, code, message: 'Code copied');
-      if (!context.mounted) return;
-      isCopied.value = true;
-      Future.delayed(const Duration(seconds: 2), () {
-        if (context.mounted) isCopied.value = false;
-      });
-    }
-
-    final ink = this.ink;
-    // A fence's closing newline would otherwise render as a blank last line.
-    final shownCode = code.trimRight();
-    final codeBaseStyle = TextStyle(
-      fontFamily: CodeStyle.fontFamily,
-      fontSize: CodeStyle.fontSize,
-      height: CodeStyle.lineHeight,
-      color: ink ?? context.colors.onSurface,
-    );
-    final isDark = context.theme.brightness == Brightness.dark;
-    final codeTheme = isDark ? highlightDarkTheme : highlightLightTheme;
-    // Syntax colors are tuned for neutral cards and lose contrast on accents.
-    final codeSpans = useMemoized(
-      () => ink == null
-          ? highlightCode(shownCode, name, codeTheme, codeBaseStyle)
-          : [TextSpan(text: shownCode)],
-      [code, name, isDark, ink],
-    );
-    return Container(
-      // In a bubble, the vertical margin brings the bubble's 8px vertical
-      // padding up to its 16px side padding, so the block is inset evenly and
-      // its corners stay concentric with the bubble's.
-      margin: bubble
-          ? const EdgeInsets.symmetric(vertical: Grid.xs - Grid.xxs)
-          : const EdgeInsets.only(top: Grid.half),
-      decoration: BoxDecoration(
-        color: ink == null
-            ? CodeStyle.background(context.colors)
-            : chatCodeTint(ink, 0.14),
-        borderRadius: BorderRadius.circular(
-          bubble ? Radii.container - Grid.xs : 12,
-        ),
-        border: Border.all(
-          color:
-              ink?.withValues(alpha: 0.24) ?? CodeStyle.border(context.colors),
-        ),
-      ),
-      child: Stack(
-        children: [
-          // Even 12px insets; the right side also reserves the copy button.
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              Grid.twelve,
-              Grid.twelve,
-              Grid.twelve + 28,
-              Grid.twelve,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (name.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: Grid.half),
-                    child: Text(
-                      name,
-                      style: context.textTheme.labelSmall?.copyWith(
-                        color: ink ?? context.colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: RichText(
-                    softWrap: false,
-                    text: TextSpan(style: codeBaseStyle, children: codeSpans),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Positioned(
-            top: Grid.half + Grid.quarter,
-            right: Grid.half + Grid.quarter,
-            child: SizedBox(
-              width: 28,
-              height: 28,
-              child: IconButton(
-                onPressed: handleCopy,
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: Icon(
-                  isCopied.value ? BuzzIcons.check : BuzzIcons.copy,
-                  size: 14,
-                  color:
-                      ink ??
-                      (isCopied.value
-                          ? context.colors.primary
-                          : context.colors.onSurfaceVariant),
-                ),
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }

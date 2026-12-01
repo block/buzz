@@ -16,8 +16,6 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/features/profile/profile_setup_page.dart';
 import 'package:buzz/features/profile/profile_setup_avatar_editor.dart';
 import 'package:buzz/features/profile/profile_avatar_draft.dart';
-import 'package:buzz/shared/emoji/emoji_avatar.dart';
-import 'package:buzz/shared/widgets/playing_avatar_image.dart';
 import 'package:buzz/features/pairing/pairing_page.dart';
 import 'package:buzz/hosted_app_gate.dart';
 import 'package:buzz/onboarding_app_entry.dart';
@@ -348,44 +346,53 @@ void main() {
     });
   }
 
-  journey('linked account without backup imports its key without replacing it', (
-    tester,
-    f,
-  ) async {
-    await f.initialize(localIdentity: false);
-    f.offerProfile = false;
-    await f.mount(tester);
-    // Account restoration may resume independently of the Add choices.
-    await f.flow.signInAccount();
-    await f.settle(tester);
-    expect(f.flow.stage, HostedFlowStage.setupIdentity);
-    expect(f.probes, isEmpty);
-    expect(find.text('Create my Buzz identity'), findsNothing);
-    expect(find.text('Import existing identity'), findsOneWidget);
-    await f.tap(tester, 'Import existing identity');
-    await tester.enterText(
-      find.byType(TextField).hitTestable(),
-      f.secondKeys.nsec,
+  for (final hasUnrelatedBackup in [false, true]) {
+    journey(
+      'linked account imports its missing key (unrelated backup: $hasUnrelatedBackup)',
+      (tester, f) async {
+        await f.initialize(localIdentity: false);
+        f.offerProfile = false;
+        if (hasUnrelatedBackup) f.cloudKeys.add(f.secondKeys);
+        await f.mount(tester);
+        // Account restoration may resume independently of the Add choices.
+        await f.flow.signInAccount();
+        await f.settle(tester);
+        expect(f.flow.stage, HostedFlowStage.setupIdentity);
+        expect(f.probes, isEmpty);
+        expect(find.text('Create my Buzz identity'), findsNothing);
+        expect(find.text('Import existing identity'), findsOneWidget);
+        await f.tap(tester, 'Import existing identity');
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.secondKeys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(
+          find.text(
+            'This key doesn’t match the identity linked to your Builderlab account.',
+          ),
+          findsOneWidget,
+        );
+        expect(await f.store.read(), isNull);
+        expect(f.bound, f.keys.public);
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.keys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(await f.store.read(), isNull);
+        await f.tap(tester, 'Back up and continue');
+        expect((await f.store.read())!.pubkey, f.keys.public);
+        expect((await f.store.read())!.backup, isNotNull);
+        expect(
+          f.requests.where((r) => r.url.path.endsWith('/recovery')),
+          isEmpty,
+        );
+      },
     );
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(
-      find.text(
-        'This key doesn’t match the identity linked to your Builderlab account.',
-      ),
-      findsOneWidget,
-    );
-    expect(await f.store.read(), isNull);
-    expect(f.bound, f.keys.public);
-    await tester.enterText(find.byType(TextField).hitTestable(), f.keys.nsec);
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(await f.store.read(), isNull);
-    await f.tap(tester, 'Back up and continue');
-    expect((await f.store.read())!.pubkey, f.keys.public);
-    expect((await f.store.read())!.backup, isNotNull);
-    expect(f.requests.where((r) => r.url.path.endsWith('/recovery')), isEmpty);
-  });
+  }
 
   journey('system Back leaves community link entry', (tester, f) async {
     await f.initialize();
@@ -466,16 +473,20 @@ void main() {
         expect(f.profileWrites, isEmpty);
         await tester.tap(find.byTooltip('Add profile photo'));
         await f.settle(tester);
-        final url = emojiAvatarDataUrl('🐝', 0xFFFFE75C);
+        final bytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        );
         Navigator.of(
           tester.element(find.byType(ProfileSetupAvatarEditor)),
-        ).pop(ProfileUrlAvatarDraft(url));
+        ).pop(ProfileImageAvatarDraft(bytes));
         await f.settle(tester);
         expect(
-          tester
-              .widget<PlayingAvatarImage>(find.byType(PlayingAvatarImage))
-              .imageUrl,
-          url,
+          (tester
+                      .widget<CircleAvatar>(find.byType(CircleAvatar))
+                      .backgroundImage!
+                  as MemoryImage)
+              .bytes,
+          bytes,
         );
         await tester.tap(find.byTooltip('Back'));
         await f.settle(tester);
@@ -496,7 +507,12 @@ void main() {
         expect(find.byTooltip('Edit profile photo'), findsOneWidget);
         await f.tap(tester, skipAvatar ? 'Skip' : 'Continue');
         expect(f.profileWrites, ['Draft Person']);
-        expect(f.profileAvatars, skipAvatar ? isEmpty : [url]);
+        expect(
+          f.profileAvatars,
+          skipAvatar ? isEmpty : ['https://media.example/avatar.png'],
+        );
+        // The failed save already uploaded the image; the retry reuses it.
+        expect(f.avatarUploads, 1);
       },
     );
   }
@@ -690,7 +706,7 @@ void main() {
       expect(f.socketHeaders.length, greaterThan(connects));
       expect(
         f.socketHeaders.last['Nostr-Federated-Identity'],
-        'Bearer organization-assertion',
+        f.bearer('organization-assertion'),
       );
       expect(
         f.container.read(relaySessionProvider).status,
@@ -758,8 +774,12 @@ void main() {
 
       // Unreachable discovery fails transiently, never as a denial.
       f.nipFiRequired = null;
+      final connects = f.socketHeaders.length;
       await session.reconnect();
       await f.settle(tester);
+      // A new connection waits for discovery instead of guessing from the
+      // last answer, so no socket opens during the outage.
+      expect(f.socketHeaders, hasLength(connects));
       expect(f.container.read(hostedRelayAuthProvider).failure, isNull);
       // Requests keep the last answer instead of failing with discovery.
       await session.queryRelay(const []);
@@ -773,13 +793,13 @@ void main() {
       await f.settle(tester);
       expect(f.discoveries, greaterThan(discoveries));
       expect(f.socketHeaders.last, {
-        'Nostr-Federated-Identity': 'Bearer synthetic-assertion',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
       expect(f.sent('/identity/assertions'), hasLength(1));
       await session.queryRelay(const []);
       expect(f.sent('/identity/assertions'), hasLength(1));
       expect(auth.cachedHeaders(config), {
-        'Nostr-Federated-Identity': 'Bearer synthetic-assertion',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
     },
     requiresAuthDomain: true,
@@ -888,7 +908,7 @@ void main() {
         expect(
           request.headers['Nostr-Federated-Identity'],
           origin.contains('communities.buzz.xyz')
-              ? 'Bearer synthetic-assertion'
+              ? f.bearer('synthetic-assertion')
               : isNull,
         );
         if (origin.contains('communities.buzz.xyz')) {
@@ -933,6 +953,7 @@ void main() {
         findsOneWidget,
       );
       expect(f.sent('/identity/assertions'), hasLength(beforeWrongAccount));
+      expect(find.textContaining("device's clock"), findsNothing);
       expect(f.bound, isNull);
       expect(await f.store.read(), isNull);
       expect((await f.storage.loadAll()).single.nsec, community.nsec);
@@ -961,6 +982,24 @@ void main() {
       expect((await f.storage.loadAll()).single.nsec, community.nsec);
       expect(await f.storage.loadActiveId(), community.id);
       expect((await f.store.read())!.pubkey, f.keys.public);
+      // An issuer refusal whose `Date` is 10 minutes off explains itself.
+      f.denyAssertion = true;
+      f.denialDate = DateTime.now().add(const Duration(minutes: 10));
+      f.assertionNow = f.assertionNow.add(const Duration(minutes: 6));
+      await session.reconnect();
+      await f.settle(tester);
+      expect(
+        find.text(
+          'This account cannot reconnect to this community with its saved key.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining("Your device's clock looks about 10 minutes off"),
+        findsOneWidget,
+      );
+      f.denyAssertion = false;
+      f.denialDate = null;
       for (final path in [
         '/status',
         '/enrollment',

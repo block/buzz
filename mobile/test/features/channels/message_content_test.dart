@@ -55,7 +55,10 @@ Widget _testable(
   ThemeData? theme,
 }) {
   return ProviderScope(
-    overrides: overrides,
+    overrides: [
+      appLifecycleProvider.overrideWith(_ResumedLifecycle.new),
+      ...overrides,
+    ],
     child: MaterialApp(
       theme: theme ?? (dark ? AppTheme.dark() : AppTheme.light()),
       // Use MaterialApp.builder so the MediaQuery override (including
@@ -122,6 +125,13 @@ int _changedPixels(
 void _setSurfaceSize(WidgetTester tester, Size size) {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = size;
+}
+
+class _ResumedLifecycle extends AppLifecycleNotifier {
+  @override
+  AppLifecycleState build() => AppLifecycleState.resumed;
+
+  void enter(AppLifecycleState next) => state = next;
 }
 
 class _FakeVoiceNotePlayer extends VoiceNotePlayerController {
@@ -241,10 +251,16 @@ class _ReadyTransitionVoiceNotePlayer extends _LoadingVoiceNotePlayer {
 
 class _ToggleTrackingLoadingVoiceNotePlayer extends _LoadingVoiceNotePlayer {
   int toggleCount = 0;
+  int pauseCount = 0;
 
   @override
   Future<void> toggle() async {
     toggleCount += 1;
+  }
+
+  @override
+  Future<void> pause() async {
+    pauseCount += 1;
   }
 }
 
@@ -1755,6 +1771,18 @@ void main() {
 
         expect(_findRich('void main() {}'), findsWidgets);
         expect(find.text('dart'), findsOneWidget);
+
+        // The copy button floats over the code, as on desktop, instead of
+        // reserving a column: the scroller spans the block inside its border.
+        final scroller = find.byType(SingleChildScrollView).last;
+        final block = find
+            .ancestor(of: scroller, matching: find.byType(Container))
+            .first;
+        expect(tester.getSize(scroller).width, tester.getSize(block).width - 2);
+        expect(
+          tester.getRect(find.byIcon(BuzzIcons.copy)).right,
+          lessThan(tester.getRect(scroller).right),
+        );
       });
     });
 
@@ -1985,6 +2013,16 @@ void main() {
         await tester.pump();
 
         expect(player.toggleCount, 1);
+
+        // Backgrounding cancels the pending load so it can't start playback
+        // behind the lock screen.
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(MessageContent)),
+        );
+        (container.read(appLifecycleProvider.notifier) as _ResumedLifecycle)
+            .enter(AppLifecycleState.paused);
+        await tester.pump();
+        expect(player.pauseCount, 1);
       });
 
       testWidgets('active buffering playback keeps its pause action', (
@@ -2307,6 +2345,16 @@ void main() {
         await tester.pump();
         expect(tester.widget<Text>(rateValueFinder).data, '.5×');
         expect(tester.getSize(rateFinder), rateSize);
+
+        // iOS keeps the app running in the background for Huddle audio, so
+        // leaving the foreground must stop a playing voice note.
+        expect(player.state.isPlaying, isTrue);
+        final container = ProviderScope.containerOf(tester.element(cardFinder));
+        (container.read(appLifecycleProvider.notifier) as _ResumedLifecycle)
+            .enter(AppLifecycleState.paused);
+        await tester.pump();
+        expect(player.state.isPlaying, isFalse);
+        expect(find.byTooltip('Play voice note'), findsOneWidget);
       });
 
       testWidgets(
@@ -3874,14 +3922,16 @@ Photos
         expect(_allRichText(tester), isNot(contains('**')));
       });
 
-      testWidgets('renders inline code in the app code style', (tester) async {
-        // The message surfaces pass this style in; the widget's own fallback
-        // is the smaller `bodyMedium`, which would move the expected size.
+      testWidgets('renders inline and fenced code in the app code style', (
+        tester,
+      ) async {
+        // Chat bubbles pass this style in; the widget's own fallback is the
+        // smaller `bodyMedium`, which would move the expected size.
         await tester.pumpWidget(
           _testable(
-            const MessageContent(
-              content: 'Run `just test` now',
-              baseStyle: messageBodyTextStyle,
+            MessageContent(
+              content: 'Run `just test` now\n```\nfenced code\n```',
+              baseStyle: chatBodyTextStyle,
             ),
           ),
         );
@@ -3906,16 +3956,75 @@ Photos
         final code = codeSpans.single;
         const scheme = lightColorScheme;
 
-        // Face, size and ink — the values a fenced code block is drawn with,
-        // not the package's bundled mono at its own 0.94 of the body size.
+        // Inline code scales with the message body.
         expect(code.style?.fontFamily, CodeStyle.fontFamily);
-        expect(code.style?.fontSize, closeTo(CodeStyle.fontSize, 0.001));
+        expect(
+          code.style?.fontSize,
+          closeTo(chatBodyTextStyle.fontSize! * 13 / 15, 0.001),
+        );
+
+        // A fence in the same body reads at the same size as inline code.
+        final fence = tester
+            .widgetList<RichText>(find.byType(RichText))
+            .map((rich) => rich.text)
+            .whereType<TextSpan>()
+            .singleWhere((span) => span.toPlainText() == 'fenced code');
+        expect(fence.style?.fontFamily, CodeStyle.fontFamily);
+        expect(fence.style?.fontSize, closeTo(code.style!.fontSize!, 0.001));
         expect(code.style?.color, scheme.onSurface);
 
         // Chip fill and outline come from the app's code surface rather than
         // the package's `onSurface` tints.
         expect(code.codeStyle.backgroundColor, CodeStyle.background(scheme));
         expect(code.codeStyle.borderColor, CodeStyle.border(scheme));
+      });
+
+      testWidgets('scales a standalone fence like inline code', (tester) async {
+        // A blank line lifts the fence out of the paragraph, so it renders
+        // as its own block and has to apply the system text size itself.
+        await tester.pumpWidget(
+          _testable(
+            Builder(
+              builder: (context) => MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: const TextScaler.linear(2)),
+                child: MessageContent(
+                  content: 'Run `just test` now\n\n```\nfenced code\n```',
+                  baseStyle: chatBodyTextStyle,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        double renderedSize(bool Function(InlineSpan span) matches) {
+          for (final rich in tester.widgetList<RichText>(
+            find.byWidgetPredicate((widget) => widget is RichText),
+          )) {
+            double? size;
+            rich.text.visitChildren((span) {
+              if (span is TextSpan && matches(span)) {
+                size = rich.textScaler.scale(span.style!.fontSize!);
+              }
+              return size == null;
+            });
+            if (size case final size?) return size;
+          }
+          throw StateError('span not rendered');
+        }
+
+        final inline = renderedSize(
+          (span) => span is CodeTextSpan && span.text == 'just test',
+        );
+        final fence = renderedSize(
+          (span) => span.toPlainText() == 'fenced code',
+        );
+        expect(
+          inline,
+          closeTo(chatBodyTextStyle.fontSize! * 13 / 15 * 2, 0.01),
+        );
+        expect(fence, closeTo(inline, 0.01));
       });
 
       testWidgets('renders code block between paragraphs', (tester) async {

@@ -1,19 +1,34 @@
+import 'package:buzz/shared/widgets/bottom_up_page_route.dart';
+import 'package:buzz/shared/huddle/huddle_session.dart';
+import 'package:buzz/features/channels/huddle_lifecycle_provider.dart';
+import 'package:buzz/features/channels/me/me_chat_settings.dart';
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_actions_sheet.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
 import 'package:buzz/features/channels/channel_sections/channel_sections_storage.dart';
+import 'package:buzz/features/channels/channel_sections/workspace_layout.dart';
+import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/manage_channel_sheet.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
+import 'package:buzz/shared/read_state/read_state_provider.dart';
+import 'package:buzz/shared/community/community_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme.dart';
+import 'package:buzz/shared/widgets/buzz_action_tile.dart';
+import 'package:buzz/shared/widgets/app_list_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart';
+import 'package:nostr/nostr.dart' as nostr;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 const _currentPubkey = 'me';
 
@@ -63,15 +78,22 @@ Widget _modalApp({
   required Channel channel,
   required Future<List<ChannelMember>> Function() loadMembers,
   required ChannelActions Function(Ref ref) createChannelActions,
+  bool soloDetails = false,
+  bool details = false,
   String? canvasContent,
   Future<ChannelCanvas>? pendingCanvas,
+  List<Override>? sectionOverrides,
+  String? sectionId,
 }) => ProviderScope(
   overrides: [
     currentPubkeyProvider.overrideWith((ref) => _currentPubkey),
     channelMembersProvider(channel.id).overrideWith((ref) => loadMembers()),
-    channelSectionsProvider.overrideWith(
-      () => _FakeChannelSectionsNotifier(const ChannelSectionStore()),
-    ),
+    ...sectionOverrides ??
+        [
+          channelSectionsProvider.overrideWith(
+            () => _FakeChannelSectionsNotifier(const ChannelSectionStore()),
+          ),
+        ],
     agentOwnersProvider.overrideWithValue(
       const AsyncValue.data(<String, String>{}),
     ),
@@ -91,11 +113,30 @@ Widget _modalApp({
     home: Builder(
       builder: (context) => Scaffold(
         body: TextButton(
-          onPressed: () => showChannelActionsSheet(
-            context: context,
-            channel: channel,
-            isUnread: false,
-          ),
+          onPressed: () => soloDetails || details
+              ? showChannelDetailsSheet(
+                  context: context,
+                  channel: channel,
+                  currentPubkey: _currentPubkey,
+                  onMemberTap: (_, _) {},
+                  personalChat: soloDetails,
+                  soloSettings: soloDetails
+                      ? (rename, render) => render(
+                          MeChatSettings(
+                            renameRow: rename,
+                            agentName: 'Terp',
+                            workspaceName: 'No workspace',
+                            onAgentTap: () {},
+                          ),
+                        )
+                      : null,
+                )
+              : showChannelActionsSheet(
+                  context: context,
+                  channel: channel,
+                  isUnread: false,
+                  sectionId: sectionId,
+                ),
           child: const Text('Open actions'),
         ),
       ),
@@ -103,7 +144,282 @@ Widget _modalApp({
   ),
 );
 
+Future<void> selectNativeManageChannel(WidgetTester tester) async {
+  const bridge = MethodChannel('buzz/channel_actions_sheet');
+  final result = Completer<String?>();
+  final messenger = tester.binding.defaultBinaryMessenger;
+  var hasManage = false;
+  messenger.setMockMethodCallHandler(bridge, (call) async {
+    final payload = call.arguments as Map;
+    final rows = (payload['sections'] as List).expand((group) => group as List);
+    hasManage = rows.any(
+      (row) => row['id'] == 'Manage conversation' && row['enabled'] == true,
+    );
+    return call.method == 'present' ? result.future : null;
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
+  await tester.tap(find.text('Open actions'));
+  await tester.pumpAndSettle();
+  expect(hasManage, isTrue);
+  result.complete('Manage conversation');
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  for (final size in [const Size(800, 390), const Size(669, 951)]) {
+    testWidgets('Duo cover or portrait $size retains the Flutter sheet', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      tester.view.padding = const FakeViewPadding(right: 76);
+      tester.view.viewPadding = tester.view.padding;
+      addTearDown(tester.view.reset);
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await tester.pumpWidget(
+        _modalApp(
+          channel: _channel(),
+          loadMembers: () async => [],
+          createChannelActions: (ref) => _FakeChannelActions(ref),
+        ),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.byType(ChannelActionsSheet), findsOneWidget);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
+  for (final soloDetails in [false, true]) {
+    testWidgets(
+      'Duo ${soloDetails ? 'Solo details' : 'channel actions'} uses native presentation and live permissions',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(951, 669);
+        tester.view.padding = const FakeViewPadding(right: 76);
+        tester.view.viewPadding = tester.view.padding;
+        addTearDown(tester.view.reset);
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        const bridge = MethodChannel('buzz/channel_actions_sheet');
+        final clipboard = <String>[];
+        // Copy feedback creates the app's native toast composition layer.
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          (call) async {
+            if (call.method == 'create') {
+              expect(
+                (call.arguments as Map)['viewType'],
+                isIn(['buzz/toast_layer', 'buzz/navigation_glass']),
+              );
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          ),
+        );
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              clipboard.add((call.arguments as Map)['text'] as String);
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+        var result = Completer<String?>();
+        var session = HuddleSessionState.idle;
+        final discovery = _MenuHuddleDiscovery();
+        final members = Completer<List<ChannelMember>>();
+        final calls = <MethodCall>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(bridge, (
+          call,
+        ) async {
+          calls.add(call);
+          return call.method == 'present' ? result.future : null;
+        });
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            bridge,
+            null,
+          ),
+        );
+        await tester.pumpWidget(
+          _modalApp(
+            channel: _channel(),
+            soloDetails: soloDetails,
+            sectionOverrides: [
+              relaySessionProvider.overrideWith(() => discovery),
+              huddleLifecycleProvider(
+                'channel-id',
+              ).overrideWith((ref) => Stream.value([])),
+              huddleSessionProvider.overrideWithBuild(
+                (ref, notifier) => session,
+              ),
+            ],
+            loadMembers: () => members.future,
+            createChannelActions: (ref) => _FakeChannelActions(ref),
+          ),
+        );
+        final homeRoute = ModalRoute.of(
+          tester.element(find.text('Open actions')),
+        );
+        await tester.tap(find.text('Open actions'));
+        await tester.pumpAndSettle();
+        expect(BottomUpPageRoute.hasRetainedControls(homeRoute), isTrue);
+        if (soloDetails) {
+          expect(calls.last.arguments.toString(), contains('general'));
+          expect(
+            calls.last.arguments.toString(),
+            isNot(contains('Move to section')),
+          );
+        }
+        expect(calls.where((call) => call.method == 'present'), hasLength(1));
+        expect(find.byType(Dialog), findsNothing);
+        expect(find.byType(BottomSheet), findsNothing);
+        expect(
+          calls.last.arguments.toString(),
+          isNot(
+            contains(
+              soloDetails ? 'Delete conversation' : 'Delete conversation',
+            ),
+          ),
+        );
+        members.complete([
+          ChannelMember(
+            pubkey: _currentPubkey,
+            role: 'owner',
+            joinedAt: DateTime(2025),
+          ),
+        ]);
+        await tester.pumpAndSettle();
+        expect(
+          calls.last.arguments.toString(),
+          contains(soloDetails ? 'Delete conversation' : 'Delete conversation'),
+        );
+        final displayModel = Map<String, dynamic>.from(
+          calls
+                  .lastWhere(
+                    (call) =>
+                        call.method == 'update' || call.method == 'present',
+                  )
+                  .arguments
+              as Map,
+        );
+        if (soloDetails) {
+          final container = ProviderScope.containerOf(
+            tester.element(find.text('Open actions', skipOffstage: false)),
+            listen: false,
+          );
+          session = const HuddleSessionState(
+            phase: HuddleSessionPhase.connected,
+            parentChannelId: 'channel-id',
+            ephemeralChannelId: 'call',
+          );
+          container.invalidate(huddleSessionProvider);
+          await tester.pumpAndSettle();
+          expect(calls.last.arguments.toString(), contains('Open Huddle'));
+          result.complete('huddle');
+          await tester.pumpAndSettle();
+          expect(find.byTooltip('Minimize'), findsWidgets);
+          Navigator.of(tester.element(find.byTooltip('Minimize').first)).pop();
+          await tester.pumpAndSettle();
+          result = Completer<String?>();
+          await tester.tap(find.text('Open actions'));
+          await tester.pumpAndSettle();
+          expect(calls.where((call) => call.method == 'present'), hasLength(2));
+          session = HuddleSessionState.idle;
+          container.invalidate(huddleSessionProvider);
+          await tester.pumpAndSettle();
+          result.complete('huddle');
+          await tester.pump();
+          await tester.pump();
+          expect(discovery.requests, 1);
+          expect(find.text('Start a Huddle?'), findsNothing);
+          discovery.history.complete([
+            NostrEvent(
+              id: 'peer-start',
+              pubkey: 'peer',
+              kind: EventKind.huddleStarted,
+              createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+              tags: const [
+                ['h', 'channel-id'],
+              ],
+              content: jsonEncode({
+                'ephemeral_channel_id': '8d764100-fd8f-44cf-9c98-6d8fbd739b8c',
+              }),
+              sig: '',
+            ),
+          ]);
+          await tester.pumpAndSettle();
+          // Joining the discovered call requires a paired account in this fixture.
+          expect(find.text('Start a Huddle?'), findsNothing);
+          result = Completer<String?>();
+          await tester.tap(find.text('Open actions'));
+          await tester.pumpAndSettle();
+          expect(calls.where((call) => call.method == 'present'), hasLength(3));
+        }
+        result.complete('Copy conversation ID');
+        await tester.pumpAndSettle();
+        expect(clipboard, ['channel-id']);
+        expect(BottomUpPageRoute.hasRetainedControls(homeRoute), isFalse);
+        expect(find.byType(ChannelActionsSheet), findsNothing);
+        expect(find.byType(ChannelDetailsPage), findsNothing);
+        expect(find.text('Open actions'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        // Render exactly the model handed to the embedded Flutter engine.
+        tester.view.physicalSize = const Size(540, 580);
+        final selected = <String>[];
+        await tester.pumpWidget(
+          ProviderScope(
+            key: const ValueKey('embedded-sheet-engine'),
+            child: MaterialApp(
+              theme: utilitySurfaceThemeData(AppTheme.light()),
+              home: ChannelSheetContent(
+                data: displayModel,
+                onSelect: selected.add,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(BuzzActionTile), findsNWidgets(soloDetails ? 2 : 1));
+        expect(find.byType(AppListCard), findsWidgets);
+        if (soloDetails) {
+          expect(
+            find.byKey(const ValueKey('channel-details-avatar')),
+            findsOneWidget,
+          );
+          expect(find.text('general'), findsOneWidget);
+          expect(find.text('Mark unread'), findsOneWidget);
+          expect(find.text('Terp'), findsOneWidget);
+          expect(find.text('No workspace'), findsOneWidget);
+          await tester.tap(find.text('Agent'));
+          expect(selected.removeLast(), 'Agent');
+        }
+        await tester.ensureVisible(find.text('Pin'));
+        await tester.tap(find.text('Pin'));
+        expect(selected, ['Pin']);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+
   testWidgets('owner sees the complete regular-channel action set', (
     tester,
   ) async {
@@ -122,25 +438,27 @@ void main() {
     await tester.pumpAndSettle();
 
     for (final label in [
-      'Star',
+      'Pin',
       'Mark Unread',
       'Move to section…',
-      'Mute channel',
-      'Manage channel',
-      'Copy channel name',
-      'Copy channel ID',
-      'Leave channel',
-      'Archive channel',
-      'Delete channel',
+      'Mute conversation',
+      'Manage conversation',
+      'Copy conversation name',
+      'Copy conversation ID',
+      'Leave conversation',
+      'Archive conversation',
+      'Delete conversation',
     ]) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
 
     final moveTop = tester.getTopLeft(find.text('Move to section…')).dy;
-    final muteTop = tester.getTopLeft(find.text('Mute channel')).dy;
-    final manageTop = tester.getTopLeft(find.text('Manage channel')).dy;
-    final copyNameTop = tester.getTopLeft(find.text('Copy channel name')).dy;
-    final copyIdTop = tester.getTopLeft(find.text('Copy channel ID')).dy;
+    final muteTop = tester.getTopLeft(find.text('Mute conversation')).dy;
+    final manageTop = tester.getTopLeft(find.text('Manage conversation')).dy;
+    final copyNameTop = tester
+        .getTopLeft(find.text('Copy conversation name'))
+        .dy;
+    final copyIdTop = tester.getTopLeft(find.text('Copy conversation ID')).dy;
     expect(moveTop, lessThan(muteTop));
     expect(muteTop, lessThan(manageTop));
     expect(manageTop, lessThan(copyNameTop));
@@ -161,6 +479,85 @@ void main() {
     expect(find.text('Mark Unread'), findsNothing);
   });
 
+  group('Mark Read', () {
+    late _KnownTimesChannels channels;
+    late _RecordingReadState readState;
+
+    Future<void> pumpSheet(WidgetTester tester, Channel channel) async {
+      channels = _KnownTimesChannels();
+      readState = _RecordingReadState();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            currentPubkeyProvider.overrideWith((ref) => _currentPubkey),
+            channelMembersProvider(
+              channel.id,
+            ).overrideWith((ref) async => const <ChannelMember>[]),
+            agentOwnersProvider.overrideWithValue(
+              const AsyncValue.data(<String, String>{}),
+            ),
+            channelsProvider.overrideWith(() => channels),
+            readStateProvider.overrideWith(() => readState),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () => showChannelActionsSheet(
+                    context: context,
+                    channel: channel,
+                    isUnread: true,
+                  ),
+                  child: const Text('Open actions'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('covers a message that arrived while the sheet was open', (
+      tester,
+    ) async {
+      final opened = DateTime.utc(2026, 1, 1);
+      final channel = Channel(
+        id: 'channel-id',
+        name: 'general',
+        channelType: 'stream',
+        visibility: 'open',
+        description: '',
+        createdBy: 'owner',
+        createdAt: DateTime(2025),
+        memberCount: 2,
+        isMember: true,
+        lastMessageAt: opened,
+      );
+      await pumpSheet(tester, channel);
+      final openedAt = opened.millisecondsSinceEpoch ~/ 1000;
+      channels.latest = openedAt + 30;
+
+      await tester.tap(find.text('Mark Read'));
+      await tester.pumpAndSettle();
+
+      expect(readState.marks, [('channel-id', openedAt + 30, true)]);
+    });
+
+    testWidgets('with no known message time only releases forced unread', (
+      tester,
+    ) async {
+      await pumpSheet(tester, _channel());
+
+      await tester.tap(find.text('Mark Read'));
+      await tester.pumpAndSettle();
+
+      expect(readState.marks, [('channel-id', 0, true)]);
+    });
+  });
+
   testWidgets('admin can archive but cannot delete', (tester) async {
     await tester.pumpWidget(
       _app(
@@ -176,8 +573,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsOneWidget);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Archive conversation'), findsOneWidget);
+    expect(find.text('Delete conversation'), findsNothing);
   });
 
   testWidgets('verified owner agent grants archive and delete', (tester) async {
@@ -197,8 +594,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsOneWidget);
-    expect(find.text('Delete channel'), findsOneWidget);
+    expect(find.text('Archive conversation'), findsOneWidget);
+    expect(find.text('Delete conversation'), findsOneWidget);
   });
 
   testWidgets('unresolved identity grants no lifecycle actions', (
@@ -219,8 +616,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Archive conversation'), findsNothing);
+    expect(find.text('Delete conversation'), findsNothing);
   });
 
   testWidgets('archived owner can unarchive but cannot delete', (tester) async {
@@ -240,11 +637,11 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Unarchive channel'), findsOneWidget);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Archive conversation'), findsNothing);
+    expect(find.text('Unarchive conversation'), findsOneWidget);
+    expect(find.text('Delete conversation'), findsNothing);
 
-    await tester.tap(find.text('Unarchive channel'));
+    await tester.tap(find.text('Unarchive conversation'));
     await tester.pumpAndSettle();
     expect(find.text('Unarchive #general?'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Unarchive'));
@@ -272,8 +669,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Archive conversation'), findsNothing);
+    expect(find.text('Delete conversation'), findsNothing);
   });
 
   testWidgets('agent ownership loading keeps lifecycle actions pending', (
@@ -288,10 +685,256 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Loading channel actions…'), findsOneWidget);
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Loading conversation actions…'), findsOneWidget);
+    expect(find.text('Archive conversation'), findsNothing);
+    expect(find.text('Delete conversation'), findsNothing);
   });
+
+  for (final (details, early) in [
+    (false, false),
+    (true, false),
+    (true, true),
+  ]) {
+    testWidgets('desktop workspaces close filing (details: $details, '
+        'before the picker draws: $early)', (tester) async {
+      tester.view.physicalSize = const Size(1200, 3000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _modalApp(
+          channel: _channel(),
+          details: details,
+          loadMembers: () async => const [],
+          createChannelActions: (ref) => _FakeChannelActions(ref),
+        ),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+      void lock() =>
+          (ProviderScope.containerOf(
+                    tester.element(find.text('Open actions')),
+                  ).read(channelSectionsProvider.notifier)
+                  as _FakeChannelSectionsNotifier)
+              .lock();
+      await tester.tap(find.text('Move to section…'));
+      if (early) lock();
+      await tester.pumpAndSettle();
+      if (!early) {
+        expect(find.text('New section…'), findsOneWidget);
+        // Desktop saves a unified layout while the picker is open.
+        lock();
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('New section…'), findsNothing);
+      // Details stays open beneath the picker; the actions sheet reopens.
+      if (!details) {
+        await tester.tap(find.text('Open actions'));
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('Copy conversation name'), findsOneWidget);
+      expect(find.text('Move to section…'), findsNothing);
+    });
+  }
+
+  for (final (pick, laterExists) in [
+    ('Work', false),
+    ('Remove from section', false),
+    ('New section…', false),
+    ('New section…', true),
+  ]) {
+    testWidgets('Move to section: $pick files the channel after the actions '
+        'sheet closes (a "Later" section already exists: $laterExists)', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1200, 3000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final keys = nostr.Keys.generate();
+      const relayUrl = 'https://relay.example';
+      final storeKey = channelSectionsKey(keys.public, relayUrl);
+      // Records every snapshot saved for this layout, so one pick must be
+      // exactly one write.
+      final saves = _LayoutSaves('flutter.$storeKey', {
+        'flutter.$storeKey': jsonEncode(
+          ChannelSectionStore(
+            sections: [
+              const ChannelSection(id: 'work', name: 'Work', order: 0),
+              if (laterExists)
+                const ChannelSection(id: 'old-later', name: 'Later', order: 1),
+            ],
+            assignments: {
+              if (pick == 'Remove from section') 'channel-id': 'work',
+            },
+          ).toJson(),
+        ),
+      });
+      final previousStore = SharedPreferencesStorePlatform.instance;
+      SharedPreferencesStorePlatform.instance = saves;
+      SharedPreferences.resetStatic();
+      addTearDown(() {
+        SharedPreferencesStorePlatform.instance = previousStore;
+        SharedPreferences.resetStatic();
+      });
+      final prefs = await SharedPreferences.getInstance();
+      await tester.pumpWidget(
+        _modalApp(
+          channel: _channel(),
+          loadMembers: () async => const [],
+          createChannelActions: (ref) => _FakeChannelActions(ref),
+          sectionId: pick == 'Remove from section' ? 'work' : null,
+          sectionOverrides: [
+            savedPrefsProvider.overrideWithValue(prefs),
+            relayConfigProvider.overrideWith(
+              () => _SignedInConfig(relayUrl, keys.nsec),
+            ),
+            activeCommunityProvider.overrideWith((ref) async => null),
+          ],
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.text('Open actions')),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Move to section…'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ChannelActionsSheet), findsNothing);
+
+      await tester.tap(find.text(pick));
+      await tester.pumpAndSettle();
+      if (pick == 'New section…') {
+        await tester.enterText(find.byType(TextField), 'Later');
+        await tester.tap(find.text('Create'));
+        await tester.pumpAndSettle();
+      }
+
+      expect(tester.takeException(), isNull);
+      // The provider shows the move at once, and it is saved in one write.
+      final shown = container.read(channelSectionsProvider).store;
+      final saved = ChannelSectionStore.fromJson(
+        jsonDecode(saves.snapshots.single) as Map<String, dynamic>,
+      );
+      expect(prefs.getString(storeKey), saves.snapshots.single);
+      for (final store in [shown, saved]) {
+        final filed = store.assignments['channel-id'];
+        switch (pick) {
+          case 'Work':
+            expect(filed, 'work');
+          case 'Remove from section':
+            expect(store.assignments, isNot(contains('channel-id')));
+          default:
+            final created = store.sections.singleWhere(
+              (s) => s.name == 'Later' && s.id != 'old-later',
+            );
+            expect(filed, created.id);
+        }
+      }
+    });
+  }
+
+  for (final (pick, newKey, beforeDialog) in [
+    ('Work', true, false),
+    ('Work', false, false),
+    ('New section…', true, false),
+    ('New section…', false, false),
+    // The switch lands after the tap but before the name dialog's first frame.
+    ('New section…', true, true),
+    ('New section…', false, true),
+  ]) {
+    testWidgets('Move to section: $pick closes and files nothing once the '
+        'community changes behind it (new signing key: $newKey, before the '
+        'dialog builds: $beforeDialog)', (tester) async {
+      tester.view.physicalSize = const Size(1200, 3000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final keys = nostr.Keys.generate();
+      final other = nostr.Keys.generate();
+      const relayUrl = 'https://relay.example';
+      const otherRelayUrl = 'https://other.example';
+      final mine = channelSectionsKey(keys.public, relayUrl);
+      // A portable identity keeps its key in another community's relay.
+      final theirs = newKey
+          ? channelSectionsKey(other.public, relayUrl)
+          : channelSectionsKey(keys.public, otherRelayUrl);
+      final workOnly = jsonEncode(
+        const ChannelSectionStore(
+          sections: [ChannelSection(id: 'work', name: 'Work', order: 0)],
+          assignments: {},
+        ).toJson(),
+      );
+      SharedPreferences.setMockInitialValues({
+        mine: workOnly,
+        theirs: workOnly,
+      });
+      final prefs = await SharedPreferences.getInstance();
+      await tester.pumpWidget(
+        _modalApp(
+          channel: _channel(),
+          loadMembers: () async => const [],
+          createChannelActions: (ref) => _FakeChannelActions(ref),
+          sectionOverrides: [
+            savedPrefsProvider.overrideWithValue(prefs),
+            relayConfigProvider.overrideWith(
+              () => _SignedInConfig(relayUrl, keys.nsec),
+            ),
+            activeCommunityProvider.overrideWith((ref) async => null),
+          ],
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.text('Open actions')),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Move to section…'));
+      await tester.pumpAndSettle();
+      final config =
+          container.read(relayConfigProvider.notifier) as _SignedInConfig;
+      void switchToThird() => config.signInAs(
+        nostr.Keys.generate().nsec,
+        baseUrl: 'https://third.example',
+      );
+      // A second switch follows, so a stale route is asked to close more
+      // than once. Before the dialog builds, it lands just after the first
+      // frame builds the dialog.
+      void switchCommunity() {
+        config.signInAs(
+          newKey ? other.nsec : keys.nsec,
+          baseUrl: newKey ? relayUrl : otherRelayUrl,
+        );
+        if (beforeDialog) {
+          tester.binding.addPostFrameCallback((_) => switchToThird());
+        } else {
+          switchToThird();
+        }
+      }
+
+      if (beforeDialog) {
+        await tester.tap(find.text(pick));
+      } else if (pick == 'New section…') {
+        await tester.tap(find.text(pick));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Later');
+      }
+      switchCommunity();
+      await tester.pumpAndSettle();
+
+      // The stale picker or name dialog closes rather than offering a pick
+      // that would be dropped.
+      expect(find.text(pick), findsNothing);
+      expect(find.text('Create'), findsNothing);
+      // Only the stale route closes; the page under it stays.
+      expect(find.text('Open actions'), findsOneWidget);
+
+      expect(tester.takeException(), isNull);
+      expect(
+        container.read(channelSectionsProvider).store.assignments,
+        isEmpty,
+      );
+      expect(prefs.getString(mine), workOnly);
+      expect(prefs.getString(theirs), workOnly);
+    });
+  }
 
   testWidgets('member sees neither owner action', (tester) async {
     await tester.pumpWidget(
@@ -308,10 +951,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Delete channel'), findsNothing);
+    expect(find.text('Archive conversation'), findsNothing);
+    expect(find.text('Delete conversation'), findsNothing);
     expect(find.text('Move to section…'), findsOneWidget);
-    expect(find.text('Leave channel'), findsOneWidget);
+    expect(find.text('Leave conversation'), findsOneWidget);
   });
 
   testWidgets('shows loading and unavailable capability states', (
@@ -322,11 +965,11 @@ void main() {
       _app(channel: _channel(), loadMembers: () => pending.future),
     );
     await tester.pump();
-    expect(find.text('Loading channel actions…'), findsOneWidget);
+    expect(find.text('Loading conversation actions…'), findsOneWidget);
 
     pending.completeError(Exception('relay unavailable'));
     await tester.pumpAndSettle();
-    expect(find.text('Channel actions unavailable'), findsOneWidget);
+    expect(find.text('Conversation actions unavailable'), findsOneWidget);
   });
 
   testWidgets('Manage contains editing and canvas, not mute or leave', (
@@ -343,7 +986,7 @@ void main() {
     await tester.tap(find.text('Open actions'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Manage channel'));
+    await tester.tap(find.text('Manage conversation'));
     await tester.pumpAndSettle();
 
     final manageSheet = find.byType(ManageChannelSheet);
@@ -360,11 +1003,17 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: manageSheet, matching: find.text('Mute channel')),
+      find.descendant(
+        of: manageSheet,
+        matching: find.text('Mute conversation'),
+      ),
       findsNothing,
     );
     expect(
-      find.descendant(of: manageSheet, matching: find.text('Leave channel')),
+      find.descendant(
+        of: manageSheet,
+        matching: find.text('Leave conversation'),
+      ),
       findsNothing,
     );
     expect(
@@ -376,6 +1025,45 @@ void main() {
       findsNothing,
     );
   });
+
+  testWidgets(
+    'iPhone long press sends full channel details to the native sheet',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 912);
+      tester.view.padding = const FakeViewPadding(top: 62);
+      tester.view.viewPadding = const FakeViewPadding(top: 62);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _modalApp(
+          channel: _channel(),
+          details: true,
+          loadMembers: () async => [],
+          createChannelActions: (ref) => _FakeChannelActions(ref),
+        ),
+      );
+      const bridge = MethodChannel('buzz/channel_actions_sheet');
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(bridge, (
+        call,
+      ) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          bridge,
+          null,
+        ),
+      );
+      await tester.tap(find.text('Open actions'));
+      await tester.pumpAndSettle();
+      final payload =
+          calls.firstWhere((call) => call.method == 'present').arguments as Map;
+      expect(payload['details'], _channel().toJson());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
 
   testWidgets('Manage refreshes metadata after saving from actions', (
     tester,
@@ -399,7 +1087,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Open actions'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Manage channel'));
+    await tester.tap(find.text('Manage conversation'));
     await tester.pumpAndSettle();
 
     expect(
@@ -413,7 +1101,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('manage-channel-save-details')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Manage channel'));
+    await tester.tap(find.text('Manage conversation'));
     await tester.pumpAndSettle();
     final nameField = tester.widget<TextField>(
       find.byKey(const ValueKey('manage-channel-name')),
@@ -469,16 +1157,13 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Open actions'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Manage channel'));
-      await tester.pumpAndSettle();
+      await selectNativeManageChannel(tester);
       expect(updates, [
         ('renamed', 'Updated description'),
         ('renamed', 'Updated description'),
       ]);
       expect(presentations, hasLength(2));
-      expect(presentations.first['title'], 'Edit channel');
+      expect(presentations.first['title'], 'Edit conversation');
       expect(presentations.first['multiline'], false);
       expect(presentations.last['initialValue'], 'renamed');
       expect(presentations.last['allowUnchangedSubmission'], true);
@@ -534,11 +1219,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Open actions'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Manage channel'));
-    await tester.pump();
-    // Presented once, before the canvas resolved, and marked not loaded.
+    await selectNativeManageChannel(tester);
     expect(opened, [(false, false)]);
     expect(saved, isTrue);
     canvas.complete(
@@ -598,10 +1279,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Open actions'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Manage channel'));
-    await tester.pumpAndSettle();
+    await selectNativeManageChannel(tester);
     expect(canvasPresentations, [containsPair('title', 'Canvas')]);
     expect(canvasPresentations.single['multiline'], true);
     expect(channelPresentations, hasLength(2));
@@ -647,7 +1325,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Open actions'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Manage channel'));
+      await tester.tap(find.text('Manage conversation'));
       await tester.pumpAndSettle();
       expect(find.text('Shared team notes'), findsOneWidget);
       expect(find.text('Add Canvas'), findsNothing);
@@ -738,10 +1416,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Open actions'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Manage channel'));
-      await tester.pumpAndSettle();
+      await selectNativeManageChannel(tester);
       expect(presentations.map((p) => p.$1), List.filled(3, 'presentChannel'));
       expect(presentations.map((p) => p.$2['canvasLoaded']), [
         true,
@@ -762,7 +1437,7 @@ void main() {
     },
   );
 
-  testWidgets('non-member cannot edit canvas from Manage channel', (
+  testWidgets('non-member cannot edit canvas from Manage conversation', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -775,7 +1450,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Open actions'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Manage channel'));
+    await tester.tap(find.text('Manage conversation'));
     await tester.pumpAndSettle();
 
     final editCanvas = find.byKey(const ValueKey('manage-channel-canvas'));
@@ -804,7 +1479,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Move to section…'), findsOneWidget);
-    await tester.tap(find.text('Manage channel'));
+    await tester.tap(find.text('Manage conversation'));
     await tester.pumpAndSettle();
 
     final nameField = find.byKey(const ValueKey('manage-channel-name'));
@@ -823,89 +1498,6 @@ void main() {
     );
   });
 
-  testWidgets('archive closes only its own settings sheet, never Home', (
-    tester,
-  ) async {
-    var archive = Completer<void>();
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          currentPubkeyProvider.overrideWith((ref) => _currentPubkey),
-          channelMembersProvider('channel-id').overrideWith(
-            (ref) async => [
-              ChannelMember(
-                pubkey: _currentPubkey,
-                role: 'owner',
-                joinedAt: DateTime(2025),
-              ),
-            ],
-          ),
-          channelSectionsProvider.overrideWith(
-            () => _FakeChannelSectionsNotifier(const ChannelSectionStore()),
-          ),
-          agentOwnersProvider.overrideWithValue(
-            const AsyncValue.data(<String, String>{}),
-          ),
-          channelActionsProvider.overrideWith(
-            (ref) => _FakeChannelActions(
-              ref,
-              onArchiveChannel: () => archive.future,
-            ),
-          ),
-        ],
-        child: MaterialApp(
-          theme: AppTheme.light(),
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: TextButton(
-                onPressed: () => showChannelDetailsSheet(
-                  context: context,
-                  channel: _channel(),
-                  currentPubkey: _currentPubkey,
-                  onMemberTap: (_, _) {},
-                  personalChat: true,
-                ),
-                child: const Text('Open settings'),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    Future<void> confirmArchive() async {
-      await tester.tap(find.text('Open settings'));
-      await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(
-        find.text('Archive channel'),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.tap(find.text('Archive channel'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Archive'));
-      await tester.pumpAndSettle();
-    }
-
-    // Closing the sheet while the archive is still in flight leaves Home in
-    // place once the archive completes.
-    await confirmArchive();
-    expect(find.text('Archive channel'), findsOneWidget);
-    await tester.tap(find.byTooltip('Close sheet'));
-    await tester.pumpAndSettle();
-    archive.complete();
-    await tester.pumpAndSettle();
-    expect(find.text('Open settings'), findsOneWidget);
-
-    // Left open, the sheet closes itself once the archive succeeds.
-    archive = Completer<void>();
-    await confirmArchive();
-    archive.complete();
-    await tester.pumpAndSettle();
-    expect(find.text('Archive channel'), findsNothing);
-    expect(find.text('Open settings'), findsOneWidget);
-  });
-
   testWidgets('DM omits quick actions, then shows mute and copy rows', (
     tester,
   ) async {
@@ -918,32 +1510,59 @@ void main() {
     await tester.pumpAndSettle();
 
     for (final label in [
-      'Mute channel',
-      'Copy channel name',
-      'Copy channel ID',
+      'Mute conversation',
+      'Copy conversation name',
+      'Pin',
+      'Copy conversation ID',
     ]) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     for (final label in [
-      'Star',
-      'Unstar',
+      'Unpin',
       'Mark Unread',
       'Mark Read',
       'Move to section…',
-      'Manage channel',
-      'Leave channel',
-      'Archive channel',
-      'Delete channel',
+      'Manage conversation',
+      'Leave conversation',
+      'Archive conversation',
+      'Delete conversation',
     ]) {
       expect(find.text(label), findsNothing, reason: label);
     }
 
-    final muteTop = tester.getTopLeft(find.text('Mute channel')).dy;
-    final copyNameTop = tester.getTopLeft(find.text('Copy channel name')).dy;
-    final copyIdTop = tester.getTopLeft(find.text('Copy channel ID')).dy;
+    final muteTop = tester.getTopLeft(find.text('Mute conversation')).dy;
+    final copyNameTop = tester
+        .getTopLeft(find.text('Copy conversation name'))
+        .dy;
+    final copyIdTop = tester.getTopLeft(find.text('Copy conversation ID')).dy;
     expect(muteTop, lessThan(copyNameTop));
     expect(copyNameTop, lessThan(copyIdTop));
   });
+}
+
+class _LayoutSaves extends InMemorySharedPreferencesStore {
+  _LayoutSaves(this.key, Map<String, Object> data) : super.withData(data);
+
+  final String key;
+  final snapshots = <String>[];
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) {
+    if (key == this.key) snapshots.add(value as String);
+    return super.setValue(valueType, key, value);
+  }
+}
+
+class _SignedInConfig extends RelayConfigNotifier {
+  _SignedInConfig(this.baseUrl, this.nsec);
+  final String baseUrl;
+  final String nsec;
+
+  @override
+  RelayConfig build() => RelayConfig(baseUrl: baseUrl, nsec: nsec);
+
+  void signInAs(String other, {required String baseUrl}) =>
+      state = RelayConfig(baseUrl: baseUrl, nsec: other);
 }
 
 class _FakeChannelSectionsNotifier extends ChannelSectionsNotifier {
@@ -954,6 +1573,18 @@ class _FakeChannelSectionsNotifier extends ChannelSectionsNotifier {
   @override
   ChannelSectionsState build() =>
       ChannelSectionsState(isReady: true, store: _store, version: 1);
+
+  void lock() => state = ChannelSectionsState(
+    isReady: true,
+    store: _store,
+    workspace: WorkspaceRecord.fromJson({
+      'version': 1,
+      'sections': <Object>[],
+      'assignments': <String, Object>{},
+      'sectionOrder': <String>[],
+    }),
+    version: 2,
+  );
 }
 
 class _FakeChannelActions extends ChannelActions {
@@ -966,22 +1597,16 @@ class _FakeChannelActions extends ChannelActions {
 
   final Future<void> Function(String)? onSetCanvas;
 
-  final Future<void> Function()? onArchiveChannel;
-
-  _FakeChannelActions(
-    Ref ref, {
-    this.onUpdateChannel,
-    this.onSetCanvas,
-    this.onArchiveChannel,
-  }) : super(
-         ref: ref,
-         session: ref.read(relaySessionProvider.notifier),
-         signedEventRelay: SignedEventRelay(
-           session: ref.read(relaySessionProvider.notifier),
-           nsec: null,
-         ),
-         currentPubkey: _currentPubkey,
-       );
+  _FakeChannelActions(Ref ref, {this.onUpdateChannel, this.onSetCanvas})
+    : super(
+        ref: ref,
+        session: ref.read(relaySessionProvider.notifier),
+        signedEventRelay: SignedEventRelay(
+          session: ref.read(relaySessionProvider.notifier),
+          nsec: null,
+        ),
+        currentPubkey: _currentPubkey,
+      );
 
   @override
   Future<void> updateChannel({
@@ -1003,15 +1628,73 @@ class _FakeChannelActions extends ChannelActions {
   String? unarchivedChannelId;
 
   @override
-  Future<void> leaveChannel(String channelId) async {}
+  Future<void> leaveChannel(
+    String channelId, {
+    Future<bool> Function()? mayPublish,
+  }) async {}
 
   @override
-  Future<void> archiveChannel(String channelId) async {
-    await onArchiveChannel?.call();
-  }
+  Future<void> archiveChannel(String channelId) async {}
 
   @override
   Future<void> unarchiveChannel(String channelId) async {
     unarchivedChannelId = channelId;
+  }
+}
+
+/// Lists the sheet's channel with whatever [latest] holds when asked.
+class _KnownTimesChannels extends ChannelsNotifier {
+  int? latest;
+
+  @override
+  Future<List<Channel>> build() async => const [];
+
+  @override
+  Channel? channelById(String channelId) => Channel(
+    id: channelId,
+    name: 'general',
+    channelType: 'stream',
+    visibility: 'open',
+    description: '',
+    createdBy: 'owner',
+    createdAt: DateTime(2025),
+    memberCount: 2,
+    isMember: true,
+    lastMessageAt: latest == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(latest! * 1000, isUtc: true),
+  );
+
+  @override
+  void clearObservedUnreadCoveredByRead(String channelId, int readAt) {}
+}
+
+class _RecordingReadState extends ReadStateNotifier {
+  final marks = <(String, int, bool)>[];
+
+  @override
+  ReadStateState build() => const ReadStateState.inert();
+
+  @override
+  void markContextRead(
+    String contextId,
+    int unixTimestamp, {
+    bool clearForcedMessages = false,
+    bool explicit = false,
+  }) => marks.add((contextId, unixTimestamp, clearForcedMessages));
+}
+
+class _MenuHuddleDiscovery extends RelaySessionNotifier {
+  final history = Completer<List<NostrEvent>>();
+  int requests = 0;
+
+  @override
+  Future<List<NostrEvent>> fetchHistory(
+    NostrFilter filter, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (!filter.kinds.contains(EventKind.huddleStarted)) return [];
+    requests++;
+    return history.future;
   }
 }

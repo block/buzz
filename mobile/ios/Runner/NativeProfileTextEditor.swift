@@ -7,6 +7,7 @@ import UIKit
 final class NativeProfileTextEditorCoordinator: NSObject,
   UIAdaptivePresentationControllerDelegate
 {
+  private let sectionEmojiChannel: FlutterMethodChannel
   private let channel: FlutterMethodChannel
   private weak var parentViewController: UIViewController?
   private weak var presentedController: UIViewController?
@@ -20,6 +21,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       name: "buzz/profile_text_editor",
       binaryMessenger: messenger
     )
+    sectionEmojiChannel = FlutterMethodChannel(name: "buzz/section_emoji", binaryMessenger: messenger)
     self.parentViewController = parentViewController
     super.init()
     channel.setMethodCallHandler { [weak self] call, result in
@@ -37,7 +39,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       }
       return
     }
-    guard call.method == "present" || call.method == "presentChannel" || call.method == "presentProject" else {
+    guard call.method == "present" || call.method == "presentChannel" || call.method == "presentProject" || call.method == "presentSection" else {
       result(FlutterMethodNotImplemented)
       return
     }
@@ -74,6 +76,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
         pageBackgroundColor: UIColor(argb: pageBackgroundArgb.uint32Value),
         containerBackgroundColor: UIColor(argb: containerBackgroundArgb.uint32Value),
         containerCornerRadius: CGFloat(containerCornerRadius.doubleValue),
+        requireNonEmpty: arguments["requireNonEmpty"] as? Bool ?? false,
         allowUnchangedSubmission: allowUnchangedSubmission,
         channelDescription: call.method == "presentChannel" ? arguments["description"] as? String : nil,
         originalName: arguments["originalName"] as? String,
@@ -83,6 +86,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
         canvasContent: arguments["canvasContent"] as? String ?? "",
         canvasLoaded: arguments["canvasLoaded"] as? Bool ?? false,
         isProjectEditor: call.method == "presentProject",
+        sectionEmoji: call.method == "presentSection" ? arguments : nil,
         result: result
       )
     }
@@ -99,10 +103,14 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       return
     }
     let editor = NativeStatusEditorViewController(
-      configuration: arguments,
+      configuration: arguments, initialThumbnail: emojiThumbnail(arguments),
       onChooseEmoji: { [weak self] completion in
         self?.channel.invokeMethod("chooseStatusEmoji", arguments: nil) { value in
-          completion(value as? String)
+          guard let selection = value as? [String: Any], let emoji = selection["emoji"] as? String else {
+            completion(nil)
+            return
+          }
+          completion((emoji, emojiThumbnail(selection)))
         }
       },
       onCancel: { [weak self] in self?.finish(value: nil) },
@@ -131,6 +139,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
     pageBackgroundColor: UIColor,
     containerBackgroundColor: UIColor,
     containerCornerRadius: CGFloat,
+    requireNonEmpty: Bool = false,
     allowUnchangedSubmission: Bool,
     channelDescription: String?,
     originalName: String?,
@@ -140,6 +149,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
     canvasContent: String,
     canvasLoaded: Bool,
     isProjectEditor: Bool,
+    sectionEmoji: [String: Any]?,
     result: @escaping FlutterResult
   ) {
     guard presentedController == nil else {
@@ -175,6 +185,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       pageBackgroundColor: pageBackgroundColor,
       containerBackgroundColor: containerBackgroundColor,
       containerCornerRadius: containerCornerRadius,
+      requireNonEmpty: requireNonEmpty,
       allowUnchangedSubmission: allowUnchangedSubmission,
       channelDescription: channelDescription,
       originalName: originalName,
@@ -187,6 +198,13 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       onCancel: { [weak self] in self?.finish(value: nil) },
       onSet: { [weak self] value in self?.finish(value: value) }
     )
+    if let sectionEmoji {
+      editor.configureSectionEmoji(sectionEmoji) { [weak self] completion in
+        self?.sectionEmojiChannel.invokeMethod("choose", arguments: nil) { result in
+          completion(result as? [String: Any])
+        }
+      }
+    }
     let navigationController = UINavigationController(rootViewController: editor)
     navigationController.overrideUserInterfaceStyle = brightness == "dark"
       ? .dark
@@ -281,6 +299,7 @@ final class NativeProfileTextEditorViewController:
   private let pageBackgroundColor: UIColor
   private let containerBackgroundColor: UIColor
   private let containerCornerRadius: CGFloat
+  private let requireNonEmpty: Bool
   private let allowUnchangedSubmission: Bool
   private let onCancel: () -> Void
   private let onSet: (Any) -> Void
@@ -297,6 +316,46 @@ final class NativeProfileTextEditorViewController:
   private let isProjectEditor: Bool
   private var hasFocusedEditor = false
   private var isChannelEditor: Bool { channelDescription != nil }
+
+  private var originalSectionIcon: String?
+  private var sectionIcon = ""
+  private let emojiButton = UIButton(type: .system)
+
+  func configureSectionEmoji(_ initial: [String: Any],
+    choose: @escaping (@escaping ([String: Any]?) -> Void) -> Void) {
+    originalSectionIcon = initial["icon"] as? String ?? ""
+    emojiButton.accessibilityLabel = "Choose section emoji"
+    emojiButton.backgroundColor = containerBackgroundColor
+    emojiButton.layer.cornerRadius = 26
+    emojiButton.titleLabel?.font = .systemFont(ofSize: 24)
+    displaySectionSelection(initial)
+    emojiButton.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      self.textField.resignFirstResponder()
+      self.emojiButton.isEnabled = false
+      choose { [weak self] selection in
+        guard let self else { return }
+        self.emojiButton.isEnabled = true
+        if let selection {
+          self.displaySectionSelection(selection)
+          self.updateNavigation()
+        }
+        self.textField.becomeFirstResponder()
+      }
+    }, for: .touchUpInside)
+  }
+
+  private func displaySectionSelection(_ selection: [String: Any]) {
+    sectionIcon = selection["icon"] as? String ?? ""
+    emojiButton.accessibilityValue = sectionIcon.isEmpty ? nil : sectionIcon
+    let custom = sectionIcon.hasPrefix(":") && sectionIcon.hasSuffix(":")
+    var image = emojiThumbnail(selection)
+    if image == nil && (sectionIcon.isEmpty || custom) {
+      image = UIImage(systemName: custom ? "sparkles" : "face.smiling")
+    }
+    emojiButton.setImage(image, for: .normal)
+    emojiButton.setTitle(image == nil ? sectionIcon : nil, for: .normal)
+  }
 
   private lazy var textField: UITextField = {
     let field = UITextField()
@@ -350,6 +409,7 @@ final class NativeProfileTextEditorViewController:
     pageBackgroundColor: UIColor,
     containerBackgroundColor: UIColor,
     containerCornerRadius: CGFloat,
+    requireNonEmpty: Bool = false,
     allowUnchangedSubmission: Bool,
     channelDescription: String?,
     originalName: String?,
@@ -368,6 +428,7 @@ final class NativeProfileTextEditorViewController:
     self.pageBackgroundColor = pageBackgroundColor
     self.containerBackgroundColor = containerBackgroundColor
     self.containerCornerRadius = containerCornerRadius
+    self.requireNonEmpty = requireNonEmpty
     self.allowUnchangedSubmission = allowUnchangedSubmission
     self.channelDescription = channelDescription
     self.originalName = originalName
@@ -431,6 +492,7 @@ final class NativeProfileTextEditorViewController:
   }
 
   private var hasUnsavedChanges: Bool {
+    if let originalSectionIcon, sectionIcon != originalSectionIcon { return true }
     if isProjectEditor {
       return !currentValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -460,7 +522,7 @@ final class NativeProfileTextEditorViewController:
   }
 
   private func updateNavigation() {
-    navigationItem.rightBarButtonItem?.isEnabled = canEditDetails && hasUnsavedChanges
+    navigationItem.rightBarButtonItem?.isEnabled = canEditDetails && hasUnsavedChanges && validText
       && (!isChannelEditor || !canonicalChannelName.isEmpty)
       && (!isProjectEditor || (
         !currentValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -498,8 +560,12 @@ final class NativeProfileTextEditorViewController:
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  private var validText: Bool {
+    !requireNonEmpty || !currentValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   @objc private func setTapped() {
-    guard canEditDetails && hasUnsavedChanges else { return }
+    guard canEditDetails && hasUnsavedChanges && validText else { return }
     if isProjectEditor {
       let name = currentValue.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !name.isEmpty, currentValue.count <= 120 else { return }
@@ -507,6 +573,8 @@ final class NativeProfileTextEditorViewController:
     } else if isChannelEditor {
       guard !canonicalChannelName.isEmpty else { return }
       onSet(["action": "save", "name": canonicalChannelName, "description": textView.text ?? ""])
+    } else if originalSectionIcon != nil {
+      onSet(["name": currentValue, "icon": sectionIcon])
     } else {
       onSet(currentValue)
     }
@@ -521,7 +589,7 @@ final class NativeProfileTextEditorViewController:
     guard canEditCanvas && hasCanvas else { return }
     let alert = UIAlertController(
       title: "Remove canvas?",
-      message: "This removes the canvas content for everyone in this channel.",
+      message: "This removes the canvas content for everyone in this conversation.",
       preferredStyle: .alert
     )
     alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
@@ -608,6 +676,9 @@ final class NativeProfileTextEditorViewController:
         placeholderLabel.topAnchor.constraint(equalTo: textView.topAnchor),
       ])
       placeholderLabel.isHidden = !textView.text.isEmpty
+    } else if originalSectionIcon != nil {
+      installEmojiEditorRow(in: cell, button: emojiButton, field: textField,
+                            background: containerBackgroundColor, radius: containerCornerRadius)
     } else {
       cell.contentView.addSubview(textField)
       NSLayoutConstraint.activate([
@@ -629,5 +700,55 @@ private extension UIColor {
       blue: CGFloat(argb & 0xff) / 255,
       alpha: CGFloat((argb >> 24) & 0xff) / 255
     )
+  }
+}
+
+private func emojiThumbnail(_ selection: [String: Any]) -> UIImage? {
+  guard let bytes = selection["iconBytes"] as? FlutterStandardTypedData,
+        let source = UIImage(data: bytes.data) else { return nil }
+  return source.preparingThumbnail(of: CGSize(width: 26, height: 26))?.withRenderingMode(.alwaysOriginal)
+}
+
+/// Lay out the emoji control and text input used by the section and status editors.
+@MainActor
+func installEmojiEditorRow(in cell: UITableViewCell, button: UIButton, field: UITextField,
+                           background: UIColor, radius: CGFloat? = nil) {
+  cell.backgroundColor = .clear
+  cell.clipsToBounds = false
+  let fieldContainer: UIView
+  if let radius {
+    fieldContainer = UIView()
+    fieldContainer.layer.cornerRadius = radius
+    fieldContainer.layer.cornerCurve = .continuous
+  } else {
+    fieldContainer = CapsuleFieldContainer()
+  }
+  fieldContainer.backgroundColor = background
+  field.translatesAutoresizingMaskIntoConstraints = false
+  fieldContainer.addSubview(field)
+  let row = UIStackView(arrangedSubviews: [button, fieldContainer])
+  row.spacing = 8
+  row.alignment = .center
+  row.translatesAutoresizingMaskIntoConstraints = false
+  cell.contentView.addSubview(row)
+  NSLayoutConstraint.activate([
+    row.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor),
+    row.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor),
+    row.topAnchor.constraint(equalTo: cell.contentView.topAnchor),
+    row.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
+    button.widthAnchor.constraint(equalToConstant: 52),
+    button.heightAnchor.constraint(equalToConstant: 52),
+    fieldContainer.heightAnchor.constraint(equalTo: row.heightAnchor),
+    field.leadingAnchor.constraint(equalTo: fieldContainer.leadingAnchor, constant: 16),
+    field.trailingAnchor.constraint(equalTo: fieldContainer.trailingAnchor, constant: -16),
+    field.topAnchor.constraint(equalTo: fieldContainer.topAnchor),
+    field.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor),
+  ])
+}
+
+private final class CapsuleFieldContainer: UIView {
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    layer.cornerRadius = bounds.height / 2
   }
 }

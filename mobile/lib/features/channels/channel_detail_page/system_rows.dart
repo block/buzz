@@ -52,7 +52,7 @@ class _SystemMessageRow extends HookConsumerWidget {
           TextSpan(text: resolveLabel(target))
         else
           _systemNameSpan(context, target, channelId, resolveLabel),
-        const TextSpan(text: ' from the channel'),
+        const TextSpan(text: ' from the conversation'),
       ],
       SystemEventType.topicChanged => [
         TextSpan(
@@ -64,15 +64,17 @@ class _SystemMessageRow extends HookConsumerWidget {
           text: describeChannelTextFieldChange('purpose', systemEvent.purpose),
         ),
       ],
-      SystemEventType.memberLeft => [const TextSpan(text: 'left the channel')],
+      SystemEventType.memberLeft => [
+        const TextSpan(text: 'left the conversation'),
+      ],
       SystemEventType.channelArchived => [
-        const TextSpan(text: 'archived this channel'),
+        const TextSpan(text: 'archived this conversation'),
       ],
       SystemEventType.channelUnarchived => [
-        const TextSpan(text: 'unarchived this channel'),
+        const TextSpan(text: 'unarchived this conversation'),
       ],
       SystemEventType.channelCreated => [
-        const TextSpan(text: 'created this channel'),
+        const TextSpan(text: 'created this conversation'),
       ],
       SystemEventType.huddleStarted => [
         const TextSpan(text: 'started a huddle'),
@@ -87,8 +89,13 @@ class _SystemMessageRow extends HookConsumerWidget {
         ? message.reactions
         : _aggregateSystemMessageReactions(sourceMessages);
 
+    // Read through the page's container, and report failures from the page's
+    // navigator: the actions sheet can toggle after a new message rebuilds
+    // this row away.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final pageContext = Navigator.of(context).context;
     void toggleGroupedReaction(String emoji) {
-      final actions = ref.read(channelActionsProvider);
+      final actions = container.read(channelActionsProvider);
       final reactedMessages = sourceMessages.where(
         (source) => source.reactions.any(
           (reaction) =>
@@ -98,18 +105,31 @@ class _SystemMessageRow extends HookConsumerWidget {
         ),
       );
       if (reactedMessages.isEmpty) {
-        actions.addReaction(message.id, emoji, targetAuthor: message.pubkey);
+        reportReactionFailure(
+          pageContext,
+          actions.addReaction(message.id, emoji, targetAuthor: message.pubkey),
+          adding: true,
+        );
         return;
       }
-      for (final source in reactedMessages) {
-        final reaction = source.reactions.firstWhere(
-          (candidate) =>
-              candidate.emoji == emoji &&
-              candidate.reactedByCurrentUser &&
-              candidate.currentUserReactionId != null,
-        );
-        actions.removeReaction(reaction.currentUserReactionId!, emoji);
-      }
+      reportReactionFailure(
+        pageContext,
+        Future.wait([
+          for (final source in reactedMessages)
+            actions.removeReaction(
+              source.reactions
+                  .firstWhere(
+                    (candidate) =>
+                        candidate.emoji == emoji &&
+                        candidate.reactedByCurrentUser &&
+                        candidate.currentUserReactionId != null,
+                  )
+                  .currentUserReactionId!,
+              emoji,
+            ),
+        ]),
+        adding: false,
+      );
     }
 
     void openReactionPopover(MessageLongPressDetails details) {
@@ -277,12 +297,15 @@ class _SystemMessageRow extends HookConsumerWidget {
                               messageId: message.id,
                               channelId: channelId,
                               reactions: reactions,
-                              onToggle: (emoji) =>
-                                  toggleReaction(ref, message, emoji),
+                              onToggle: (emoji) => toggleReaction(
+                                context,
+                                container,
+                                message,
+                                emoji,
+                              ),
                               showAddButton: isMember && !isArchived,
-                              onAddReaction: () => showAddReactionPicker(
+                              onAddReaction: addReactionPickerFor(
                                 context: context,
-                                ref: ref,
                                 message: message,
                               ),
                             ),
@@ -292,6 +315,7 @@ class _SystemMessageRow extends HookConsumerWidget {
                     RepaintBoundary(
                       key: spotlightKey,
                       child: _HuddleJoinSurface(
+                        isOwn: ownHuddle,
                         message: message,
                         allMessages: allMessages ?? const [],
                         parentChannelId: channelId,
@@ -308,7 +332,8 @@ class _SystemMessageRow extends HookConsumerWidget {
                     channelId: channelId,
                     reactions: reactions,
                     onToggle: groupedMessages == null
-                        ? (emoji) => toggleReaction(ref, message, emoji)
+                        ? (emoji) =>
+                              toggleReaction(context, container, message, emoji)
                         : toggleGroupedReaction,
                   ),
                 ),
@@ -479,7 +504,9 @@ class _MembershipSystemMessageContent extends StatelessWidget {
           name(event.actorPubkey!),
           TextSpan(text: removed ? ' removed ' : ' added '),
           ..._leadingNames(context, targets, name),
-          TextSpan(text: removed ? ' from the channel' : ' to the channel'),
+          TextSpan(
+            text: removed ? ' from the conversation' : ' to the conversation',
+          ),
           ..._seeAll(
             context,
             targets,
@@ -489,7 +516,7 @@ class _MembershipSystemMessageContent extends StatelessWidget {
       }(),
       _MembershipDisplayKind.addedByMany => <InlineSpan>[
         ..._leadingNames(context, event.addedPubkeys, name),
-        const TextSpan(text: ' were added to the channel'),
+        const TextSpan(text: ' were added to the conversation'),
         ..._seeAll(context, event.addedPubkeys, 'Added members'),
       ],
       _MembershipDisplayKind.mixed => <InlineSpan>[

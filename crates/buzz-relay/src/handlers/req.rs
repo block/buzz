@@ -146,16 +146,16 @@ pub async fn handle_admitted_req(
     let (named_channels, live_names) =
         super::system_channels::channels_named_by_filters(&filters, MAX_EXPLICIT_CHANNEL_VALUES);
 
-    let mut accessible_channels = if filters_are_nip43_membership_only(&filters) {
+    let (mut accessible_channels, cached_access) = if filters_are_nip43_membership_only(&filters) {
         metrics::counter!("buzz_req_global_access_resolution_skips_total", "kind" => "13534")
             .increment(1);
-        Vec::new()
+        (Vec::new(), crate::state::ChannelAccess::default())
     } else {
         match state
-            .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
+            .get_channel_access_cached(conn.tenant.community(), &pubkey_bytes)
             .await
         {
-            Ok(ids) => ids,
+            Ok(mut access) => (std::mem::take(&mut access.implicit), access),
             Err(e) => {
                 warn!(conn_id = %conn_id, error_kind = %e.kind(), "Failed to get accessible channels");
                 super::close::close_if_owner(
@@ -183,6 +183,7 @@ pub async fn handle_admitted_req(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
+        Some(&cached_access),
         token_channel_ids.as_deref(),
     )
     .await
@@ -1886,11 +1887,12 @@ fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
 /// (e.g. the read replica it queries is down).
 pub(crate) const SEARCH_FAILED_CLOSED: &str = "error: search failed";
 
-/// CLOSED reason for a failed NIP-50 search: a search cancelled by the search
-/// pool's statement timeout gets the stable timeout reason, like any other
-/// cancelled read; anything else is the retryable [`SEARCH_FAILED_CLOSED`].
+/// CLOSED reason for a failed NIP-50 search: a search that ran out of time
+/// (the Postgres statement timeout or an OpenSearch timeout) gets the stable
+/// timeout reason, like any other cancelled read; anything else is the
+/// retryable [`SEARCH_FAILED_CLOSED`].
 fn search_closed_reason(e: &buzz_search::SearchError) -> &'static str {
-    if e.is_statement_cancelled() {
+    if e.is_timeout() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         SEARCH_FAILED_CLOSED

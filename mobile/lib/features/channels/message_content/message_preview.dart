@@ -91,9 +91,11 @@ class MessagePreview extends HookConsumerWidget {
                   baseline: TextBaseline.alphabetic,
                   child: MessageMentionPill(
                     label: label,
+                    pubkey: pubkey,
                     semanticsLabel: semanticsLabel,
                     isAgent: agents.contains(pubkey),
                     textStyle: style,
+                    showPortrait: false,
                   ),
                 ),
               PreviewEmoji(:final shortcode, :final url) => WidgetSpan(

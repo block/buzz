@@ -40,7 +40,13 @@ class _InboxRow extends HookConsumerWidget {
     final labelHapticFired = useRef(false);
     final senderPubkey = item.item.pubkey.toLowerCase();
     final mentionPubkeys = mentionedPubkeysFromTags(item.item.tags);
-    final relevantPubkeys = {senderPubkey, ...mentionPubkeys};
+    // Identity links name their own keys: resolve those for display only.
+    // Only links in the two-line preview render, so only those resolve.
+    final linkedPubkeys = useMemoized(
+      () => messagePreviewIdentityKeys(item.item.displayContent, maxLines: 2),
+      [item.item.displayContent],
+    );
+    final relevantPubkeys = {senderPubkey, ...mentionPubkeys, ...linkedPubkeys};
     final profiles = <String, UserProfile?>{
       for (final pubkey in relevantPubkeys)
         pubkey: ref.watch(userCacheProvider.select((cache) => cache[pubkey])),
@@ -54,15 +60,16 @@ class _InboxRow extends HookConsumerWidget {
     if (channelId == null) {
       // No channel: the row's own identities are the comparison context.
       final names = watchIdentityNames(ref, relevantPubkeys);
-      contextualLabels = {
-        for (final key in names.candidates) key: names.labelFor(key),
-      };
+      requestLinkedProfiles(ref, linkedPubkeys);
+      contextualLabels = identityLabels(names, {
+        senderPubkey,
+        ...mentionPubkeys,
+      }, linkedPubkeys);
     } else {
-      contextualLabels = watchChannelIdentityLabels(
-        ref,
-        channelId,
-        relevantPubkeys,
-      );
+      contextualLabels = watchChannelIdentityLabels(ref, channelId, {
+        senderPubkey,
+        ...mentionPubkeys,
+      }, linkedPubkeys: linkedPubkeys);
     }
     final senderLabel =
         contextualLabels[senderPubkey] ??
@@ -82,7 +89,7 @@ class _InboxRow extends HookConsumerWidget {
     final agentMentionPubkeys = agentPubkeysWithProfileOwners(
       knownAgentPubkeys: knownAgentPubkeys,
       profileOwnedAgentPubkeys: [
-        for (final pubkey in mentionPubkeys)
+        for (final pubkey in {...mentionPubkeys, ...linkedPubkeys})
           if (profiles[pubkey]?.ownerPubkey != null) pubkey,
       ],
     );
@@ -382,7 +389,9 @@ class _InboxRow extends HookConsumerWidget {
               child: SheetActionSection(
                 children: [
                   ListTile(
-                    leading: Icon(isDone ? BuzzIcons.mail : BuzzIcons.mailOpen),
+                    leading: AppListRowIcon(
+                      isDone ? BuzzIcons.mail : BuzzIcons.mailOpen,
+                    ),
                     title: Text(isDone ? 'Mark unread' : 'Mark as read'),
                     onTap: () {
                       Navigator.of(sheetContext).pop();
@@ -391,25 +400,34 @@ class _InboxRow extends HookConsumerWidget {
                   ),
                   if (followRootId != null)
                     ListTile(
-                      leading: Icon(
+                      leading: AppListRowIcon(
                         following ? BuzzIcons.bellOff : BuzzIcons.bellRing,
                       ),
                       title: Text(
                         following ? 'Unfollow thread' : 'Follow thread',
                       ),
-                      onTap: () {
+                      onTap: () async {
+                        final messenger = ScaffoldMessenger.maybeOf(context);
                         Navigator.of(sheetContext).pop();
                         final notifier = ref.read(
                           threadFollowsProvider.notifier,
                         );
-                        following
-                            ? notifier.unfollowThread(followRootId)
-                            : notifier.followThread(followRootId);
+                        final channelId = item.item.channelId;
+                        if (channelId == null) return;
+                        final saved = await (following
+                            ? notifier.unfollowThread(channelId, followRootId)
+                            : notifier.followThread(channelId, followRootId));
+                        if (!saved) {
+                          messenger?.showFeedbackSnackBar(
+                            SnackBar(content: Text(notifier.failureMessage)),
+                            kind: ToastKind.error,
+                          );
+                        }
                       },
                     ),
                   if (canRemind)
                     ListTile(
-                      leading: const Icon(BuzzIcons.clock),
+                      leading: const AppListRowIcon(BuzzIcons.clock),
                       title: const Text('Remind me'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();
@@ -419,7 +437,7 @@ class _InboxRow extends HookConsumerWidget {
                       },
                     ),
                   ListTile(
-                    leading: const Icon(BuzzIcons.externalLink),
+                    leading: const AppListRowIcon(BuzzIcons.externalLink),
                     title: const Text('Open conversation'),
                     onTap: () {
                       Navigator.of(sheetContext).pop();
@@ -428,7 +446,7 @@ class _InboxRow extends HookConsumerWidget {
                   ),
                   if (_canStartSoloChat)
                     ListTile(
-                      leading: const Icon(BuzzIcons.messageCircle),
+                      leading: const AppListRowIcon(BuzzIcons.messageCircle),
                       title: const Text('Start Solo chat'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();

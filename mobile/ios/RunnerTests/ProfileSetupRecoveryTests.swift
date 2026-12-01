@@ -39,13 +39,14 @@ final class ProfileSetupRecoveryTests: XCTestCase {
   @MainActor
   func testStatusFormPresetsCustomExpirationClearAndRailActions() throws {
     var values: [[String: Any]] = []
+    var finishChoice: (((String, UIImage?)?) -> Void)?
     var cancelled = false
     let expiration = Date().addingTimeInterval(172800)
     let editor = NativeStatusEditorViewController(
       configuration: ["text": "", "emoji": "", "duration": 0,
                       "expiresAt": expiration.timeIntervalSince1970,
                       "hasExistingStatus": true],
-      onChooseEmoji: { $0(":buzz:") },
+      onChooseEmoji: { finishChoice = $0 },
       onCancel: { cancelled = true }, onSet: { values.append($0) })
     let navigation = UINavigationController(rootViewController: editor)
     navigation.loadViewIfNeeded()
@@ -70,10 +71,24 @@ final class ProfileSetupRecoveryTests: XCTestCase {
     editor.tableView(editor.tableView, didSelectRowAt: IndexPath(row: 0, section: 2))
     XCTAssertTrue(submit.isEnabled)
     XCTAssertEqual(editor.statusField.text, "In a meeting")
-    let emojiCell = editor.tableView(editor.tableView, cellForRowAt: IndexPath(row: 1, section: 0))
-    let chooseEmoji = try XCTUnwrap(descendants(emojiCell).compactMap { $0 as? UIButton }.first { $0.title(for: .normal) == "Choose emoji" })
+    XCTAssertEqual(editor.tableView(editor.tableView, numberOfRowsInSection: 0), 1)
+    let emojiCell = editor.tableView(editor.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+    XCTAssertTrue(editor.statusField.isDescendant(of: emojiCell))
+    let chooseEmoji = try XCTUnwrap(descendants(emojiCell).compactMap { $0 as? UIButton }.first { $0.accessibilityLabel == "Choose status emoji" })
     chooseEmoji.sendActions(for: .touchUpInside)
-    XCTAssertEqual(editor.emojiField.text, ":buzz:")
+    let spinner = try XCTUnwrap(descendants(chooseEmoji).compactMap { $0 as? UIActivityIndicatorView }.first)
+    XCTAssertTrue(spinner.isAnimating)
+    finishChoice?((":buzz:", nil))
+    XCTAssertFalse(spinner.isAnimating)
+    XCTAssertNotNil(chooseEmoji.image(for: .normal))
+    XCTAssertNil(chooseEmoji.title(for: .normal))
+    XCTAssertTrue(chooseEmoji.menu?.children.contains { $0.title == "Type or paste emoji" } == true)
+    editor.statusField.font = .preferredFont(forTextStyle: .body, compatibleWith:
+      UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge))
+    let rowHeight = editor.tableView(editor.tableView, heightForRowAt: IndexPath(row: 0, section: 0))
+    XCTAssertGreaterThan(rowHeight, 52)
+    XCTAssertGreaterThanOrEqual(rowHeight, editor.statusField.intrinsicContentSize.height)
+    XCTAssertEqual(chooseEmoji.accessibilityValue, ":buzz:")
     UIApplication.shared.sendAction(try XCTUnwrap(submit.action), to: submit.target, from: submit, for: nil)
     XCTAssertEqual(values.last?["text"] as? String, "In a meeting")
     XCTAssertEqual(values.last?["emoji"] as? String, ":buzz:")
@@ -290,55 +305,6 @@ final class ProfileSetupRecoveryTests: XCTestCase {
     let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in parent.presentedViewController == nil }, object: nil)
     await fulfillment(of: [dismissed], timeout: 10)
     XCTAssertEqual(messenger.completionAction, "skip")
-    withExtendedLifetime(coordinator) {}
-    nav.dismiss(animated: false)
-  }
-
-  @MainActor
-  func testSelectedEmojiShowsEditablePreview() async throws {
-    let messenger = ProfileSetupTestMessenger()
-    let parent = UIViewController()
-    let window = UIWindow(frame: UIScreen.main.bounds)
-    window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-    window.rootViewController = parent
-    window.makeKeyAndVisible()
-    defer { window.isHidden = true }
-    let coordinator = NativeProfileSetupCoordinator(messenger: messenger, startEditorEngine: { _ in false }, configureEditorEngine: { _ in })
-    messenger.invoke("present", arguments: ["session": 82, "name": "Kenny", "emoji": "😊", "emojiColor": 0xFFFFCC00, "primaryArgb": 0xFF000000, "onPrimaryArgb": 0xFFFFFFFF])
-    let nav = try XCTUnwrap(parent.presentedViewController as? UINavigationController)
-    if let transition = nav.transitionCoordinator {
-      await withCheckedContinuation { continuation in
-        transition.animate(alongsideTransition: nil) { _ in continuation.resume() }
-      }
-    }
-    let profile = try XCTUnwrap(nav.viewControllers.first)
-    let avatar = try XCTUnwrap(descendants(profile.view).compactMap { $0 as? UIButton }
-      .first { $0.accessibilityLabel == "Edit profile photo" })
-    let submit = try XCTUnwrap(descendants(profile.view).compactMap { $0 as? UIButton }
-      .first { $0.configuration?.title == "Continue" })
-    submit.sendActions(for: .touchUpInside)
-    XCTAssertTrue(submit.isEnabled)
-    for dark in [true, false] {
-      let background: UInt32 = dark ? 0xFF000000 : 0xFFFFFFFF
-      messenger.invoke("appearance", arguments: ["session": 82, "dark": dark, "pageBackgroundArgb": background,
-        "primaryArgb": dark ? 0xFFFFFFFF : 0xFF000000, "onPrimaryArgb": background])
-      XCTAssertTrue(parent.presentedViewController === nav)
-      XCTAssertEqual(nav.overrideUserInterfaceStyle, dark ? .dark : .light)
-      XCTAssertTrue(submit.isEnabled)
-      XCTAssertEqual(avatar.accessibilityLabel, "Edit profile photo")
-      let expected = dark ? UIColor.black : UIColor.white
-      var actualWhite: CGFloat = -1, alpha: CGFloat = 0
-      XCTAssertTrue(profile.view.backgroundColor!.getWhite(&actualWhite, alpha: &alpha))
-      var expectedWhite: CGFloat = -1
-      expected.getWhite(&expectedWhite, alpha: &alpha)
-      XCTAssertEqual(actualWhite, expectedWhite, accuracy: 0.001)
-    }
-    let image = try XCTUnwrap(avatar.image(for: .normal))
-    XCTAssertEqual(image.size, CGSize(width: 220, height: 220))
-    let attachment = XCTAttachment(image: image)
-    attachment.name = "Selected emoji with edit badge"
-    attachment.lifetime = .keepAlways
-    add(attachment)
     withExtendedLifetime(coordinator) {}
     nav.dismiss(animated: false)
   }

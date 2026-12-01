@@ -395,55 +395,6 @@ void main() {
     },
   );
 
-  testWidgets(
-    'native surfaces can limit concentric clipping to bottom corners',
-    (tester) async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      const surfaceChannel = MethodChannel('buzz/concentric_sheet_surface');
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        surfaceChannel,
-        (call) async => call.method == 'isSupported' ? true : null,
-      );
-      try {
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.light(),
-            home: const ConcentricSheetSurface(
-              enabled: true,
-              color: Colors.red,
-              backdropColor: Colors.black,
-              corners: ConcentricSurfaceCorners.bottom,
-              padding: EdgeInsets.zero,
-              providesSheetSurface: false,
-              child: SizedBox(height: 80, child: Text('App surface')),
-            ),
-          ),
-        );
-        await tester.pump();
-
-        final nativeSurface = tester.widget<UiKitView>(find.byType(UiKitView));
-        expect(nativeSurface.creationParams, containsPair('corners', 'bottom'));
-        expect(
-          nativeSurface.creationParams,
-          containsPair('backdropColor', Colors.black.toARGB32()),
-        );
-        final contentClip = tester.widget<ClipRSuperellipse>(
-          find.byKey(const ValueKey('concentric-sheet-content-clip')),
-        );
-        expect(
-          contentClip.borderRadius,
-          BorderRadius.vertical(bottom: Radius.circular(Radii.dialog * 2)),
-        );
-      } finally {
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          surfaceChannel,
-          null,
-        );
-        debugDefaultTargetPlatformOverride = null;
-      }
-    },
-  );
-
   testWidgets('native surface colors follow live theme changes', (
     tester,
   ) async {
@@ -469,8 +420,6 @@ void main() {
         builder: (context) => ConcentricSheetSurface(
           enabled: true,
           color: context.colors.surface,
-          backdropColor: context.appColors.huddleDrawerSurface,
-          corners: ConcentricSurfaceCorners.bottom,
           padding: EdgeInsets.zero,
           providesSheetSurface: false,
           child: const SizedBox(height: 80, child: Text('App surface')),
@@ -495,13 +444,6 @@ void main() {
         initialColorUpdates.single.arguments,
         containsPair('color', darkTheme.colorScheme.surface.toARGB32()),
       );
-      expect(
-        initialColorUpdates.single.arguments,
-        containsPair(
-          'backdropColor',
-          darkTheme.extension<AppColors>()!.huddleDrawerSurface.toARGB32(),
-        ),
-      );
 
       final lightTheme = AppTheme.light();
       await tester.pumpWidget(themedSurface(lightTheme));
@@ -514,13 +456,6 @@ void main() {
       expect(
         updatedColorCalls.last.arguments,
         containsPair('color', lightTheme.colorScheme.surface.toARGB32()),
-      );
-      expect(
-        updatedColorCalls.last.arguments,
-        containsPair(
-          'backdropColor',
-          lightTheme.extension<AppColors>()!.huddleDrawerSurface.toARGB32(),
-        ),
       );
     } finally {
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -730,7 +665,7 @@ void main() {
           find.byKey(const ValueKey('buzz-sheet-surface-clip')),
           findsOneWidget,
         );
-        expect(tester.getSize(closeButton), const Size.square(44));
+        expect(tester.getSize(closeButton), const Size.square(48));
         expect(tester.widget<Text>(title).style?.fontSize, 16);
         expect(
           find.byKey(const ValueKey('buzz-sheet-header-gradient')),
@@ -785,7 +720,7 @@ void main() {
         expect(closeGutter, findsOneWidget);
         final gutterRect = tester.getRect(closeGutter);
         final closeRect = tester.getRect(closeButton);
-        expect(closeRect.top - gutterRect.top, Grid.gutter);
+        expect(closeRect.top - gutterRect.top, 16);
         expect(gutterRect.right - closeRect.right, Grid.gutter);
         expect(
           tester.widget<BottomSheet>(find.byType(BottomSheet)).showDragHandle,
@@ -798,7 +733,7 @@ void main() {
         expect(
           tester.getTopLeft(closeButton).dy -
               tester.getTopLeft(find.byType(BottomSheet)).dy,
-          Grid.gutter,
+          16,
         );
         final dismissHandle = find.bySemanticsLabel('Dismiss').first;
         expect(dismissHandle, findsOneWidget);

@@ -32,6 +32,39 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../helpers/widget_helpers.dart';
 
 void main() {
+  testWidgets('expanded iOS Search keeps its header X below the top edge', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(951, 669);
+    addTearDown(tester.view.reset);
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await tester.pumpWidget(
+      WidgetHelpers.testable(
+        overrides: [
+          searchProvider.overrideWith(
+            () => _FakeSearchNotifier(const SearchState.initial()),
+          ),
+          recentSearchesProvider.overrideWith(
+            () => _FakeRecentSearchesNotifier(const []),
+          ),
+          profileProvider.overrideWith(() => _FakeProfileNotifier()),
+        ],
+        child: const SearchPage(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final close = find.byKey(const Key('search-close'));
+    final field = find.byKey(const Key('search-field-container'));
+    expect(close, findsOneWidget);
+    expect(tester.getRect(close).top, Grid.twelve);
+    expect(tester.getRect(field).top, Grid.twelve);
+    expect(tester.getRect(close).right, lessThan(tester.getRect(field).left));
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets(
     'Search Close survives result selection without overlapping detail actions',
     (tester) async {
@@ -1000,7 +1033,7 @@ void main() {
       'explains a channel it cannot open',
       false,
       false,
-      'Channel not found here',
+      'Conversation not found here',
     ),
     // A failed channel list still leaves the channel's own metadata.
     ('opens its channel when the channel list failed', true, true, null),
@@ -1009,7 +1042,7 @@ void main() {
       'reports a failure when the channel list failed',
       false,
       true,
-      'Could not open the channel',
+      'Could not open the conversation',
     ),
   ]) {
     testWidgets('a message result $name', (tester) async {
@@ -1266,6 +1299,7 @@ class _FakeDmActions implements ChannelActions {
   Future<Channel> openDm({
     required List<String> pubkeys,
     bool waitForChannelList = true,
+    bool includeHistory = false,
   }) async {
     opened.add(pubkeys);
     waits.add(waitForChannelList);

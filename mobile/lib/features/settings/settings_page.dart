@@ -18,8 +18,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../shared/auth/auth.dart';
 import '../../shared/identity_transfer/nsec_export_sheet.dart';
 import '../../shared/clipboard_utils.dart';
+import '../../shared/diagnostics/diagnostic_reporter.dart';
+import '../../shared/widgets/confirmation_dialog.dart';
 import '../../shared/hosted/hosted_environment.dart';
 import '../../shared/hosted/sign_out.dart';
+import '../../shared/push/push_bridge.dart';
 import '../../shared/push/push_relay_capability_provider.dart';
 import '../../shared/push/push_bootstrap.dart';
 import '../../shared/relay/relay.dart';
@@ -40,6 +43,7 @@ part 'settings_page/status_section.dart';
 part 'settings_page/connection_section.dart';
 part 'settings_page/notifications_section.dart';
 part 'settings_page/builderlab_account_section.dart';
+part 'settings_page/diagnostics_section.dart';
 
 Widget _emptyProfileEditPage(BuildContext context) => const SizedBox.shrink();
 
@@ -78,11 +82,19 @@ class SettingsPage extends HookConsumerWidget {
     final packageInfoFuture = useMemoized(() => PackageInfo.fromPlatform());
     final packageInfo = useFuture(packageInfoFuture);
     final strip = FoldGeometry.of(context).strip;
+    final portrait = hasIosPortraitHeader(context);
     final avatarFirst =
-        defaultTargetPlatform == TargetPlatform.iOS && strip != null;
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        strip != null &&
+        !portrait;
     final topSectionHeight = avatarFirst
         ? (usesConversationPanes(context, strip: strip) ? 0.0 : Grid.sm)
-        : frostedAppBarHeight(context, bottomHeight: Grid.xxs);
+        : frostedAppBarHeight(
+            context,
+            bottomHeight: Grid.xxs,
+            useNativeNavigation: !portrait,
+            alignWithStatusRegion: portrait,
+          );
 
     final wide = usesConversationPanes(context, strip: strip);
 
@@ -171,6 +183,10 @@ class SettingsPage extends HookConsumerWidget {
             child: FrostedScaffold(
               useUtilitySurfaceTheme: true,
               appBar: FrostedAppBar(
+                useNativeNavigation: !portrait,
+                alignWithStatusRegion: portrait,
+                centerTitle: portrait,
+                title: portrait ? const Text('Settings') : null,
                 nativeTitle: avatarFirst ? '' : 'Settings',
                 railOnly: avatarFirst,
                 nativeLeading: IosNavigationAction(
@@ -245,6 +261,8 @@ class SettingsPage extends HookConsumerWidget {
                   ],
                   if (!wide && HostedEnvironment.enabled)
                     const _BuilderlabAccountSection(),
+                  if (ref.watch(diagnosticReporterProvider).reporting)
+                    const _DiagnosticsSection(),
                   // Rarely needed, so it sits last.
                   AppListCard(
                     verticalPadding: Grid.twelve,

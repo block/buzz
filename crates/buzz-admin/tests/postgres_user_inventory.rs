@@ -7,6 +7,9 @@ use tokio::process::Command;
 use url::Url;
 use uuid::Uuid;
 
+mod user_inventory_support;
+use user_inventory_support::{step_real_workflow_past_gate, workflow_cli};
+
 fn admin_binary() -> std::ffi::OsString {
     // Nextest relocates binaries when extracting an archive. Cargo's build-time
     // path remains the fallback for local cargo test runs.
@@ -16,7 +19,7 @@ fn admin_binary() -> std::ffi::OsString {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn cluster_global_inventory_cli_uses_only_existing_membership_tables() {
+async fn cluster_global_inventory_cli_uses_select_only_source_tables_without_workflow_tables() {
     let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap();
@@ -44,6 +47,7 @@ async fn cluster_global_inventory_cli_uses_only_existing_membership_tables() {
     .await
     .unwrap();
     for schema in [
+        include_str!("../../../schema/tables/public/users.sql"),
         include_str!("../../../schema/tables/public/channels.sql"),
         include_str!("../../../schema/tables/public/channel_members.sql"),
     ] {
@@ -115,7 +119,7 @@ async fn cluster_global_inventory_cli_uses_only_existing_membership_tables() {
             .unwrap(),
         );
     }
-    let demo = Command::new(admin_binary())
+    let missing_key = Command::new(admin_binary())
         .args(["user-deletions", "inventory"])
         .env("DATABASE_URL", reader_url.as_str())
         .kill_on_drop(true)
@@ -141,24 +145,9 @@ async fn cluster_global_inventory_cli_uses_only_existing_membership_tables() {
         })
         .collect();
     assert_eq!(inventories[0], inventories[1]);
-    assert!(
-        demo.status.success(),
-        "{}",
-        String::from_utf8_lossy(&demo.stderr)
-    );
-    let demo: Value = serde_json::from_slice(&demo.stdout).unwrap();
-    assert_eq!(
-        demo,
-        serde_json::json!({
-            "communities": [
-                {"community_id": "00000000-0000-0000-0000-00000000000b", "label": "demo:community-b", "relationship": "participant"},
-                {"community_id": "00000000-0000-0000-0000-00000000000c", "label": "demo:community-c", "relationship": "former_participant"}
-            ]
-        })
-    );
+    assert_eq!(missing_key.status.code(), Some(2));
     let inventory = &inventories[0];
-    assert_eq!(inventory.as_object().unwrap().len(), 1);
-    assert_eq!(demo.as_object().unwrap().len(), 1);
+    assert_eq!(inventory["workflow_version"], 2);
     let communities = inventory["communities"].as_array().unwrap();
     assert_eq!(communities.len(), 2);
     let explicit_member = communities
@@ -173,10 +162,8 @@ async fn cluster_global_inventory_cli_uses_only_existing_membership_tables() {
         .unwrap();
     assert_eq!(participant["label"], "channel-only-cli.example");
     assert_eq!(participant["relationship"], "participant");
-    for output in [&demo, inventory] {
-        for row in output["communities"].as_array().unwrap() {
-            assert_eq!(row.as_object().unwrap().len(), 3);
-        }
+    for row in communities {
+        assert_eq!(row.as_object().unwrap().len(), 3);
     }
 }
 
@@ -193,36 +180,9 @@ fn invalid_inventory_key_fails_before_database_connection() {
         .contains("expected a 64-character hex public key or an npub"));
 }
 
-async fn workflow_cli(url: &str, args: &[&str], success: bool) -> Value {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Command::new(admin_binary())
-            .arg("user-deletions")
-            .args(args)
-            .env("DATABASE_URL", url)
-            .env("BUZZ_DB_POOL_SIZE", "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        output.status.success(),
-        success,
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if success {
-        serde_json::from_slice(&output.stdout).unwrap()
-    } else {
-        Value::Null
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn inventory_submission_runs_demo_and_public_key_workflows_end_to_end() {
+async fn inventory_submission_and_approval_use_the_saved_public_key_scope() {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap();
     let pool = PgPool::connect(&url).await.unwrap();
     let key = "ab".repeat(32);
@@ -239,102 +199,78 @@ async fn inventory_submission_runs_demo_and_public_key_workflows_end_to_end() {
     sqlx::query("INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, decode($3, 'hex'))")
         .bind(community).bind(channel).bind(&key).execute(&pool).await.unwrap();
 
-    for subject in ["demo", npub.as_str()] {
-        let preview = workflow_cli(&url, &["inventory", "--pubkey", subject], true).await;
-        let saved = workflow_cli(
-            &url,
-            &[
-                "submit",
-                "--pubkey",
-                subject,
-                "--requested-by",
-                "operator-a",
-            ],
-            true,
-        )
-        .await;
-        assert_eq!(saved["inventory_manifest"], preview);
-        assert_eq!(
-            saved["target"],
-            if subject == "demo" {
-                "demo:default"
-            } else {
-                &key
-            }
-        );
-        assert_eq!(saved["status"], "inventoried");
-        let id = saved["id"].as_str().unwrap();
-        workflow_cli(&url, &["run", id], false).await;
-        workflow_cli(
-            &url,
-            &[
-                "approve",
-                id,
-                "--approved-by",
-                "operator-b",
-                "--inventory-digest",
-                "wrong",
-            ],
-            false,
-        )
-        .await;
-        let approved = workflow_cli(
-            &url,
-            &[
-                "approve",
-                id,
-                "--approved-by",
-                "operator-b",
-                "--inventory-digest",
-                saved["inventory_digest"].as_str().unwrap(),
-            ],
-            true,
-        )
-        .await;
-        assert!(approved["stage_history"].as_array().unwrap().is_empty());
-        let stepped = workflow_cli(&url, &["run", id, "--next-step"], true).await;
-        assert_eq!(stepped["stage_history"][0]["status"], "completed");
-        let first_id = stepped["stage_history"][0]["id"].clone();
-        let done = workflow_cli(&url, &["run", id], true).await;
-        assert_eq!(done["status"], "completed");
-        assert_eq!(done["stage_history"][0]["id"], first_id);
-        let stages = done["stage_history"].as_array().unwrap();
-        assert_eq!(stages.len(), if subject == "demo" { 5 } else { 3 });
-        assert!(stages
-            .iter()
-            .all(|s| s["status"] == "completed" && s["is_current"] == false));
-        let inspected = workflow_cli(&url, &["inspect", id], true).await;
-        assert_eq!(inspected, done);
-        // Hex and npub converge on the same saved request without rediscovery.
-        let repeat = workflow_cli(
-            &url,
-            &[
-                "submit",
-                "--pubkey",
-                if subject == "demo" { "demo" } else { &key },
-                "--requested-by",
-                "operator-a",
-            ],
-            true,
-        )
-        .await;
-        for (field, value) in repeat.as_object().unwrap() {
-            assert_eq!(value, &done[field]);
-        }
-        workflow_cli(
-            &url,
-            &[
-                "submit",
-                "--pubkey",
-                subject,
-                "--requested-by",
-                "someone-else",
-            ],
-            false,
-        )
-        .await;
+    let subject = npub.as_str();
+    let preview = workflow_cli(&url, &["inventory", "--pubkey", subject], true).await;
+    let saved = workflow_cli(
+        &url,
+        &[
+            "submit",
+            "--pubkey",
+            subject,
+            "--requested-by",
+            "operator-a",
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(saved["inventory_manifest"], preview);
+    assert_eq!(saved["target"], key);
+    assert_eq!(saved["status"], "inventoried");
+    let id = saved["id"].as_str().unwrap();
+    workflow_cli(&url, &["run", id], false).await;
+    workflow_cli(
+        &url,
+        &[
+            "approve",
+            id,
+            "--approved-by",
+            "operator-b",
+            "--inventory-digest",
+            "wrong",
+        ],
+        false,
+    )
+    .await;
+    let approved = workflow_cli(
+        &url,
+        &[
+            "approve",
+            id,
+            "--approved-by",
+            "operator-b",
+            "--inventory-digest",
+            saved["inventory_digest"].as_str().unwrap(),
+        ],
+        true,
+    )
+    .await;
+    assert!(approved["stage_history"].as_array().unwrap().is_empty());
+    let done = step_real_workflow_past_gate(&url, id).await;
+    let inspected = workflow_cli(&url, &["inspect", id], true).await;
+    assert_eq!(inspected, done);
+    // Hex and npub converge on the same saved request without rediscovery.
+    let repeat = workflow_cli(
+        &url,
+        &["submit", "--pubkey", &key, "--requested-by", "operator-a"],
+        true,
+    )
+    .await;
+    for (field, value) in repeat.as_object().unwrap() {
+        assert_eq!(value, &done[field]);
     }
-    // Real membership data remains unchanged after all dummy handlers execute.
+    workflow_cli(
+        &url,
+        &[
+            "submit",
+            "--pubkey",
+            subject,
+            "--requested-by",
+            "someone-else",
+        ],
+        false,
+    )
+    .await;
+    // The placeholder account gate preserves membership.
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_members WHERE community_id = $1 AND pubkey = decode($2, 'hex')")
         .bind(community).bind(&key).fetch_one(&pool).await.unwrap();
     assert_eq!(count, 1);
@@ -349,8 +285,8 @@ async fn inventory_approval_and_resume_use_saved_account_identity_without_resolu
         &url,
         &[
             "submit",
-            "--target",
-            "demo:resolved-account",
+            "--pubkey",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
             "--requested-by",
             "operator-a",
         ],
@@ -380,15 +316,10 @@ async fn inventory_approval_and_resume_use_saved_account_identity_without_resolu
         true,
     )
     .await;
-    let stepped = workflow_cli(&url, &["run", id, "--next-step"], true).await;
-    let first_stage = stepped["stage_history"][0]["id"].clone();
-    let completed = workflow_cli(&url, &["run", id], true).await;
-    assert_eq!(completed["target"], account);
-    assert_eq!(completed["inventory_manifest"], saved["inventory_manifest"]);
-    assert_eq!(completed["status"], "completed");
-    assert_eq!(completed["stage_history"][0]["id"], first_stage);
-    for stage in completed["stage_history"].as_array().unwrap() {
+    let stepped = step_real_workflow_past_gate(&url, id).await;
+    assert_eq!(stepped["target"], account);
+    assert_eq!(stepped["inventory_manifest"], saved["inventory_manifest"]);
+    for stage in stepped["stage_history"].as_array().unwrap() {
         assert_eq!(stage["metadata_json"]["inputs"]["target"], account);
-        assert_eq!(stage["status"], "completed");
     }
 }

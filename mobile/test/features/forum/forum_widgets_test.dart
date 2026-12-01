@@ -1,4 +1,3 @@
-import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -96,7 +95,7 @@ Widget _buildPostCard({
 Widget _buildPostsView({
   required ForumPostsResponse postsResponse,
   Channel? channel,
-  double titleContentHeight = 0,
+  double? headerHeight,
   Map<String, UserProfile> users = const {},
 }) {
   final ch = channel ?? _forumChannel;
@@ -115,7 +114,7 @@ Widget _buildPostsView({
         body: ForumPostsView(
           channel: ch,
           currentPubkey: 'self',
-          titleContentHeight: titleContentHeight,
+          headerHeight: headerHeight,
         ),
       ),
     ),
@@ -750,7 +749,7 @@ void main() {
     testWidgets('renders post list', (tester) async {
       await tester.pumpWidget(
         _buildPostsView(
-          titleContentHeight: 104,
+          headerHeight: 56,
           postsResponse: ForumPostsResponse(
             posts: [
               _makePost(content: 'First post'),
@@ -764,10 +763,7 @@ void main() {
 
       final first = find.byType(ForumPostCard).first;
       final list = find.byType(ListView).first;
-      expect(
-        tester.getTopLeft(first).dy - tester.getTopLeft(list).dy,
-        frostedAppBarHeight(tester.element(list), titleContentHeight: 104),
-      );
+      expect(tester.getTopLeft(first).dy - tester.getTopLeft(list).dy, 56.0);
       expect(find.text('First post'), findsOneWidget);
       expect(find.text('Second post'), findsOneWidget);
     });
@@ -847,6 +843,31 @@ void main() {
         avatarIn(tester, const ValueKey('forum-original-avatar-post1')).isAgent,
         isFalse,
       );
+    });
+
+    testWidgets('reply draft uses the published reply text style', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildThreadPage(
+          threadResponse: ForumThreadResponse(
+            post: _makePost(),
+            replies: const [],
+            totalReplies: 0,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Reply to this post\u2026'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText), 'Draft reply');
+      await tester.pump();
+
+      // A draft wraps exactly as the reply it publishes.
+      final field = tester.widget<EditableText>(find.byType(EditableText));
+      expect(field.style.fontSize, messageBodyTextStyle.fontSize);
+      expect(field.style.height, messageBodyTextStyle.height);
     });
 
     testWidgets('shows original post and replies header', (tester) async {
