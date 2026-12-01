@@ -121,7 +121,8 @@ pub(super) async fn grant_command(
     .await
     .map_err(db_error)?;
     match outcome {
-        buzz_db::git_grants::GrantOutcome::Granted { replay: true, .. } => {
+        buzz_db::git_grants::GrantOutcome::Granted { replay: true, .. }
+        | buzz_db::git_grants::GrantOutcome::Revoked { replay: true, .. } => {
             tx.rollback().await.map_err(db_error)?;
             return Ok(());
         }
@@ -156,7 +157,11 @@ pub(super) async fn grant_command(
                 IngestError::Internal("error: governance unavailable".into())
             })?;
         }
-        buzz_db::git_grants::GrantOutcome::Revoked { repo, revoked_ids } => {
+        buzz_db::git_grants::GrantOutcome::Revoked {
+            repo,
+            revoked_ids,
+            replay: false,
+        } => {
             AuditService::log_in_transaction(
                 &mut tx,
                 NewAuditEntry {

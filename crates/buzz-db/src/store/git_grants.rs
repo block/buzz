@@ -85,6 +85,8 @@ pub enum GrantOutcome {
         repo: RepoCoordinate,
         /// Revoked grant UUIDs.
         revoked_ids: Vec<Uuid>,
+        /// True if this exact signed revoke event was already applied.
+        replay: bool,
     },
 }
 
@@ -411,6 +413,22 @@ pub async fn prepare_command(
             })
         }
         GrantOp::Revoke { grant_id, agent } => {
+            // Idempotent retry by revoke event ID.
+            let already_revoked: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM git_repo_grants WHERE community_id = $1 AND revoke_event_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(event.id.to_hex())
+            .fetch_all(tx.conn())
+            .await?;
+            if !already_revoked.is_empty() {
+                return Ok(GrantOutcome::Revoked {
+                    repo: command.repo,
+                    revoked_ids: already_revoked,
+                    replay: true,
+                });
+            }
+
             if now_u64.abs_diff(event.created_at.as_secs()) > 120 {
                 return Err(invalid("invalid: stale revoke command"));
             }
@@ -463,6 +481,7 @@ pub async fn prepare_command(
             Ok(GrantOutcome::Revoked {
                 repo: command.repo,
                 revoked_ids,
+                replay: false,
             })
         }
     }

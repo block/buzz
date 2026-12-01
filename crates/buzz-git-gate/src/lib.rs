@@ -135,14 +135,15 @@ pub struct Input {
 // The property, stated without the evaluator.
 // ---------------------------------------------------------------------------
 
-/// k may act at level n now: through its own role in the bound channel, or,
-/// for an agent, through a live grant at level n from an owner who may act
-/// at level n himself. An agent whose owner is not admitted may do nothing.
+/// k may act at level n now: through its own role in the bound channel or,
+/// for an agent, through a live relay-side grant at level n, always capped by
+/// its recorded owner's admission and role in that channel.
 pub open spec fn may_act(k: KeyFacts, n: Role) -> bool {
     k.admitted && match k.who {
         Who::Person => rank(k.role) >= rank(n),
-        Who::Agent(o) => o.admitted && (rank(k.role) >= rank(n)
-            || (rank(k.grant) >= rank(n) && rank(o.role) >= rank(n))),
+        Who::Agent(o) => o.admitted
+            && rank(o.role) >= rank(n)
+            && (rank(k.role) >= rank(n) || rank(k.grant) >= rank(n)),
     }
 }
 
@@ -280,7 +281,7 @@ fn greater(a: Role, b: Role) -> (out: Role)
 }
 
 /// The role the relay credits k with: the greater of its own channel role
-/// and, for an agent, its grant's level capped by its owner's role.
+/// and, for an agent, its grant's level, capped by its owner's channel role.
 fn credited(k: KeyFacts) -> (out: Role)
     ensures forall|n: Role| n != Role::None ==> (rank(out) >= rank(n) <==> may_act(k, n)),
 {
@@ -288,7 +289,7 @@ fn credited(k: KeyFacts) -> (out: Role)
     match k.who {
         Who::Person => k.role,
         Who::Agent(o) => {
-            if !o.admitted { Role::None } else { greater(k.role, lesser(k.grant, o.role)) }
+            if !o.admitted { Role::None } else { lesser(o.role, greater(k.role, k.grant)) }
         }
     }
 }

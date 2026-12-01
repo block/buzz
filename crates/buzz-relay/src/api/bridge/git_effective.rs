@@ -75,6 +75,7 @@ async fn resolve(
     .await?;
     let channel = buzz_db::governance::repo_channel(tx, repo).await?;
     let policy = gate::read_policy(tx, repo).await?;
+    let grant_policy = buzz_db::git_grants::effective_policy(tx, repo).await?;
     let tags = git_land::announcement_tags(tx, repo)
         .await?
         .ok_or_else(|| DbError::InvalidData("missing announcement".into()))?;
@@ -98,6 +99,7 @@ async fn resolve(
         "trusted":{"head":policy.trusted.head,"checks":policy.trusted.value},
         "labels":{"head":policy.labels.head,"source":if policy.labels.head.is_some(){"repo"}else{"floor_defaults"},"values":policy.labels.value},
         "rules":{"head":policy.rules.head,"rules":policy.rules.value},
+        "grant_policy":{"allow_member_grants":grant_policy.allow_member_grants,"max_grant_level":grant_policy.max_grant_level,"max_grant_seconds":grant_policy.max_grant_seconds},
         "legacy":{"source":repo.to_string(),"rules":rules,"default_min_roles":defaults,"role_combination":"stricter_of_default_and_matching_rules"}
     });
     Ok(result)

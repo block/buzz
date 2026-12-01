@@ -689,6 +689,8 @@ pub mod relay_members {
             Ok(false) => stored_owner_link(state, tenant.community(), agent, owner)
                 .await
                 .unwrap_or(OwnerLink::Unavailable),
+            // Single-hop owner invariant violated (e.g. owned agent used as owner).
+            Err(buzz_db::DbError::AccessDenied(_)) => OwnerLink::Conflict,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to backfill agent_owner_pubkey");
                 OwnerLink::Unavailable
