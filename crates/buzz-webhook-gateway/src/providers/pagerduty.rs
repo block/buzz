@@ -2,8 +2,8 @@
 //! more `v1=<hex>` signatures in `X-PagerDuty-Signature`; during a
 //! provider-side rotation both the old and new signature are present.
 use super::{
-    any_secret_signs, header_str, valid_delivery_id, valid_event_type, ProviderAdapter, Verified,
-    VerifyError,
+    any_secret_signs, header_str, valid_delivery_id, valid_event_type, ProviderAdapter,
+    SecretPolicy, Verified, VerifyError,
 };
 use crate::store::Provider;
 use axum::http::HeaderMap;
@@ -41,6 +41,10 @@ fn signatures(header: &str) -> Result<Vec<Vec<u8>>, VerifyError> {
 impl ProviderAdapter for PagerDuty {
     fn provider(&self) -> Provider {
         Provider::Pagerduty
+    }
+
+    fn secret_policy(&self) -> SecretPolicy {
+        SecretPolicy::Optional
     }
 
     fn retained_headers(&self) -> &'static [&'static str] {
