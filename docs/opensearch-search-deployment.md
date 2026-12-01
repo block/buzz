@@ -235,8 +235,22 @@ warning, records the error on the deletion request, and retries.
 
 ## Local run
 
+Start the relay with local OpenSearch in one command (auto-starts the
+`buzz-opensearch` container, waits for health, and sets
+`BUZZ_OPENSEARCH_URL=http://localhost:9200` and `BUZZ_OPENSEARCH_PREVIEW=true`):
+
 ```sh
-docker compose --profile search up -d opensearch
-BUZZ_OPENSEARCH_URL=http://localhost:9200 BUZZ_OPENSEARCH_PREVIEW=true just relay
+just search=1 relay           # or `just search=1 dev` with the desktop app
+```
+
+Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` and
+`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` and `just dev` will
+then start `buzz-opensearch` automatically.
+
+Inspect the index or run the full Postgres + OpenSearch search test suite:
+
+```sh
 curl -s 'localhost:9200/buzz-messages/_search?pretty'
+just test-search              # runs Postgres FTS + OpenSearch tests
+just test-search -E 'binary(postgres_opensearch_search)'
 ```
