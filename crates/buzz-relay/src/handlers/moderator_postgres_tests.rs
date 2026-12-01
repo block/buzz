@@ -451,7 +451,69 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
     )
     .await;
     home.appoint_moderator(&state, &moderator).await;
-    let message = home.post(&state, &member).await.expect("member posts");
+    // The target is a pinned reply, so a removal that committed would change
+    // its thread counters and the channel's pin list as well.
+    let root = home
+        .post(&state, &member)
+        .await
+        .expect("member posts a root");
+    let message = EventBuilder::new(Kind::Custom(9), "a reply")
+        .tags([
+            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+            Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap(),
+        ])
+        .sign_with_keys(&member)
+        .expect("sign reply");
+    home.send(&state, &member, message.clone())
+        .await
+        .expect("member replies");
+    let pin = EventBuilder::new(Kind::Custom(40010), "")
+        .tags([
+            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
+            Tag::parse(["e", &message.id.to_hex()]).unwrap(),
+            Tag::parse(["client-id", &Uuid::new_v4().to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign pin");
+    home.send(&state, &owner, pin)
+        .await
+        .expect("owner pins the reply");
+    let snapshot = || async {
+        let counters: (i32, i32) = sqlx::query_as(
+            "SELECT reply_count, descendant_count FROM thread_metadata \
+             WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(home.tenant.community().as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read the root's counters");
+        let pins: (Vec<u8>, serde_json::Value) = sqlx::query_as(
+            "SELECT id, tags FROM events WHERE community_id = $1 AND kind = $2 \
+             AND channel_id = $3 AND deleted_at IS NULL",
+        )
+        .bind(home.tenant.community().as_uuid())
+        .bind(buzz_core::kind::KIND_CHANNEL_PINS as i32)
+        .bind(home.channel)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read the pin list head");
+        let removals: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9005",
+        )
+        .bind(home.tenant.community().as_uuid())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("count removals");
+        (counters, pins, removals)
+    };
+    let before = snapshot().await;
+    assert_eq!(before.0, (1, 1), "the root counts its one reply");
+    assert!(
+        before.1 .1.to_string().contains(&message.id.to_hex()),
+        "the reply is pinned"
+    );
 
     let mut revoke = state.db.pool().begin().await.expect("begin revoke");
     let revoker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -519,7 +581,12 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
             .fetch_one(state.db.pool())
             .await
             .expect("read target");
-    assert!(deleted.is_none(), "the message stays");
+    assert!(deleted.is_none(), "the reply stays");
+    assert_eq!(
+        snapshot().await,
+        before,
+        "the thread counters, the pin list head and the stored removals are unchanged"
+    );
     assert!(home.audit(&state).await.is_empty());
 }
 
@@ -842,4 +909,39 @@ async fn a_removal_waiting_on_another_deletion_does_not_hold_the_pin_list() {
         .await
         .expect("removal task")
         .expect("the removal completes after the other deletion");
+}
+
+/// In a permanent channel a moderated removal takes no channel row, as the
+/// commit-time TTL refresh never updates one, so it neither waits on a writer
+/// that holds the row (a metadata edit) nor holds the row against it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_removal_in_a_permanent_channel_does_not_lock_the_channel_row() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-permanent-row",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    let message = home.post(&state, &member).await.expect("member posts");
+
+    let mut edit = state.db.pool().begin().await.expect("begin metadata edit");
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(&mut *edit)
+        .await
+        .expect("hold the permanent channel's row");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        home.remove(&state, &moderator, &message),
+    )
+    .await
+    .expect("the removal does not wait on the channel row")
+    .expect("the removal commits");
+    edit.commit().await.expect("commit metadata edit");
 }
