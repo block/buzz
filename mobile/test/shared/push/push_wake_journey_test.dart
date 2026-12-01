@@ -1321,6 +1321,41 @@ void main() {
       expect((await fixture.wake()).notifications, isEmpty);
     });
 
+    test('turned back on 90 seconds fast, through a wake that reaches no '
+        'relay, does not show a notified message again', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      final notified = relay.message(
+        dm,
+        friend,
+        'notified',
+        age: const Duration(minutes: 14),
+      );
+      expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+        notified.id,
+      ]);
+      // Push turned off and back on with the clock 90 seconds fast.
+      final ahead = pushWakeClock.add(const Duration(seconds: 90));
+      await DirectoryShownMessageStore(
+        fixture.directory,
+        now: () => ahead,
+      ).recordBaseline(relay.communityId, ahead, restart: true);
+      relay.unreachable = true;
+      await fixture.wake(at: ahead);
+      relay.unreachable = false;
+      // The clock has since been corrected.
+      final fresh = relay.message(
+        dm,
+        friend,
+        'just now',
+        age: const Duration(minutes: 1),
+      );
+
+      final result = await fixture.wake();
+      expect(result.notifications.map((n) => n.eventId), [fresh.id]);
+    });
+
     test('turned back on a few seconds fast does not bring back the earlier '
         'opt-in', () async {
       final relay = fixture.addCommunity();

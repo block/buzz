@@ -738,5 +738,73 @@ void main() {
         isFalse,
       );
     });
+    test('restarted while the clock ran fast keeps the record of what was '
+        'shown, through a wake that reaches no relay', () async {
+      final shown = now.subtract(const Duration(minutes: 14));
+      expect(await open().claim('community', _id(1), shown), isTrue);
+      final fast = now.add(const Duration(seconds: 90));
+      final ahead = DirectoryShownMessageStore(directory, now: () => fast);
+      await ahead.recordBaseline('community', fast, restart: true);
+      // A wake while the clock is still fast, whose fetch then fails.
+      expect(await ahead.newestShown('community'), (at: fast, baseline: true));
+
+      final store = open();
+      expect(await store.newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+      expect(await store.claim('community', _id(1), shown), isFalse);
+      expect(await open().newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+    });
+
+    test('read while the clock ran fast does not let a later claim in the '
+        'same wake prune a restart written meanwhile', () async {
+      var clock = now.add(const Duration(minutes: 16));
+      final wake = DirectoryShownMessageStore(directory, now: () => clock);
+      await wake.recordBaseline('community', clock);
+      expect(await wake.newestShown('community'), (at: clock, baseline: true));
+      clock = now;
+      await open().recordBaseline('community', now, restart: true);
+      expect(
+        await wake.claim(
+          'community',
+          _id(1),
+          now.add(const Duration(minutes: 2)),
+        ),
+        isTrue,
+      );
+
+      final overrides = _StuckOverrides();
+      final newest = await IOOverrides.runWithIOOverrides(
+        () => open().newestShown('community'),
+        overrides,
+      );
+      expect(newest, (at: now, baseline: false));
+      final baseline = sha256.convert('baseline'.codeUnits).toString();
+      expect(overrides.listed.where((name) => name.endsWith(baseline)), [
+        'w-${_name(now, 0).replaceFirst(_id(0), baseline)}',
+      ]);
+    });
+
+    test('restarted when the earlier baseline cannot be retired fails and '
+        'writes no new one', () async {
+      final enrolled = now.subtract(const Duration(days: 2));
+      await open().recordBaseline('community', enrolled);
+      final baseline = sha256.convert('baseline'.codeUnits).toString();
+      await expectLater(
+        IOOverrides.runWithIOOverrides(
+          () => open().recordBaseline('community', now, restart: true),
+          _StuckOverrides(baseline),
+        ),
+        throwsA(isA<PathAccessException>()),
+      );
+      expect(await open().newestShown('community'), (
+        at: enrolled,
+        baseline: true,
+      ));
+    });
   });
 }
