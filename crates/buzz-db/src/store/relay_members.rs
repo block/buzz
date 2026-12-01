@@ -504,15 +504,19 @@ pub(crate) async fn community_authority_at_commit(
     })
 }
 
-/// A moderation write's authority, rechecked in the write's transaction: the
-/// actor's and target's roster rows are read `FOR SHARE`, so a grant change,
-/// demotion, promotion or removal either commits first and is judged here, or
-/// waits until the write commits.
+/// A moderation write's authority, rechecked in the write's transaction under
+/// the membership-list lock every roster change takes before it commits
+/// ([`membership_list_lock_key`]). A grant change, role change, admission or
+/// removal therefore commits before the recheck and is judged by it, or waits
+/// until the write has committed. The recheck takes no row locks, so it cannot
+/// deadlock with a writer that holds roster rows.
 pub struct StandingCheck<'a> {
     /// The member taking the action.
     pub actor: &'a [u8],
     /// The member the action applies to.
     pub target: &'a [u8],
+    /// The relay's signing pubkey, which keys the membership-list lock.
+    pub relay_pubkey: &'a [u8],
     /// Whether the actor, with the target's standing, may still act.
     pub allows: &'a (dyn Fn(
         &buzz_core::community::CommunityAuthority,
@@ -522,19 +526,27 @@ pub struct StandingCheck<'a> {
              + Sync),
 }
 
-/// Locks both roster rows of `check` `FOR SHARE`, in pubkey order like
-/// [`set_relay_member_grant`], and fails with [`DbError::AccessDenied`] when
-/// they no longer allow the action. A pubkey with no row has no authority.
+/// Takes the membership-list lock, reads both standings of `check`, and fails
+/// with [`DbError::AccessDenied`] when they no longer allow the action. A
+/// pubkey with no row has no authority.
 pub(crate) async fn require_standing_on(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     check: &StandingCheck<'_>,
 ) -> Result<()> {
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(membership_list_lock_key(community, check.relay_pubkey))
+            .execute(&mut *conn),
+    )
+    .await?;
     let actor = hex::encode(check.actor);
     let target = hex::encode(check.target);
     let rows = sqlx::query(
         "SELECT pubkey, role, grants FROM relay_members \
-         WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR SHARE",
+         WHERE community_id = $1 AND pubkey = ANY($2)",
     )
     .bind(community.as_uuid())
     .bind([actor.clone(), target.clone()])

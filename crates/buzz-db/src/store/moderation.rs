@@ -636,7 +636,7 @@ async fn write_timeout(
     standing: Option<&crate::relay_members::StandingCheck<'_>>,
 ) -> Result<()> {
     crate::relay_invite::lock_admission(&mut *conn, community).await?;
-    // The roster rows after admission, the order other admission writers take.
+    // Admission before the membership list, the order roster admission takes.
     if let Some(check) = standing {
         crate::relay_members::require_standing_on(&mut *conn, community, check).await?;
     }

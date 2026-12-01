@@ -240,6 +240,25 @@ async fn moderator_removes_messages_and_times_out_members_within_their_community
         .remove_id(&state, &moderator, &hex::encode(&metadata))
         .await
         .is_err());
+    // A reaction is not a message: a moderator may not remove it, but the
+    // channel's owner keeps that channel-local right alongside community
+    // authority.
+    let liked = home.post(&state, &peer).await.expect("peer posts");
+    let reaction = EventBuilder::new(Kind::Custom(7), "+")
+        .tags([
+            Tag::parse(["e", &liked.id.to_hex()]).unwrap(),
+            Tag::parse(["p", &peer.public_key().to_hex()]).unwrap(),
+            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&member)
+        .expect("sign reaction");
+    home.send(&state, &member, reaction.clone())
+        .await
+        .expect("member reacts");
+    assert!(home.remove(&state, &moderator, &reaction).await.is_err());
+    home.remove(&state, &owner, &reaction)
+        .await
+        .expect("the channel owner removes a reaction");
 
     // An ordinary member still cannot remove someone else's message.
     let moderator_message = home
@@ -309,6 +328,12 @@ async fn moderator_removes_messages_and_times_out_members_within_their_community
                 Some("spam".into()),
             ),
             (
+                "delete_message".into(),
+                key(&owner),
+                Some(key(&member)),
+                Some("spam".into()),
+            ),
+            (
                 "timeout".into(),
                 key(&moderator),
                 Some(key(&member)),
@@ -326,8 +351,9 @@ async fn moderator_removes_messages_and_times_out_members_within_their_community
     assert!(other.audit(&state).await.is_empty());
 }
 
-/// A moderator whose grant is revoked while their timeout waits for the roster
-/// lock is refused at commit, not on the standing read before the write.
+/// A moderator whose grant is revoked while their timeout waits for the
+/// membership-list lock is refused at commit, not on the standing read before
+/// the write.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
@@ -352,13 +378,23 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
     .execute(&mut *revoke)
     .await
     .expect("revoke the grant");
+    // Like every roster writer, the revoke holds the membership-list lock
+    // until it commits.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::relay_members::membership_list_lock_key(
+            home.tenant.community(),
+            &state.relay_keypair.public_key().to_bytes(),
+        ))
+        .execute(&mut *revoke)
+        .await
+        .expect("hold the membership list");
 
     let pending = {
         let (state, home, moderator, member) =
             (state.clone(), &home, moderator.clone(), member.clone());
         async move { home.time_out(&state, &moderator, &member).await }
     };
-    // The revoke commits once the timeout waits on the roster lock, or after
+    // The revoke commits once the timeout waits on the membership list, or after
     // a bound if it never does, which leaves the timeout to be judged.
     let waiting = async {
         let blocked = async {
@@ -366,7 +402,7 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
                 let waits: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_stat_activity \
                      WHERE wait_event_type = 'Lock' \
-                     AND query LIKE '%ANY($2) ORDER BY pubkey FOR SHARE%'",
+                     AND query LIKE '%pg_advisory_xact_lock%'",
                 )
                 .fetch_one(state.db.pool())
                 .await

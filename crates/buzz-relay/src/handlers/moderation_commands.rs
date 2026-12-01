@@ -318,9 +318,11 @@ async fn handle_timeout(
     .await
     .map_err(authz_denial)?;
     let rule = super::moderation_authz::standing_rule(ModerationAction::Timeout, None);
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let standing = buzz_db::relay_members::StandingCheck {
         actor,
         target: &target,
+        relay_pubkey: &relay_pubkey,
         allows: &rule,
     };
 
@@ -381,9 +383,11 @@ async fn handle_untimeout(
     .await
     .map_err(authz_denial)?;
     let rule = super::moderation_authz::standing_rule(ModerationAction::Untimeout, None);
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let standing = buzz_db::relay_members::StandingCheck {
         actor,
         target: &target,
+        relay_pubkey: &relay_pubkey,
         allows: &rule,
     };
 

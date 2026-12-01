@@ -508,7 +508,19 @@ async fn may_delete_channel_event(
     .await
     {
         Ok(super::moderation_authz::ModerationAuthority::ChannelRole) => Ok(true),
-        Ok(_) => Ok(super::moderation_authz::COMMUNITY_REMOVABLE_KINDS.contains(&target_kind)),
+        // Community authority covers messages; anything else still needs the
+        // channel-local role the actor may hold as well.
+        Ok(_) => Ok(
+            super::moderation_authz::COMMUNITY_REMOVABLE_KINDS.contains(&target_kind)
+                || matches!(
+                    state
+                        .db
+                        .get_member_role(tenant.community(), channel_id, actor)
+                        .await?
+                        .as_deref(),
+                    Some("owner" | "admin")
+                ),
+        ),
         Err(e) if e.is::<super::moderation_authz::ModerationDenied>() => Ok(false),
         Err(e) => Err(e),
     }
@@ -3618,11 +3630,13 @@ pub(crate) async fn persist_deletion(
         super::moderation_authz::ModerationAction::DeleteMessage,
         channel_role,
     );
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let standing = removed_author
         .as_deref()
         .map(|author| buzz_db::relay_members::StandingCheck {
             actor: &actor,
             target: author,
+            relay_pubkey: &relay_pubkey,
             allows: &rule,
         });
     let reason_code = extract_tag_value(event, "reason_code");
