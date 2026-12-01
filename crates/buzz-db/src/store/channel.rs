@@ -93,6 +93,10 @@ pub struct ChannelRecord {
     /// effective while the channel is open and unarchived; see
     /// [`group_metadata_tags`] and [`list_auto_join_channels`].
     pub auto_join: bool,
+    /// Whether only owners and admins may add people. While it is on, nobody
+    /// joins on their own, so `auto_join` has no effect. See
+    /// [`buzz_core::channel::decide_member_put`].
+    pub admin_adds: bool,
 }
 
 impl ChannelRecord {
@@ -188,7 +192,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -238,6 +242,7 @@ pub async fn create_channel_with_id(
             ttl_seconds,
             labels,
             unlisted: false,
+            admin_adds: false,
             members: &[],
         },
     )
@@ -251,7 +256,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -283,6 +288,8 @@ pub struct NewChannel<'a> {
     pub labels: &'a [String],
     /// Leave the channel out of listings for non-members from the start.
     pub unlisted: bool,
+    /// Let only owners and admins add people from the start.
+    pub admin_adds: bool,
     /// 32-byte pubkeys added as ordinary members invited by the creator. The
     /// caller has authorized each addition.
     pub members: &'a [Vec<u8>],
@@ -365,6 +372,7 @@ async fn insert_channel_rows(
         ttl_seconds,
         labels,
         unlisted,
+        admin_adds,
         members,
     } = channel;
     let community_id = tx.community();
@@ -388,9 +396,9 @@ async fn insert_channel_rows(
 
     let rows_affected = sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11)
         ON CONFLICT (community_id, id) DO NOTHING
         "#,
     )
@@ -404,6 +412,7 @@ async fn insert_channel_rows(
     .bind(ttl_seconds)
     .bind(labels)
     .bind(unlisted)
+    .bind(admin_adds)
     .execute(tx.conn())
     .await
     .map_err(|e| listed_name_taken(e, Some(name)))?
@@ -541,7 +550,7 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -630,7 +639,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -650,7 +659,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -691,9 +700,9 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels
-        WHERE community_id = $1 AND auto_join AND channel_type = 'stream'
+        WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
         ORDER BY created_at ASC
         "#,
@@ -725,7 +734,8 @@ pub async fn list_never_joined_auto_join_channels(
         r#"
         SELECT c.id
         FROM channels c
-        WHERE c.community_id = $1 AND c.auto_join AND c.channel_type = 'stream'
+        WHERE c.community_id = $1 AND c.auto_join AND NOT c.admin_adds
+          AND c.channel_type = 'stream'
           AND c.visibility = 'open' AND c.archived_at IS NULL AND c.deleted_at IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM channel_members m
@@ -798,6 +808,7 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
+        admin_adds: row.try_get("admin_adds")?,
     })
 }
 
@@ -918,19 +929,20 @@ fn group_list_identity_tags(
 /// - `restricted` (only a writing role may write) for private channels and
 ///   for open channels with `join_role = guest`; an unknown `join_role` fails
 ///   closed to `guest`;
-/// - `closed` (join requests ignored) only when kind:9021 cannot self-join,
-///   which is every non-open channel.
+/// - `closed` (join requests ignored) only when kind:9021 cannot self-join:
+///   every non-open channel, and every channel with `admin_adds` on.
 ///
 /// Buzz also publishes the explicit `["join_role", ...]` value, so clients
 /// can tell what joining gives (show Join or Follow) without inferring it
 /// from the flags, a bare `["unlisted"]` flag when the channel is
-/// unlisted, and a bare `auto_join` tag while the relay joins new
+/// unlisted, a bare `admin_adds` flag while only owners and admins may add
+/// people, and a bare `auto_join` tag while the relay joins new
 /// community members into the channel. The `unlisted` flag is published as
 /// stored, whatever the visibility, so clients see the setting; it only
 /// changes listings while the channel is open. `auto_join` is published only
-/// while the column is set and the channel is open and unarchived: a stale
-/// `true` on a private or archived channel is not published, so what
-/// kind:39000 says is what the relay does.
+/// while the column is set and the channel is open, unarchived and without
+/// `admin_adds`: a stale `true` on any other channel is not published, so
+/// what kind:39000 says is what the relay does.
 pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) -> Vec<Vec<String>> {
     let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
     let mut tags = vec![
@@ -951,6 +963,9 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.unlisted {
         tags.push(tag(&["unlisted"]));
     }
+    if channel.admin_adds {
+        tags.push(tag(&["admin_adds"]));
+    }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
     if !open || join_role == ChannelJoinRole::Guest {
         tags.push(tag(&["restricted"]));
@@ -969,7 +984,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
             tags.push(tag(&["p", &hex::encode(&m.pubkey)]));
         }
     }
-    if !open {
+    if !open || channel.admin_adds {
         tags.push(tag(&["closed"]));
     }
     // Channel type tag so clients can distinguish stream/forum/dm without
@@ -987,7 +1002,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
         &channel.created_at.timestamp().to_string(),
     ]));
     tags.push(tag(&["join_role", join_role.as_str()]));
-    if channel.auto_join && open && channel.archived_at.is_none() {
+    if channel.auto_join && open && channel.archived_at.is_none() && !channel.admin_adds {
         tags.push(tag(&["auto_join"]));
     }
     // Optional topic / purpose for richer client UX
@@ -1170,6 +1185,9 @@ pub struct ChannelUpdate {
     /// `None` to leave unchanged. `Some(true)` needs an open, unarchived
     /// channel; `apply_channel_metadata_event` refuses it otherwise.
     pub auto_join: Option<bool>,
+    /// Whether only owners and admins may add people, or `None` to leave
+    /// unchanged. It decides admission, so it takes the membership lock.
+    pub admin_adds: Option<bool>,
 }
 
 impl ChannelUpdate {
@@ -1183,12 +1201,13 @@ impl ChannelUpdate {
             && self.join_role.is_none()
             && self.unlisted.is_none()
             && self.auto_join.is_none()
+            && self.admin_adds.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
-    /// visibility or `join_role`.
+    /// visibility, `join_role` or `admin_adds`.
     pub fn changes_admission(&self) -> bool {
-        self.visibility.is_some() || self.join_role.is_some()
+        self.visibility.is_some() || self.join_role.is_some() || self.admin_adds.is_some()
     }
 }
 
@@ -1268,6 +1287,7 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     previous_visibility: String,
     archived: bool,
     listed: bool,
+    admin_adds: bool,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1286,6 +1306,12 @@ impl ChannelSettingsWriter<'_> {
     /// was taken. The row lock keeps this current until the transaction ends.
     pub(crate) fn listed(&self) -> bool {
         self.listed
+    }
+
+    /// Whether the channel had `admin_adds` on when the lock was taken. The
+    /// row lock keeps this current until the transaction ends.
+    pub(crate) fn admin_adds(&self) -> bool {
+        self.admin_adds
     }
 
     /// The locked transaction, for writes that are not channel settings
@@ -1313,8 +1339,8 @@ impl ChannelSettingsWriter<'_> {
 /// Takes, on `tx`, every lock a write to `channel_id`'s settings needs, in
 /// the one order that all channel writers use:
 ///
-/// 1. the channel's membership lock, when `updates` changes visibility or
-///    `join_role`. Those two settings decide admission, and `put_member` and
+/// 1. the channel's membership lock, when `updates` changes visibility,
+///    `join_role` or `admin_adds`. Those settings decide admission, and `put_member` and
 ///    a huddle join decide admission under this lock. So an admission either
 ///    sees the old setting and commits first, or sees the new one.
 /// 2. the channel's TTL lock: EXCLUSIVE for a TTL change, SHARED otherwise.
@@ -1377,9 +1403,10 @@ async fn lock_channel_row(
     // every other settings write and a huddle join, but not against a
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
-    let (previous_visibility, archived, listed): (String, bool, bool) =
+    let (previous_visibility, archived, listed, admin_adds): (String, bool, bool, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
+            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds \
+             FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
         )))
         .bind(community_id.as_uuid())
@@ -1395,6 +1422,7 @@ async fn lock_channel_row(
         previous_visibility,
         archived,
         listed,
+        admin_adds,
     })
 }
 
@@ -1457,6 +1485,10 @@ async fn update_channel_on(
         set_parts.push(format!("auto_join = ${param_idx}"));
         param_idx += 1;
     }
+    if updates.admin_adds.is_some() {
+        set_parts.push(format!("admin_adds = ${param_idx}"));
+        param_idx += 1;
+    }
     if let Some(ref ttl) = updates.ttl_seconds {
         // Set ttl_seconds, then reset the deadline from now (or clear both).
         set_parts.push(format!("ttl_seconds = ${param_idx}"));
@@ -1497,6 +1529,9 @@ async fn update_channel_on(
     }
     if let Some(auto_join) = updates.auto_join {
         q = q.bind(auto_join);
+    }
+    if let Some(admin_adds) = updates.admin_adds {
+        q = q.bind(admin_adds);
     }
     if let Some(ref ttl) = updates.ttl_seconds {
         q = q.bind(*ttl);
@@ -1855,6 +1890,14 @@ pub(crate) async fn apply_channel_metadata_event(
         if visibility != ChannelVisibility::Open.as_str() || (auto_join && archived) {
             return Err(DbError::AccessDenied(
                 "auto_join requires an open, unarchived channel".to_string(),
+            ));
+        }
+        // Nobody joins a channel with `admin_adds` on by themselves, so it
+        // cannot be a default channel either.
+        let admin_adds = edit.columns.admin_adds.unwrap_or(locked.admin_adds());
+        if auto_join && admin_adds {
+            return Err(DbError::AccessDenied(
+                "auto_join is not available while only admins can add members".to_string(),
             ));
         }
     }
@@ -2552,6 +2595,7 @@ mod group_metadata_tag_tests {
             labels: Vec::new(),
             join_role: join_role.into(),
             unlisted: false,
+            admin_adds: false,
             auto_join: false,
         }
     }
@@ -3204,6 +3248,7 @@ mod postgres_tests {
             ttl_seconds: None,
             labels: &[],
             unlisted: false,
+            admin_adds: false,
             members,
         }
     }

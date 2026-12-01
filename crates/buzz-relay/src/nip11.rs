@@ -281,6 +281,10 @@ impl RelayInfo {
             // without it ignores the tag beside `visibility`, so a client
             // checks this before opening a channel as unlisted.
             "buzz-unlisted-channels".to_string(),
+            // kind:9007/9002 `admin_adds` (NOSTR.md, Admin-only adds). A
+            // relay without it ignores the tag, so any member could still add
+            // people; a client checks this before turning it on.
+            "buzz-admin-adds".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
         ];
@@ -873,7 +877,7 @@ mod tests {
     }
 
     /// Clients refuse NIP-CL labels and system channels, newest-first
-    /// search, unlisted channels, and Solo role edits unless the relay says it
+    /// search, unlisted channels, admin-only adds, and Solo role edits unless the relay says it
     /// supports them, so every document must advertise these extensions.
     #[test]
     fn advertises_channel_and_search_extensions() {
@@ -891,6 +895,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-sort".to_string()));
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
+        assert!(extensions.contains(&"buzz-admin-adds".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
     }
 

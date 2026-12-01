@@ -3690,7 +3690,7 @@ async fn commit_participant_join(
     // 4e. Joining is a write. Apply the pre-join write rule again, to the
     //     state these locks hold: in the huddle and in its lifecycle parent,
     //     an active member needs a role that may post, and a non-member needs
-    //     an open channel whose `join_role` is `member`. A non-member of a
+    //     an open channel whose `join_role` is `member`, without `admin_adds`. A non-member of a
     //     private scope has lost the membership the pre-join check saw (the
     //     auto-add above already made a private huddle's joiner a member).
     for scope in locked_channels.iter().copied() {
@@ -3710,13 +3710,14 @@ async fn commit_participant_join(
                 )
                 .await?;
                 match settings {
-                    Some((visibility, _)) if visibility != "open" => {
+                    Some(settings) if settings.visibility != "open" => {
                         Some(JoinCommitError::MembershipLost)
                     }
-                    Some((visibility, join_role))
+                    Some(settings)
                         if crate::handlers::ingest::non_member_may_post(
-                            &visibility,
-                            &join_role,
+                            &settings.visibility,
+                            &settings.join_role,
+                            settings.admin_adds,
                         ) =>
                     {
                         None
