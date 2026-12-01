@@ -2,8 +2,9 @@
 
 ## 0.5.0
 
-- Adds optional Android push: the `android` values enable Android Key Attestation enrollment and FCM wake delivery, with FCM credentials minted through AWS workload identity federation. Android stays off unless `android.enabled` is set, so existing values render unchanged.
-- Gateway behavior in this release also answers 429 when the delivery quota is exhausted, retries a delivery replayed while its first attempt is in flight, and keeps Android enrollment retryable across replay races and restarts.
+- Adds opt-in Android push: the `android` values enable Android Key Attestation enrollment ([#9562](https://github.com/block/buzz/pull/9562)) and FCM wake delivery. FCM credentials come from a service account key or AWS workload identity federation ([#9692](https://github.com/block/buzz/pull/9692)). Setting `android.enabled` requires a gateway image built from main at or after `5268caa8`; older images that know the Android settings refuse the renamed FCM credential variable and exit at startup.
+- Adds `signedCallRateLimit` for signed iOS and Android installation calls. Every render, even with Android off, now sets `BUZZ_PUSH_SIGNED_CALL_WINDOW_SECONDS=60` and `BUZZ_PUSH_SIGNED_CALL_MAX_CALLS=30`. These equal the gateway defaults, but the pod template changes, so upgrading restarts the gateway pods.
+- The chart pins no image. Gateway fixes for quota responses, delivery replay and enrollment retries ship with their images, not with this chart.
 
 ## 0.4.0
 
