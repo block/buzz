@@ -98,6 +98,9 @@ pre-push:
       # The ratchet computes its own merge-base diff, so path filtering here
       # would only duplicate policy and create another place for coverage drift.
       run: ./scripts/without-git-env.sh just file-size-check
+    migrations-append-only:
+      # One git diff against the merge base, so it runs on every push.
+      run: ./scripts/without-git-env.sh just migrations-append-only-check
     rust-tests:
       files: git diff --name-only origin/main...HEAD
       glob: ["crates/**", "migrations/**", "schema/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "scripts/run-tests.sh", "Justfile"]

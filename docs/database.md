@@ -312,7 +312,7 @@ apply:
 
 | Location | What goes there |
 |---|---|
-| `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
+| `migrations/NNNN_<name>.sql` | The forward migration for existing databases, numbered after the newest on main. Merged migrations are append-only, because relays that already ran one fail with sqlx `VersionMismatch` when its checksum changes. `just migrations-append-only-check` enforces this. A deliberate rewrite that every deployment has agreed to takes the `migration-edit` PR label. |
 | `schema/tables/public/<table>.sql` | The table's final `CREATE TABLE` and its `CREATE INDEX` statements, one table per file. This is the declarative schema source. |
 | `schema/schema.sql` | An `\i` line for each new file, after the tables it depends on. |
 | `schema/types/`, `schema/sequences/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout test permits nothing else here. `schema/` has no `functions/` or `triggers/` directory, and Rule 1 forbids adding one. |
@@ -471,8 +471,9 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
 
 ### 6. Bound every lock and statement
 
-- Every migration MUST start with `SET LOCAL lock_timeout`, and SHOULD set
-  `SET LOCAL statement_timeout` when a statement can scan. A migration that
+- Every migration MUST start with `SET LOCAL lock_timeout` (a buzz-db test
+  enforces it after `0066`), and SHOULD set `SET LOCAL statement_timeout`
+  when a statement can scan. A migration that
   cannot get its lock fails and is retried. It MUST NOT queue behind
   traffic on a hot table.
 - With `BUZZ_AUTO_MIGRATE` on, migrations are the whole upgrade procedure, so

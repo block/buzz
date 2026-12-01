@@ -2705,6 +2705,53 @@ mod postgres_tests {
     }
 
     #[test]
+    fn new_migrations_start_by_bounding_the_lock_wait() {
+        // A DDL statement queued behind a long transaction blocks every query on
+        // the table until it gets its lock, so a migration without a lock_timeout
+        // can stall the relay fleet during a deploy (docs/database.md rule 6).
+        // The versions listed predate the rule. The push gateway's migrations
+        // follow the same rules.
+        let roots = [
+            ("migrations", 66),
+            ("crates/buzz-push-gateway/migrations", 6),
+        ];
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut missing = Vec::new();
+        for (dir, last_exempt) in roots {
+            for entry in fs::read_dir(repo.join(dir)).expect("read migrations directory") {
+                let path = entry.expect("migrations entry").path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(version) = name
+                    .strip_suffix(".sql")
+                    .and_then(|stem| stem.split('_').next())
+                    .and_then(|version| version.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if version <= last_exempt {
+                    continue;
+                }
+                let sql = fs::read_to_string(&path).expect("read migration");
+                let first = split_sql_statements(&sql)
+                    .first()
+                    .map(|statement| normalize_sql(statement))
+                    .unwrap_or_default();
+                if !first.starts_with("set local lock_timeout ") {
+                    missing.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "start each migration with `SET LOCAL lock_timeout = '5s';` before any other statement:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    #[test]
     fn migrations_after_retirement_add_no_triggers_functions_or_foreign_keys() {
         let violations: Vec<String> = migrations_after(LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION)
             .into_iter()

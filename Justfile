@@ -98,7 +98,7 @@ build-release:
     cargo build --workspace --release
 
 # Run repo lint, formatting, and repository policy checks
-check: fmt-check clippy desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
+check: fmt-check clippy desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check migrations-append-only-check
 
 # Validate the trusted security-review workflow support and renderer contract.
 security-review-check:
@@ -114,6 +114,10 @@ file-size-check:
     node desktop/scripts/check-file-sizes.mjs
     node web/scripts/check-file-sizes.mjs
     node mobile/scripts/check-file-sizes.mjs
+
+# Fail when a migration already on main is edited, renamed or deleted.
+migrations-append-only-check:
+    scripts/check-migrations-append-only.sh
 
 # Format all Rust code
 fmt:

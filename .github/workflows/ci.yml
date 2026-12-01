@@ -187,6 +187,17 @@ jobs:
         run: node --test scripts/ci-selection.test.mjs scripts/ci-required-gates.test.mjs scripts/ci-apt-retry.test.mjs scripts/ci-hermit-retry.test.mjs
       - name: File size policy
         run: just file-size-check
+      - name: Merged migrations are append-only
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Read labels now, not from the event, so a re-run sees a newly added label.
+          if gh pr view "$PR_NUMBER" --json labels --jq '.labels[].name' | grep -qx migration-edit; then
+            export BUZZ_ALLOW_MIGRATION_EDITS=1
+          fi
+          just migrations-append-only-check
 
   dead-token-guard:
     name: Dead Token Reference Guard
