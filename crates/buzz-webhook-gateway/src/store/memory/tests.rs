@@ -352,12 +352,14 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
             subscription_id: sub_a,
             channel_id: channel,
             content: Ok("hello".into()),
+            data: Some(r#"{"status":"opened"}"#.into()),
         },
         NewMessage {
             group: None,
             subscription_id: sub_b,
             channel_id: channel,
             content: Err("filter failed".into()),
+            data: None,
         },
     ];
     let claim = store
@@ -469,6 +471,7 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].key, key(sub_a));
     assert_eq!(claimed[0].content, "hello");
+    assert_eq!(claimed[0].data.as_deref(), Some(r#"{"status":"opened"}"#));
     assert_eq!(claimed[0].received_at, at(10));
     assert_eq!(claimed[0].signed_at, at(20), "stamped by its first claim");
     assert_eq!(claimed[0].community_host, "acme.communities.example.org");

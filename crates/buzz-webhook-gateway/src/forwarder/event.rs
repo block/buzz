@@ -12,6 +12,9 @@ pub const CHANNEL_MESSAGE_KIND: Kind = Kind::Custom(9);
 /// Tag carrying [`message_tag`]. Multi-letter, so relays do not index it.
 pub const MESSAGE_TAG: &str = "webhook";
 
+/// Tag carrying a message's compact JSON display data.
+pub const MESSAGE_DATA_TAG: &str = "message-data";
+
 /// An opaque, stable value unique to one outbox row: a hash of its key.
 ///
 /// Two messages can share their author, channel, text and timestamp, such as
@@ -42,13 +45,20 @@ fn builder(message: &ClaimedMessage) -> EventBuilder {
         )) => EventBuilder::new(Kind::Custom(40003), &message.content)
             .tag(Tag::custom(TagKind::e(), [root.as_str()])),
     };
-    event
+    let event = event
         .tag(Tag::custom(TagKind::h(), [message.channel_id.to_string()]))
         .tag(Tag::custom(
             TagKind::custom(MESSAGE_TAG),
             [message_tag(message)],
-        ))
-        .custom_created_at(Timestamp::from_secs(created_at))
+        ));
+    let event = match &message.data {
+        Some(data) => event.tag(Tag::custom(
+            TagKind::custom(MESSAGE_DATA_TAG),
+            [data.as_str()],
+        )),
+        None => event,
+    };
+    event.custom_created_at(Timestamp::from_secs(created_at))
 }
 
 /// Build the signed relay event for a claimed message.

@@ -231,7 +231,8 @@ a registered integration publishes with its bound agent’s key. The person who
 owns the agent authorizes registration. Their key grants no signing authority
 for channel posts. A future channel-owned agent can use the same routing and
 publishing path once its ownership and management permissions can be verified.
-Rendering `message_data_expr` is still pending.
+A locally signed message carries the rendered `message_data_expr` as compact JSON
+in its signed `message-data` tag. The remote signer contract does not carry it yet.
 
 ### Remote source-agent signing
 

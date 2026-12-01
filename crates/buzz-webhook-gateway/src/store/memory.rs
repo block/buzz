@@ -50,6 +50,7 @@ pub struct StoredMessage {
     position: i64,
     pub channel_id: Uuid,
     pub content: String,
+    pub data: Option<String>,
     pub state: DeliveryState,
     pub event_id: Option<String>,
     pub attempts: i32,
@@ -492,6 +493,10 @@ impl SubscriptionStore for MemoryStore {
                 position,
                 channel_id: message.channel_id,
                 content: content.to_owned(),
+                data: message
+                    .data
+                    .clone()
+                    .filter(|_| state == DeliveryState::Queued),
                 state,
                 event_id: None,
                 attempts: 0,
@@ -568,6 +573,7 @@ impl SubscriptionStore for MemoryStore {
                 community_host: host,
                 channel_id: row.channel_id,
                 content: row.content.clone(),
+                data: row.data.clone(),
                 received_at: row.received_at,
                 attempts: row.attempts,
                 signed_at,

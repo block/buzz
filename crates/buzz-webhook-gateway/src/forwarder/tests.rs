@@ -1,12 +1,12 @@
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::store::{
-    DeliveryState, Evaluated, FanoutOutcome, IntegrationConfig, MemoryStore, MessageKey, Mutation,
-    NewDelivery, NewMessage, Operation, Provider, SubscriptionStore,
+    DeliveryState, Evaluated, FanoutOutcome, GroupKeyAction, IntegrationConfig, MemoryStore,
+    MessageKey, Mutation, NewDelivery, NewMessage, Operation, Provider, SubscriptionStore,
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
-use nostr::{Event, Keys, PublicKey};
+use nostr::{Event, Keys, Kind, PublicKey};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -27,6 +27,7 @@ fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
         community_host: "acme.communities.example.org".to_owned(),
         channel_id: Uuid::from_u128(7),
         content: "github: push".to_owned(),
+        data: None,
         received_at: t0() - Duration::hours(1),
         attempts,
         signed_at: t0(),
@@ -66,6 +67,42 @@ async fn message_event_is_deterministic_per_row_and_targets_the_channel() {
     );
     assert_eq!(message_tag(&claimed(1, Uuid::nil())).len(), 64);
     assert!(a.verify().is_ok());
+
+    let data = r#"{"status":"opened"}"#;
+    let with_data = ClaimedMessage {
+        data: Some(data.to_owned()),
+        ..claimed(1, Uuid::nil())
+    };
+    let shapes = [
+        (None, CHANNEL_MESSAGE_KIND),
+        (
+            Some((GroupKeyAction::ReplyInThread, "ab".repeat(32))),
+            CHANNEL_MESSAGE_KIND,
+        ),
+        (
+            Some((GroupKeyAction::UpdateMessage, "ab".repeat(32))),
+            Kind::Custom(40003),
+        ),
+    ];
+    for (target, kind) in shapes {
+        let message = ClaimedMessage {
+            target,
+            ..with_data.clone()
+        };
+        let event = build_message_event(&author, &message).await.unwrap();
+        assert_eq!(event.kind, kind);
+        assert_eq!(
+            event.tags.iter().last().map(|t| t.clone().to_vec()),
+            Some(vec![MESSAGE_DATA_TAG.to_owned(), data.to_owned()])
+        );
+        assert_eq!(event.id, message_event_id(pubkey, &message));
+        assert_eq!(
+            event.id,
+            build_message_event(&author, &message).await.unwrap().id
+        );
+    }
+    let data_event = build_message_event(&author, &with_data).await.unwrap();
+    assert_ne!(a.id, data_event.id, "the data is signed");
 }
 
 #[test]
@@ -229,6 +266,7 @@ async fn seed_message(
         subscription_id,
         channel_id: Uuid::from_u128(7),
         content: Ok("github: push".to_owned()),
+        data: None,
     };
     store
         .complete_fanout(

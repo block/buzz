@@ -21,7 +21,8 @@
 //! scoped thread with a large stack, and that must not stall the runtime.
 use crate::channel_subscriptions::{ChannelSubscriptions, Snapshot};
 use crate::filter::{
-    compile_filter, compile_message_expr, Budget, CompileError, Delivery, EvalError,
+    compile_filter, compile_message_data_expr, compile_message_expr, Budget, CompileError,
+    Delivery, EvalError,
 };
 use crate::metrics::{record_fanout, record_forwarder_failure, FanoutResult};
 use crate::signer::SignerError;
@@ -129,19 +130,20 @@ fn evaluate_routes<'a>(
                 .map_err(Clone::clone),
             Err(error) => Err(error),
         };
-        let (content, group) = match result {
-            Ok((text, key)) => {
+        let (content, group, data) = match result {
+            Ok((text, key, data)) => {
                 let group = message_group(delivery, channel_id, key.as_deref());
-                (Ok(text.clone()), group)
+                (Ok(text.clone()), group, data.clone())
             }
             Err(EvalError::Unavailable(error)) => return Evaluation::Retry(error),
-            Err(error) => (Err(storable(&error.to_string())), None),
+            Err(error) => (Err(storable(&error.to_string())), None, None),
         };
         messages.push(NewMessage {
             group,
             subscription_id,
             channel_id,
             content,
+            data,
         });
     }
     Evaluation::Settled(finish(messages))
@@ -160,13 +162,14 @@ fn directed_message(delivery: &ClaimedDelivery, input: &Delivery) -> Result<NewM
         .ok_or_else(|| {
             EvalError::Failed("channel_expr must return a non-nil channel UUID".into())
         })?;
-    let (content, key) = message_for(delivery, input)?;
+    let (content, key, data) = message_for(delivery, input)?;
     Ok(NewMessage {
         // One direct outbox row per delivery. The store records its routing origin separately.
         subscription_id: channel,
         channel_id: channel,
         group: message_group(delivery, channel, key.as_deref()),
         content: Ok(content),
+        data,
     })
 }
 
@@ -212,11 +215,12 @@ fn filter_matches(input: &Delivery, subscription: &Subscription) -> Result<bool,
     }
 }
 
-/// Render the shared content and optional grouping key once, after a filter matches.
+/// Render the shared content, optional grouping key and optional compact JSON
+/// message data once, after a filter matches.
 fn message_for(
     delivery: &ClaimedDelivery,
     input: &Delivery,
-) -> Result<(String, Option<String>), EvalError> {
+) -> Result<(String, Option<String>, Option<String>), EvalError> {
     let text = match delivery.config.message_expr.as_deref() {
         Some(source) => render(source, input)?,
         None => default_message(delivery),
@@ -235,7 +239,25 @@ fn message_for(
             "group_key_expr returned an empty key".into(),
         ));
     }
-    Ok((text, key))
+    let data = delivery
+        .config
+        .message_data_expr
+        .as_deref()
+        .map(|source| render_data(source, input))
+        .transpose()?;
+    Ok((text, key, data))
+}
+
+fn render_data(source: &str, input: &Delivery) -> Result<String, EvalError> {
+    let value = compile_message_data_expr(source)
+        .map_err(compile_failure)?
+        .render(input, &BUDGET)?;
+    let json =
+        serde_json::to_string(&value).map_err(|error| EvalError::Failed(error.to_string()))?;
+    if json.len() > BUDGET.max_output_bytes {
+        return Err(EvalError::TooLarge(BUDGET.max_output_bytes));
+    }
+    Ok(json)
 }
 
 /// Drains queued deliveries into the message outbox.
@@ -436,7 +458,11 @@ mod tests {
         t0() + Duration::seconds(1)
     }
 
-    async fn integration(store: &MemoryStore, message_expr: Option<&str>) -> Uuid {
+    async fn integration(
+        store: &MemoryStore,
+        message_expr: Option<&str>,
+        message_data_expr: Option<&str>,
+    ) -> Uuid {
         let integration_id = Uuid::new_v4();
         let operation = Operation {
             operation_id: Uuid::new_v4(),
@@ -448,6 +474,7 @@ mod tests {
                 provider: Provider::Github,
                 config: IntegrationConfig {
                     message_expr: message_expr.map(str::to_owned),
+                    message_data_expr: message_data_expr.map(str::to_owned),
                     ..IntegrationConfig::default()
                 },
             },
@@ -507,34 +534,39 @@ mod tests {
     async fn deliveries_fan_out_to_matching_subscriptions_with_the_integration_message() {
         let store = Arc::new(MemoryStore::default());
         let opened = Some(r#"payload.action == "opened""#);
-        let plain = integration(&store, None).await;
+        let plain = integration(&store, None, None).await;
         let everything = subscribe(&store, plain, None).await;
         let closed = subscribe(&store, plain, Some(r#"payload.action == "closed""#)).await;
         let broken = subscribe(&store, plain, Some("payload.missing == 1")).await;
         let templated = integration(
             &store,
             Some(r#""PR #" + string(payload.number) + ": " + payload.title"#),
+            Some(r#"{"number": payload.number, "title": payload.title}"#),
         )
         .await;
         let shared = [
             subscribe(&store, templated, None).await,
             subscribe(&store, templated, opened).await,
         ];
-        let unstorable = integration(&store, Some(r#""x" + payload.nul"#)).await;
+        let unstorable = integration(&store, Some(r#""x" + payload.nul"#), None).await;
         let nul = subscribe(&store, unstorable, opened).await;
+        let oversized = integration(&store, None, Some(r#""x".repeat(20000)"#)).await;
+        let too_big = subscribe(&store, oversized, opened).await;
+        let unrenderable = integration(&store, None, Some("payload.missing")).await;
+        let no_data = subscribe(&store, unrenderable, opened).await;
         let body = br#"{"action":"opened","number":7,"title":"Fix it","nul":"\u0000"}"#;
-        for integration_id in [plain, templated, unstorable] {
+        for integration_id in [plain, templated, unstorable, oversized, unrenderable] {
             deliver(&store, integration_id, "d-1", body).await;
         }
         deliver(&store, plain, "d-2", b"not json").await;
 
         let fanout = Fanout {
             store: store.clone(),
-            concurrency: 4,
+            concurrency: 8,
             retry_max_age: Duration::hours(24),
             now: one_second_later,
         };
-        assert_eq!(fanout.run_once().await.unwrap(), 4);
+        assert_eq!(fanout.run_once().await.unwrap(), 6);
         assert_eq!(fanout.run_once().await.unwrap(), 0, "settled exactly once");
 
         let delivery = store.delivery(plain, "d-1").unwrap();
@@ -550,6 +582,7 @@ mod tests {
         let default = message(plain, everything).unwrap();
         assert_eq!(default.content, "github: pull_request.opened");
         assert_eq!(default.state, DeliveryState::Queued);
+        assert_eq!(default.data, None);
         assert_eq!(default.received_at, t0());
         assert!(message(plain, closed).is_none());
         let failed = message(plain, broken).unwrap();
@@ -558,6 +591,10 @@ mod tests {
         for subscription_id in shared {
             let rendered = message(templated, subscription_id).unwrap();
             assert_eq!(rendered.content, "PR #7: Fix it");
+            assert_eq!(
+                rendered.data.as_deref(),
+                Some(r#"{"number":7,"title":"Fix it"}"#)
+            );
             assert_eq!(rendered.state, DeliveryState::Queued);
         }
         let refused = message(unstorable, nul).unwrap();
@@ -566,6 +603,12 @@ mod tests {
             refused.last_error.as_deref(),
             Some("message contains a NUL character")
         );
+
+        for (integration_id, subscription_id) in [(oversized, too_big), (unrenderable, no_data)] {
+            let failed = message(integration_id, subscription_id).unwrap();
+            assert_eq!(failed.state, DeliveryState::Failed);
+            assert_eq!(failed.data, None);
+        }
 
         let bad = store.delivery(plain, "d-2").unwrap();
         assert_eq!(bad.state, DeliveryState::Failed);
