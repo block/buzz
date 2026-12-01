@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{AdmittedTx, Result};
+use crate::{CommunityTx, Result};
 
 /// Event kinds the search index holds; no other kind is ever indexed. They
 /// are the message kinds an edit can replace, so the list has one owner.
@@ -168,7 +168,7 @@ pub async fn next_index_version(pool: &PgPool) -> Result<i64> {
 /// Call while the event's row still exists, before any physical delete in the
 /// same transaction.
 pub(crate) async fn enqueue_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: DateTime<Utc>,
     kind: i32,
@@ -196,7 +196,7 @@ pub(crate) async fn enqueue_in_transaction(
 /// [`enqueue_in_transaction`] for events named by key whose kinds the caller
 /// does not hold. Events of other kinds are skipped.
 pub(crate) async fn enqueue_events_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_ids: &[Vec<u8>],
     created_at: &[DateTime<Utc>],
 ) -> Result<()> {
@@ -297,7 +297,7 @@ pub struct SearchDocument {
 /// [`SearchOutboxBatch::complete`] rolls back and leaves the rows queued.
 #[must_use = "dropping a batch leaves its rows queued; call complete()"]
 pub struct SearchOutboxBatch {
-    tx: AdmittedTx,
+    tx: CommunityTx,
     /// Claimed rows and the events they name.
     rows: Vec<(Uuid, [u8; 32])>,
     /// Events to write to the index.
@@ -643,7 +643,7 @@ async fn claim_batch_inner(
 /// Read the current state of each live, searchable queued event, with the
 /// text of its latest live edit in place of its own.
 async fn read_documents(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
 ) -> Result<Vec<SearchDocument>> {
     let community = tx.community();

@@ -4784,7 +4784,7 @@ pub async fn publish_dm_visibility_snapshot(
 /// Returns the stored snapshot, for dispatch once `tx` commits. The snapshot
 /// is dated past the last one under its lock, so it always replaces it.
 async fn write_dm_visibility_snapshot(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     state: &Arc<AppState>,
     viewer: &[u8],
 ) -> anyhow::Result<StoredEvent> {

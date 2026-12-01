@@ -536,7 +536,7 @@ pub(crate) async fn wait_for_lock_wait(pool: &sqlx::PgPool, application_name: &s
 
 /// Monthly `events` partitions (not their indexes) this backend holds a
 /// relation lock on right now.
-pub(crate) async fn locked_event_partitions(tx: &mut crate::AdmittedTx) -> Vec<String> {
+pub(crate) async fn locked_event_partitions(tx: &mut crate::CommunityTx) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT DISTINCT c.relname::text FROM pg_locks l \
          JOIN pg_class c ON c.oid = l.relation \

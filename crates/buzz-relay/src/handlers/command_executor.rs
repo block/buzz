@@ -88,7 +88,7 @@ enum PersistResult {
     /// Event was already processed — return idempotent success.
     Duplicate,
     /// Event inserted — transaction is open, handler must commit after mutations.
-    Inserted(buzz_db::AdmittedTx),
+    Inserted(buzz_db::CommunityTx),
 }
 
 /// Persist a command event inside a transaction. Returns the OPEN transaction

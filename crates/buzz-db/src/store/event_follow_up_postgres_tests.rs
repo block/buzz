@@ -2,7 +2,7 @@
 //! enqueue and channel TTL refresh), on the desired and migration schemas,
 //! app-only as shipped and with the historical trigger overlap reconstructed.
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-use crate::{event, migration, push, AdmittedTx, Db, DbConfig, DbError};
+use crate::{event, migration, push, CommunityTx, Db, DbConfig, DbError};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
@@ -166,7 +166,7 @@ fn ttl_refresh_failures(snapshotter: &Snapshotter) -> Vec<(String, u64)> {
         .collect()
 }
 
-async fn begin_caller_owned_event_transaction(db: &Db, community: CommunityId) -> AdmittedTx {
+async fn begin_caller_owned_event_transaction(db: &Db, community: CommunityId) -> CommunityTx {
     db.begin_event_write_transaction(community)
         .await
         .expect("begin admitted event transaction")

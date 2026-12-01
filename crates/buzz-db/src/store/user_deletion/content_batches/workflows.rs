@@ -1,6 +1,6 @@
 //! Personal workflow fields and unused definitions; shared execution history stays.
 use super::*;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 
 const RUN_INPUT: &str = "cause_pubkey=ANY($2::bytea[]) AND jsonb_typeof(trigger_context)='object'
     AND ((cause_source='event' AND jsonb_typeof(trigger_context->'text')='string'
@@ -126,7 +126,7 @@ pub(super) const FIRE_HISTORY: &str = "EXISTS(SELECT 1 FROM workflow_runs WHERE 
 ";
 
 pub(super) async fn scrub(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     number: i64,
     table: &str,
     expected: usize,

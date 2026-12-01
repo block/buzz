@@ -774,7 +774,7 @@ impl Db {
             )
             .await?;
             let tx =
-                crate::AdmittedTx::admit(tx, &self.deletion_store(), CommunityId::from_uuid(id))
+                crate::CommunityTx::admit(tx, &self.deletion_store(), CommunityId::from_uuid(id))
                     .await?;
             let record = CreateCommunityWithOwnerResult::Created(CreatedCommunityRecord {
                 id: CommunityId::from_uuid(id),

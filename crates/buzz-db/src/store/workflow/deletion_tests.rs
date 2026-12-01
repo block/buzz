@@ -675,7 +675,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
 /// Take the locks a workflow delete takes first: the workflow row and its
 /// runs, `FOR UPDATE`. The caller finishes the delete with
 /// [`delete_workflow_with_children`] and commits.
-async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> AdmittedTx {
+async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> CommunityTx {
     let mut tx = db
         .begin_event_write_transaction(community)
         .await
@@ -703,7 +703,7 @@ async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -
 /// Returns the writer's result, which ran strictly after the delete.
 async fn write_while_delete_holds_locks<T: Send + 'static>(
     db: &Db,
-    mut holder: AdmittedTx,
+    mut holder: CommunityTx,
     workflow_id: Uuid,
     writer: impl FnOnce(Db) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
 ) -> T {

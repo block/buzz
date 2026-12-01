@@ -165,7 +165,7 @@ pub(super) async fn execute_owned_batch(
             return Err(invalid("content stage differs from approved scope"));
         }
     }
-    let mut tx = crate::AdmittedTx::admit(
+    let mut tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(session.clone()),
         crate::CommunityId::from_uuid(community),

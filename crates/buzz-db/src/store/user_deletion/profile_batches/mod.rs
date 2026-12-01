@@ -212,7 +212,7 @@ impl UserDeletionStore {
                     )
                     .await?;
                 }
-                let mut tx = crate::AdmittedTx::admit(
+                let mut tx = crate::CommunityTx::admit(
                     raw,
                     &crate::deletion::DeletionStore::new(self.pool.clone()),
                     buzz_core::CommunityId::from_uuid(plan.scope.community),

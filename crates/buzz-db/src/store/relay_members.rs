@@ -188,7 +188,7 @@ async fn add_relay_member_with_pending(
 /// Commit a membership transaction, first writing the NIP-43 snapshot when
 /// it `changed` `relay_members`.
 pub(crate) async fn commit_membership_write<T>(
-    mut tx: crate::AdmittedTx,
+    mut tx: crate::CommunityTx,
     outcome: T,
     changed: bool,
     relay_keypair: &nostr::Keys,
@@ -277,7 +277,7 @@ pub enum RemoveResult {
 /// non-owner member whose recorded owner is `pubkey` is locked and removed in
 /// the same transaction. The caller commits.
 async fn delete_member_with_acceptances(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     pubkey: &str,
     expected_role: Option<&str>,
 ) -> Result<bool> {
@@ -636,7 +636,7 @@ async fn bootstrap_owner_with_operation(
     .await?
     .rows_affected();
 
-    let tx = crate::AdmittedTx::admit(
+    let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
         community,
@@ -945,7 +945,7 @@ pub async fn transfer_ownership(
     .execute(&mut *tx)
     .await?;
 
-    let tx = crate::AdmittedTx::admit(
+    let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
         community,
@@ -1081,7 +1081,7 @@ impl<T> MembershipWrite<T> {
 /// changes runs the timestamp ahead of the clock by up to one second per
 /// change; it falls back to the clock once the burst ends.
 pub(crate) async fn write_nip43_membership_snapshot(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     relay_keypair: &nostr::Keys,
 ) -> Result<StoredEvent> {
     use nostr::{EventBuilder, Kind, Tag, Timestamp};

@@ -7,21 +7,24 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::scope::Scope;
 use crate::deletion::{DeletionStore, ServingWriteLease};
-use crate::Result;
+use crate::{DbError, Result};
 
-/// A transaction that has passed community write admission.
+/// A write transaction that has passed community write admission, for one
+/// [`Scope`].
 ///
 /// Its only constructors take the shared community admission lock (or
 /// validate a serving write lease) on the transaction they wrap, for the
-/// community they record, so construction and admission are one step.
-/// Write helpers take `&mut AdmittedTx` and read the community from it,
-/// so the compiler rejects a raw [`sqlx::Transaction`] or a transaction
-/// admitted for a different community.
+/// community of the scope they record, so construction and admission are one
+/// step. Write helpers take `&mut CommunityTx` and read the community and
+/// scope from it, so the compiler rejects a raw [`sqlx::Transaction`] or a
+/// transaction admitted for a different community. A [`Scope::Fleet`] scope
+/// names no community, so admission rejects it.
 ///
 /// Outside this crate the value exposes neither the inner transaction nor its
 /// connection, so code there can't swap in another connection or run
-/// statements on it, and [`AdmittedTx::commit`] and [`AdmittedTx::rollback`]
+/// statements on it, and [`CommunityTx::commit`] and [`CommunityTx::rollback`]
 /// are the only ways it can end the transaction. Inside the crate, the
 /// `conn()` accessor hands statements the connection; the type can't stop
 /// crate code from issuing a raw `COMMIT` through it. Internal writers must
@@ -33,7 +36,7 @@ use crate::Result;
 /// admitted transaction:
 ///
 /// ```no_run
-/// async fn write(tx: &mut buzz_db::AdmittedTx, event: &nostr::Event) {
+/// async fn write(tx: &mut buzz_db::CommunityTx, event: &nostr::Event) {
 ///     let _ = buzz_db::event::insert_event_in_transaction(tx, event, None).await;
 /// }
 /// ```
@@ -49,15 +52,35 @@ use crate::Result;
 /// Code outside the crate cannot construct one through a conversion:
 ///
 /// ```compile_fail
-/// fn forge(tx: sqlx::Transaction<'static, sqlx::Postgres>) -> buzz_db::AdmittedTx {
+/// fn forge(tx: sqlx::Transaction<'static, sqlx::Postgres>) -> buzz_db::CommunityTx {
 ///     tx.into()
+/// }
+/// ```
+///
+/// through the admitting constructor, which is crate-private:
+///
+/// ```compile_fail,E0624
+/// async fn forge(
+///     tx: sqlx::Transaction<'static, sqlx::Postgres>,
+///     store: &buzz_db::deletion::DeletionStore,
+///     scope: buzz_db::Scope,
+/// ) -> buzz_db::Result<buzz_db::CommunityTx> {
+///     buzz_db::CommunityTx::admit(tx, store, scope).await
+/// }
+/// ```
+///
+/// or by naming its private fields:
+///
+/// ```compile_fail,E0451
+/// fn forge(tx: sqlx::Transaction<'static, sqlx::Postgres>, scope: buzz_db::Scope) -> buzz_db::CommunityTx {
+///     buzz_db::CommunityTx { tx, scope }
 /// }
 /// ```
 ///
 /// and cannot reach the connection to swap it out, through a dereference:
 ///
 /// ```compile_fail
-/// fn swap(tx: &mut buzz_db::AdmittedTx, other: &mut sqlx::PgConnection) {
+/// fn swap(tx: &mut buzz_db::CommunityTx, other: &mut sqlx::PgConnection) {
 ///     std::mem::swap(&mut **tx, other);
 /// }
 /// ```
@@ -65,15 +88,16 @@ use crate::Result;
 /// or through `AsMut`:
 ///
 /// ```compile_fail
-/// fn swap(tx: &mut buzz_db::AdmittedTx, other: &mut sqlx::PgConnection) {
+/// fn swap(tx: &mut buzz_db::CommunityTx, other: &mut sqlx::PgConnection) {
 ///     std::mem::swap(AsMut::<sqlx::PgConnection>::as_mut(tx), other);
 /// }
 /// ```
-#[must_use = "dropping an AdmittedTx rolls it back; call commit()"]
-pub struct AdmittedTx {
+#[must_use = "dropping a CommunityTx rolls it back; call commit()"]
+pub struct CommunityTx {
     tx: Transaction<'static, Postgres>,
     community: CommunityId,
-    /// Channels whose TTL deadline [`AdmittedTx::commit`] refreshes.
+    scope: Scope,
+    /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
     push_enqueue: Option<super::push_enqueue::PushEnqueue>,
     push_events: Vec<StagedPushEvent>,
@@ -84,17 +108,23 @@ struct StagedPushEvent {
     created_at: DateTime<Utc>,
 }
 
-impl AdmittedTx {
-    /// Take the shared community admission lock on `tx` and wrap it.
+impl CommunityTx {
+    /// Take the shared admission lock for the community of `scope` on `tx`
+    /// and wrap it. A [`Scope::Fleet`] scope has no community and is rejected
+    /// before any statement runs.
     pub(crate) async fn admit(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
-        community: CommunityId,
+        scope: Scope,
     ) -> Result<Self> {
+        let community = scope.community().ok_or_else(|| {
+            DbError::InvalidData("a write transaction must name one community".into())
+        })?;
         store.guard_transaction(&mut tx, community).await?;
         Ok(Self {
             tx,
             community,
+            scope,
             ttl_refresh_channels: BTreeSet::new(),
             push_enqueue: None,
             push_events: Vec::new(),
@@ -102,7 +132,8 @@ impl AdmittedTx {
     }
 
     /// Validate `lease` on `tx` under the community admission lock and wrap
-    /// it for the lease's community.
+    /// it for the lease's community, with that community's [`Scope::Home`]
+    /// scope.
     pub(super) async fn admit_with_serving_lease(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
@@ -114,6 +145,7 @@ impl AdmittedTx {
         Ok(Self {
             tx,
             community: lease.community_id,
+            scope: Scope::Home(lease.community_id),
             ttl_refresh_channels: BTreeSet::new(),
             push_enqueue: None,
             push_events: Vec::new(),
@@ -150,6 +182,12 @@ impl AdmittedTx {
         self.community
     }
 
+    /// The scope this transaction was admitted for. Its community is
+    /// [`CommunityTx::community`].
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     /// The admitted connection, for statements inside this crate.
     ///
     /// Crate-private on purpose: a public `&mut PgConnection` would let safe
@@ -160,7 +198,7 @@ impl AdmittedTx {
     }
 
     /// Record that an event committed with this transaction belongs to
-    /// `channel_id`, so [`AdmittedTx::commit`] refreshes the channel's TTL.
+    /// `channel_id`, so [`CommunityTx::commit`] refreshes the channel's TTL.
     pub(crate) fn record_channel_event(&mut self, channel_id: Option<Uuid>, kind: i32) {
         if let Some(channel) = crate::store::event_follow_up::ttl_refresh_channel(channel_id, kind)
         {
@@ -198,14 +236,14 @@ impl AdmittedTx {
     }
 }
 
-impl std::fmt::Debug for AdmittedTx {
+impl std::fmt::Debug for CommunityTx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdmittedTx")
-            .field("community", &self.community)
+        f.debug_struct("CommunityTx")
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
-#[path = "admitted_tx/postgres_tests.rs"]
+#[path = "community_tx/postgres_tests.rs"]
 mod postgres_tests;
