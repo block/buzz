@@ -132,11 +132,42 @@ mod postgres_tests {
         assert_eq!(json["max_uses"], 5);
         assert_eq!(json["uses_remaining"], 5);
 
-        // A permanent link has no expiry and still claims.
+        // Membership is required here, so a permanent link needs confirming.
+        assert_eq!(
+            error(
+                mint(
+                    &state,
+                    &operator,
+                    request(&owner, serde_json::json!({ "never_expires": true })),
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "never_expires_not_allowed"
+            )
+            .await,
+            crate::api::invites::NEVER_EXPIRES_REFUSAL
+        );
+        let mut open = (*state).clone();
+        let mut config = (*open.config).clone();
+        config.require_relay_membership = false;
+        open.config = Arc::new(config);
+        let response = mint(
+            &Arc::new(open),
+            &operator,
+            request(&owner, serde_json::json!({ "never_expires": true })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_json(response).await["expires_at"], Value::Null);
+
+        // A confirmed permanent link has no expiry and still claims.
         let response = mint(
             &state,
             &operator,
-            request(&owner, serde_json::json!({ "never_expires": true })),
+            request(
+                &owner,
+                serde_json::json!({ "never_expires": true, "confirm_never_expires": true }),
+            ),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -173,7 +204,10 @@ mod postgres_tests {
         // The relay's roster decides authority, whatever the operator asserts.
         for (actor, limits) in [
             (&member, serde_json::json!({})),
-            (&member, serde_json::json!({ "never_expires": true })),
+            (
+                &member,
+                serde_json::json!({ "never_expires": true, "confirm_never_expires": true }),
+            ),
             (&outsider, serde_json::json!({})),
         ] {
             assert_eq!(
@@ -195,6 +229,10 @@ mod postgres_tests {
             (
                 serde_json::json!({ "never_expires": true, "ttl_secs": 3600 }),
                 "never_expires cannot be combined with ttl_secs",
+            ),
+            (
+                serde_json::json!({ "ttl_secs": 3600, "confirm_never_expires": true }),
+                "confirm_never_expires requires never_expires",
             ),
             (
                 serde_json::json!({ "max_uses": 0 }),

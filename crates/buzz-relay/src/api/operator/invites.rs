@@ -8,7 +8,9 @@ use super::*;
 use crate::access::AuthReason;
 use crate::api::invites::{
     map_mint_error, minted_invite_json, validate_mint_request, MintInviteRequest,
+    NEVER_EXPIRES_REFUSAL,
 };
+use buzz_db::relay_invite::InviteExpiry;
 
 const PATH: &str = "/operator/communities/invites";
 
@@ -33,13 +35,15 @@ struct Request {
     max_uses: Option<i32>,
     #[serde(default)]
     never_expires: bool,
+    #[serde(default)]
+    confirm_never_expires: bool,
 }
 
 /// Mint an invite as the operator-attested `actor_pubkey`, who must be an
 /// owner or admin of the active community. The limits, defaults, storage and
 /// response match `POST /api/invites`; errors add a stable `code`:
 /// `not_operator`, `invalid_request`, `community_not_found`, `not_owner`,
-/// `restricted` or `unavailable`.
+/// `never_expires_not_allowed`, `restricted` or `unavailable`.
 pub async fn mint_community_invite(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -70,8 +74,19 @@ pub async fn mint_community_invite(
         ttl_secs: request.ttl_secs,
         max_uses: request.max_uses,
         never_expires: request.never_expires,
+        confirm_never_expires: request.confirm_never_expires,
     })
     .map_err(|error| with_code(error, "invalid_request"))?;
+    if matches!(expiry, InviteExpiry::Never)
+        && state.config.require_relay_membership
+        && !request.confirm_never_expires
+    {
+        return Err(coded_api_error(
+            StatusCode::FORBIDDEN,
+            "never_expires_not_allowed",
+            NEVER_EXPIRES_REFUSAL,
+        ));
+    }
     let community = CommunityId::from_uuid(request.community_id);
     // Archived, deleted and deleting communities have no host here.
     let host = state

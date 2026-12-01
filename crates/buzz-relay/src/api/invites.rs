@@ -4,6 +4,8 @@
 //!
 //! - `POST /api/invites` — mint an invite code. Caller must hold the `owner`
 //!   or `admin` role in the tenant community (mirrors the kind:9030 authz).
+//!   On relays that require membership, an invite that never expires also
+//!   needs `confirm_never_expires`.
 //! - `GET /api/invites` — list the community's v2 invites, newest first.
 //!   Owner/admin only. Never returns a code or its hash.
 //! - `POST /api/invites/revoke` — revoke one v2 invite by `id` or by `code`.
@@ -59,6 +61,10 @@ const CLAIM_RATE_LIMIT: u32 = 10;
 /// bound is required in addition to expiry.
 pub(crate) const CLAIM_RATE_CACHE_CAPACITY: u64 = 10_000;
 
+/// Refusal for an invite that never expires on a relay that requires membership.
+pub(crate) const NEVER_EXPIRES_REFUSAL: &str =
+    "invites that never expire are not allowed on relays that require membership";
+
 /// Body for `POST /api/invites`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MintInviteRequest {
@@ -73,9 +79,15 @@ pub struct MintInviteRequest {
     #[serde(default)]
     pub max_uses: Option<i32>,
     /// `true` mints an invite that never expires; it stays claimable until
-    /// revoked or exhausted. Cannot be combined with `ttl_secs`.
+    /// revoked or exhausted. Cannot be combined with `ttl_secs`. On relays
+    /// that require membership it is refused with 403 unless
+    /// `confirm_never_expires` is also set.
     #[serde(default)]
     pub never_expires: bool,
+    /// Confirms an invite that never expires on a relay that requires
+    /// membership. Only valid with `never_expires`.
+    #[serde(default)]
+    pub confirm_never_expires: bool,
 }
 
 pub(crate) fn validate_mint_request(
@@ -89,6 +101,12 @@ pub(crate) fn validate_mint_request(
             ))
         }
         (true, None) => InviteExpiry::Never,
+        (false, _) if request.confirm_never_expires => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "confirm_never_expires requires never_expires",
+            ))
+        }
         (false, ttl) => InviteExpiry::After(ttl.unwrap_or(DEFAULT_INVITE_TTL_SECS)),
     };
     if let InviteExpiry::After(ttl) = expiry {
@@ -275,7 +293,8 @@ pub(crate) fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value
 /// Mint an invite code — `POST /api/invites`, NIP-98 signed by an owner/admin.
 ///
 /// Returns the code, its expiry, and a shareable landing-page URL on the
-/// tenant host.
+/// tenant host. On relays that require membership, a request for an invite
+/// that never expires gets 403 unless it sets `confirm_never_expires`.
 pub async fn mint_invite(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -451,6 +470,12 @@ async fn mint_invite_inner(
     };
 
     let (expiry, max_uses) = validate_mint_request(&request)?;
+    if matches!(expiry, InviteExpiry::Never)
+        && state.config.require_relay_membership
+        && !request.confirm_never_expires
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, NEVER_EXPIRES_REFUSAL));
+    }
 
     // Mint a v2 opaque, database-backed invite.
     let invite = state
@@ -1058,6 +1083,11 @@ mod postgres_tests {
                 ttl_secs: Some(3600),
                 max_uses: None,
                 never_expires: true,
+                ..Default::default()
+            },
+            super::MintInviteRequest {
+                confirm_never_expires: true,
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: None,
@@ -1128,6 +1158,8 @@ mod postgres_tests {
             serde_json::json!({ "ttl_secs": MIN_INVITE_TTL_SECS - 1 }),
             serde_json::json!({ "ttl_secs": MAX_INVITE_TTL_SECS + 1 }),
             serde_json::json!({ "never_expires": true, "ttl_secs": 3600 }),
+            serde_json::json!({ "confirm_never_expires": true }),
+            serde_json::json!({ "ttl_secs": 3600, "confirm_never_expires": true }),
         ] {
             let response = post_json(
                 state.clone(),
@@ -1147,7 +1179,6 @@ mod postgres_tests {
             serde_json::json!({ "max_uses": MAX_INVITE_USES }),
             serde_json::json!({ "ttl_secs": MIN_INVITE_TTL_SECS }),
             serde_json::json!({ "ttl_secs": MAX_INVITE_TTL_SECS }),
-            serde_json::json!({ "never_expires": true }),
         ] {
             let response = post_json(
                 state.clone(),
@@ -1158,6 +1189,66 @@ mod postgres_tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn mint_never_expires_needs_confirmation_when_membership_is_required() {
+        let host = format!("invites-never-{}.example", Uuid::new_v4().simple());
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(&host)
+            .await
+            .expect("lookup")
+            .expect("community exists");
+        let _ = state
+            .db
+            .add_relay_member(
+                community.id,
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("seed owner");
+        let mut open = (*state).clone();
+        let mut config = (*open.config).clone();
+        config.require_relay_membership = false;
+        open.config = Arc::new(config);
+        let open = Arc::new(open);
+
+        let never = serde_json::json!({ "never_expires": true });
+        let confirmed = serde_json::json!({ "never_expires": true, "confirm_never_expires": true });
+        for (state, body, expected) in [
+            (&state, &never, StatusCode::FORBIDDEN),
+            (&state, &confirmed, StatusCode::OK),
+            (&open, &never, StatusCode::OK),
+            (&open, &confirmed, StatusCode::OK),
+        ] {
+            let response = post_json(
+                state.clone(),
+                &host,
+                "/api/invites",
+                &owner,
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{body}");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(json["error"], super::NEVER_EXPIRES_REFUSAL);
+            } else {
+                assert_eq!(json["expires_at"], Value::Null, "{json}");
+            }
         }
     }
 
