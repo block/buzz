@@ -1054,7 +1054,10 @@ mod postgres_tests {
                 "INSERT" if next == "INTO" => (i + 2..tokens.len())
                     .map(word)
                     .find(|t| {
-                        matches!(*t, "VALUES" | "DEFAULT" | "SELECT" | "WITH" | "TABLE" | "EXECUTE")
+                        matches!(
+                            *t,
+                            "VALUES" | "DEFAULT" | "SELECT" | "WITH" | "TABLE" | "EXECUTE"
+                        )
                     })
                     .filter(|source| !matches!(*source, "VALUES" | "DEFAULT"))
                     .map(|source| format!("INSERT INTO … {source}")),

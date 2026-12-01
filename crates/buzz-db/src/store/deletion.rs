@@ -2713,7 +2713,13 @@ impl DeletionStore {
         // validate the live catalog under the shared schema/destruction lock
         // so a listed table dropped after the purge fails this stage closed.
         lock_schema_destruction_shared(&mut tx).await?;
-        deletion_catalog_on(&mut tx, "verify", Some(token.request_id), token.community_id).await?;
+        deletion_catalog_on(
+            &mut tx,
+            "verify",
+            Some(token.request_id),
+            token.community_id,
+        )
+        .await?;
         verify_lease_and_fence(&mut tx, token, DeletionStage::CachePurged, generation).await?;
         let tombstone: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM communities WHERE id = $1 \
@@ -11372,7 +11378,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .filter(|record| record["target"] == "buzz_db::store::deletion")
             .map(|record| record["fields"].clone())
             .filter(|fields| {
-                fields["message"] == "community deletion skips tenant tables this release does not list"
+                fields["message"]
+                    == "community deletion skips tenant tables this release does not list"
             })
             .collect();
         let steps: Vec<&str> = skips
