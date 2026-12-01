@@ -10458,10 +10458,13 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .with_max_level(tracing::Level::WARN)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        // Only this module's records: sqlx may warn about a slow statement
+        // on a loaded runner.
         let warnings = || -> Vec<serde_json::Value> {
             String::from_utf8_lossy(&logs.lock().expect("log buffer"))
                 .lines()
-                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log line"))
+                .filter(|record| record["target"] == "buzz_db::store::deletion")
                 .collect()
         };
 
