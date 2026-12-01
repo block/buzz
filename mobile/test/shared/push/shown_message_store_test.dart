@@ -10,19 +10,22 @@ String _name(DateTime time, int n) =>
     '${(time.millisecondsSinceEpoch ~/ 1000).toString().padLeft(12, '0')}-${_id(n)}';
 
 /// Every `Directory(path)` the store makes lists [stuck] as a file whose
-/// delete fails, as an undeletable file would.
+/// delete fails, as an undeletable file would, and adds the name of each
+/// entry it lists to [listed].
 final class _StuckOverrides extends IOOverrides {
-  _StuckOverrides(this.stuck);
+  _StuckOverrides([this.stuck = '-']);
   final String stuck;
+  final listed = <String>[];
   @override
   Directory createDirectory(String path) =>
-      _ListingDirectory(super.createDirectory(path), stuck);
+      _ListingDirectory(super.createDirectory(path), stuck, listed);
 }
 
 class _ListingDirectory implements Directory {
-  _ListingDirectory(this._real, this._stuck);
+  _ListingDirectory(this._real, this._stuck, this._listed);
   final Directory _real;
   final String _stuck;
+  final List<String> _listed;
   @override
   String get path => _real.path;
   @override
@@ -41,6 +44,7 @@ class _ListingDirectory implements Directory {
     final all = await _real
         .list(recursive: recursive, followLinks: followLinks)
         .toList();
+    _listed.addAll(all.map((e) => e.uri.pathSegments.last));
     // The stuck marker first, whatever order the filesystem lists in.
     for (final e in all) {
       if (e is File && e.path.endsWith(_stuck)) yield _StuckFile(e);
@@ -109,7 +113,7 @@ void main() {
     final seconds = (at.millisecondsSinceEpoch ~/ 1000).toString();
     final community = sha256.convert('community'.codeUnits).toString();
     Directory(
-      '${directory.path}/$community/w-${seconds.padLeft(12, '0')}-${_id(1)}',
+      '${directory.path}/$community/w/w-${seconds.padLeft(12, '0')}-${_id(1)}',
     ).createSync(recursive: true);
 
     expect(await open().claim('community', _id(1), at), isTrue);
@@ -336,8 +340,8 @@ void main() {
       expect(left(ids), 0);
     });
 
-    test('left by a long foreground session hold up a won claim by at most '
-        'one bounded prune per wake', () async {
+    test('left by a long foreground session are pruned over later wakes and '
+        'not listed by won claims', () async {
       const budget = DirectoryShownMessageStore.maxPrunedPerWake;
       final store = open();
       expect(
@@ -361,8 +365,21 @@ void main() {
       final wake = DirectoryShownMessageStore(directory, now: () => later);
       await wake.newestShown('community');
       expect(left(ids), 3 * budget);
-      expect(await wake.claim('community', _id(9999), later), isTrue);
-      expect(left(ids), greaterThanOrEqualTo(2 * budget));
+      final overrides = _StuckOverrides();
+      final won = await IOOverrides.runWithIOOverrides(
+        () => Future.wait([
+          for (var n = 0; n < 20; n++)
+            wake.claim(
+              'community',
+              _id(10000 + n),
+              later.subtract(Duration(seconds: n)),
+            ),
+        ]),
+        overrides,
+      );
+      expect(won, everyElement(isTrue));
+      expect(overrides.listed.where((name) => name.startsWith('c-')), isEmpty);
+      expect(left(ids), 3 * budget);
       // A recorded message not yet pruned still stops a claim.
       final unpruned = ids.firstWhere(
         (n) => files().any((name) => name.endsWith(_id(n))),
@@ -375,13 +392,39 @@ void main() {
         ),
         isFalse,
       );
-      for (var i = 0; i < 3 && left(ids) > 0; i++) {
+      for (var i = 0; i < 4 && left(ids) > 0; i++) {
         await DirectoryShownMessageStore(
           directory,
           now: () => later,
         ).newestShown('community');
       }
       expect(left(ids), 0);
+    });
+
+    test('in a store written before watermarks had their own directory still '
+        'count', () async {
+      final community = Directory(
+        '${directory.path}/${sha256.convert('community'.codeUnits)}',
+      )..createSync();
+      final newest = now.subtract(const Duration(minutes: 1));
+      final replayed = now.subtract(const Duration(minutes: 10));
+      for (final name in [
+        'c-${_name(newest, 1)}',
+        'w-${_name(newest, 1)}',
+        'c-${_name(replayed, 2)}',
+        'w-${_name(replayed, 2)}',
+      ]) {
+        File('${community.path}/$name').createSync();
+      }
+      final history = now.subtract(const Duration(minutes: 31));
+      // With no wake start before it, a claim lists them itself.
+      expect(await open().claim('community', _id(3), history), isFalse);
+
+      final wake = open();
+      expect(await wake.newestShown('community'), newest);
+      expect(await wake.claim('community', _id(2), replayed), isFalse);
+      expect(await wake.claim('community', _id(4), history), isFalse);
+      expect(await wake.claim('community', _id(5), now), isTrue);
     });
 
     test('are pruned past one that cannot be deleted', () async {
