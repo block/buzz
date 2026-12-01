@@ -25,8 +25,15 @@ fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
     EnvFilter::new(rust_log.unwrap_or("error,buzz_webhook_gateway=warn"))
 }
 
+/// Both ring and aws-lc-rs are compiled in, so rustls cannot choose a
+/// process-wide provider and the first TLS connection would panic.
+fn install_crypto_provider() {
+    let _already_installed = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_crypto_provider();
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(log_env_filter(std::env::var("RUST_LOG").ok().as_deref()))
@@ -176,6 +183,13 @@ async fn shutdown_signal() -> std::io::Result<()> {
 mod tests {
     use super::log_env_filter;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn startup_lets_rustls_build_a_client_config() {
+        super::install_crypto_provider();
+        // Panics when no process-wide provider is installed.
+        let _config = rustls::ClientConfig::builder();
+    }
 
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
