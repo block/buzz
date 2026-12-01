@@ -15,13 +15,15 @@ use nostr::EventBuilder;
 use std::sync::{atomic::AtomicBool, RwLock};
 use tower::ServiceExt;
 
-fn profile(owner: &Keys, agent: &Keys, conditions: &str) -> Event {
+fn profile_builder(owner: &Keys, agent: &Keys, conditions: &str) -> EventBuilder {
     let json = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), conditions).unwrap();
     let tag = buzz_sdk::nip_oa::parse_auth_tag(&json).unwrap();
-    EventBuilder::new(Kind::Metadata, "{}")
-        .tag(tag)
+    EventBuilder::new(Kind::Metadata, "{}").tag(tag)
+}
+
+fn profile(owner: &Keys, agent: &Keys, conditions: &str) -> Event {
+    profile_builder(owner, agent, conditions)
         .tag(nostr::Tag::hashtag("buzz:integration-source"))
-        .tag(nostr::Tag::parse(["delivery_mode", "channel_subscriptions"]).unwrap())
         .sign_with_keys(agent)
         .unwrap()
 }
@@ -244,7 +246,26 @@ async fn exercise(store: Arc<dyn Store>) {
         .1,
         created
     );
+    // Old profiles can still carry a mode tag. The registration owns routing.
+    profile.write().unwrap()[0] = profile_builder(&owner, &agent, "")
+        .tag(nostr::Tag::hashtag("buzz:integration-source"))
+        .tag(nostr::Tag::parse(["delivery_mode", "caller_selects_channel"]).unwrap())
+        .sign_with_keys(&agent)
+        .unwrap();
+    assert_eq!(
+        send(
+            second.clone(),
+            path.clone(),
+            auth(&owner, &path, &body),
+            body.clone()
+        )
+        .await
+        .1,
+        created
+    );
     let mut different_mode = config.clone();
+    different_mode["operation_id"] = Uuid::new_v4().to_string().into();
+    different_mode["revision"] = 2.into();
     different_mode["delivery_mode"] = "caller_selects_channel".into();
     different_mode["channel_expr"] = "payload.channel_id".into();
     let changed_body = serde_json::to_vec(&different_mode).unwrap();
@@ -256,7 +277,7 @@ async fn exercise(store: Arc<dyn Store>) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error"], "delivery_mode_mismatch");
+    assert_eq!(refused["error"], "delivery_mode_immutable");
     let other = format!("/v1/integrations/{}", Uuid::new_v4());
     config["operation_id"] = Uuid::new_v4().to_string().into();
     let body = serde_json::to_vec(&config).unwrap();
@@ -286,6 +307,18 @@ async fn exercise(store: Arc<dyn Store>) {
         .0,
         StatusCode::OK
     );
+    profile.write().unwrap()[0] = profile_builder(&owner, &agent, "")
+        .sign_with_keys(&agent)
+        .unwrap();
+    let (status, refused) = send(
+        second.clone(),
+        path.clone(),
+        auth(&owner, &path, &body),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"], "invalid_source_profile");
     profile.write().unwrap().clear();
     assert_eq!(
         send(second, path.clone(), auth(&owner, &path, &body), body)
