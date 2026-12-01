@@ -709,7 +709,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             search_pool,
             index.clone(),
             feature_flags.shared_evaluator(),
-        ),
+        )
+        // The registry is read from the primary: deleting a replaced index
+        // waits out the search cache, not a replica's lag.
+        .with_index_registry(db.pool().clone()),
         None => SearchService::new(search_pool),
     };
     info!(

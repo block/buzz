@@ -12,16 +12,24 @@
 //! Only the lease holder backfills (see `buzz_db::search_backfill`), so a
 //! fleet queues each stored event once, and only while the outbox has room,
 //! so live rows wait behind a bounded number of backfill rows.
+//!
+//! The index it writes is the active generation recorded in Postgres (see
+//! `buzz_db::search_index`), read at the start of every pass. With none
+//! recorded, the lease holder adopts the index from before generations or
+//! records and creates the first one. A recorded index that is gone is
+//! replaced by a new generation under new names, never recreated under its
+//! old ones.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use buzz_db::search_index::{self, IndexGeneration};
 use buzz_db::{search_backfill, search_outbox, Db, DbError};
 use tracing::{debug, error, info, warn};
 
-use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
+use crate::opensearch::{SearchIndex, WriteAlias, BULK_TIMEOUT, MAPPING_VERSION};
 use crate::SearchError;
 use buzz_core::CommunityId;
 
@@ -44,12 +52,19 @@ const BACKFILL_OUTBOX_BOUND: i64 = 4 * BATCH_SIZE;
 /// How often an idle leader checks the queue, and a follower the lease.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How long after its creation a new index is left alone before the first
-/// write, whichever relay holds the lease. On OpenSearch
-/// Serverless a write sent within two seconds of creating an index that
-/// replaces a deleted one can be acknowledged by the deleted index and lost,
-/// under the same name or another, and requests can fail for ten seconds.
+/// How long after its creation (on the Postgres clock) a new index is left
+/// alone before the first write, whichever relay holds the lease. On
+/// OpenSearch Serverless a write sent within two seconds of creating an
+/// index that replaces a deleted one can be acknowledged by the deleted
+/// index, and requests can fail for ten seconds. Writes are confirmed by
+/// index name, so the wait no longer guards against loss; it stays until
+/// that is verified on Serverless. Also the wait before a recorded index
+/// found missing is checked again and replaced.
 const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
+
+/// How many times, spread over [`NEW_INDEX_SETTLE`], a recorded index must
+/// be found lost before it is replaced.
+const LOST_CHECKS: u32 = 3;
 
 /// Longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -98,6 +113,12 @@ enum BatchOutcome {
     Continue,
     SkipCommunity,
     Failed(SearchError),
+}
+
+/// The generation a pass writes, and the client aimed at it.
+struct Target {
+    generation: IndexGeneration,
+    index: SearchIndex,
 }
 
 /// What one leader pass ended with.
@@ -177,7 +198,8 @@ impl Indexer {
         Arc::clone(&self.leading)
     }
 
-    /// Leave a new index alone for `settle` after its creation instead of
+    /// Leave a new index alone for `settle` after its creation, and wait as
+    /// long before replacing one found missing, instead of
     /// [`NEW_INDEX_SETTLE`]. For tests on a cluster that needs no wait.
     pub fn with_new_index_settle(mut self, settle: Duration) -> Self {
         self.new_index_settle = settle;
@@ -217,8 +239,15 @@ impl Indexer {
     /// or the outbox is full.
     ///
     /// Call it only on the lease holder, as [`Indexer::run`] does, so a
-    /// fleet queues each stored event once.
+    /// fleet queues each stored event once. Fills the recorded active
+    /// generation (adopting the index from before generations if none is
+    /// recorded).
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
+        let target = self.tool_target().await?;
+        self.backfill_into(target.generation.generation).await
+    }
+
+    async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
         let pool = self.db.pool();
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
@@ -230,7 +259,8 @@ impl Indexer {
             self.backfill_bound
         };
         while search_backfill::outbox_below(pool, bound).await? {
-            let Some(step) = search_backfill::step(pool, self.batch_size, &[]).await? else {
+            let Some(step) = search_backfill::step(pool, self.batch_size, &[], generation).await?
+            else {
                 break;
             };
             metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
@@ -258,13 +288,18 @@ impl Indexer {
     ///
     /// Ends with an info log of the documents written and removed and the
     /// elapsed time, for measuring throughput.
+    ///
+    /// Writes the recorded active generation, adopting the index from before
+    /// generations if none is recorded; it never creates an index.
     pub async fn drain(&self) -> Result<DrainReport, IndexerError> {
-        self.drain_with_lease(None).await
+        let target = self.tool_target().await?;
+        self.drain_with_lease(None, &target.index).await
     }
 
     async fn drain_with_lease(
         &self,
         lease: Option<&LeaseGuard>,
+        index: &SearchIndex,
     ) -> Result<DrainReport, IndexerError> {
         let started = Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
@@ -284,16 +319,23 @@ impl Indexer {
         };
         if self.workers == 1 {
             let mut worker_report = DrainReport::default();
-            let outcome = self.drain_worker(&mut worker_report, &stop, lease).await;
+            let outcome = self
+                .drain_worker(&mut worker_report, &stop, lease, index)
+                .await;
             keep(worker_report, outcome);
         } else {
             let mut workers = tokio::task::JoinSet::new();
             for _ in 0..self.workers {
-                let (indexer, stop, lease) = (self.clone(), Arc::clone(&stop), lease.cloned());
+                let (indexer, stop, lease, index) = (
+                    self.clone(),
+                    Arc::clone(&stop),
+                    lease.cloned(),
+                    index.clone(),
+                );
                 workers.spawn(async move {
                     let mut worker_report = DrainReport::default();
                     let outcome = indexer
-                        .drain_worker(&mut worker_report, &stop, lease.as_ref())
+                        .drain_worker(&mut worker_report, &stop, lease.as_ref(), &index)
                         .await;
                     (worker_report, outcome)
                 });
@@ -333,10 +375,16 @@ impl Indexer {
     /// current state from Postgres, so a cluster-side fix or a later edit or
     /// delete clears the row without operator action.
     pub async fn retry_parked(&self) -> Result<DrainReport, IndexerError> {
-        self.retry_parked_limit(self.parked_batch_size).await
+        let target = self.tool_target().await?;
+        self.retry_parked_limit(self.parked_batch_size, &target.index)
+            .await
     }
 
-    async fn retry_parked_limit(&self, limit: i64) -> Result<DrainReport, IndexerError> {
+    async fn retry_parked_limit(
+        &self,
+        limit: i64,
+        index: &SearchIndex,
+    ) -> Result<DrainReport, IndexerError> {
         let Some(batch) = search_outbox::claim_parked_batch(
             self.db.pool(),
             limit,
@@ -348,7 +396,7 @@ impl Indexer {
             return Ok(DrainReport::default());
         };
         let mut report = DrainReport::default();
-        let outcome = self.apply_batch(batch, &mut report, None).await;
+        let outcome = self.apply_batch(batch, &mut report, None, index).await;
         self.publish_parked_counts().await;
         match outcome? {
             BatchOutcome::Continue | BatchOutcome::SkipCommunity => Ok(report),
@@ -362,6 +410,7 @@ impl Indexer {
         report: &mut DrainReport,
         stop: &AtomicBool,
         lease: Option<&LeaseGuard>,
+        index: &SearchIndex,
     ) -> Result<(), IndexerError> {
         let mut skipped: Vec<CommunityId> = Vec::new();
         let mut failure = None;
@@ -383,7 +432,7 @@ impl Indexer {
                 break;
             };
             let community = batch.community();
-            match self.apply_batch(batch, report, Some(stop)).await? {
+            match self.apply_batch(batch, report, Some(stop), index).await? {
                 BatchOutcome::Continue => {}
                 BatchOutcome::SkipCommunity => skipped.push(community),
                 BatchOutcome::Failed(error) => {
@@ -403,11 +452,11 @@ impl Indexer {
         batch: search_outbox::SearchOutboxBatch,
         report: &mut DrainReport,
         stop: Option<&AtomicBool>,
+        index: &SearchIndex,
     ) -> Result<BatchOutcome, IndexerError> {
         let community = batch.community();
         let total_items = batch.documents.len() + batch.removed.len();
-        let outcome = match self
-            .index
+        let outcome = match index
             .write_within(
                 community,
                 &batch.documents,
@@ -469,6 +518,14 @@ impl Indexer {
             warn!(%community, items = outcome.rejected.len(), reason, "search index rejected documents; their rows were parked");
             metrics::counter!("buzz_search_index_rejected_total")
                 .increment(outcome.rejected.len() as u64);
+        }
+        if outcome.misrouted > 0 {
+            // The cluster resolved the write alias from a stale view, or
+            // something else carries it. The rows stay queued; the retry
+            // carries a later version.
+            warn!(%community, items = outcome.misrouted, index = index.index_name(), "search index acknowledged writes in another index; their rows stay queued");
+            metrics::counter!("buzz_search_index_misrouted_total")
+                .increment(outcome.misrouted as u64);
         }
         if outcome.conflicts > 0 {
             // This batch is its events' newest writer, so the index can
@@ -535,10 +592,23 @@ impl Indexer {
         }
     }
 
-    /// Set `buzz_search_backfill_remaining_communities` from stored progress:
-    /// on taking the lease, after clearing progress, and after every backfill.
+    /// Set `buzz_search_backfill_remaining_communities` from the stored
+    /// progress of the active generation (every community when none is
+    /// recorded): on taking the lease, after clearing progress, and after
+    /// every backfill.
     async fn publish_backfill_progress(&self) {
-        match search_backfill::remaining(self.db.pool()).await {
+        let remaining = match search_index::active(self.db.pool()).await {
+            // Generation numbers start at 1, so no progress counts for 0.
+            Ok(active) => {
+                search_backfill::remaining(
+                    self.db.pool(),
+                    active.map_or(0, |active| active.generation),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match remaining {
             Ok(remaining) => {
                 metrics::gauge!("buzz_search_backfill_remaining_communities").set(remaining as f64)
             }
@@ -546,63 +616,239 @@ impl Indexer {
         }
     }
 
-    /// One leader pass: make sure the index exists, top the outbox up with
-    /// backfill, then drain. Checking the index every pass (one request when
-    /// the alias exists) recreates an index that went away, and creating it
-    /// here rather than at startup means an unreachable cluster never delays
-    /// serving. Backfilling before draining keeps it going while a rejected
-    /// batch's rows stay queued. Returns whether backfill queued anything, in
-    /// which case the next pass should follow at once.
+    /// The recorded active generation, adopting the index from before
+    /// generations if none is recorded, for the public tool entry points.
+    /// Never creates an index or waits.
+    async fn tool_target(&self) -> Result<Target, IndexerError> {
+        let generation = match search_index::active(self.db.pool()).await? {
+            Some(generation) => generation,
+            None => self.adopt().await?.ok_or_else(|| {
+                SearchError::Engine("no search index is recorded or found to adopt".into())
+            })?,
+        };
+        let target = self.checked(generation)?;
+        if target.index.write_alias().await? != WriteAlias::Attached {
+            return Err(SearchError::Engine(format!(
+                "search index {} is not in place; the indexer lease holder replaces it",
+                target.generation.index_name
+            ))
+            .into());
+        }
+        Ok(target)
+    }
+
+    /// Record the index the alias from before generations points at as the
+    /// first generation, if there is one, and return the active generation.
+    /// Backfill progress without a generation belongs to it.
     ///
-    /// `settled` is false until this lease holder has made sure the index is
-    /// at least the settle time old.
+    /// The write alias is attached before the generation is recorded, so a
+    /// recorded index found without it was created again by something else,
+    /// such as a relay from before generations, under the reused name.
+    async fn adopt(&self) -> Result<Option<IndexGeneration>, IndexerError> {
+        let Some(name) = self.index.legacy_target().await? else {
+            return Ok(None);
+        };
+        let version = mapping_version_of(&name).ok_or_else(|| {
+            SearchError::Engine(format!("cannot read the mapping version of index {name}"))
+        })?;
+        let names = SearchIndex::adopted_names(&name);
+        let adopted = self.index.at_names(&names);
+        if adopted.write_alias().await? == WriteAlias::Detached {
+            adopted.attach_write_alias().await?;
+        }
+        let active = search_index::register_first(self.db.pool(), names, version, true).await?;
+        info!(index = %active.index_name, generation = active.generation, "recorded the search index");
+        Ok(Some(active))
+    }
+
+    /// `generation` with a client aimed at it, if this relay writes its
+    /// mapping version.
+    fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
+        self.index.check_prefix(&generation.index_name)?;
+        if u32::try_from(generation.mapping_version) != Ok(MAPPING_VERSION) {
+            return Err(SearchError::Engine(format!(
+                "search index {} has mapping version {}, this relay writes {MAPPING_VERSION}: \
+                 delete that index to rebuild it at this version",
+                generation.index_name, generation.mapping_version
+            ))
+            .into());
+        }
+        Ok(Target {
+            index: self.index.at(&generation),
+            generation,
+        })
+    }
+
+    /// The generation this pass writes, made ready: recorded (adopting the
+    /// index from before generations, or recording the first one), created
+    /// with its write alias, and at least the settle time old unless
+    /// `settled` already names it. A recorded index that is gone is checked
+    /// again after the settle time, then replaced by a new generation, and
+    /// the pass ends with more work so the next one creates it.
+    async fn prepare(
+        &self,
+        lease: &LeaseGuard,
+        settled: &mut Option<i64>,
+    ) -> Result<Result<Target, PassOutcome>, IndexerError> {
+        let pool = self.db.pool();
+        let mut generation = match search_index::active(pool).await? {
+            Some(generation) => generation,
+            None => {
+                if !lease.is_live().await {
+                    return Ok(Err(PassOutcome::LeaseLost));
+                }
+                match self.adopt().await? {
+                    Some(generation) => generation,
+                    None => {
+                        // First setup: no index to adopt. Any progress left
+                        // from an index that went away described that one.
+                        let reset = search_backfill::reset(pool).await?;
+                        info!(
+                            communities = reset,
+                            "no search index recorded; creating the first and backfilling every community"
+                        );
+                        self.publish_backfill_progress().await;
+                        if !lease.is_live().await {
+                            return Ok(Err(PassOutcome::LeaseLost));
+                        }
+                        search_index::register_first(
+                            pool,
+                            self.index.generation_names(search_index::FIRST_GENERATION),
+                            MAPPING_VERSION as i32,
+                            false,
+                        )
+                        .await?
+                    }
+                }
+            }
+        };
+        self.index.check_prefix(&generation.index_name)?;
+        let index = self.index.at(&generation);
+        let current = u32::try_from(generation.mapping_version) == Ok(MAPPING_VERSION);
+        let alias = index.write_alias().await?;
+        // A recorded index that existed is lost once it is gone, or present
+        // without the write alias it always had (created again under the
+        // reused name, as a relay from before generations does).
+        let lost = match alias {
+            WriteAlias::Attached => false,
+            WriteAlias::Detached => generation.created_age.is_some(),
+            WriteAlias::Missing => generation.created_age.is_some() || !current,
+        };
+        if !current && !lost {
+            // An index of another mapping version is never written. Once an
+            // operator deletes it, it is replaced below like a lost one.
+            self.checked(generation.clone())?;
+        }
+        let target = Target {
+            index,
+            generation: generation.clone(),
+        };
+        if lost {
+            // A cluster can answer 404 for an index that exists for a few
+            // seconds after it is created, and replacing an index means
+            // backfilling every community: look again, spread over the
+            // settle time, before replacing it.
+            for _ in 0..LOST_CHECKS {
+                tokio::time::sleep(self.new_index_settle / LOST_CHECKS).await;
+                if target.index.write_alias().await? == WriteAlias::Attached {
+                    return Ok(Err(PassOutcome::MoreWork));
+                }
+            }
+            if !lease.is_live().await {
+                return Ok(Err(PassOutcome::LeaseLost));
+            }
+            let replacement = search_index::replace_lost(
+                pool,
+                generation.generation,
+                &|number| self.index.generation_names(number),
+                MAPPING_VERSION as i32,
+            )
+            .await?;
+            if let Some(replacement) = replacement {
+                if target.index.write_alias().await? == WriteAlias::Detached {
+                    error!(
+                        index = %generation.index_name,
+                        "search index was created again without its write alias, as by a relay \
+                         from before index generations; upgrade every relay and delete that index"
+                    );
+                }
+                warn!(
+                    lost = %generation.index_name,
+                    replacement = %replacement.index_name,
+                    generation = replacement.generation,
+                    "search index is gone; recorded a new generation to create and backfill"
+                );
+            }
+            self.publish_backfill_progress().await;
+            return Ok(Err(PassOutcome::MoreWork));
+        }
+        match alias {
+            WriteAlias::Attached => {}
+            WriteAlias::Detached => {
+                // Recorded, not yet created, and something else holds the
+                // name: never adopt an index this relay did not create.
+                return Err(SearchError::Engine(format!(
+                    "search index {} exists without its write alias before it was created",
+                    generation.index_name
+                ))
+                .into());
+            }
+            WriteAlias::Missing => {
+                // Recorded, not yet created (or the create's answer was
+                // lost, which `create` tells apart).
+                if !lease.is_live().await {
+                    return Ok(Err(PassOutcome::LeaseLost));
+                }
+                if target.index.create().await? {
+                    info!(index = %generation.index_name, generation = generation.generation, "created the search index");
+                }
+            }
+        }
+        if generation.created_age.is_none() {
+            // The index exists now: its settle time starts here.
+            search_index::mark_created(pool, generation.generation).await?;
+            generation.created_age = Some(Duration::ZERO);
+        }
+        if *settled != Some(generation.generation) {
+            // Another relay may have created the index and lost the lease
+            // before its wait ended.
+            let age = generation.created_age.unwrap_or_default();
+            tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
+            *settled = Some(generation.generation);
+        }
+        if !lease.is_live().await {
+            return Ok(Err(PassOutcome::LeaseLost));
+        }
+        Ok(Ok(Target {
+            generation,
+            index: target.index,
+        }))
+    }
+
+    /// One leader pass: make sure the recorded index exists, top the outbox
+    /// up with backfill, then drain. Checking the index every pass (one
+    /// request when its write alias is in place) notices an index that went
+    /// away, and creating it here rather than at startup means an
+    /// unreachable cluster never delays serving. Backfilling before draining
+    /// keeps it going while a rejected batch's rows stay queued. Returns
+    /// whether backfill queued anything, in which case the next pass should
+    /// follow at once.
+    ///
+    /// `settled` names the generation this lease holder has made sure is at
+    /// least the settle time old.
     async fn pass(
         &self,
         lease: &LeaseGuard,
-        settled: &mut bool,
+        settled: &mut Option<i64>,
         last_parked_retry: &mut Option<Instant>,
         parked_recovering: &mut bool,
     ) -> Result<PassOutcome, IndexerError> {
-        let mut created = false;
-        if self.index.missing().await? {
-            if !lease.is_live().await {
-                return Ok(PassOutcome::LeaseLost);
-            }
-            // A new index is empty, whatever the stored progress says (the
-            // old one was deleted or lost): backfill every community. Clear
-            // the progress before creating the index, so a crash between the
-            // two leaves the index missing and the next pass clears again.
-            let reset = search_backfill::reset(self.db.pool()).await?;
-            info!(
-                communities = reset,
-                "search index missing; backfilling every community again"
-            );
-            // Also when no row was left to remove, as after a crash before
-            // the create, so the gauge does not still report a complete backfill.
-            self.publish_backfill_progress().await;
-            if !lease.is_live().await {
-                return Ok(PassOutcome::LeaseLost);
-            }
-            *settled = false;
-            created = self.index.create().await?;
-        }
-        if created {
-            tokio::time::sleep(self.new_index_settle).await;
-        } else if !*settled {
-            // The relay that created the index may have lost the lease before
-            // its wait ended. Without the creation time, wait the whole time.
-            let age = self.index.age().await.unwrap_or_else(|error| {
-                warn!(error = %error.kind(), "could not read when the search index was created");
-                Duration::ZERO
-            });
-            tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
-        }
-        *settled = true;
-        if !lease.is_live().await {
-            return Ok(PassOutcome::LeaseLost);
-        }
-        let backfilled = self.backfill().await?;
-        let drained = self.drain_with_lease(Some(lease)).await;
+        let target = match self.prepare(lease, settled).await? {
+            Ok(target) => target,
+            Err(outcome) => return Ok(outcome),
+        };
+        let backfilled = self.backfill_into(target.generation.generation).await?;
+        let drained = self.drain_with_lease(Some(lease), &target.index).await;
         if lease.is_lost() {
             return Ok(PassOutcome::LeaseLost);
         }
@@ -620,7 +866,7 @@ impl Indexer {
             } else {
                 self.parked_batch_size
             };
-            match self.retry_parked_limit(limit).await {
+            match self.retry_parked_limit(limit, &target.index).await {
                 Ok(report) if report.written > 0 || report.removed > 0 => {
                     // A cluster fix or message change cleared parked rows;
                     // continue draining parked rows in full batches on the
@@ -661,7 +907,7 @@ impl Indexer {
     pub async fn run(self) {
         tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
         let mut leader: Option<LeaseGuard> = None;
-        let mut settled = false;
+        let mut settled: Option<i64> = None;
         let mut last_parked_retry: Option<Instant> = None;
         let mut parked_recovering = false;
         let mut failures = 0u32;
@@ -671,7 +917,7 @@ impl Indexer {
                 if !guard.is_live().await {
                     warn!("search indexer lease session lost; re-electing");
                     leader = None;
-                    settled = false;
+                    settled = None;
                     parked_recovering = false;
                     self.clear_published_parked();
                     self.leading.store(false, Ordering::Relaxed);
@@ -683,7 +929,7 @@ impl Indexer {
                         info!("acquired the search indexer lease");
                         leader = Some(LeaseGuard::new(acquired));
                         self.leading.store(true, Ordering::Relaxed);
-                        settled = false;
+                        settled = None;
                         last_parked_retry = None;
                         parked_recovering = false;
                         failures = 0;
@@ -720,7 +966,7 @@ impl Indexer {
                     Ok(PassOutcome::LeaseLost) => {
                         warn!("search indexer lease session lost mid-pass; re-electing");
                         leader = None;
-                        settled = false;
+                        settled = None;
                         parked_recovering = false;
                         self.clear_published_parked();
                         self.leading.store(false, Ordering::Relaxed);
@@ -746,6 +992,14 @@ impl Indexer {
     }
 }
 
+/// The mapping version an index name carries: `...messages-v{N}`, possibly
+/// followed by `-g{generation}`.
+fn mapping_version_of(index_name: &str) -> Option<i32> {
+    let (_, rest) = index_name.rsplit_once("messages-v")?;
+    let digits = rest.split('-').next()?;
+    digits.parse().ok().filter(|version| *version > 0)
+}
+
 /// How long a batch's index write may take in all. The batch's transaction
 /// is idle meanwhile, so the write must end well before Postgres would end
 /// an idle transaction (`idle_limit`): past that the batch is lost with its
@@ -767,6 +1021,14 @@ fn backoff(failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_names_carry_their_mapping_version() {
+        assert_eq!(mapping_version_of("buzz-messages-v3"), Some(3));
+        assert_eq!(mapping_version_of("test-x-messages-v12-g4"), Some(12));
+        assert_eq!(mapping_version_of("buzz-messages"), None);
+        assert_eq!(mapping_version_of("buzz-messages-v0"), None);
+    }
 
     #[test]
     fn write_budget_ends_well_before_the_idle_limit() {

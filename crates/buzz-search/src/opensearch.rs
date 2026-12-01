@@ -1,8 +1,19 @@
 //! The OpenSearch message index: layout, writes and searches.
 //!
-//! One alias, `{prefix}messages`, points at the index of the mapping version
-//! this code writes, `{prefix}messages-v{MAPPING_VERSION}`; text analysis
-//! and ranking are in [`relevance`]. A document is one message, with
+//! The index is a numbered generation recorded in Postgres (see
+//! [`buzz_db::search_index`]): physical index
+//! `{prefix}messages-v{MAPPING_VERSION}-g{generation}`, written through its own
+//! alias `{index}-write`, searched by name. Neither name ever means another
+//! index, so a cluster resolving names from a stale view after an index is
+//! replaced cannot send a write or a search to the wrong one, and every bulk
+//! item is checked against the index it landed in. The first generation may
+//! be the index from before generations, `{prefix}messages-v{MAPPING_VERSION}`
+//! behind the alias `{prefix}messages`, adopted as it is. Every index the
+//! relay creates also carries `{prefix}messages`, which the relay never
+//! reads, so a relay from before generations refuses it instead of creating
+//! an index of its own.
+//!
+//! Text analysis and ranking are in [`relevance`]. A document is one message, with
 //! id `community:event_id`. Documents are routed by id, so messages spread
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
@@ -20,6 +31,7 @@ use std::time::Duration;
 use aws_config::Region;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use buzz_core::CommunityId;
+use buzz_db::search_index::{GenerationNames, IndexGeneration};
 use buzz_db::search_outbox::SearchDocument;
 use opensearch::auth::Credentials;
 use opensearch::http::response::Response;
@@ -27,7 +39,7 @@ use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
 use opensearch::indices::{
     IndicesCreateParts, IndicesDeleteParts, IndicesExistsParts, IndicesGetAliasParts,
-    IndicesGetSettingsParts, IndicesRefreshParts,
+    IndicesRefreshParts,
 };
 use opensearch::params::VersionType;
 use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
@@ -42,9 +54,9 @@ use crate::{
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
 /// whenever the mapping or analysis changes. Until reindexing exists, a
-/// relay refuses an alias that points at an older version's index, and the
-/// operator deletes that index; the relay then creates this version's and
-/// backfills it (see `docs/opensearch-search-deployment.md`).
+/// relay refuses a recorded generation of another version, and the operator
+/// deletes that index; the relay then records and creates a generation of
+/// this version and backfills it (see `docs/opensearch-search-deployment.md`).
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
@@ -101,6 +113,9 @@ pub struct BulkOutcome {
     /// be parked. A later request refused as a whole (HTTP 400) is reported
     /// in `failed` instead so its rows are retried.
     pub rejected: Vec<[u8; 32]>,
+    /// How many of `failed` the cluster acknowledged in an index other than
+    /// the one written: their rows stay queued.
+    pub misrouted: usize,
     /// How many of `failed` the index already held at this version or a newer
     /// one (HTTP 409). A request applied after its batch ended has no one
     /// reading its response, and a live batch holds its events' partitions,
@@ -278,11 +293,24 @@ impl OpenSearchConfig {
     }
 }
 
-/// The message index on one OpenSearch cluster.
+/// Where an index's write alias stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAlias {
+    /// The alias points at the index, and only at it.
+    Attached,
+    /// The index exists without the alias.
+    Detached,
+    /// Neither the index nor the alias exists.
+    Missing,
+}
+
+/// One physical message index on an OpenSearch cluster, and the alias it is
+/// written through.
 #[derive(Clone)]
 pub struct SearchIndex {
     client: OpenSearch,
-    alias: String,
+    prefix: String,
+    write_alias: String,
     index: String,
     is_serverless: bool,
 }
@@ -290,7 +318,7 @@ pub struct SearchIndex {
 impl std::fmt::Debug for SearchIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchIndex")
-            .field("alias", &self.alias)
+            .field("write_alias", &self.write_alias)
             .field("index", &self.index)
             .field("is_serverless", &self.is_serverless)
             .finish_non_exhaustive()
@@ -298,7 +326,10 @@ impl std::fmt::Debug for SearchIndex {
 }
 
 impl SearchIndex {
-    /// A client for the index described by `config`. Makes no request.
+    /// A client for the index from before generations described by
+    /// `config`: `{prefix}messages-v{MAPPING_VERSION}`, written through
+    /// `{prefix}messages`. The indexer and the relay's searches move to the
+    /// recorded generation with [`SearchIndex::at`]. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
             .map_err(|_| SearchError::Engine("invalid OpenSearch URL".into()))?;
@@ -331,10 +362,119 @@ impl SearchIndex {
             .map_err(|_| SearchError::Engine("OpenSearch client setup failed".into()))?;
         Ok(Self {
             client: OpenSearch::new(transport),
-            alias: format!("{}messages", config.index_prefix),
+            prefix: config.index_prefix.clone(),
+            write_alias: stable_alias(&config.index_prefix),
             index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
             is_serverless,
         })
+    }
+
+    /// This client, aimed at `generation`'s index and write alias.
+    pub fn at(&self, generation: &IndexGeneration) -> Self {
+        Self {
+            write_alias: generation.write_alias.clone(),
+            index: generation.index_name.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// This client, aimed at the index and write alias `names`.
+    pub(crate) fn at_names(&self, names: &GenerationNames) -> Self {
+        Self {
+            write_alias: names.write_alias.clone(),
+            index: names.index_name.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// Fail unless `index_name` is a message index under this client's
+    /// prefix: a relay configured with another prefix never takes over an
+    /// index recorded under the old one.
+    pub fn check_prefix(&self, index_name: &str) -> Result<(), SearchError> {
+        let expected = format!("{}messages-v", self.prefix);
+        if index_name.starts_with(&expected) {
+            return Ok(());
+        }
+        Err(SearchError::Engine(format!(
+            "recorded search index {index_name} does not match the configured prefix {:?}; \
+             restore the prefix, or delete the index and its search_index_generations rows",
+            self.prefix
+        )))
+    }
+
+    /// The names of generation `generation` of this mapping version. The
+    /// number is never reused, so neither name ever meant another index.
+    pub fn generation_names(&self, generation: i64) -> GenerationNames {
+        let index_name = format!("{}messages-v{MAPPING_VERSION}-g{generation}", self.prefix);
+        GenerationNames {
+            write_alias: format!("{index_name}-write"),
+            index_name,
+        }
+    }
+
+    /// The physical index this client writes and searches.
+    pub fn index_name(&self) -> &str {
+        &self.index
+    }
+
+    /// The index the alias `{prefix}messages` points at, from before
+    /// generations were recorded, if it exists; an error if it points at
+    /// several.
+    pub async fn legacy_target(&self) -> Result<Option<String>, SearchError> {
+        let mut targets = self.alias_targets(&stable_alias(&self.prefix)).await?;
+        match targets.len() {
+            0 => Ok(None),
+            1 => Ok(targets.pop()),
+            _ => Err(SearchError::Engine(format!(
+                "alias {} points at several indexes: {targets:?}",
+                stable_alias(&self.prefix)
+            ))),
+        }
+    }
+
+    /// The names of an index from before generations, adopted as `index_name`:
+    /// written through a new alias of its own.
+    pub fn adopted_names(index_name: &str) -> GenerationNames {
+        GenerationNames {
+            write_alias: format!("{index_name}-write"),
+            index_name: index_name.to_string(),
+        }
+    }
+
+    /// Whether the write alias points at this index. An alias that points
+    /// anywhere else is an error: nothing but this index ever carries it.
+    pub async fn write_alias(&self) -> Result<WriteAlias, SearchError> {
+        let targets = self.alias_targets(&self.write_alias).await?;
+        if targets.is_empty() {
+            return Ok(if self.exists(&self.index).await? {
+                WriteAlias::Detached
+            } else {
+                WriteAlias::Missing
+            });
+        }
+        if targets != [self.index.as_str()] {
+            return Err(SearchError::Engine(format!(
+                "alias {} points at {targets:?}, not {}",
+                self.write_alias, self.index
+            )));
+        }
+        Ok(WriteAlias::Attached)
+    }
+
+    /// Point the write alias at this index, which exists without it, as when
+    /// adopting an index from before generations.
+    pub async fn attach_write_alias(&self) -> Result<(), SearchError> {
+        let response = self
+            .client
+            .indices()
+            .update_aliases()
+            .body(json!({
+                "actions": [{ "add": { "index": self.index, "alias": self.write_alias } }]
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        checked(response).await.map(drop)
     }
 
     /// Whether this client targets an Amazon OpenSearch Serverless (`aoss`)
@@ -344,19 +484,17 @@ impl SearchIndex {
     }
 
     /// Verify the cluster is reachable and accepts our credentials before a
-    /// destructive community deletion fences the tenant. Both 200 (alias
-    /// exists) and 404 (not yet created) pass; auth and transport errors fail.
+    /// destructive community deletion fences the tenant. Both an existing and
+    /// a missing index pass; auth and transport errors fail.
     pub async fn preflight(&self) -> Result<(), SearchError> {
         let _ = self.missing().await?;
         Ok(())
     }
 
-    /// Create the versioned index behind the alias unless the alias exists.
-    /// Returns whether this call created it. For tests and tools: the
-    /// indexer clears the backfill progress between `missing` and `create`.
-    /// An alias pointing anywhere but this mapping version's index is an
-    /// error, so the indexer never writes documents of one mapping into an
-    /// index of another.
+    /// Create the index with its aliases unless it exists. Returns whether
+    /// this call created it. For tests and tools. A write alias pointing
+    /// anywhere but this index is an error, so nothing ever writes documents
+    /// of one mapping into an index of another.
     pub async fn ensure(&self) -> Result<bool, SearchError> {
         if !self.missing().await? {
             return Ok(false);
@@ -364,38 +502,37 @@ impl SearchIndex {
         self.create().await
     }
 
-    /// Whether the cluster answers that neither the alias nor the versioned
+    /// Whether the cluster answers that neither the write alias nor the
     /// index exists. Any other answer is an error, so a cluster that fails
     /// or throttles a lookup is never taken for one that lost the index.
     pub async fn missing(&self) -> Result<bool, SearchError> {
-        if self.alias_checked().await? {
-            return Ok(false);
-        }
-        if self.exists(&self.index).await? {
-            return Err(SearchError::Engine("index exists without its alias".into()));
-        }
-        Ok(true)
+        Ok(self.write_alias().await? == WriteAlias::Missing)
     }
 
-    /// Create the versioned index with its alias. Returns whether this call
-    /// created it: false when another relay created it first.
+    /// Create the index with its write alias and `{prefix}messages`. Returns
+    /// whether this call created it: false when it existed with its write
+    /// alias, as when an earlier attempt's response was lost.
     pub(crate) async fn create(&self) -> Result<bool, SearchError> {
         let response = self
             .client
             .indices()
             .create(IndicesCreateParts::Index(&self.index))
-            .body(index_definition(&self.alias))
+            .body(index_definition(&[
+                &self.write_alias,
+                &stable_alias(&self.prefix),
+            ]))
             .send()
             .await
             .map_err(transport_error)?;
-        // Another relay may have created it, with its alias, first.
         if response.status_code().as_u16() == 400 {
             let body: Value = response.json().await.map_err(transport_error)?;
             if body["error"]["type"] == "resource_already_exists_exception" {
-                if self.alias_checked().await? {
+                if self.write_alias().await? == WriteAlias::Attached {
                     return Ok(false);
                 }
-                return Err(SearchError::Engine("index exists without its alias".into()));
+                return Err(SearchError::Engine(
+                    "index exists without its write alias".into(),
+                ));
             }
             return Err(SearchError::Engine("index creation rejected".into()));
         }
@@ -419,60 +556,27 @@ impl SearchIndex {
         }
     }
 
-    /// Whether the alias exists, failing if it points at anything but this
-    /// version's index.
-    async fn alias_checked(&self) -> Result<bool, SearchError> {
+    /// The indexes `alias` points at: none when it does not exist.
+    async fn alias_targets(&self, alias: &str) -> Result<Vec<String>, SearchError> {
         let response = self
             .client
             .indices()
-            .get_alias(IndicesGetAliasParts::Name(&[&self.alias]))
+            .get_alias(IndicesGetAliasParts::Name(&[alias]))
             .send()
             .await
             .map_err(transport_error)?;
         if response.status_code().as_u16() == 404 {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let body = checked(response).await?;
-        let targets: Vec<&String> = body
+        Ok(body
             .as_object()
             .into_iter()
-            .flat_map(|m| m.keys())
-            .collect();
-        if targets != [&self.index] {
-            return Err(SearchError::Engine(format!(
-                "alias {} points at {targets:?}, not {}: delete that index to rebuild \
-                 it at this version",
-                self.alias, self.index
-            )));
-        }
-        Ok(true)
+            .flat_map(|m| m.keys().cloned())
+            .collect())
     }
 
-    /// How long ago the versioned index was created, by the cluster's
-    /// creation time and this host's clock; zero if that time is ahead.
-    pub(crate) async fn age(&self) -> Result<Duration, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .get_settings(IndicesGetSettingsParts::IndexName(
-                &[&self.index],
-                &["index.creation_date"],
-            ))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        let body = checked(response).await?;
-        let created = body[self.index.as_str()]["settings"]["index"]["creation_date"]
-            .as_str()
-            .and_then(|millis| millis.parse().ok())
-            .ok_or_else(|| SearchError::Engine("index creation date missing".into()))?;
-        let created = std::time::UNIX_EPOCH + Duration::from_millis(created);
-        Ok(std::time::SystemTime::now()
-            .duration_since(created)
-            .unwrap_or_default())
-    }
-
-    /// Delete the versioned index. For tests and tools.
+    /// Delete the index. For tests and tools.
     pub async fn delete(&self) -> Result<(), SearchError> {
         let response = self
             .client
@@ -493,7 +597,7 @@ impl SearchIndex {
         let response = self
             .client
             .indices()
-            .refresh(IndicesRefreshParts::Index(&[&self.alias]))
+            .refresh(IndicesRefreshParts::Index(&[&self.index]))
             .send()
             .await
             .map_err(transport_error)?;
@@ -501,7 +605,9 @@ impl SearchIndex {
     }
 
     /// Upsert `documents` and delete `removed` for one community through the
-    /// alias, and report each item's result. A batch of more than
+    /// write alias, and report each item's result. An item counts as done
+    /// only when the cluster names this index as the one it landed in:
+    /// anything else, success or not, counts as failed (`misrouted`). A batch of more than
     /// [`MAX_BULK_BYTES`] goes out as several bulk requests, one after the
     /// other; a multi-item request that still gets HTTP 413 is split in half
     /// and retried, so only a document too large on its own is reported as
@@ -618,6 +724,7 @@ impl SearchIndex {
             };
             outcome.failed.extend(part.failed);
             outcome.rejected.extend(part.rejected);
+            outcome.misrouted += part.misrouted;
             outcome.conflicts += part.conflicts;
             outcome.throttled |= part.throttled;
             if outcome.reason.is_none() {
@@ -639,7 +746,7 @@ impl SearchIndex {
         if documents.is_empty() && removed.is_empty() {
             return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
-        let index = &self.alias;
+        let index = &self.write_alias;
         let mut operations: Vec<BulkOperation<Value>> =
             Vec::with_capacity(documents.len() + removed.len());
         for document in documents {
@@ -702,18 +809,16 @@ impl SearchIndex {
             BulkResponse::Throttled => {
                 return Ok(RequestResult::Outcome(BulkOutcome {
                     failed: events,
-                    rejected: Vec::new(),
-                    conflicts: 0,
                     throttled: true,
                     reason: Some(format!("HTTP {THROTTLED}")),
+                    ..BulkOutcome::default()
                 }));
             }
             BulkResponse::PayloadTooLarge => return Ok(RequestResult::PayloadTooLarge),
             BulkResponse::Body(body) => body,
         };
-        if body["errors"] != true {
-            return Ok(RequestResult::Outcome(BulkOutcome::default()));
-        }
+        // Every item is read, not only when `errors` is set: a success
+        // counts only in this index.
         let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if items.len() != events.len() {
             return Err(SearchError::Engine(
@@ -726,6 +831,16 @@ impl SearchIndex {
                 return Err(SearchError::Engine("malformed bulk response item".into()));
             };
             if result.get("error").is_none() {
+                if result["_index"].as_str() != Some(self.index.as_str()) {
+                    // Acknowledged by another index, such as one deleted
+                    // under a name the cluster still resolves from a stale
+                    // view. Keep the row: the retry carries a later version.
+                    outcome.misrouted += 1;
+                    outcome
+                        .reason
+                        .get_or_insert_with(|| "acknowledged by another index".into());
+                    outcome.failed.push(event);
+                }
                 continue;
             }
             let status = result["status"].as_u64().unwrap_or(0);
@@ -869,7 +984,7 @@ impl SearchIndex {
         }
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            .search(SearchParts::Index(&[&self.index]))
             .body(body)
             .send()
             .await
@@ -897,7 +1012,7 @@ impl SearchIndex {
     }
 
     /// Count indexed documents remaining for `community`. Returns `0` when
-    /// neither the alias nor the versioned index exists.
+    /// neither the write alias nor the index exists.
     pub async fn count_community_documents(
         &self,
         community: CommunityId,
@@ -907,7 +1022,7 @@ impl SearchIndex {
         }
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            .search(SearchParts::Index(&[&self.index]))
             .body(json!({
                 "size": 0,
                 "track_total_hits": true,
@@ -933,8 +1048,18 @@ impl SearchIndex {
     }
 }
 
-/// Settings, mapping and alias of a new index.
-fn index_definition(alias: &str) -> Value {
+/// The alias of the index from before generations, which every index the
+/// relay creates also carries; see the module docs.
+fn stable_alias(prefix: &str) -> String {
+    format!("{prefix}messages")
+}
+
+/// Settings, mapping and aliases of a new index.
+fn index_definition(aliases: &[&str]) -> Value {
+    let aliases: serde_json::Map<String, Value> = aliases
+        .iter()
+        .map(|alias| ((*alias).to_string(), json!({})))
+        .collect();
     json!({
         "settings": {
             "index": { "refresh_interval": "30s" },
@@ -958,7 +1083,7 @@ fn index_definition(alias: &str) -> Value {
                 "content": relevance::content_mapping()
             }
         },
-        "aliases": { alias: {} }
+        "aliases": aliases
     })
 }
 
@@ -1182,7 +1307,10 @@ mod tests {
                     match requests.fetch_add(1, Ordering::SeqCst) {
                         0 => (
                             axum::http::StatusCode::OK,
-                            json!({ "errors": false, "items": [] }).to_string(),
+                            json!({ "errors": false, "items": [
+                                { "index": { "_index": "buzz-messages-v3", "status": 201 } }
+                            ] })
+                            .to_string(),
                         ),
                         _ => (
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1238,6 +1366,67 @@ mod tests {
             "{timed_out:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
+    }
+
+    /// A bulk item counts as written only in the index the client targets:
+    /// a success acknowledged by another index, as Serverless does for a
+    /// while after an index is replaced, or one naming no index, leaves its
+    /// row queued, even when the response reports no errors.
+    #[tokio::test]
+    async fn an_item_acknowledged_by_another_index_stays_queued() {
+        let app = axum::Router::new().fallback(|| async {
+            json!({ "errors": false, "items": [
+                { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+                { "index": { "_index": "buzz-messages-v3-g1", "status": 200 } },
+                { "index": { "status": 201 } },
+                { "delete": { "_index": "buzz-messages-v3-g2", "status": 404, "result": "not_found" } },
+                { "delete": { "_index": "buzz-messages-v3-g1", "status": 200 } }
+            ] })
+            .to_string()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = SearchIndex::new(&OpenSearchConfig {
+            url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: DEFAULT_INDEX_PREFIX.into(),
+        })
+        .expect("client");
+        let names = client.generation_names(2);
+        let index = client.at(&IndexGeneration {
+            generation: 2,
+            index_name: names.index_name,
+            write_alias: names.write_alias,
+            mapping_version: MAPPING_VERSION as i32,
+            state: buzz_db::search_index::IndexState::Active,
+            created_age: None,
+        });
+        let mut documents = [large_document(1), large_document(2), large_document(3)];
+        for document in &mut documents {
+            document.content = "small".into();
+        }
+
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[[4; 32], [5; 32]],
+                1,
+            )
+            .await
+            .expect("bulk");
+        server.abort();
+
+        // Mutation: skip the `_index` check, or read items only when
+        // `errors` is set → RED.
+        assert_eq!(outcome.failed, [[2; 32], [3; 32], [5; 32]]);
+        assert_eq!(outcome.misrouted, 3);
+        assert!(outcome.rejected.is_empty());
+        assert_eq!(outcome.conflicts, 0);
     }
 
     #[test]

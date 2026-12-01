@@ -33,6 +33,7 @@ use tracing::info;
 use buzz_db::search_outbox::SEARCHABLE_KINDS;
 
 use crate::opensearch::SearchIndex;
+use crate::target::IndexTarget;
 use crate::{SearchError, SearchMode, SearchQuery, SearchResult};
 
 /// Integer flag choosing the search backend for the relay; see the module
@@ -117,7 +118,7 @@ impl Selection {
 /// The OpenSearch side of a [`crate::SearchService`].
 #[derive(Debug, Clone)]
 pub(crate) struct OpenSearchBackend {
-    index: SearchIndex,
+    index: IndexTarget,
     selection: Selection,
     shadow_deadline: Duration,
     shadow_slots: Arc<Semaphore>,
@@ -143,8 +144,8 @@ impl Engine {
 pub(crate) enum Route<'a> {
     /// Serve from Postgres.
     Postgres,
-    /// Serve from this OpenSearch index.
-    OpenSearch(&'a SearchIndex),
+    /// Serve from the OpenSearch index this target resolves to.
+    OpenSearch(&'a IndexTarget),
     /// Serve from Postgres and hand its result to the shadow comparison.
     Shadow(oneshot::Sender<Option<Vec<[u8; 32]>>>),
 }
@@ -152,7 +153,7 @@ pub(crate) enum Route<'a> {
 impl OpenSearchBackend {
     pub(crate) fn new(index: SearchIndex, selection: Selection) -> Self {
         Self {
-            index,
+            index: IndexTarget::Fixed(Box::new(index)),
             selection,
             shadow_deadline: SHADOW_DEADLINE,
             shadow_slots: Arc::new(Semaphore::new(SHADOW_MAX_IN_FLIGHT)),
@@ -163,9 +164,15 @@ impl OpenSearchBackend {
         self.shadow_deadline = deadline;
     }
 
+    /// Search the active generation recorded in `pool` instead of the
+    /// configured index.
+    pub(crate) fn use_index_registry(&mut self, pool: sqlx::PgPool) {
+        self.index = IndexTarget::recorded(self.index.base().clone(), pool);
+    }
+
     /// The index serving `query`, if the setting is OpenSearch and the
     /// index can serve it.
-    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&SearchIndex> {
+    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&IndexTarget> {
         (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
             .then_some(&self.index)
     }
@@ -258,14 +265,17 @@ pub(crate) async fn primary(
 /// Postgres' hits (`None` if Postgres failed or the caller went away), then
 /// record and log the comparison.
 async fn shadow(
-    index: SearchIndex,
+    index: IndexTarget,
     query: SearchQuery,
     deadline: Duration,
     postgres: oneshot::Receiver<Option<Vec<[u8; 32]>>>,
     permit: OwnedSemaphorePermit,
 ) {
     let started = Instant::now();
-    let outcome = tokio::time::timeout(deadline, index.search(&query, deadline)).await;
+    let outcome = tokio::time::timeout(deadline, async {
+        index.resolve().await?.search(&query, deadline).await
+    })
+    .await;
     let elapsed = started.elapsed();
     // The slot bounds OpenSearch queries in flight, not Postgres: free it
     // before waiting for Postgres' hits.

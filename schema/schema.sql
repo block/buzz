@@ -100,6 +100,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/push_wake_outbox.sql
 \i tables/public/push_match_queue.sql
 \i tables/public/search_backfill.sql
+\i tables/public/search_index_generations.sql
 \i tables/public/search_outbox.sql
 \i tables/public/push_gateway_challenges.sql
 \i tables/public/push_gateway_installations.sql
@@ -168,6 +169,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 \i tables/public/community_auth_upgrades.sql
 \i seeds/community_auth_upgrades.sql
+\i seeds/search_index_generations.sql
 
 \i tables/public/media_uploaders.sql
 \i tables/public/media_publications.sql

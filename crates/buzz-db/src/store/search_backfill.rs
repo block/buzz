@@ -6,12 +6,19 @@
 //! last committed batch. A community without a row starts from its newest
 //! event: deleting the row is how an operator backfills again. Queuing an
 //! indexed event again only rewrites its document.
+//!
+//! Progress belongs to one index generation (see [`crate::search_index`]):
+//! a row of another generation counts as not started, so a new index never
+//! inherits a backfill that filled the index before it. A row without a
+//! generation, written before generations were recorded, belongs to
+//! [`FIRST_GENERATION`].
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::search_index::FIRST_GENERATION;
 use crate::search_outbox::SEARCHABLE_KINDS;
 use crate::Result;
 
@@ -56,15 +63,18 @@ pub async fn outbox_below(pool: &PgPool, bound: i64) -> Result<bool> {
     Ok(depth < bound)
 }
 
-/// How many active communities have stored events left to queue: those
-/// whose backfill has not completed, including those not yet started.
-pub async fn remaining(pool: &PgPool) -> Result<u64> {
+/// How many active communities have stored events left to queue into
+/// `generation`: those whose backfill of it has not completed, including
+/// those not yet started.
+pub async fn remaining(pool: &PgPool, generation: i64) -> Result<u64> {
     let remaining: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM communities c \
          LEFT JOIN search_backfill b ON b.community_id = c.id \
          WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
-           AND b.completed_at IS NULL",
+           AND (b.completed_at IS NULL OR COALESCE(b.generation, $2) <> $1)",
     )
+    .bind(generation)
+    .bind(FIRST_GENERATION)
     .fetch_one(pool)
     .await?;
     Ok(u64::try_from(remaining).unwrap_or_default())
@@ -83,24 +93,35 @@ pub async fn reset(pool: &PgPool) -> Result<u64> {
     Ok(reset.rows_affected())
 }
 
-/// Queue up to `limit` more event keys for the active community not in
-/// `skip` whose backfill is incomplete and least recently advanced, newest
-/// events first, and advance its cursor.
+/// Queue up to `limit` more event keys, for index generation `generation`,
+/// for the active community not in `skip` whose backfill of that generation
+/// is incomplete and least recently advanced, newest events first, and
+/// advance its cursor.
 ///
 /// Returns `None` when every active community's backfill is complete.
 /// Communities take turns, one batch each, so a large one does not hold
-/// back the rest.
-pub async fn step(pool: &PgPool, limit: i64, skip: &[CommunityId]) -> Result<Option<BackfillStep>> {
+/// back the rest; those with progress of another generation go first, as
+/// not started.
+pub async fn step(
+    pool: &PgPool,
+    limit: i64,
+    skip: &[CommunityId],
+    generation: i64,
+) -> Result<Option<BackfillStep>> {
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..STEP_COMMUNITY_CANDIDATES {
         let candidate: Option<Uuid> = sqlx::query_scalar(
             "SELECT c.id FROM communities c \
              LEFT JOIN search_backfill b ON b.community_id = c.id \
              WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
-               AND b.completed_at IS NULL AND c.id <> ALL($1) \
-             ORDER BY b.updated_at NULLS FIRST, c.id LIMIT 1",
+               AND (b.completed_at IS NULL OR COALESCE(b.generation, $3) <> $2) \
+               AND c.id <> ALL($1) \
+             ORDER BY CASE WHEN COALESCE(b.generation, $3) = $2 THEN b.updated_at END \
+                      NULLS FIRST, c.id LIMIT 1",
         )
         .bind(&refused)
+        .bind(generation)
+        .bind(FIRST_GENERATION)
         .fetch_optional(pool)
         .await?;
         let Some(id) = candidate else {
@@ -118,13 +139,26 @@ pub async fn step(pool: &PgPool, limit: i64, skip: &[CommunityId]) -> Result<Opt
             continue;
         };
         let marker = sqlx::query(
-            "SELECT cursor_created_at, cursor_event_id, completed_at FROM search_backfill \
-             WHERE community_id = $1 FOR UPDATE",
+            "SELECT cursor_created_at, cursor_event_id, completed_at, \
+                    COALESCE(generation, $2) AS generation \
+             FROM search_backfill WHERE community_id = $1 FOR UPDATE",
         )
         .bind(id)
+        .bind(FIRST_GENERATION)
         .fetch_optional(tx.conn())
         .await?;
         let mut cursor: Option<(DateTime<Utc>, Vec<u8>)> = None;
+        let marker = match marker {
+            Some(marker) if marker.try_get::<i64, _>("generation")? != generation => {
+                // Progress of another index: this generation starts over.
+                sqlx::query("DELETE FROM search_backfill WHERE community_id = $1")
+                    .bind(id)
+                    .execute(tx.conn())
+                    .await?;
+                None
+            }
+            marker => marker,
+        };
         if let Some(marker) = marker {
             if marker
                 .try_get::<Option<DateTime<Utc>>, _>("completed_at")?
@@ -177,8 +211,9 @@ pub async fn step(pool: &PgPool, limit: i64, skip: &[CommunityId]) -> Result<Opt
 
         let progress = sqlx::query(
             "INSERT INTO search_backfill \
-                 (community_id, cursor_created_at, cursor_event_id, enqueued, completed_at) \
-             VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END) \
+                 (community_id, cursor_created_at, cursor_event_id, enqueued, completed_at, \
+                  generation) \
+             VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, $6) \
              ON CONFLICT (community_id) DO UPDATE SET \
                  cursor_created_at = COALESCE(EXCLUDED.cursor_created_at, \
                                               search_backfill.cursor_created_at), \
@@ -186,6 +221,7 @@ pub async fn step(pool: &PgPool, limit: i64, skip: &[CommunityId]) -> Result<Opt
                                             search_backfill.cursor_event_id), \
                  enqueued = search_backfill.enqueued + EXCLUDED.enqueued, \
                  completed_at = EXCLUDED.completed_at, \
+                 generation = EXCLUDED.generation, \
                  updated_at = now() \
              RETURNING enqueued, cursor_created_at",
         )
@@ -194,6 +230,7 @@ pub async fn step(pool: &PgPool, limit: i64, skip: &[CommunityId]) -> Result<Opt
         .bind(oldest_id)
         .bind(queued)
         .bind(completed)
+        .bind(generation)
         .fetch_one(tx.conn())
         .await?;
         let step = BackfillStep {

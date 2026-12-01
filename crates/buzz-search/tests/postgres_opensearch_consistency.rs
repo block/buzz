@@ -898,6 +898,11 @@ async fn reset(db: &Db) {
         .execute(db.pool())
         .await
         .expect("clear outbox");
+    // Each run indexes into an index of its own, which the indexer adopts.
+    sqlx::query("DELETE FROM search_index_generations")
+        .execute(db.pool())
+        .await
+        .expect("forget earlier indexes");
     sqlx::query(
         "INSERT INTO search_backfill (community_id, enqueued, completed_at) \
          SELECT id, 0, now() FROM communities \

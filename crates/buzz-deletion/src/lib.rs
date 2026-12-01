@@ -1699,19 +1699,19 @@ async fn execute_stage(
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
                 .await?;
             let deleted = purge_redis_namespace(&services.redis, request.community_id).await?;
-            let search_deleted = match require_search_index_if_maintained(services).await? {
-                Some(search) => {
-                    purge_search_index(
+            let mut search_deleted = 0;
+            if let Some(search) = require_search_index_if_maintained(services).await? {
+                for index in search_index_targets(services, search).await? {
+                    search_deleted += purge_search_index(
                         services,
-                        search,
+                        &index,
                         &token,
                         DeletionStage::PostgresPurged,
                         heartbeat_lost,
                     )
-                    .await?
+                    .await?;
                 }
-                None => 0,
-            };
+            }
             services
                 .store
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
@@ -1736,7 +1736,10 @@ async fn execute_stage(
             verify_redis_absence(&services.redis, request.community_id).await?;
             let search_verified = match require_search_index_if_maintained(services).await? {
                 Some(search) => {
-                    verify_search_index_absence(services, search, &token, heartbeat_lost).await?;
+                    for index in search_index_targets(services, search).await? {
+                        verify_search_index_absence(services, &index, &token, heartbeat_lost)
+                            .await?;
+                    }
                     true
                 }
                 None => false,
@@ -1905,6 +1908,23 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
         );
     }
     Ok(None)
+}
+
+/// Every index that may hold the community's documents: each recorded
+/// generation not yet retired, or the configured index while none is
+/// recorded.
+async fn search_index_targets(
+    services: &Services,
+    search: &SearchIndex,
+) -> Result<Vec<SearchIndex>> {
+    let generations = services.store.search_index_generations().await?;
+    if generations.is_empty() {
+        return Ok(vec![search.clone()]);
+    }
+    Ok(generations
+        .iter()
+        .map(|generation| search.at(generation))
+        .collect())
 }
 
 async fn purge_search_index(
