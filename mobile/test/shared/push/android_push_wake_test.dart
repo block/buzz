@@ -290,20 +290,53 @@ void main() {
       expect(kept['incomplete'], isTrue);
     });
 
-    test('a wake with nothing to post reads no communities again', () async {
+    test(
+      'a wake with nothing to post or report reads no communities again',
+      () async {
+        relay.events.clear();
+        var reads = 0;
+        final payload = await fixture
+            .handler(
+              loadNow: () async {
+                reads++;
+                return [relay.community];
+              },
+            )
+            .wake();
+
+        expect(payload['incomplete'], isFalse);
+        expect(reads, 0);
+      },
+    );
+
+    test('a failed community signed out during the run raises no generic '
+        'notification', () async {
       relay.unreachable = true;
-      var reads = 0;
       final payload = await fixture
-          .handler(
-            loadNow: () async {
-              reads++;
-              return [relay.community];
-            },
-          )
+          .handler(loadNow: () async => const [])
           .wake();
 
+      expect(payload['notifications'], isEmpty);
+      expect(payload['incomplete'], isFalse);
+      expect(payload['unreported'], isFalse);
+    });
+
+    test('a failed community still there keeps the wake incomplete', () async {
+      relay.unreachable = true;
+      final payload = await fixture.handler().wake();
+
       expect(payload['incomplete'], isTrue);
-      expect(reads, 0);
+    });
+
+    test('a failed wake whose recheck fails is returned unchanged', () async {
+      relay.unreachable = true;
+      final payload = await fixture
+          .handler(loadNow: () async => throw StateError('storage'))
+          .wake();
+
+      expect(payload['notifications'], isEmpty);
+      expect(payload['incomplete'], isTrue);
+      expect(payload['unreported'], isFalse);
     });
   });
 

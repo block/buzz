@@ -98,14 +98,18 @@ class PushWakeChannelHandler {
   /// When the communities can't be read in time nothing can be checked, so no
   /// preview is posted unchecked. The messages are already recorded as shown,
   /// so the result reports them as [PushWakeResult.unreported], and the
-  /// handler keeps its generic notification until the user clears it.
+  /// handler keeps its generic notification until the user clears it. With no
+  /// previews nothing was dropped, so the result goes back unchanged.
   Future<PushWakeResult> _stillWanted(PushWakeResult result) async {
-    if (result.notifications.isEmpty) return result;
+    if (result.notifications.isEmpty && result.failedCommunityIds.isEmpty) {
+      return result;
+    }
     final List<Community> communities;
     try {
       communities = await _loadCommunities().timeout(revalidationGrace);
     } on Object catch (error) {
       debugPrint('Push wake could not read communities to recheck: $error');
+      if (result.notifications.isEmpty) return result;
       return PushWakeResult(
         notifications: const [],
         failedCommunityIds: result.failedCommunityIds,
