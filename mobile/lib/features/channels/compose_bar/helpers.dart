@@ -237,9 +237,11 @@ void _runComposerAction(VoidCallback action) {
 void _showComposerEmojiPicker(
   BuildContext context,
   ValueChanged<String> onSelect,
+  bool Function(ComposerGif) onGifSelected,
   VoidCallback onDismiss,
 ) {
   showEmojiPicker(
+    onGifSelected: onGifSelected,
     context: context,
     onSelect: (emoji) => _runComposerAction(() => onSelect(emoji)),
     onDismiss: onDismiss,
@@ -337,7 +339,6 @@ Widget _composerSuggestionPanel({
   required VoidCallback onMentionSearchRetry,
   required Map<String, UserProfile> userCache,
   required String? currentPubkey,
-  required bool isDmChannel,
   required ValueChanged<Channel> onChannelSelect,
   required ValueChanged<MentionCandidate> onMentionSelect,
 }) => channelSuggestions.isNotEmpty
@@ -370,7 +371,6 @@ Widget _composerSuggestionPanel({
             onRetry: onMentionSearchRetry,
             userCache: userCache,
             currentPubkey: currentPubkey,
-            isDmChannel: isDmChannel,
             onSelect: onMentionSelect,
           ),
         ),
@@ -584,12 +584,12 @@ Future<_NonMemberMentionChoice?> _promptNonMemberMention(
   return showBuzzDialog<_NonMemberMentionChoice>(
     context: context,
     builder: (dialogContext) => AlertDialog(
-      title: const Text('Mention people outside this channel?'),
+      title: const Text('Mention people outside this conversation?'),
       content: Text(
         canInvite
-            ? '${names.join(', ')} $verb not in this channel. Invite them to '
-                  'the channel, or send without inviting them.'
-            : '${names.join(', ')} $verb not in this channel. '
+            ? '${names.join(', ')} $verb not in this conversation. Invite them, '
+                  'or send without inviting them.'
+            : '${names.join(', ')} $verb not in this conversation. '
                   '$privateChannelAddDeniedMessage You can still send without '
                   'inviting them.',
       ),
@@ -901,13 +901,14 @@ VoidCallback _composerEmojiAction(
   ValueNotifier<_AttachmentSurface> attachmentSurface,
   ValueNotifier<bool> isEmojiPickerOpen,
   ValueChanged<String> insertEmoji,
+  bool Function(ComposerGif) onGifSelected,
 ) => () {
   if (isEmojiPickerOpen.value) return;
   _dismissComposerKeyboard(focusNode);
   inputTool.value = null;
   attachmentSurface.value = _AttachmentSurface.closed;
   isEmojiPickerOpen.value = true;
-  _showComposerEmojiPicker(context, insertEmoji, () {
+  _showComposerEmojiPicker(context, insertEmoji, onGifSelected, () {
     if (!context.mounted) return;
     isEmojiPickerOpen.value = false;
     focusNode.requestFocus();
@@ -951,4 +952,28 @@ void _insertComposerEmoji(
     caret: cursor + emoji.length,
   );
   if (restoreFocus) focusNode.requestFocus();
+}
+
+/// Replaces the `:query` before the caret with [choice] when [emojiQuery] is
+/// still the active query.
+void _selectComposerEmoji(
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  ValueNotifier<String?> emojiQuery,
+  _EmojiChoice choice,
+) {
+  final query = _emojiQuery(controller.value);
+  if (query == null || query != emojiQuery.value) return;
+  final caret = controller.selection.end;
+  final start = caret - query.length - 1;
+  final suffix = _emojiSuffix.matchAsPrefix(controller.text, caret)!;
+  _replaceComposerRange(
+    controller,
+    start: start,
+    end: suffix.end,
+    replacement: choice.text,
+    caret: start + choice.text.length,
+  );
+  focusNode.requestFocus();
+  emojiQuery.value = null;
 }
