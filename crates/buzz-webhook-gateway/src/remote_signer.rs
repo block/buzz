@@ -1,0 +1,282 @@
+//! Client for operator-provided source-agent custody. Only typed message and relay-auth
+//! requests cross this boundary. The deployment authenticates the gateway to the custodian.
+use crate::{
+    forwarder::message_tag,
+    relay_client::bounded_body,
+    relay_ws::RelaySession,
+    signer::SignerError,
+    store::{ClaimedMessage, GroupKeyAction},
+};
+use buzz_ws_client::{HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError};
+use nostr::{Event, JsonUtil, Kind, PublicKey, Url};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE: usize = 256 * 1024;
+
+/// A reusable client for a trusted custody service.
+#[derive(Clone)]
+pub struct RemoteSigner {
+    client: reqwest::Client,
+    base: Url,
+    assertions: bool,
+}
+
+#[derive(Deserialize)]
+struct Signed {
+    #[serde(alias = "eventId")]
+    event_id: String,
+    #[serde(alias = "eventJson")]
+    event_json: String,
+}
+
+impl Signed {
+    fn verify(self, author: PublicKey) -> Result<Event, SignerError> {
+        let event = Event::from_json(self.event_json).map_err(|_| invalid_response())?;
+        if event.id.to_hex() != self.event_id || event.pubkey != author || event.verify().is_err() {
+            return Err(invalid_response());
+        }
+        Ok(event)
+    }
+}
+
+fn invalid_response() -> SignerError {
+    SignerError::Unavailable("custody service returned an invalid response".into())
+}
+
+fn ws_error(error: SignerError) -> WsClientError {
+    WsClientError::EventBuilder(error.to_string())
+}
+
+impl RemoteSigner {
+    /// Use a configured service directory. Redirects must never receive signing requests.
+    pub fn new(base: Url, assertions: bool) -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            base,
+            assertions,
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, SignerError> {
+        let url = self.base.join(method).map_err(|_| invalid_response())?;
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| SignerError::Unavailable("custody service request failed".into()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let msg = format!("custody service {method} returned {}", status.as_u16());
+            return Err(if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
+                SignerError::Unconfigured(msg)
+            } else {
+                SignerError::Unavailable(msg)
+            });
+        }
+        let body = bounded_body(response, MAX_RESPONSE + 1)
+            .await
+            .map_err(|_| invalid_response())?;
+        if body.len() > MAX_RESPONSE {
+            return Err(invalid_response());
+        }
+        serde_json::from_str(&body).map_err(|_| invalid_response())
+    }
+
+    pub(crate) async fn sign_message(
+        &self,
+        author: PublicKey,
+        message: &ClaimedMessage,
+    ) -> Result<Event, SignerError> {
+        #[derive(Deserialize)]
+        struct Response {
+            post: Option<Signed>,
+            edit: Option<Signed>,
+        }
+        let (field, kind, reference) = match &message.target {
+            None => ("post", 9, None),
+            Some((GroupKeyAction::ReplyInThread, root)) => (
+                "post",
+                9,
+                Some(("root_event_id", vec!["e", root, "", "reply"])),
+            ),
+            Some((_, root)) => ("edit", 40003, Some(("target_event_id", vec!["e", root]))),
+        };
+        // A row with edit-and-reply produces two independent operations.
+        let digest = Sha256::digest(format!("{}:{kind}", message_tag(message)));
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        let operation = uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string();
+        let mut payload = json!({ "content": message.content, "operation_id": operation });
+        if let Some((key, tags)) = &reference {
+            payload[key] = json!(tags[1]);
+        }
+        let request = json!({
+            "agent_pubkey": author,
+            "channel_id": message.channel_id,
+            "created_at": message.signed_at.timestamp(),
+            (field): payload
+        });
+        let response: Response = self.call("sign-message", request).await?;
+        let signed = match (field, response.post, response.edit) {
+            ("post", Some(post), None) => post,
+            ("edit", None, Some(edit)) => edit,
+            _ => return Err(invalid_response()),
+        };
+        let event = signed.verify(author)?;
+        // Distinct outbox rows can render identical content in the same second.
+        let hashed_nonce = hex::encode(Sha256::digest(operation.as_bytes()));
+        let nonce_matches =
+            one_tag(&event, "nonce", &operation) || one_tag(&event, "nonce", &hashed_nonce);
+        let channel = message.channel_id.to_string();
+        let mut refs = event
+            .tags
+            .iter()
+            .filter(|t| t.as_slice()[0] == "e")
+            .map(|t| t.as_slice());
+        let reference_matches = match reference {
+            Some((_, expected)) => refs.next().is_some_and(|tag| tag == expected.as_slice()),
+            None => true,
+        };
+        if event.kind.as_u16() != kind
+            || event.created_at.as_secs() != message.signed_at.timestamp() as u64
+            || event.content != message.content
+            || !one_tag(&event, "h", &channel)
+            || !nonce_matches
+            || !reference_matches
+            || refs.next().is_some()
+            || event
+                .tags
+                .iter()
+                .any(|t| !matches!(t.as_slice()[0].as_str(), "h" | "nonce" | "e" | "auth"))
+        {
+            return Err(invalid_response());
+        }
+        Ok(event)
+    }
+
+    pub(crate) async fn session(
+        &self,
+        url: &str,
+        agent: PublicKey,
+    ) -> Result<RelaySession, WsClientError> {
+        let origin =
+            Url::parse(url).map_err(|_| WsClientError::Url("invalid community origin".into()))?;
+        let origin = origin.as_str();
+        let mut headers = HeaderMap::new();
+        if self.assertions {
+            #[derive(Deserialize)]
+            struct Assertion {
+                assertion: String,
+            }
+            let token: Assertion = self
+                .call(
+                    "relay-assertion",
+                    json!({"agent_pubkey":agent,"community_url":origin}),
+                )
+                .await
+                .map_err(ws_error)?;
+            if token.assertion.is_empty() {
+                return Err(ws_error(invalid_response()));
+            }
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.assertion))
+                .map_err(|_| ws_error(invalid_response()))?;
+            value.set_sensitive(true);
+            headers.insert("nostr-federated-identity", value);
+        }
+        timeout(Duration::from_secs(30), async {
+            let mut connection = NostrWsConnection::connect_with_headers(origin, headers).await?;
+            connection
+                .authenticate_with(|challenge| self.sign_challenge(origin, agent, challenge))
+                .await?;
+            Ok(RelaySession::from_connection(connection))
+        })
+        .await
+        .map_err(|_| WsClientError::Timeout)?
+    }
+
+    async fn sign_challenge(
+        &self,
+        origin: &str,
+        agent: PublicKey,
+        challenge: String,
+    ) -> Result<Event, WsClientError> {
+        let request =
+            json!({ "agent_pubkey": agent, "community_url": origin, "challenge": challenge });
+        let signed: Signed = self
+            .call("sign-relay-auth", request)
+            .await
+            .map_err(ws_error)?;
+        let event = signed.verify(agent).map_err(ws_error)?;
+        if event.kind != Kind::Authentication
+            || !event.content.is_empty()
+            || !one_tag(&event, "relay", origin)
+            || !one_tag(&event, "challenge", &challenge)
+        {
+            return Err(ws_error(invalid_response()));
+        }
+        Ok(event)
+    }
+
+    /// Read a finite single-result query using the same admission as publication.
+    pub(crate) async fn query(
+        &self,
+        url: &str,
+        agent: PublicKey,
+        filter: Value,
+    ) -> Result<Option<Event>, WsClientError> {
+        let mut session = self.session(url, agent).await?;
+        timeout(TIMEOUT, async {
+            let id = Uuid::new_v4().to_string();
+            session.request(&id, vec![filter]).await?;
+            loop {
+                match session.next(TIMEOUT).await? {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if subscription_id == id => {
+                        if event.pubkey != agent || event.verify().is_err() {
+                            return Err(ws_error(invalid_response()));
+                        }
+                        return Ok(Some(*event));
+                    }
+                    RelayMessage::Eose { subscription_id } if subscription_id == id => {
+                        return Ok(None)
+                    }
+                    RelayMessage::Closed {
+                        subscription_id, ..
+                    } if subscription_id == id => return Err(WsClientError::ConnectionClosed),
+                    RelayMessage::Notice { .. } => {
+                        return Err(WsClientError::UnexpectedMessage(
+                            "relay refused query".into(),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| WsClientError::Timeout)?
+    }
+}
+
+fn one_tag(event: &Event, name: &str, value: &str) -> bool {
+    let mut tags = event
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t[0] == name);
+    tags.next().is_some_and(|t| t == [name, value]) && tags.next().is_none()
+}

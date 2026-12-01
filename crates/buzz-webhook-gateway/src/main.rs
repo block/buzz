@@ -77,7 +77,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
-    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(c.signing_keys.clone()));
+    let remote = c
+        .signer_url
+        .map(|url| buzz_webhook_gateway::remote_signer::RemoteSigner::new(url, c.signer_assertions))
+        .transpose()?;
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::configured(
+        c.signing_keys.clone(),
+        remote.clone(),
+    ));
     let fanout = Fanout {
         store: Arc::clone(&store) as Arc<dyn Store>,
         concurrency: c.forward_concurrency,
@@ -109,13 +116,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let user_management = if c.management_origins.is_empty() {
         None
     } else {
-        Some(Arc::new(
-            buzz_webhook_gateway::management::user::UserManagement::new(
+        use buzz_webhook_gateway::management::user::UserManagement;
+        let management = match remote {
+            Some(remote) => {
+                UserManagement::with_remote(c.management_origins, c.relay_scheme, remote)
+            }
+            None => UserManagement::new(
                 c.management_origins,
                 c.relay_scheme,
-                c.signing_keys.clone(),
+                c.signing_keys.ok_or("missing profile reader")?,
             )?,
-        ))
+        };
+        Some(Arc::new(management))
     };
     let (public, private) = router_with_metrics(
         AppState {

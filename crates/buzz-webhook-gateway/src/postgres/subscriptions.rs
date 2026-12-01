@@ -330,8 +330,9 @@ impl SubscriptionStore for PostgresStore {
                            m.content, m.received_at, m.attempts, m.signed_at, m.event_id,
                            m.group_key_action, m.source_agent, due.root_event_id
              )
-             SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
+             SELECT c.*, s.signed_event, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
+             LEFT JOIN webhook_gateway_signed_messages s USING (integration_id, delivery_id, subscription_id)
              JOIN webhook_gateway_integrations i ON i.id = c.integration_id
              LEFT JOIN webhook_gateway_agent_bindings b ON b.integration_id = c.integration_id",
         )
@@ -350,6 +351,7 @@ impl SubscriptionStore for PostgresStore {
             Ok(ClaimedMessage {
                 required_author: super::public_key_column(&row, "required_author")?,
                 target,
+                signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
                 key: MessageKey {
                     integration_id: row.try_get("integration_id")?,
                     delivery_id: row.try_get("delivery_id")?,
@@ -365,6 +367,26 @@ impl SubscriptionStore for PostgresStore {
             })
         })
         .collect()
+    }
+
+    async fn save_signed_event(
+        &self,
+        message: &ClaimedMessage,
+        event: &nostr::Event,
+    ) -> Result<bool, StoreError> {
+        let saved = sqlx::query(
+            "WITH owned AS (
+                SELECT integration_id, delivery_id, subscription_id FROM webhook_gateway_messages
+                WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
+                  AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL FOR UPDATE
+             )
+             INSERT INTO webhook_gateway_signed_messages (integration_id, delivery_id, subscription_id, signed_event)
+             SELECT integration_id, delivery_id, subscription_id, $5 FROM owned
+             ON CONFLICT DO NOTHING",
+        ).bind(message.key.integration_id).bind(&message.key.delivery_id)
+        .bind(message.key.subscription_id).bind(message.attempts)
+        .bind(sqlx::types::Json(event)).execute(&self.pool).await?;
+        Ok(saved.rows_affected() == 1)
     }
 
     async fn complete_message(
@@ -385,7 +407,11 @@ impl SubscriptionStore for PostgresStore {
                          caller_due_at = CASE WHEN source_agent IS NOT NULL THEN $5 END
                      WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                        AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
-                     RETURNING group_id
+                     RETURNING group_id, integration_id, delivery_id, subscription_id
+                 ), clear_signature AS (
+                     DELETE FROM webhook_gateway_signed_messages s USING edited e
+                     WHERE (s.integration_id,s.delivery_id,s.subscription_id) =
+                           (e.integration_id,e.delivery_id,e.subscription_id)
                  )
                  UPDATE webhook_gateway_message_groups g
                  SET last_signed_at = $6, updated_at = $5
@@ -436,7 +462,12 @@ impl SubscriptionStore for PostgresStore {
                  completed_at = $9
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
-             RETURNING group_id, state, event_id, signed_at)
+             RETURNING group_id, state, event_id, signed_at, integration_id, delivery_id, subscription_id
+             ), clear_signature AS (
+                 DELETE FROM webhook_gateway_signed_messages s USING settled m
+                 WHERE $10 AND (s.integration_id,s.delivery_id,s.subscription_id) =
+                               (m.integration_id,m.delivery_id,m.subscription_id)
+             )
              UPDATE webhook_gateway_message_groups g
              SET root_event_id = COALESCE(g.root_event_id, s.event_id),
                  last_signed_at = s.signed_at, updated_at = $9

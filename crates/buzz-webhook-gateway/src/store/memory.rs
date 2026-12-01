@@ -43,6 +43,8 @@ impl StoredDelivery {
 /// A message row as the memory store holds it; exposed for tests only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredMessage {
+    /// Prepared event retained across a retry.
+    pub signed_event: Option<nostr::Event>,
     required_author: Option<nostr::PublicKey>,
     group: Option<(String, super::GroupKeyAction)>,
     position: i64,
@@ -484,6 +486,7 @@ impl SubscriptionStore for MemoryStore {
                 group.last_position
             });
             let stored = StoredMessage {
+                signed_event: None,
                 required_author,
                 group,
                 position,
@@ -559,6 +562,7 @@ impl SubscriptionStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 target,
                 community_host: host,
@@ -572,6 +576,24 @@ impl SubscriptionStore for MemoryStore {
             });
         }
         Ok(claimed)
+    }
+
+    async fn save_signed_event(
+        &self,
+        message: &ClaimedMessage,
+        event: &nostr::Event,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        let Some(row) = state.messages.get_mut(&message.key).filter(|row| {
+            row.state == DeliveryState::Queued
+                && row.attempts == message.attempts
+                && row.signed_at.is_some()
+                && row.signed_event.is_none()
+        }) else {
+            return Ok(false);
+        };
+        row.signed_event = Some(event.clone());
+        Ok(true)
     }
 
     async fn complete_message(
@@ -596,6 +618,7 @@ impl SubscriptionStore for MemoryStore {
                 {
                     *action = super::GroupKeyAction::ReplyInThread;
                     row.signed_at = None;
+                    row.signed_event = None;
                     row.event_id = None;
                     row.next_attempt_at = Some(now);
                 } else {
@@ -632,6 +655,7 @@ impl SubscriptionStore for MemoryStore {
             ForwardOutcome::Restamp { error } => {
                 row.event_id = None;
                 row.signed_at = None;
+                row.signed_event = None;
                 row.next_attempt_at = Some(now);
                 row.last_error = Some(storable(&error));
             }

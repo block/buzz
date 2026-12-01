@@ -25,8 +25,8 @@ Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a 
 map from external HTTPS origins to community relay hosts, for example
 `{"https://gateway.example.org":"community.example.org"}`. Route that origin to the
 public listener behind TLS and preserve its Host header. The gateway reads the
-agent's latest kind-0 profile from the mapped relay's `/query` endpoint using
-its configured read identity (`BUZZ_WEBHOOK_SIGNING_KEY`). Apply the gateway
+agent's latest kind-0 profile from the mapped relay. With a remote signer it authenticates
+as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
 migrations before enabling the route.
 
 The client provisions the source-agent directly with its hosted key service. It waits
@@ -231,7 +231,38 @@ a registered integration publishes with its bound agent’s key. The person who
 owns the agent authorizes registration. Their key grants no signing authority
 for channel posts. A future channel-owned agent can use the same routing and
 publishing path once its ownership and management permissions can be verified.
-The current single-key sender can exercise one registered agent locally. Rendering `message_data_expr` is still pending.
+Rendering `message_data_expr` is still pending.
+
+### Remote source-agent signing
+
+Set `BUZZ_WEBHOOK_SIGNER_URL` to the trusted HTTP API directory of the custodian,
+for example `https://custody.example.org/v1/webhooks/`. Configure the gateway's
+workload identity and authenticated transport to that service in the deployment.
+The custodian authorizes that identity for each requested agent.
+
+The gateway sends JSON POST requests relative to the configured directory:
+
+| Path | Request | Response |
+| --- | --- | --- |
+| `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
+| `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+The post carries a channel `h` tag and a `nonce` containing the operation UUID
+or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
+Edits send an `edit` object with `target_event_id`, `content`, and its own
+`operation_id`, and receive the signed event under `edit`.
+
+The gateway verifies the returned event and saves it before publication. A
+retry reuses that signed event. If its timestamp expires, the gateway checks
+the relay for its ID before requesting a fresh signature. The same agent
+authenticates the profile and subscription reads. Each socket receives a fresh
+assertion in its `Nostr-Federated-Identity` upgrade header. For a relay that
+uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
+
+A remote-only deployment can omit `BUZZ_WEBHOOK_SIGNING_KEY`. When both are
+configured, the local key serves legacy registrations without a bound agent.
+A refusal by the remote custodian fails or retries the bound agent's request.
 
 ### 7. Send a webhook
 
@@ -271,8 +302,8 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
 
 Set `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=true` when starting the gateway to
 route integrations in `channel_subscriptions` mode using channel artifacts.
-The default uses gateway-managed subscriptions. The existing signing key
-identifies the posting agent for each integration in this spike.
+The default uses gateway-managed subscriptions. A registered source agent reads
+its own channel subscriptions.
 
 The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
 kind 45010, the receiving channel as `h`, and the posting agent's lowercase
@@ -387,11 +418,8 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 - **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
   channel memberships; reaching the limit prevents subscription sync.
 
-- **One identity signs every message.** `BUZZ_WEBHOOK_SIGNING_KEY` authors
-  all messages, through the placeholder `GatewayKeySigner` in `src/signer.rs`.
-- **No federated identity.** A community that enforces NIP-FI refuses the
-  gateway's requests with `401`, because the gateway sends no
-  `Nostr-Federated-Identity` assertion.
+- **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
+  requests. Communities enforcing NIP-FI require the remote signer with agent assertions.
 - **Buzz 1.0 needs TLS.** The Buzz 1.0 desktop app only connects to
   `wss://` relays. To watch messages there, put TLS in front of the relay:
   - a certificate for `localhost` that your OS trusts;
