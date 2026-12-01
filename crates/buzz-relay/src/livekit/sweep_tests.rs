@@ -285,6 +285,39 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             "known holder binding must precede unavailable agent deferral"
         );
     }
+    // An absent main dependency is known invalid, so it removes the side
+    // seat even when the other dependency is unreadable in the same pass.
+    for (absent, unreadable, expected) in [
+        (
+            &owner_main,
+            &agent_main,
+            vec![(side_name.clone(), owner_side.identity.clone())],
+        ),
+        (
+            &agent_main,
+            &owner_main,
+            vec![
+                (side_name.clone(), agent_side.identity.clone()),
+                (side_name.clone(), owner_side.identity.clone()),
+            ],
+        ),
+    ] {
+        let mut rooms = baseline.clone();
+        rooms
+            .get_mut(&main_name)
+            .unwrap()
+            .retain(|info| info.identity != absent.identity);
+        *mock.rooms.lock().unwrap() = rooms;
+        *mock.control.unavailable_main.lock().unwrap() = Some(unreadable.identity.clone());
+        assert!(mock.control.sweep(&unavailable_state).await.is_err());
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(
+            removals(&mock),
+            expected,
+            "known absent dependency must precede unreadable deferral"
+        );
+    }
     *mock.control.unavailable_main.lock().unwrap() = None;
 
     // Keep the agent directly admitted so owner loss cannot be masked by the

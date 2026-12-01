@@ -138,24 +138,29 @@ impl Control {
                             huddle: *huddle,
                         },
                     );
-                    // Unknown dependencies cannot override invalidity already
-                    // proved by this seat or a successfully checked holder.
-                    let locally_valid =
-                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64)
-                            .is_some_and(|seat| {
-                                mains
-                                    .get(&(main.clone(), info.identity.clone()))
-                                    .is_none_or(|holder| {
-                                        seat.deadline <= holder.deadline
-                                            && seat.party.owner == holder.party.owner
-                                            && seat.parent == holder.parent
-                                    })
+                    // Each exact main dependency is valid, known invalid, or
+                    // unknown. Known invalidity removes before unknowns defer.
+                    let seat =
+                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64);
+                    let holder = (main.clone(), info.identity.clone());
+                    let agent = (main.clone(), identity(*agent, *admission));
+                    let unknown = |key: &(String, String)| {
+                        unlisted.contains(&main) || unavailable.contains(key)
+                    };
+                    let invalid = seat.as_ref().is_none_or(|seat| {
+                        let holder_invalid = !unknown(&holder)
+                            && !mains.get(&holder).is_some_and(|holder| {
+                                seat.deadline <= holder.deadline
+                                    && seat.party.owner == holder.party.owner
+                                    && seat.parent == holder.parent
                             });
-                    if locally_valid
-                        && (unlisted.contains(&main)
-                            || unavailable.contains(&(main.clone(), info.identity.clone()))
-                            || unavailable.contains(&(main, identity(*agent, *admission))))
-                    {
+                        let agent_invalid = !unknown(&agent)
+                            && !mains
+                                .get(&agent)
+                                .is_some_and(|agent| seat.deadline <= agent.deadline);
+                        holder_invalid || agent_invalid
+                    });
+                    if !invalid && (unknown(&holder) || unknown(&agent)) {
                         // A failed listing is unknown; a room absent from ListRooms is not.
                         // Unknown/deleted communities still fail closed.
                         let community =
