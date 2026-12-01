@@ -17336,13 +17336,29 @@ void main() {
           messages: [],
           channel: _testChannel.copyWith(
             description:
-                'Runbook https://example.com/runbook and [docs](https://example.org/docs)',
+                'Runbook https://example.com/runbook and [docs](https://example.org/docs)'
+                ' ![diagram](https://example.com/diagram.png)\n'
+                '```\none\ntwo\nthree\nfour\n```',
           ),
         ),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('dm-header-avatar')));
       await tester.pumpAndSettle();
+
+      // One ellipsized paragraph: no fetched media, no block past 3 lines.
+      final description = find.byKey(
+        const ValueKey('channel-details-description'),
+      );
+      expect(
+        find.descendant(of: description, matching: find.byType(Image)),
+        findsNothing,
+      );
+      final paragraph = tester.widget<RichText>(
+        find.descendant(of: description, matching: find.byType(RichText)),
+      );
+      expect(paragraph.maxLines, 3);
+      expect(paragraph.overflow, TextOverflow.ellipsis);
 
       for (final (label, url) in [
         ('https://example.com/runbook', 'https://example.com/runbook'),

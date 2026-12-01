@@ -326,6 +326,25 @@ void main() {
       );
     });
 
+    test('links stay links when asked, labelled as without', () {
+      final message = 'buzz://message?channel=$_channelId&id=${'ab' * 32}';
+      expect(
+        messagePreviewPieces(
+          '[**docs**](https://x.y/docs) [https://x.y/a_b_c](https://x.y/a_b_c) '
+          '[$message]($message)',
+          maxLines: 2,
+          links: true,
+        ),
+        [
+          const PreviewLink('docs', 'https://x.y/docs'),
+          const PreviewText(' '),
+          const PreviewLink('https://x.y/a_b_c', 'https://x.y/a_b_c'),
+          const PreviewText(' '),
+          PreviewLink('0b5e2c3a · abababab', message),
+        ],
+      );
+    });
+
     test('media links become their kind', () {
       expect(_pieces('look ![](https://x.y/a.png) [clip](https://x.y/b.mp4)'), [
         const PreviewText('look '),

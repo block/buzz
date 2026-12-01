@@ -17,6 +17,9 @@ class MessagePreview extends HookConsumerWidget {
   final TextStyle? baseStyle;
   final TextAlign? textAlign;
 
+  /// Draws links as links that open their target, as in the thread view.
+  final bool openLinks;
+
   const MessagePreview({
     super.key,
     required this.content,
@@ -27,6 +30,7 @@ class MessagePreview extends HookConsumerWidget {
     this.maxLines = 2,
     this.baseStyle,
     this.textAlign,
+    this.openLinks = false,
   });
 
   @override
@@ -58,6 +62,7 @@ class MessagePreview extends HookConsumerWidget {
             for (final entry in parseImetaTags(tags).entries)
               normalizeMarkdownDestination(entry.key): entry.value,
           },
+          links: openLinks,
         );
       },
       [
@@ -68,7 +73,24 @@ class MessagePreview extends HookConsumerWidget {
         mentionLabels,
         channelNames,
         palette,
+        openLinks,
       ],
+    );
+    final recognizers = useMemoized(
+      () => {
+        for (final piece in pieces.whereType<PreviewLink>())
+          piece: TapGestureRecognizer()
+            ..onTap = () => _openLink(ref, piece.url),
+      },
+      [pieces],
+    );
+    useEffect(
+      () => () {
+        for (final recognizer in recognizers.values) {
+          recognizer.dispose();
+        }
+      },
+      [recognizers],
     );
     if (pieces.isEmpty) return const SizedBox.shrink();
 
@@ -81,6 +103,14 @@ class MessagePreview extends HookConsumerWidget {
           for (final piece in pieces)
             switch (piece) {
               PreviewText(:final text) => TextSpan(text: text),
+              PreviewLink(:final label) => TextSpan(
+                text: label,
+                style: TextStyle(
+                  color: context.colors.tertiary,
+                  decoration: TextDecoration.underline,
+                ),
+                recognizer: recognizers[piece],
+              ),
               PreviewMention(
                 :final pubkey,
                 :final label,
@@ -131,6 +161,16 @@ class MessagePreview extends HookConsumerWidget {
       maxLines: maxLines,
       overflow: TextOverflow.ellipsis,
     );
+  }
+}
+
+void _openLink(WidgetRef ref, String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return;
+  if (uri.scheme == 'buzz') {
+    ref.read(pendingDeepLinkProvider.notifier).open(uri);
+  } else if (uri.scheme == 'http' || uri.scheme == 'https') {
+    launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 }
 

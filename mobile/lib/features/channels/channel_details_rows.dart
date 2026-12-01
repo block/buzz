@@ -58,11 +58,12 @@ class _ChannelDetailsHero extends StatelessWidget {
           ),
           if (description.isNotEmpty) ...[
             const SizedBox(height: Grid.half),
-            MessageContent(
+            MessagePreview(
               key: const ValueKey('channel-details-description'),
               content: description,
               maxLines: 3,
               textAlign: TextAlign.center,
+              openLinks: true,
               baseStyle: context.textTheme.bodyMedium?.copyWith(
                 color: context.colors.onSurfaceVariant,
               ),

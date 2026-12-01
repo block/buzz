@@ -81,6 +81,22 @@ final class PreviewChannel extends PreviewPiece {
   String toString() => 'PreviewChannel($name)';
 }
 
+/// A link drawn as its [label], kept only when [messagePreviewPieces] is
+/// asked for links.
+final class PreviewLink extends PreviewPiece {
+  final String label;
+  final String url;
+  const PreviewLink(this.label, this.url);
+
+  @override
+  bool operator ==(Object other) =>
+      other is PreviewLink && other.label == label && other.url == url;
+  @override
+  int get hashCode => Object.hash(label, url);
+  @override
+  String toString() => 'PreviewLink($label, $url)';
+}
+
 final class PreviewMedia extends PreviewPiece {
   final MessageMediaKind kind;
   const PreviewMedia(this.kind);
@@ -105,7 +121,8 @@ final class PreviewMedia extends PreviewPiece {
 ///
 /// [mentionBindings] and [channelNames] are keyed by lowercase name,
 /// [customEmoji] maps a lowercase shortcode to its image URL, and
-/// [imetaByUrl] is keyed by normalized URL.
+/// [imetaByUrl] is keyed by normalized URL. With [links], other links are
+/// [PreviewLink]s instead of their label's text.
 List<PreviewPiece> messagePreviewPieces(
   String content, {
   required int maxLines,
@@ -115,8 +132,10 @@ List<PreviewPiece> messagePreviewPieces(
   Map<String, String> customEmoji = const {},
   Map<String, String> channelNames = const {},
   Map<String, ImetaEntry> imetaByUrl = const {},
+  bool links = false,
 }) {
   final builder = _PreviewBuilder(
+    links: links,
     mentionBindings: mentionBindings,
     mentionNames: mentionNames,
     mentionLabels: mentionLabels,
@@ -317,6 +336,7 @@ class _PreviewBuilder {
   final Map<String, String> customEmoji;
   final Map<String, String> channelNames;
   final Map<String, ImetaEntry> imetaByUrl;
+  final bool links;
   late final RegExp _channel = channelTokenPattern(channelNames.keys);
   final pieces = <PreviewPiece>[];
 
@@ -327,6 +347,7 @@ class _PreviewBuilder {
     required this.customEmoji,
     required this.channelNames,
     required this.imetaByUrl,
+    required this.links,
   });
 
   void text(String text) {
@@ -434,11 +455,18 @@ class _PreviewBuilder {
       final shown = label.isEmpty ? url : decodeMarkdownLabelSyntax(label);
       // As in the thread view, a link showing its own URL shows a short label.
       final short = shown == url ? buzzLinkLabel(deepLink, _channelName) : null;
-      if (short != null) {
+      if (links) {
+        add(
+          PreviewLink(
+            short ?? (shown == url ? url : _unwrapEmphasis(shown)),
+            url,
+          ),
+        );
+      } else if (short != null) {
         this.text(short);
-        continue;
+      } else {
+        _tokens(_unwrapEmphasis(shieldMarkdownEscapes(shown)));
       }
-      _tokens(_unwrapEmphasis(shieldMarkdownEscapes(shown)));
     }
     _tokens(_unwrapEmphasis(source.substring(start)));
   }
