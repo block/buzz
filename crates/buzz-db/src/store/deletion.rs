@@ -9622,6 +9622,17 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn pending_scoped_tables_are_optional_purged_and_verified() {
+        // Named here, not read from the production list, so a missing or
+        // misspelled entry fails this test.
+        const PENDING: [&str; 6] = [
+            "channel_heads",
+            "identity_retirement_actions",
+            "identity_retirement_holds",
+            "identity_retirement_workflows",
+            "outbox",
+            "thread_heads",
+        ];
+        assert_eq!(PENDING_SCOPED_TABLES, PENDING);
         let (_, scratch) = scratch_desired_state_database("deletion_pending").await;
         let db = Db::new(&DbConfig {
             database_url: scratch.url().to_owned(),
@@ -9646,7 +9657,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .as_uuid();
 
         // The expand migration lands after the request was inventoried.
-        for table in PENDING_SCOPED_TABLES {
+        for table in PENDING {
             sqlx::query(AssertSqlSafe(format!(
                 "CREATE TABLE {table} (community_id UUID NOT NULL)"
             )))
@@ -9711,8 +9722,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
-        for table in PENDING_SCOPED_TABLES {
-            assert_eq!(deleted.get(*table), Some(&1), "{table}");
+        for table in PENDING {
+            assert_eq!(deleted.get(table), Some(&1), "{table}");
         }
         store
             .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
@@ -9720,7 +9731,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("cache");
 
         // Verification covers the pending tables too: a straggler fails it.
-        for table in PENDING_SCOPED_TABLES {
+        for table in PENDING {
             let insert = format!("INSERT INTO {table} (community_id) VALUES ($1)");
             sqlx::query(AssertSqlSafe(insert))
                 .bind(community)
@@ -9743,7 +9754,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("verify");
-        for table in PENDING_SCOPED_TABLES {
+        for table in PENDING {
             let kept: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT count(*) FROM {table} WHERE community_id = $1"
             )))
