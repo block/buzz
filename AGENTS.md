@@ -370,10 +370,13 @@ simple and testable.
 
 Workflow mention candidates include ordinary display names and verified
 `display_name`, `username`, and `full_name` aliases for destination-channel
-members in the same community. Matching and collision detection lowercase and
-canonically normalize aliases. Verified aliases take precedence over ordinary
-names with the same normalized value. Collisions across distinct verified keys,
-or across ordinary keys when no verified alias matches, produce no recipient or
+members in the same community. Only enabled issuers authorized by the host's
+current community binding may supply verified aliases. Revoked issuers' heads
+stay inert even when another issuer remains advertised.
+Matching and collision detection lowercase and canonically normalize aliases.
+Verified aliases take precedence over ordinary names with the same normalized
+value. Collisions across distinct verified keys, or across ordinary keys when no
+verified alias matches, produce no recipient or
 delegated agent-wake tag. Keep the highest verification level even when it is
 ambiguous, so an ordinary name cannot break a verified tie. Verified-only profiles
 do not require a separate kind:0 profile.

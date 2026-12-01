@@ -3043,8 +3043,8 @@ impl Db {
         get_users_bulk(&self.pool, community_id, pubkeys).await
     }
 
-    /// Fetch ordinary display names and, when `include_verified`, verified
-    /// name aliases for mention tags.
+    /// Fetch ordinary display names and verified aliases from `verified_issuers`
+    /// for mention tags. An empty issuer list leaves only ordinary names.
     ///
     /// Preserve alias provenance so the caller can prefer verified names and
     /// reject collisions between distinct keys at the same verification level.
@@ -3053,7 +3053,7 @@ impl Db {
         &self,
         community_id: CommunityId,
         pubkeys: &[Vec<u8>],
-        include_verified: bool,
+        verified_issuers: &[String],
     ) -> Result<Vec<MentionName>> {
         if pubkeys.is_empty() {
             return Ok(Vec::new());
@@ -3072,12 +3072,13 @@ impl Db {
             FROM unnest($2::bytea[]) AS member(pubkey)
             LEFT JOIN users u ON u.community_id = $1 AND u.pubkey = member.pubkey
             LEFT JOIN nip_fi_profile_heads v
-                ON $3 AND v.community_id = $1 AND v.pubkey = encode(member.pubkey, 'hex')
+                ON v.issuer = ANY($3::text[]) AND v.community_id = $1
+                    AND v.pubkey = encode(member.pubkey, 'hex')
             "#,
         )
         .bind(community_id.as_uuid())
         .bind(pubkeys)
-        .bind(include_verified)
+        .bind(verified_issuers)
         .fetch_all(&mut *connection)
         .await?;
         drop(connection);

@@ -118,17 +118,21 @@ pub(crate) async fn discovery(
     state: &AppState,
     tenant: &TenantContext,
 ) -> Option<serde_json::Value> {
-    try_discovery(state, tenant).await.ok().flatten()
+    let count = authorized_issuers(state, tenant).await.ok()?.len();
+    // `searchable`: `POST /profiles/search` also matches and returns these.
+    (count > 0).then(
+        || serde_json::json!({"kind": 30382, "multiple_issuers": count > 1, "searchable": true}),
+    )
 }
 
-/// [`discovery`], but a failed binding lookup is an error rather than
-/// "not advertised", for callers that must not mistake an outage for the
-/// feature being off.
-pub(crate) async fn try_discovery(
+/// Enabled profile issuers authorized by this host's current community binding.
+/// Propagate lookup failures so mention routing cannot mistake an outage for
+/// revocation and silently drop verified-only recipients.
+pub(crate) async fn authorized_issuers(
     state: &AppState,
     tenant: &TenantContext,
-) -> Result<Option<serde_json::Value>, buzz_db::DbError> {
-    let mut count = 0;
+) -> Result<Vec<String>, buzz_db::DbError> {
+    let mut issuers = Vec::new();
     for policy in enabled_policies(state) {
         let authorized = match state.config.nip_fi.source {
             CommunitySource::Env => state
@@ -144,11 +148,8 @@ pub(crate) async fn try_discovery(
                 .is_some_and(|b| b.active && b.issuers.contains(&policy.issuer)),
         };
         if authorized {
-            count += 1;
+            issuers.push(policy.issuer.clone());
         }
     }
-    // `searchable`: `POST /profiles/search` also matches and returns these.
-    Ok((count > 0).then(
-        || serde_json::json!({"kind": 30382, "multiple_issuers": count > 1, "searchable": true}),
-    ))
+    Ok(issuers)
 }
