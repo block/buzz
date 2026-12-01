@@ -27,6 +27,12 @@ class BuzzPushLeaseDescriptor {
   final String hGrammar;
   final String executorKeyId;
   final String executorPubkey;
+
+  /// The key the relay signs its own events with, such as channel metadata
+  /// (NIP-11 `self`), or null when it advertises none. Unlike
+  /// [executorPubkey], which only signs push, this is the key a client
+  /// trusts for what the relay says.
+  final String? relayMetadataPubkey;
   final String transport;
   final int maxLeaseTtlSeconds;
   final int maxContentLength;
@@ -39,6 +45,7 @@ class BuzzPushLeaseDescriptor {
     this.hGrammar = 'uuid-v4-lowercase',
     required this.executorKeyId,
     required this.executorPubkey,
+    this.relayMetadataPubkey,
     required this.transport,
     required this.maxLeaseTtlSeconds,
     required this.maxContentLength,
@@ -198,6 +205,7 @@ class BuzzPushLeaseDescriptor {
       hGrammar: hGrammar,
       executorKeyId: currentKey['id'] as String,
       executorPubkey: currentKey['pubkey'] as String,
+      relayMetadataPubkey: _relaySelf(information['self']),
       transport: transport,
       maxLeaseTtlSeconds: maxLeaseTtl,
       maxContentLength: limitation['max_content_len'] as int,
@@ -555,6 +563,14 @@ String _lowercaseHex64(Object? value, {required String name}) {
   }
   return text;
 }
+
+/// NIP-11 `self`, which a relay may leave out. A value that is not a key is
+/// treated as none, as the iOS descriptor does: a client that trusts no key
+/// shows no relay-signed names, and push itself is unaffected.
+String? _relaySelf(Object? value) =>
+    value is String && RegExp(_lowercaseHex64Pattern).hasMatch(value)
+    ? value
+    : null;
 
 String _nonEmptyString(Object? value, {required String name}) {
   if (value is! String || value.isEmpty) {

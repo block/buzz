@@ -2,6 +2,7 @@ part of '../compose_bar.dart';
 
 class _ComposeBarLayout extends HookWidget {
   final GlobalKey surfaceKey;
+  final VoidCallback? removeEmptyEdit;
   final Widget? voiceNoteRecorder;
   final bool keyboardToolbar;
   final VoidCallback? onTextTap;
@@ -38,6 +39,7 @@ class _ComposeBarLayout extends HookWidget {
 
   const _ComposeBarLayout({
     required this.surfaceKey,
+    this.removeEmptyEdit,
     required this.textStyle,
     required this.voiceNoteRecorder,
     this.keyboardToolbar = false,
@@ -148,24 +150,17 @@ class _ComposeBarLayout extends HookWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Expanded(child: _buildTextField(context)),
+                Expanded(
+                  child: defaultTargetPlatform == TargetPlatform.android
+                      ? _withHeightMotion(_buildTextField(context))
+                      : _buildTextField(context),
+                ),
                 _IosEmptyComposerActions(onEmoji: onEmoji, enabled: !readOnly),
               ],
             ),
           )
         else if (isExpanded)
-          resizeDuration == Duration.zero
-              ? KeyedSubtree(
-                  key: const ValueKey('composer-text-height-motion'),
-                  child: _buildTextField(context),
-                )
-              : AnimatedSize(
-                  key: const ValueKey('composer-text-height-motion'),
-                  alignment: Alignment.topCenter,
-                  duration: resizeDuration,
-                  curve: Curves.easeOutCubic,
-                  child: _buildTextField(context),
-                )
+          _withHeightMotion(_buildTextField(context))
         else
           ConstrainedBox(
             constraints: BoxConstraints(minHeight: keyboardToolbar ? 28 : 0),
@@ -310,6 +305,22 @@ class _ComposeBarLayout extends HookWidget {
           ),
       ],
     );
+    Widget withControls(Widget body) => _IosComposerControls(
+      showSend:
+          controller.text.isNotEmpty ||
+          attachments.isNotEmpty ||
+          hasPendingUploads ||
+          isSending,
+      isSending: isSending,
+      canSend: canSend && !hasPendingUploads && !readOnly,
+      enabled: !readOnly,
+      onAttachments: onAttachmentTap,
+      attachmentSurface: attachmentSurface,
+      onSend: onSend,
+      onVoiceNote: onVoiceNote,
+      child: body,
+    );
+    final android = defaultTargetPlatform == TargetPlatform.android;
     final contentMotionDuration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 140);
@@ -332,7 +343,7 @@ class _ComposeBarLayout extends HookWidget {
           ),
         ),
         child: voiceNoteRecorder == null
-            ? composerContent
+            ? (android ? withControls(composerContent) : composerContent)
             : KeyedSubtree(
                 key: const ValueKey('composer-voice-note-content'),
                 child: voiceNoteRecorder!,
@@ -346,8 +357,7 @@ class _ComposeBarLayout extends HookWidget {
         final progress = expansionAnimation.value.clamp(0.0, 1.0).toDouble();
         final usesCapsule =
             !hasDraft && attachments.isEmpty && uploadError == null;
-        final composerRadius =
-            defaultTargetPlatform == TargetPlatform.iOS && usesCapsule
+        final composerRadius = _usesMobileComposer && usesCapsule
             ? Radii.full
             : Radii.dialog + Grid.quarter * (1 - progress);
         final radius = BorderRadius.lerp(
@@ -355,13 +365,13 @@ class _ComposeBarLayout extends HookWidget {
           BorderRadius.circular(Radii.full),
           Curves.easeInOutCubic.transform(recordingTransition.value),
         )!;
-        final usesIosConcentricSurface =
-            defaultTargetPlatform == TargetPlatform.iOS;
+        final usesIosConcentricSurface = _usesMobileComposer;
         final voiceNoteInsetProgress = hasVoiceNoteAttachment
             ? 1.0
             : recordingTransition.value;
         // Both draft presentations include four points around the text.
         final messageInsets =
+            defaultTargetPlatform != TargetPlatform.android &&
             (hasDraft || (!keyboardToolbar && isExpanded)) &&
             voiceNoteRecorder == null &&
             voiceNoteInsetProgress == 0;
@@ -370,7 +380,7 @@ class _ComposeBarLayout extends HookWidget {
           child: Container(
             key: const ValueKey('composer-surface'),
             decoration: BoxDecoration(
-              color: usesIosConcentricSurface
+              color: defaultTargetPlatform == TargetPlatform.iOS
                   ? Colors.transparent
                   : context.colors.surfaceContainerHighest,
               borderRadius: radius,
@@ -396,7 +406,9 @@ class _ComposeBarLayout extends HookWidget {
             child: child,
           ),
         );
-        if (!usesIosConcentricSurface) return composer;
+        if (!usesIosConcentricSurface) {
+          return _withRemoveAction(context, composer);
+        }
         final iosComposer = ConcentricSheetSurface(
           key: const ValueKey('composer-ios-concentric-surface'),
           animateGeometry: true,
@@ -410,27 +422,56 @@ class _ComposeBarLayout extends HookWidget {
           contentClipRadius: radius.topLeft.x,
           child: composer,
         );
-        if (voiceNoteRecorder != null || recordingTransition.value > 0.001) {
-          return iosComposer;
+        if (android ||
+            voiceNoteRecorder != null ||
+            recordingTransition.value > 0.001) {
+          return _withRemoveAction(context, iosComposer);
         }
-        return _IosComposerControls(
-          showSend:
-              controller.text.isNotEmpty ||
-              attachments.isNotEmpty ||
-              hasPendingUploads ||
-              isSending,
-          isSending: isSending,
-          canSend: canSend && !hasPendingUploads && !readOnly,
-          enabled: !readOnly,
-          onAttachments: onAttachmentTap,
-          attachmentSurface: attachmentSurface,
-          onSend: onSend,
-          onVoiceNote: onVoiceNote,
-          child: iosComposer,
-        );
+        return withControls(_withRemoveAction(context, iosComposer));
       },
     );
   }
+
+  Widget _withHeightMotion(Widget field) => resizeDuration == Duration.zero
+      ? KeyedSubtree(
+          key: const ValueKey('composer-text-height-motion'),
+          child: field,
+        )
+      : AnimatedSize(
+          key: const ValueKey('composer-text-height-motion'),
+          alignment: Alignment.topCenter,
+          duration: resizeDuration,
+          curve: Curves.easeOutCubic,
+          child: field,
+        );
+
+  Widget _withRemoveAction(BuildContext context, Widget composer) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      AnimatedSwitcher(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 150),
+        transitionBuilder: (child, animation) => SizeTransition(
+          sizeFactor: animation,
+          alignment: Alignment.bottomCenter,
+          child: FadeTransition(opacity: animation, child: child),
+        ),
+        child:
+            removeEmptyEdit == null ||
+                canSend ||
+                hasPendingUploads ||
+                isSending ||
+                voiceNoteRecorder != null
+            ? const SizedBox.shrink()
+            : Center(
+                child: _RemoveQueuedMessageButton(onPressed: removeEmptyEdit!),
+              ),
+      ),
+      composer,
+    ],
+  );
 
   Widget _buildTextField(BuildContext context) {
     return Actions(
@@ -582,6 +623,51 @@ class _DragDownToDismissKeyboard extends HookWidget {
         dismissKeyboard(context);
       },
       child: child,
+    );
+  }
+}
+
+class _RemoveQueuedMessageButton extends StatelessWidget {
+  const _RemoveQueuedMessageButton({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    return TextButton(
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.zero,
+        foregroundColor: context.colors.onSurface,
+        minimumSize: const Size(0, 44),
+      ),
+      onPressed: onPressed,
+      child: ConcentricSheetSurface(
+        enabled: ios,
+        usesGlass: ios,
+        capsule: true,
+        minimumRadius: Radii.full,
+        padding: EdgeInsets.zero,
+        providesSheetSurface: false,
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: ios
+                ? Colors.transparent
+                : context.colors.surfaceContainerHighest,
+            shape: const StadiumBorder(),
+          ),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(10, 7, 12, 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(BuzzIcons.x, size: 16),
+                const SizedBox(width: 6),
+                const Flexible(child: Text('Remove queued message')),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

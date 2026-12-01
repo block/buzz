@@ -136,8 +136,26 @@ void _useComposerKeyboardMetrics({
   required ObjectRef<Timer?> androidImeFallbackTimer,
   required ValueNotifier<bool> androidImeTransitionStarted,
   required VoidCallback collapseComposer,
+  required ValueNotifier<_AttachmentSurface> attachmentSurface,
+  required ValueNotifier<bool> expanded,
   bool Function()? keepKeyboardSpace,
 }) {
+  final dismissedBehindMenu = useRef(false);
+  useEffect(() {
+    void finishDismissal() {
+      if (!dismissedBehindMenu.value ||
+          attachmentSurface.value != _AttachmentSurface.closed) {
+        return;
+      }
+      dismissedBehindMenu.value = false;
+      if (View.of(context).viewInsets.bottom != 0) return;
+      expanded.value = false;
+      focusNode.unfocus();
+    }
+
+    attachmentSurface.addListener(finishDismissal);
+    return () => attachmentSurface.removeListener(finishDismissal);
+  }, [attachmentSurface, focusNode]);
   final appView = View.of(context);
   useEffect(() {
     final observer = _ComposerKeyboardMetricsObserver(
@@ -151,6 +169,9 @@ void _useComposerKeyboardMetrics({
         if (defaultTargetPlatform == TargetPlatform.android) {
           androidImeTransitionStarted.value = false;
         }
+        dismissedBehindMenu.value =
+            defaultTargetPlatform == TargetPlatform.android &&
+            attachmentSurface.value == _AttachmentSurface.menu;
         if (keepKeyboardSpace?.call() ?? false) return;
         voiceNote.onKeyboardHidden();
         collapseComposer();
@@ -237,9 +258,11 @@ void _runComposerAction(VoidCallback action) {
 void _showComposerEmojiPicker(
   BuildContext context,
   ValueChanged<String> onSelect,
+  bool Function(ComposerGif) onGifSelected,
   VoidCallback onDismiss,
 ) {
   showEmojiPicker(
+    onGifSelected: onGifSelected,
     context: context,
     onSelect: (emoji) => _runComposerAction(() => onSelect(emoji)),
     onDismiss: onDismiss,
@@ -259,6 +282,7 @@ void _chooseComposerAttachment(
   ValueNotifier<_InputTool?>? inputTool,
   String? errorMessage,
 }) {
+  if (defaultTargetPlatform == TargetPlatform.android) inputTool?.value = null;
   attachmentSurface.value = _AttachmentSurface.closed;
   unawaited(() async {
     try {
@@ -899,13 +923,14 @@ VoidCallback _composerEmojiAction(
   ValueNotifier<_AttachmentSurface> attachmentSurface,
   ValueNotifier<bool> isEmojiPickerOpen,
   ValueChanged<String> insertEmoji,
+  bool Function(ComposerGif) onGifSelected,
 ) => () {
   if (isEmojiPickerOpen.value) return;
   _dismissComposerKeyboard(focusNode);
   inputTool.value = null;
   attachmentSurface.value = _AttachmentSurface.closed;
   isEmojiPickerOpen.value = true;
-  _showComposerEmojiPicker(context, insertEmoji, () {
+  _showComposerEmojiPicker(context, insertEmoji, onGifSelected, () {
     if (!context.mounted) return;
     isEmojiPickerOpen.value = false;
     focusNode.requestFocus();

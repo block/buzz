@@ -231,7 +231,7 @@ A Rust workspace of focused crates. Single source of truth: the relay. The human
 
 **Shared** — `buzz-sdk` (typed event builders) · `buzz-media` (Blossom/S3)
 
-**Tooling** — `buzz-admin` (admin CLI) · `buzz-test-client` (E2E)
+**Tooling** — `buzz-admin` (admin CLI, [user deletion runbook](docs/operator-user-deletion.md)) · `buzz-test-client` (E2E)
 
 </details>
 
