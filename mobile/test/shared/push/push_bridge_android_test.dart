@@ -234,13 +234,8 @@ void main() {
     await enroll('wss://relay-a.example:443', 'c' * 64);
     expect(await keys(), {'wss://relay-a.example': 'c' * 64});
 
-    // A relay can serve its WebSocket at a path, with push at the root.
-    await enroll('wss://relay-a.example/socket', 'e' * 64);
-    expect(await keys(), {'wss://relay-a.example': 'e' * 64});
-    await enroll('wss://relay-a.example', 'c' * 64);
-
-    // Relay B shares relay A's executor key. Whatever origin it advertises,
-    // its key is recorded for B only.
+    // Relay B shares relay A's executor key, and its key is recorded for B
+    // only.
     await enroll('wss://relay-b.example', 'd' * 64);
     expect(await keys(), {
       'wss://relay-a.example': 'c' * 64,

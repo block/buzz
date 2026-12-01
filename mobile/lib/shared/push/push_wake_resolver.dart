@@ -309,6 +309,10 @@ Future<PushWakeResult> resolvePushWake({
 /// spent. Bounded, so a claim that never answers can't hold the wake.
 const _claimGrace = Duration(milliseconds: 250);
 
+/// How long a names step with a mention waits for the relay's metadata key
+/// to finish reading, out of the names budget.
+const _relayKeyWait = Duration(milliseconds: 100);
+
 class _WakeRun {
   final notifications = <PushWakeNotification>[];
   final failed = <String>[];
@@ -495,18 +499,19 @@ Future<void> _resolveCommunity(
     return (events: found.values.toList(), complete: complete);
   }
 
-  // The relay's metadata key is read alongside the message fetch, and the
-  // names step uses it only if it has arrived by then: it never waits for it.
-  // A read that fails or hasn't finished means no key, so the channel title
-  // falls back and the sender names don't depend on it.
+  // The relay's metadata key is read alongside the message fetch. A cold
+  // Keystore read can lose to a fast fetch, so a names step with a mention
+  // waits for it a little ([_relayKeyWait]), never longer. A read that fails
+  // or hasn't finished by then means no key, so the channel title falls back
+  // and the sender names don't depend on it.
   String? relayKey;
+  Future<void>? relayKeyRead;
   if (relayMetadataKey != null) {
-    unawaited(
-      Future.sync(() => relayMetadataKey(community)).then<void>(
-        (key) => relayKey = key?.toLowerCase(),
-        onError: (Object _) {},
-      ),
+    relayKeyRead = Future.sync(() => relayMetadataKey(community)).then<void>(
+      (key) => relayKey = key?.toLowerCase(),
+      onError: (Object _) {},
     );
+    unawaited(relayKeyRead);
   }
   final fetch = await fetchMessages();
   final selected = <({NostrEvent event, PushWakeCategory category})>[];
@@ -607,15 +612,23 @@ Future<void> _resolveCommunity(
     final kept = capPushWakeNotifications(claimed);
     var names = <String, String>{};
     var channels = <String, String>{};
-    final metadataBudget = timeouts.metadata < run.remaining(timeouts)
+    var metadataBudget = timeouts.metadata < run.remaining(timeouts)
         ? timeouts.metadata
         : run.remaining(timeouts);
+    // Only a mention shows a channel title.
+    final wantsTitle = kept.any(
+      (n) => n.category != PushWakeCategory.directMessage,
+    );
+    if (wantsTitle && relayKey == null && relayKeyRead != null) {
+      final wait = metadataBudget < _relayKeyWait
+          ? metadataBudget
+          : _relayKeyWait;
+      final waited = Stopwatch()..start();
+      await relayKeyRead.timeout(wait, onTimeout: () {});
+      metadataBudget -= waited.elapsed;
+    }
     if (kept.isNotEmpty && metadataBudget > Duration.zero) {
-      // Only a mention shows a channel title.
-      final titleKey =
-          kept.any((n) => n.category != PushWakeCategory.directMessage)
-          ? relayKey
-          : null;
+      final titleKey = wantsTitle ? relayKey : null;
       try {
         final people = {for (final n in kept) senders[n.eventId]!}.toList();
         final channelIds = {for (final n in kept) n.target.channelId}.toList();

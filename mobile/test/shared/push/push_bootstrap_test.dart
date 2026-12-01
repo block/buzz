@@ -5,6 +5,7 @@ import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/push_bootstrap.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 void main() {
@@ -279,7 +280,10 @@ void main() {
     );
   });
 
-  test('a rotated relay metadata key changes publication attempt identity', () {
+  test('a rotated relay metadata key changes Android publication attempt '
+      'identity', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     String key(String? self) => buzzPushPublicationAttemptKey(
       communityId: 'community',
       relayBaseUrl: 'https://relay.example',
@@ -293,6 +297,11 @@ void main() {
     );
     expect(key(_hex('c')), isNot(key(_hex('d'))));
     expect(key(_hex('c')), isNot(key(null)));
+
+    // iOS reads the key from the community refresh, so a rotation republishes
+    // nothing there.
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(key(_hex('c')), key(_hex('d')));
   });
 
   test('relay grammar upgrade changes publication attempt identity', () {

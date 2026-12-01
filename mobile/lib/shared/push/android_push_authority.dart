@@ -161,7 +161,8 @@ class AndroidPushAuthority {
   ///
   /// [relayMetadataPubkey] is the key the relay signs its channel metadata
   /// with (NIP-11 `self`), or null when it advertises none. It is recorded for
-  /// [relayMetadataKeys] on every call, so a rotation reaches the wake handler.
+  /// [readAndroidPushRelayMetadataKeys] on every call, so a rotation reaches
+  /// the wake handler.
   ///
   /// [stillWanted] is read inside the call queue, before each gateway call
   /// that creates authority, so an opt-out that lands while this waited its

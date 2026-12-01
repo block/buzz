@@ -11,7 +11,7 @@ import '../relay/relay_provider.dart';
 import 'android_push_authority.dart';
 import 'android_push_gateway.dart';
 import 'android_push_keystore.dart';
-import 'push_lease_revocation_outbox.dart' show androidBuzzPushRelayOrigin;
+import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_snapshot.dart';
 
 const _channel = MethodChannel('buzz/push');
@@ -429,8 +429,8 @@ bool _wanted() => true;
 /// background wake trusts for channel titles. As on iOS, the state is kept
 /// under the origin of [relayUrl], the relay the phone is configured for, not
 /// the origin the relay advertises: one relay can't name another's origin and
-/// change what is trusted for it. A path in [relayUrl] is ignored
-/// ([androidBuzzPushRelayOrigin]).
+/// change what is trusted for it. A [relayUrl] with no such origin (a path,
+/// say) fails.
 ///
 /// [desiredRelays] (Android) are the relay origins whose push is on, which
 /// enrollment uses to revoke delegations no relay points at any more.
@@ -453,7 +453,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
     if (token == null || relayPubkey == null || desiredRelays == null) {
       throw StateError('Android push enrollment needs a token and a relay.');
     }
-    final relayOrigin = androidBuzzPushRelayOrigin(relayUrl);
+    final relayOrigin = canonicalBuzzPushRelayOrigin(relayUrl);
     final AndroidPushGrant? enrolled;
     try {
       enrolled = await _androidPushAuthority.enroll(

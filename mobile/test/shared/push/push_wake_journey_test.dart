@@ -237,7 +237,36 @@ void main() {
     expect(result.incomplete, isFalse);
   });
 
-  test('the names step does not wait for the relay key', () async {
+  test(
+    'a relay key that reads just after the fetch still titles a mention',
+    () async {
+      final relay = fixture.addCommunity();
+      final channel = relay.channel();
+      final mention = relay.message(
+        channel,
+        relay.person('Friend'),
+        'hi',
+        mention: relay.me,
+      );
+
+      final result = await fixture.wake(
+        relayMetadataKey: (_) async {
+          // A cold Keystore read losing to a fast fetch.
+          while (relay.queries.isEmpty) {
+            await Future<void>.delayed(Duration.zero);
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          return relay.relayKey.public;
+        },
+      );
+
+      final notification = result.notifications.single;
+      expect(notification.eventId, mention.id);
+      expect(notification.conversationTitle, '#${channel.name}');
+    },
+  );
+
+  test('the names step waits only briefly for the relay key', () async {
     final relay = fixture.addCommunity();
     final friend = relay.person('Friend');
     final mention = relay.message(

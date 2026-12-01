@@ -12,7 +12,7 @@ import '../hosted/hosted_relay_auth.dart';
 import '../hosted/organization_environment.dart';
 import '../relay/relay_provider.dart';
 import 'android_push_authority.dart';
-import 'push_lease_revocation_outbox.dart' show androidBuzzPushRelayOrigin;
+import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_wake_resolver.dart';
 import 'push_wake_runner.dart';
 import 'shown_message_store.dart';
@@ -153,7 +153,7 @@ Future<String?> Function(Community) _enrolledRelayMetadataKey() {
   return (community) async {
     final String origin;
     try {
-      origin = androidBuzzPushRelayOrigin(community.relayUrl);
+      origin = canonicalBuzzPushRelayOrigin(community.relayUrl);
     } on FormatException {
       // A relay URL with no origin never had a grant.
       return null;
