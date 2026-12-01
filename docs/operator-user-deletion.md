@@ -101,7 +101,7 @@ PREVIEW=$(jq -ers 'first.id | strings | select(length > 0)' "$OUT/preview-run.js
     PREVIEW=$(sed -nE 's/^.*preview request ([0-9a-f-]{36}):.*$/\1/p' "$OUT/preview.stderr" | head -n 1)
 if [[ -n "$PREVIEW" ]] && ud inspect "$PREVIEW" > "$OUT/preview.json"; then
     jq '{target, status, inventory_manifest, stages: [.stage_history[] |
-    {stage, target_community_id, status, last_error, result: .metadata_json.result}]}' "$OUT/preview.json"
+    {stage, target_community_id, status, last_error, waiting: .metadata_json.waiting, result: .metadata_json.result}]}' "$OUT/preview.json"
 else
     echo "Could not inspect the preview. Read $OUT/preview.stderr and recover the preview ID."
 fi
@@ -110,6 +110,8 @@ fi
 On exit 3, inspect the current stage. At `wait_for_draining`, wait for the blocking upload ticket to clear before resuming the same preview. If the invocation reached its 100-handler limit, resume the preview and inspect again. If a community is already quiescing or fenced, wait for its deletion to progress before resuming. For a failure, inspect `execution.last_error` and the stage error, fix the cause and observe `next_attempt_at` before retrying. If the report never opened, fix the path and resume the same preview. If it contains complete lines from this preview, resume using the same file so the worker can append to it. Run `ud run "$PREVIEW" --read-only --write-row-ids "$ROW_DIR/preview.ndjson"`, then refresh the saved inspection with `ud inspect "$PREVIEW" > "$OUT/preview.json"`. For a pod, copy and verify the updated report again.
 
 If you lost the earlier report after a stage ran, or it ends in a partial line, preserve the available evidence. Start a fresh preview from the original in fresh report directories before seeking approval. A resumed preview visits only the remaining work and cannot reconstruct the earlier rows.
+
+If the preview pauses, show the requester the saved inspection and any row report available so far through the restricted case record. Identify the stage that paused and label the report incomplete. After resuming, share the refreshed files.
 
 ## 3. Verify the preview for this user
 
@@ -134,6 +136,10 @@ verify_preview || echo "Preview verification failed. Stop here and inspect the I
 ```
 
 Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Check a sample of selected event keys and storage versions against the source and confirm they still exist. Review any unexpected selection, omission, or shared-file decision before continuing. See the [SQL and storage verification commands](operator-user-deletion-preview.md).
+
+**Show the requester what you verified.** Before closing a live preview or seeking deletion approval, show the person who requested the operation the full output of `ud inspect "$PREVIEW"` saved in `$OUT/preview.json` and the contents of `$OUT/preview.ndjson`. For large reports, provide links the requester can open in the restricted case record. Limit raw evidence to authorized recipients.
+
+Explain what you checked against the source. For example, identify a message selected for removal and a shared file expected to survive, then state whether their ownership and reported actions match the intended scope. Ask the requester whether anything is missing or unexpectedly included. Resolve discrepancies before seeking independent approval.
 
 The preview copies the original requester. Record who actually ran each preview and who received its report in the restricted case record, using your deployment’s authenticated access logs where available.
 
@@ -207,6 +213,8 @@ jq '.stage_history[] | select(.stage == "global_cleanup") |
 ```
 
 Compare the selected records with the preview. Row files record selections before a batch commits, and retries can repeat entries. Use the saved handler results and direct checks for the outcome. For example, repeat the [event lookup](operator-user-deletion-preview.md) for an event selected for removal in Studio. Expect zero matching rows after successful deletion. Verify that an expected retained record or shared storage version still exists. Check pending community requests before reporting deletion of an entire community.
+
+Share the final inspection (`$OUT/delete.json`) and saved row report (`$OUT/$DELETE_REPORT`) with the authorized requester through the restricted case record. Include the results of the source checks and identify any gaps across attempts.
 
 Give the user a plain-language summary of verified removals, retained records and why, skipped work, and anything pending with its next action. A completed request can still list `gate_user` and `global_cleanup` under `skipped_unimplemented`. Global operator roles, listener registrations and feedback can remain. Check the [retention rules](operator-user-account-retention.md) and any separate community retention obligations.
 
