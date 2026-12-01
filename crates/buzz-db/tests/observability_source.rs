@@ -4316,6 +4316,13 @@ fn every_production_event_change_queues_the_search_outbox() {
 /// never by its text: a Postgres message can repeat a bound value
 /// (`invalid input syntax for type uuid: "<value>"`), and domain errors carry
 /// tenant data such as a channel name.
+///
+/// A source scan, so it catches the usual spellings, not every one: it reads
+/// `trace!` through `error!` calls, with or without the `tracing::` prefix,
+/// in non-test `src/store` files, and flags an error variable named `e`,
+/// `err` or `error` formatted as a `%`/`?` field, inline in the format
+/// string, or as a positional argument. An error bound to another name, or
+/// formatted into a string before the call, is not caught.
 #[test]
 fn store_logs_never_format_error_text() {
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -4349,31 +4356,52 @@ fn store_logs_never_format_error_text() {
         "{err:?}",
         "{error}",
         "{error:?}",
+        // Positional arguments to a `{}` / `{:?}` placeholder.
+        ",e)",
+        ",e,",
+        ",err)",
+        ",err,",
+        ",error)",
+        ",error,",
     ];
+    let is_test_path = |path: &std::path::Path| {
+        path.strip_prefix(&store)
+            .unwrap_or(path)
+            .with_extension("")
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with("tests"))
+    };
     let mut violations = Vec::new();
+    let mut scanned_calls = 0;
     for file in files {
-        let name = file.display().to_string();
-        if name.contains("test") {
+        if is_test_path(&file) {
             continue;
         }
+        let name = file.display().to_string();
         let source = std::fs::read_to_string(&file).expect("read store source");
         let source = source.split("\n#[cfg(test)]").next().unwrap_or_default();
-        for (start, _) in source.match_indices("tracing::") {
-            let call = &source[start..];
-            let Some(bang) = call.find("!(") else {
-                continue;
-            };
-            let level = &call["tracing::".len()..bang];
-            if !matches!(level, "trace" | "debug" | "info" | "warn" | "error") {
-                continue;
-            }
-            let end = call.find(");").unwrap_or(call.len());
-            let invocation = call[..end].replace(char::is_whitespace, "");
-            if let Some(pattern) = forbidden.iter().find(|p| invocation.contains(*p)) {
-                violations.push(format!("{name}: `{pattern}` in {invocation}"));
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let call_start = format!("{level}!(");
+            for (start, _) in source.match_indices(&call_start) {
+                // `tracing::warn!(` and a bare `warn!(` both count; skip
+                // identifiers that only end in a level name (`prewarn!(`).
+                let preceding = source[..start].chars().next_back();
+                if preceding.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let call = &source[start..];
+                // Keep the closing paren, so `%e)` and `,e)` match a final
+                // argument.
+                let end = call.find(");").map_or(call.len(), |i| i + 1);
+                let invocation = call[..end].replace(char::is_whitespace, "");
+                scanned_calls += 1;
+                if let Some(pattern) = forbidden.iter().find(|p| invocation.contains(*p)) {
+                    violations.push(format!("{name}: `{pattern}` in {invocation}"));
+                }
             }
         }
     }
+    assert!(scanned_calls > 0, "the scan stopped seeing store log calls");
     assert!(
         violations.is_empty(),
         "store logs format error text:\n{}",
