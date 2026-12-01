@@ -15,6 +15,7 @@ import 'package:buzz/shared/push/android_push_authority.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_relay_capability_provider.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/relay/relay_provider.dart';
@@ -575,4 +576,11 @@ class _MemoryShownStore implements ShownMessageStore {
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) =>
       throw UnimplementedError();
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => throw UnimplementedError();
 }

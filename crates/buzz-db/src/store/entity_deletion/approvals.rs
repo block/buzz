@@ -55,6 +55,15 @@ impl EntityDeletionStore {
         .await?
         .ok_or_else(|| DbError::NotFound(format!("entity deletion request {id}")))?;
         validate(&request)?;
+        if request.is_user_preview() {
+            // Cloned previews carry their original UUID. Legacy standalone previews
+            // have no original and retain their historical approval behavior.
+            if let Some((original, _)) = request.target["read-only:".len()..].split_once('/') {
+                return Err(DbError::DeletionSafety(format!(
+                    "this is a read-only preview; approve original request {original}"
+                )));
+            }
+        }
         let digest = validated_inventory_digest(&request)?;
         if expected_inventory_digest != digest {
             return Err(DbError::DeletionSafety(

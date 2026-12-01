@@ -26,6 +26,7 @@ import 'package:buzz/shared/push/android_push_authority.dart';
 import 'package:buzz/shared/push/dev_push_lease.dart' show BuzzPushLeaseState;
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/signed_event_relay.dart'
     show SignedEventUnacknowledged;

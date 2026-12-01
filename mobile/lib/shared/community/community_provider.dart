@@ -18,6 +18,7 @@ import '../channels/saved_message_store.dart';
 import '../diagnostics/diagnostic_reporter.dart';
 import '../profile/profile_snapshot.dart';
 import '../push/dev_push_lease.dart';
+import '../push/foreground_shown_recorder.dart';
 import '../push/push_bridge.dart';
 import '../push/push_lease_revocation_outbox.dart';
 import '../push/push_subscription.dart';
