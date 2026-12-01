@@ -3007,12 +3007,20 @@ impl Db {
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
         if let Some(check) = standing {
-            // Lock order: channel TTL (shared), channel row, then the
-            // membership list last, as every roster writer and settings edit
-            // takes it. The commit-time TTL refresh then reacquires a lock
-            // and updates a row this transaction already holds, so no
-            // membership-list holder waits on a channel lock.
+            // Lock order: the channel's pin list, channel TTL (shared),
+            // channel row, then the membership list last. A pin command takes
+            // the pin list before its commit-time TTL refresh, every roster
+            // writer and settings edit takes the list lock last, and the
+            // deletion's own unpin step and TTL refresh then reacquire locks
+            // and update a row this transaction already holds.
             if let Some(channel_id) = channel_id {
+                crate::replaceable::take_replacement_lock(
+                    &mut tx,
+                    buzz_core::kind::KIND_CHANNEL_PINS as i32,
+                    &relay_signer.public_key().to_bytes(),
+                    Some(channel_id),
+                )
+                .await?;
                 crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
                     .await?;
                 sqlx::query(
