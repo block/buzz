@@ -118,11 +118,10 @@ jobs:
     timeout-minutes: 70
     permissions:
       contents: read
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
       # Restores the Desktop Tauri core lane's cache (_ci-desktop.yml)
       # read-only, under the same constraints as flake-rust's restore above:
       # the workspace, shared-key and environment hash must stay identical to
@@ -148,7 +147,6 @@ jobs:
             libssl-dev \
             libwebkit2gtk-4.1-dev \
             libxdo-dev \
-            mold \
             patchelf \
             wget
       - name: Install cargo-nextest
