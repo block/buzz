@@ -233,6 +233,7 @@ late SharedPreferences _testPrefs;
 Widget _buildComposeBar({
   Widget? aboveComposer,
   String? queuedEditText,
+  VoidCallback? removeEmptyEdit,
   String? hintText,
   required MediaUploadService uploadService,
   required ComposeBarOnSend onSend,
@@ -277,6 +278,7 @@ Widget _buildComposeBar({
           builder: (context) {
             final composeBar = ComposeBar(
               queuedEditText: queuedEditText,
+              removeEmptyEdit: removeEmptyEdit,
               aboveComposer: aboveComposer,
               hintText: hintText,
               key: ValueKey(composeBarKey),
@@ -961,9 +963,11 @@ void main() {
     testWidgets('opens a queued edit in the composer with its text focused', (
       tester,
     ) async {
+      var removed = false;
       await tester.pumpWidget(
         _buildComposeBar(
           queuedEditText: 'Original queued text',
+          removeEmptyEdit: () => removed = true,
           uploadService: _testUploadService(nostr.Keys.generate().nsec),
           onSend: (text, mentions, {mediaTags = const []}) async {},
         ),
@@ -972,6 +976,26 @@ void main() {
       final field = tester.widget<TextField>(find.byType(TextField));
       expect(field.controller!.text, 'Original queued text');
       expect(field.focusNode!.hasFocus, isTrue);
+      final remove = find.text('Remove queued message');
+      expect(remove, findsNothing);
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      expect(remove, findsOneWidget);
+      final pill = tester.getRect(
+        find.ancestor(of: remove, matching: find.byType(TextButton)),
+      );
+      final composer = tester.getRect(
+        find.byKey(const ValueKey('composer-surface')),
+      );
+      expect(pill.center.dx, closeTo(composer.center.dx, 0.5));
+      expect(pill.bottom, lessThanOrEqualTo(composer.top + 0.5));
+      await tester.enterText(find.byType(TextField), 'Keep editing');
+      await tester.pumpAndSettle();
+      expect(remove, findsNothing);
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      await tester.tap(remove);
+      expect(removed, isTrue);
     });
 
     testWidgets(

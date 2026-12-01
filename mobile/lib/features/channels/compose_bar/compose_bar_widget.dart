@@ -2,6 +2,7 @@ part of '../compose_bar.dart';
 
 class ComposeBar extends HookConsumerWidget {
   final Widget? aboveComposer;
+  final VoidCallback? removeEmptyEdit;
   final String? queuedEditText;
   final List<dynamic> queuedBindings;
   final ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged;
@@ -49,6 +50,7 @@ class ComposeBar extends HookConsumerWidget {
     this.onQueuedBindingsChanged,
     this.onQueuedEditChanged,
     this.aboveComposer,
+    this.removeEmptyEdit,
     this.interactionLocked = false,
     this.channelName = '',
     this.hintText,
@@ -1137,6 +1139,9 @@ class ComposeBar extends HookConsumerWidget {
                     interactionLocked || (draftMembers != null && sending),
                 child: _ComposeBarLayout(
                   surfaceKey: sendSurfaceKey,
+                  removeEmptyEdit: preparingAttachments.value == 0
+                      ? removeEmptyEdit
+                      : null,
                   textStyle: textStyle ?? chatBodyTextStyle,
                   voiceNoteRecorder: voiceNote.recorder,
                   keyboardToolbar: defaultTargetPlatform == TargetPlatform.iOS,

@@ -127,23 +127,31 @@ void main() {
                 agent: agent,
                 connected: true,
                 busy: false,
-                composer: (submit, [text, queue, onEditChanged]) => Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ?queue,
-                    if (text != null)
-                      TextFormField(
-                        initialValue: text,
-                        onChanged: onEditChanged,
-                        onFieldSubmitted: (v) => submit(v, []),
-                      )
-                    else
-                      TextButton(
-                        onPressed: () => submit('message ${++number}', []),
-                        child: const Text('Submit'),
-                      ),
-                  ],
-                ),
+                composer:
+                    (submit, [text, queue, onEditChanged, removeEmptyEdit]) =>
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ?queue,
+                            if (text == '' && removeEmptyEdit != null)
+                              TextButton(
+                                onPressed: removeEmptyEdit,
+                                child: const Text('Remove queued message'),
+                              ),
+                            if (text != null)
+                              TextFormField(
+                                initialValue: text,
+                                onChanged: onEditChanged,
+                                onFieldSubmitted: (v) => submit(v, []),
+                              )
+                            else
+                              TextButton(
+                                onPressed: () =>
+                                    submit('message ${++number}', []),
+                                child: const Text('Submit'),
+                              ),
+                          ],
+                        ),
                 send: (text, mentions, {mediaTags = const []}) async {
                   origins.add(ComposerSendOrigin.current);
                   ComposerSendOrigin.didInsertLocalMessage();
@@ -297,6 +305,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(sent.last, 'edited for first agent');
       expect(destinations.last, 'agent');
+      await tester.tap(find.text('Submit'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('message 10'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), '');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove queued message'));
+      await tester.pumpAndSettle();
+      expect(find.text('Submit'), findsOneWidget);
+      expect(find.bySemanticsLabel('Queued follow-ups'), findsNothing);
+      expect(sent.last, 'edited for first agent');
       await prefs.setBool('solo-queue-follow-ups', false);
       container.invalidate(followUpBehavior);
       await tester.pumpAndSettle();
@@ -306,7 +325,7 @@ void main() {
       await showAgent('second');
       pendingSubmit();
       await tester.pumpAndSettle();
-      expect(sent.last, 'message 10');
+      expect(sent.last, 'message 11');
       expect(destinations.last, 'agent');
     },
   );

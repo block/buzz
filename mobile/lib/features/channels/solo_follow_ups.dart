@@ -38,6 +38,7 @@ class SoloFollowUps extends HookConsumerWidget {
     String? editText,
     Widget? queue,
     ValueChanged<String>? onEditChanged,
+    VoidCallback? removeEmptyEdit,
   ])
   composer;
 
@@ -472,18 +473,36 @@ class _QueueView {
         ),
         if (editing case final row?
             when identical(store.views.lastOrNull, this))
-          widget.composer(saveEdit, row['text'] as String, queue, (value) {
-            if (identical(editing, row) && row['text'] != value) {
-              row['text'] = value;
-              unawaited(
-                save().catchError((Object _) {
-                  store.error =
-                      'Couldn’t save this edit. Keep this chat open and retry.';
-                  store.changed();
-                }),
-              );
-            }
-          }),
+          widget.composer(
+            saveEdit,
+            row['text'] as String,
+            queue,
+            (value) {
+              if (identical(editing, row) && row['text'] != value) {
+                row['text'] = value;
+                unawaited(
+                  save().catchError((Object _) {
+                    store.error =
+                        'Couldn’t save this edit. Keep this chat open and retry.';
+                    store.changed();
+                  }),
+                );
+              }
+            },
+            () async {
+              if (!identical(editing, row) ||
+                  (row['text'] as String).trim().isNotEmpty)
+                return;
+              editing = null;
+              try {
+                await save();
+              } catch (_) {
+                editing ??= row;
+                error = 'Couldn’t remove queued message. Try again.';
+                store.changed();
+              }
+            },
+          ),
       ],
     );
   }

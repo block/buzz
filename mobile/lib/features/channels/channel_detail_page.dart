@@ -789,8 +789,10 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       String? editText,
       Widget? queue,
       ValueChanged<String>? onEditChanged,
+      VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
       onQueuedEditChanged: onEditChanged,
+      removeEmptyEdit: removeEmptyEdit,
       queuedEditText: editText,
       queuedBindings: editText == null
           ? const []
