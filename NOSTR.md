@@ -266,9 +266,10 @@ admin's, and never changes a channel role:
 
 - `maintainer` — curates the community's channels; the sections below say
   what it allows.
+- `moderator` — reserved for community moderation.
 
 Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
-`["grant", "maintainer", "true"|"false"]`. The target must already
+`["grant", "maintainer"|"moderator", "true"|"false"]`. The target must already
 be a member of the community. An owner may change the grants of admins and
 members; an admin only of members; nobody changes an owner's. The relay
 decides the sender's and the target's roles with both roster rows locked, so
@@ -562,7 +563,7 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9031 | Remove member | `["p", "<hex-pubkey>"]`, optional `["role", "member\|admin"]` |
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
-| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
+| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer\|moderator", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
 
 Example using `nak`:
 

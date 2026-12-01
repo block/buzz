@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use buzz_core::community::CommunityGrant;
 use buzz_core::TenantContext;
 use buzz_db::event::EventQuery;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -161,6 +162,17 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
         .await
         .expect("admin revokes");
     assert!(grants(&state, &a, &member).await.is_empty());
+    set_grant(
+        &state,
+        &a,
+        &admin,
+        &member,
+        CommunityGrant::Moderator.as_str(),
+        true,
+    )
+    .await
+    .expect("moderator is independent");
+    assert_eq!(grants(&state, &a, &member).await, vec!["moderator"]);
 }
 
 /// kind:9034 decides the signer's role again inside its transaction: a

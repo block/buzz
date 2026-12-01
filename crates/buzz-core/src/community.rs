@@ -14,16 +14,19 @@ use std::str::FromStr;
 pub enum CommunityGrant {
     /// Curates the community's channels.
     Maintainer,
+    /// May moderate the community's members and messages.
+    Moderator,
 }
 
 impl CommunityGrant {
     /// Every grant, in roster order.
-    pub const ALL: [Self; 1] = [Self::Maintainer];
+    pub const ALL: [Self; 2] = [Self::Maintainer, Self::Moderator];
 
     /// Canonical string representation (matches the DB value and Nostr tags).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Maintainer => "maintainer",
+            Self::Moderator => "moderator",
         }
     }
 }
@@ -100,6 +103,10 @@ mod tests {
         let maintainer = CommunityAuthority::new(Some("member"), &grants(&["maintainer"]));
         assert!(maintainer.may_maintain_channels());
         assert!(!maintainer.is_steward());
+        assert!(
+            !CommunityAuthority::new(Some("member"), &grants(&["moderator"]))
+                .may_maintain_channels()
+        );
         assert!(!CommunityAuthority::new(Some("member"), &[]).may_maintain_channels());
         assert!(!CommunityAuthority::new(None, &grants(&["maintainer"])).is_steward());
     }
