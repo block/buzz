@@ -6,6 +6,76 @@ import 'package:flutter_test/flutter_test.dart';
 
 String _id(int n) => n.toRadixString(16).padLeft(64, '0');
 
+String _name(DateTime time, int n) =>
+    '${(time.millisecondsSinceEpoch ~/ 1000).toString().padLeft(12, '0')}-${_id(n)}';
+
+/// Every `Directory(path)` the store makes lists [stuck] as a file whose
+/// delete fails, as an undeletable file would, and adds the name of each
+/// entry it lists to [listed].
+final class _StuckOverrides extends IOOverrides {
+  _StuckOverrides([this.stuck = '-']);
+  final String stuck;
+  final listed = <String>[];
+  @override
+  Directory createDirectory(String path) =>
+      _ListingDirectory(super.createDirectory(path), stuck, listed);
+}
+
+class _ListingDirectory implements Directory {
+  _ListingDirectory(this._real, this._stuck, this._listed);
+  final Directory _real;
+  final String _stuck;
+  final List<String> _listed;
+  @override
+  String get path => _real.path;
+  @override
+  Future<bool> exists() => _real.exists();
+  @override
+  Future<Directory> create({bool recursive = false}) async {
+    await _real.create(recursive: recursive);
+    return this;
+  }
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) async* {
+    final all = await _real
+        .list(recursive: recursive, followLinks: followLinks)
+        .toList();
+    _listed.addAll(all.map((e) => e.uri.pathSegments.last));
+    // The stuck marker first, whatever order the filesystem lists in.
+    for (final e in all) {
+      if (e is File && e.path.endsWith(_stuck)) yield _StuckFile(e);
+    }
+    for (final e in all) {
+      if (!(e is File && e.path.endsWith(_stuck))) yield e;
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _StuckFile implements File {
+  _StuckFile(this._real);
+  final File _real;
+  @override
+  String get path => _real.path;
+  @override
+  Uri get uri => _real.uri;
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async =>
+      throw PathAccessException(
+        path,
+        const OSError('Operation not permitted', 1),
+        'Cannot delete file',
+      );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   late Directory directory;
   final now = DateTime.utc(2026, 11, 15, 12);
@@ -43,7 +113,7 @@ void main() {
     final seconds = (at.millisecondsSinceEpoch ~/ 1000).toString();
     final community = sha256.convert('community'.codeUnits).toString();
     Directory(
-      '${directory.path}/$community/w-${seconds.padLeft(12, '0')}-${_id(1)}',
+      '${directory.path}/$community/w/w-${seconds.padLeft(12, '0')}-${_id(1)}',
     ).createSync(recursive: true);
 
     expect(await open().claim('community', _id(1), at), isTrue);
@@ -102,5 +172,363 @@ void main() {
       ),
       isFalse,
     );
+  });
+
+  group('a message claimed again', () {
+    DirectoryShownMessageStore at(Duration offset) =>
+        DirectoryShownMessageStore(directory, now: () => now.add(offset));
+    final ahead = now.add(const Duration(minutes: 12));
+    final unseen = now.subtract(const Duration(minutes: 10));
+
+    for (final replay in const [Duration(minutes: 6), Duration(minutes: 13)]) {
+      test('${replay.inMinutes} minutes later does not move the watermark '
+          'past an older message', () async {
+        expect(
+          await at(Duration.zero).claim('community', _id(1), ahead),
+          isTrue,
+        );
+        // As a wake does, read the watermark before claiming.
+        final wake = at(replay);
+        expect(await wake.newestShown('community'), now);
+        expect(await wake.claim('community', _id(1), ahead), isFalse);
+        expect(await at(replay).newestShown('community'), now);
+        expect(await at(replay).claim('community', _id(2), unseen), isTrue);
+      });
+    }
+
+    for (final replay in const [Duration(minutes: 6), Duration(minutes: 13)]) {
+      test('${replay.inMinutes} minutes after a store written before '
+          'watermarks had their own directory claimed it writes nothing and '
+          'does not move the watermark', () async {
+        final community = Directory(
+          '${directory.path}/${sha256.convert('community'.codeUnits)}',
+        )..createSync();
+        File('${community.path}/c-${_name(ahead, 1)}').createSync();
+        File('${community.path}/w-${_name(now, 1)}').createSync();
+        Set<String> files() => {
+          for (final entry in directory.listSync(recursive: true))
+            if (entry is File) entry.path,
+        };
+        final before = files();
+        final wake = at(replay);
+        expect(await wake.newestShown('community'), now);
+        expect(await wake.claim('community', _id(1), ahead), isFalse);
+        expect(files(), before);
+        final next = at(replay);
+        expect(await next.newestShown('community'), now);
+        expect(await next.claim('community', _id(2), unseen), isTrue);
+      });
+    }
+
+    test(
+      'after the app recorded it does not move the watermark again',
+      () async {
+        await at(Duration.zero).recordShown('community', _id(1), ahead);
+        for (final replay in const [
+          Duration.zero,
+          Duration(minutes: 6),
+          Duration(minutes: 13),
+        ]) {
+          final wake = at(replay);
+          await wake.newestShown('community');
+          expect(await wake.claim('community', _id(1), ahead), isFalse);
+          expect(await at(replay).newestShown('community'), now);
+        }
+      },
+    );
+
+    test(
+      'leaves an ordinary message two files, as a won claim lists them',
+      () async {
+        const count = 20;
+        for (var n = 1; n <= count; n++) {
+          final sent = now.subtract(Duration(seconds: n));
+          expect(await open().claim('community', _id(n), sent), isTrue);
+          expect(await open().claim('community', _id(n), sent), isFalse);
+        }
+        final files = [
+          for (final entry in directory.listSync(recursive: true))
+            if (entry is File) entry,
+        ];
+        expect(files, hasLength(2 * count));
+      },
+    );
+  });
+
+  group('a claim lost at or below the watermark read at wake start', () {
+    final recorded = now.subtract(const Duration(minutes: 5));
+    Iterable<String> files() => [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+    Future<void> setUpRecord() async {
+      expect(await open().claim('community', _id(1), now), isTrue);
+      await open().recordShown('community', _id(2), recorded);
+    }
+
+    test('writes nothing more', () async {
+      await setUpRecord();
+      final wake = open();
+      expect(await wake.newestShown('community'), now);
+      expect(await wake.claim('community', _id(2), recorded), isFalse);
+      expect(files(), hasLength(3));
+    });
+
+    test('still writes its watermark with no watermark read', () async {
+      await setUpRecord();
+      expect(await open().claim('community', _id(2), recorded), isFalse);
+      expect(
+        files().where((name) => name == 'w-${_name(recorded, 2)}'),
+        hasLength(1),
+      );
+    });
+
+    test('in one community does not skip a claim in another', () async {
+      await setUpRecord();
+      final other = now.subtract(const Duration(minutes: 1));
+      final wake = open();
+      expect(await wake.claim('another', _id(3), now), isTrue);
+      await wake.recordShown('another', _id(4), other);
+      expect(await wake.newestShown('community'), now);
+      expect(await wake.claim('another', _id(4), other), isFalse);
+      expect(
+        files().where((name) => name == 'w-${_name(other, 4)}'),
+        hasLength(1),
+      );
+    });
+
+    test('above the watermark still writes its watermark', () async {
+      await setUpRecord();
+      final later = now.add(const Duration(minutes: 1));
+      final wake = DirectoryShownMessageStore(directory, now: () => later);
+      expect(await wake.newestShown('community'), now);
+      await wake.recordShown('community', _id(3), later);
+      expect(await wake.claim('community', _id(3), later), isFalse);
+      expect(await wake.newestShown('community'), later);
+    });
+  });
+
+  group('stale records', () {
+    final stale = now.subtract(const Duration(minutes: 30));
+    Iterable<String> files() => [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+    int left(Iterable<int> ids) =>
+        files().where((name) => ids.any((n) => name.endsWith(_id(n)))).length;
+
+    test('are pruned on the next wake when every claim lost', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      // Received in the app after the wake, long after it was sent.
+      await store.recordShown('community', _id(2), stale);
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isFalse,
+      );
+      expect(left([2]), 1);
+
+      await open().newestShown('community');
+      expect(left([2]), 0);
+    });
+
+    test('are pruned a bounded number at a time', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      final ids = [for (var n = 2; n < 302; n++) n];
+      for (final n in ids) {
+        await store.recordShown('community', _id(n), stale);
+      }
+
+      await open().newestShown('community');
+      expect(left(ids), 300 - DirectoryShownMessageStore.maxPrunedPerWake);
+      await open().newestShown('community');
+      expect(left(ids), 0);
+    });
+
+    for (final watermark in [true, false]) {
+      test('left by a long foreground session are pruned over later wakes and '
+          'not listed by won claims, with${watermark ? '' : ' no'} watermark '
+          'before them', () async {
+        const budget = DirectoryShownMessageStore.maxPrunedPerWake;
+        final store = open();
+        if (watermark) {
+          expect(
+            await store.claim(
+              'community',
+              _id(1),
+              now.subtract(const Duration(minutes: 1)),
+            ),
+            isTrue,
+          );
+        }
+        // Received in the app over the hours before the next wake.
+        final ids = [for (var n = 2; n < 2 + 3 * budget; n++) n];
+        for (final n in ids) {
+          await store.recordShown(
+            'community',
+            _id(n),
+            now.add(Duration(seconds: 15 * n)),
+          );
+        }
+        final later = now.add(const Duration(hours: 5));
+        final wake = DirectoryShownMessageStore(directory, now: () => later);
+        await wake.newestShown('community');
+        expect(left(ids), 3 * budget);
+        final overrides = _StuckOverrides();
+        final won = await IOOverrides.runWithIOOverrides(
+          () => Future.wait([
+            for (var n = 0; n < 20; n++)
+              wake.claim(
+                'community',
+                _id(10000 + n),
+                later.subtract(Duration(seconds: n)),
+              ),
+          ]),
+          overrides,
+        );
+        expect(won, everyElement(isTrue));
+        expect(
+          overrides.listed.where((name) => name.startsWith('c-')),
+          isEmpty,
+        );
+        expect(left(ids), 3 * budget);
+        // A recorded message not yet pruned still stops a claim.
+        final unpruned = ids.firstWhere(
+          (n) => files().any((name) => name.endsWith(_id(n))),
+        );
+        expect(
+          await wake.claim(
+            'community',
+            _id(unpruned),
+            now.add(Duration(seconds: 15 * unpruned)),
+          ),
+          isFalse,
+        );
+        for (var i = 0; i < 4 && left(ids) > 0; i++) {
+          await DirectoryShownMessageStore(
+            directory,
+            now: () => later,
+          ).newestShown('community');
+        }
+        expect(left(ids), 0);
+      });
+    }
+
+    test('in a store written before watermarks had their own directory still '
+        'count', () async {
+      final community = Directory(
+        '${directory.path}/${sha256.convert('community'.codeUnits)}',
+      )..createSync();
+      final newest = now.subtract(const Duration(minutes: 1));
+      final replayed = now.subtract(const Duration(minutes: 10));
+      for (final name in [
+        'c-${_name(newest, 1)}',
+        'w-${_name(newest, 1)}',
+        'c-${_name(replayed, 2)}',
+        'w-${_name(replayed, 2)}',
+      ]) {
+        File('${community.path}/$name').createSync();
+      }
+      final history = now.subtract(const Duration(minutes: 31));
+      // With no wake start before it, a claim lists them itself.
+      expect(await open().claim('community', _id(3), history), isFalse);
+
+      final wake = open();
+      expect(await wake.newestShown('community'), newest);
+      expect(await wake.claim('community', _id(2), replayed), isFalse);
+      expect(await wake.claim('community', _id(4), history), isFalse);
+      expect(await wake.claim('community', _id(5), now), isTrue);
+    });
+
+    test('recorded by the app with no wake are trimmed to the newest, a '
+        'bounded number at a time', () async {
+      const kept = DirectoryShownMessageStore.maxRecorded;
+      const budget = DirectoryShownMessageStore.maxPrunedPerWake;
+      final community = Directory(
+        '${directory.path}/${sha256.convert('community'.codeUnits)}',
+      );
+      Directory('${community.path}/w').createSync(recursive: true);
+      File('${community.path}/w/w-${_name(stale, 1)}').createSync();
+      File('${community.path}/a-${_name(stale, 1)}').createSync();
+      final ids = [for (var n = 2; n < 2 + kept + 600; n++) n];
+      for (final n in ids) {
+        File(
+          '${community.path}/c-${_name(now.add(Duration(seconds: n)), n)}',
+        ).createSync();
+      }
+      final store = DirectoryShownMessageStore(directory, now: () => now);
+      var before = left(ids);
+      while (before > kept) {
+        await store.trimRecorded('community');
+        final after = left(ids);
+        expect(before - after, lessThanOrEqualTo(budget));
+        expect(after, lessThan(before));
+        before = after;
+      }
+      expect(left(ids), kept);
+      expect(left(ids.skip(600)), kept);
+      expect(left([1]), 2);
+    });
+
+    test('are pruned past one that cannot be deleted', () async {
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      final ids = [for (var n = 2; n < 14; n++) n];
+      for (final n in ids) {
+        await store.recordShown(
+          'community',
+          _id(n),
+          stale.subtract(Duration(seconds: n)),
+        );
+      }
+      await IOOverrides.runWithIOOverrides(
+        () => open().newestShown('community'),
+        _StuckOverrides(_id(2)),
+      );
+      expect(left(ids), 1);
+      expect(left([2]), 1);
+    });
+
+    test('past one that cannot be deleted still keep a won claim to its '
+        'window', () async {
+      expect(await open().claim('community', _id(1), now), isTrue);
+      await open().recordShown('community', _id(2), stale);
+      // Older than the window: shown and pruned before, now fetched again.
+      final won = await IOOverrides.runWithIOOverrides(
+        () => open().claim(
+          'community',
+          _id(3),
+          now.subtract(const Duration(minutes: 31)),
+        ),
+        _StuckOverrides(_id(2)),
+      );
+      expect(won, isFalse);
+    });
   });
 }

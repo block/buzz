@@ -14,6 +14,7 @@ import '../relay/relay_session.dart';
 import '../relay/signed_event_relay.dart';
 import 'android_push_keystore.dart';
 import 'dev_push_lease.dart';
+import 'foreground_shown_recorder.dart';
 import 'push_bridge.dart';
 import 'push_lease_revocation_outbox.dart';
 import 'push_relay_capability_provider.dart';
@@ -286,6 +287,7 @@ class BuzzPushBootstrap extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final inputs = ref.watch(_pushInputsProvider);
     ref.watch(buzzPushSetupStatusProvider);
+    ref.watch(foregroundShownRecorderProvider);
     final failures = useRef(0);
     useEffect(() {
       if (!inputs.hasError) {
