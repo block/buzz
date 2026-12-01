@@ -1096,11 +1096,16 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         .await
         .expect("insert");
     }
-    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
-        .bind(late.as_uuid())
-        .execute(db.pool())
-        .await
-        .expect("unqueue the live writes");
+    // Unqueue its writes and forget any backfill a pass already ran, which
+    // may have completed while the community was still empty.
+    sqlx::query(
+        "WITH unqueued AS (DELETE FROM search_outbox WHERE community_id = $1) \
+         DELETE FROM search_backfill WHERE community_id = $1",
+    )
+    .bind(late.as_uuid())
+    .execute(db.pool())
+    .await
+    .expect("unqueue the community's messages");
     tokio::time::timeout(Duration::from_secs(30), async {
         while remaining().as_deref() != Some("1") {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1115,6 +1120,103 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         "no series per community"
     );
     indexer.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// A backfill that runs out of candidates, because each was fenced for
+/// deletion between being chosen and admitted, does not report every
+/// backfill complete while a later community still has messages to queue.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn backfill_out_of_candidates_still_counts_the_rest() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned backfill records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+
+    let db = unsynced_db().await;
+    let (index, _) = sync_index().await;
+    let keys = Keys::generate();
+    for n in 0..9 {
+        let community = search_suite::mk_community(db.pool(), &format!("c{n}.example")).await;
+        db.insert_event(community, &message(&keys, "pending"), None)
+            .await
+            .expect("insert");
+    }
+    // The communities in the order the backfill chooses them.
+    let order: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM communities c LEFT JOIN search_backfill b ON b.community_id = c.id \
+         WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL AND b.completed_at IS NULL \
+         ORDER BY b.updated_at NULLS FIRST, c.id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("candidates");
+    assert_eq!(order.len(), 9, "only this test's communities are pending");
+    let key = |id: Uuid| buzz_db::deletion::community_deletion_lock_key(CommunityId::from_uuid(id));
+    // Hold a community's deletion lock, as a deletion fencing it does.
+    let hold = |id: Uuid| {
+        let pool = db.pool().clone();
+        let key = key(id);
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .expect("deletion lock");
+            tx
+        }
+    };
+    let waiting_on = |id: Uuid| {
+        let pool = db.pool().clone();
+        let key = key(id);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted \
+                     AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&key)
+                .fetch_one(&pool)
+                .await
+                .expect("lock waiters")
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the backfill waits to admit the community");
+        }
+    };
+
+    let mut held = hold(order[0]).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let backfill = tokio::spawn(async move { indexer.backfill().await });
+    // Fence each of the first eight just after the backfill chose it.
+    for n in 0..8 {
+        waiting_on(order[n]).await;
+        sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+            .bind(order[n])
+            .execute(&mut *held)
+            .await
+            .expect("fence");
+        let next = hold(order[n + 1]).await;
+        held.commit().await.expect("commit fence");
+        held = next;
+    }
+    held.rollback().await.expect("release the ninth");
+    assert_eq!(backfill.await.expect("join").expect("backfill"), 0);
+    let remaining = scrape.render().lines().find_map(|line| {
+        line.strip_prefix("buzz_search_backfill_remaining_communities ")
+            .map(str::to_owned)
+    });
+    assert_eq!(
+        remaining.as_deref(),
+        Some("1"),
+        "the ninth still has messages"
+    );
     index.delete().await.expect("delete index");
 }
 

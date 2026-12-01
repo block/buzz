@@ -229,10 +229,8 @@ impl Indexer {
         } else {
             self.backfill_bound
         };
-        let mut finished = false;
         while search_backfill::outbox_below(pool, bound).await? {
             let Some(step) = search_backfill::step(pool, self.batch_size, &[]).await? else {
-                finished = true;
                 break;
             };
             metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
@@ -243,12 +241,10 @@ impl Indexer {
             }
             queued += step.queued;
         }
-        // Set the gauge every pass, so the exporter never drops it as idle.
-        if finished {
-            metrics::gauge!("buzz_search_backfill_remaining_communities").set(0.0);
-        } else {
-            self.publish_backfill_progress().await;
-        }
+        // Count every pass, so the exporter never drops the gauge as idle. A
+        // step that found nothing is not proof every backfill is complete: it
+        // also gives up after communities fenced while it chose them.
+        self.publish_backfill_progress().await;
         Ok(queued)
     }
 
@@ -540,9 +536,7 @@ impl Indexer {
     }
 
     /// Set `buzz_search_backfill_remaining_communities` from stored progress:
-    /// on taking the lease, after clearing progress, and after a backfill that
-    /// stopped at the outbox bound. A backfill that finds nothing left sets it
-    /// to zero without counting.
+    /// on taking the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
         match search_backfill::remaining(self.db.pool()).await {
             Ok(remaining) => {
