@@ -76,6 +76,45 @@ void main() {
       expect(result.notifications.map((n) => n.eventId), [missed.id]);
     });
 
+    test('past the bound on its records still does not notify, and a '
+        'message it never received still does', () async {
+      const kept = DirectoryShownMessageStore.maxRecorded;
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      // Received in the app over days during which no wake ran.
+      final store = fixture.openStore();
+      for (var n = 0; n < kept + 600; n++) {
+        await store.recordShown(
+          relay.communityId,
+          n.toRadixString(16).padLeft(64, '0'),
+          pushWakeClock.subtract(Duration(minutes: 30 + n)),
+        );
+      }
+      final seen = relay.message(
+        dm,
+        friend,
+        'seen in the app',
+        age: const Duration(minutes: 1),
+      );
+      final missed = relay.message(dm, friend, 'arrived with the app closed');
+
+      final recording = appRecorder(relay)..observe(seen);
+      await recording.idle;
+      final claims = [
+        for (final entry in directory.listSync(recursive: true))
+          if (entry is File && entry.uri.pathSegments.last.startsWith('c-'))
+            entry,
+      ];
+      expect(
+        claims.length,
+        lessThanOrEqualTo(kept + DirectoryShownMessageStore.maxPrunedPerWake),
+      );
+      final result = await fixture.wake();
+
+      expect(result.notifications.map((n) => n.eventId), [missed.id]);
+    });
+
     test('does not hide an older one it never received', () async {
       final relay = fixture.addCommunity();
       final dm = relay.dmChannel();

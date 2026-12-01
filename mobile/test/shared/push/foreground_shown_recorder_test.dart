@@ -173,6 +173,31 @@ void main() {
     expect(claims, [seen.id]);
   });
 
+  test('keeps a bounded record when no wake ever runs', () async {
+    const kept = DirectoryShownMessageStore.maxRecorded;
+    final direct = relay.message(dm, friend, 'hello');
+    final recording = recorder();
+    for (var n = 0; n < kept + 600; n++) {
+      recording.observe(
+        NostrEvent.fromJson({
+          ...direct.toJson(),
+          'id': n.toRadixString(16).padLeft(64, '0'),
+          'created_at': direct.createdAt - kept - 600 + n,
+        }),
+      );
+    }
+    await recording.idle;
+    final claims = [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File && entry.uri.pathSegments.last.startsWith('c-'))
+          entry,
+    ];
+    expect(
+      claims.length,
+      lessThanOrEqualTo(kept + DirectoryShownMessageStore.maxPrunedPerWake),
+    );
+  });
+
   test('a store that fails is reported once, and every message is tried '
       'again', () async {
     final reporter = RecordingDiagnostics();

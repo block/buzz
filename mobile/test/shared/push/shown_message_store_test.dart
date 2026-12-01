@@ -459,6 +459,36 @@ void main() {
       expect(await wake.claim('community', _id(5), now), isTrue);
     });
 
+    test('recorded by the app with no wake are trimmed to the newest, a '
+        'bounded number at a time', () async {
+      const kept = DirectoryShownMessageStore.maxRecorded;
+      const budget = DirectoryShownMessageStore.maxPrunedPerWake;
+      final community = Directory(
+        '${directory.path}/${sha256.convert('community'.codeUnits)}',
+      );
+      Directory('${community.path}/w').createSync(recursive: true);
+      File('${community.path}/w/w-${_name(stale, 1)}').createSync();
+      File('${community.path}/a-${_name(stale, 1)}').createSync();
+      final ids = [for (var n = 2; n < 2 + kept + 600; n++) n];
+      for (final n in ids) {
+        File(
+          '${community.path}/c-${_name(now.add(Duration(seconds: n)), n)}',
+        ).createSync();
+      }
+      final store = DirectoryShownMessageStore(directory, now: () => now);
+      var before = left(ids);
+      while (before > kept) {
+        await store.trimRecorded('community');
+        final after = left(ids);
+        expect(before - after, lessThanOrEqualTo(budget));
+        expect(after, lessThan(before));
+        before = after;
+      }
+      expect(left(ids), kept);
+      expect(left(ids.skip(600)), kept);
+      expect(left([1]), 2);
+    });
+
     test('are pruned past one that cannot be deleted', () async {
       final store = open();
       expect(

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 
 /// How far before the newest shown message a message may be and still be
@@ -152,6 +153,20 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// What is left of each community's [maxPrunedPerWake], reset by
   /// [newestShown].
   final _pruneBudget = <String, int>{};
+
+  /// The most claim markers [recordShown] keeps for one community. Only a
+  /// wake prunes by age, and Android drops every wake while notifications are
+  /// off, so the app's records need a bound of their own. A message beyond it
+  /// may notify again, as it would with no record.
+  static const maxRecorded = 2048;
+
+  /// How many records [recordShown] made for each community since its last
+  /// [trimRecorded]. The first record trims, then every [maxPrunedPerWake]th.
+  final _sinceTrim = <String, int>{};
+
+  /// Each community's last [trimRecorded], so the next one lists only after
+  /// it, and two trims in a burst don't delete the same markers.
+  final _trimming = <String, Future<void>>{};
 
   static int _seconds(DateTime time) =>
       (time.millisecondsSinceEpoch ~/ 1000).clamp(0, _maxMarkerSeconds);
@@ -358,6 +373,34 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       ).create(exclusive: true);
     } on PathExistsException {
       // A wake claimed it first.
+    }
+    final since = _sinceTrim[community];
+    if (since != null && since < maxPrunedPerWake - 1) {
+      _sinceTrim[community] = since + 1;
+      return;
+    }
+    _sinceTrim[community] = 0;
+    final previous = _trimming[community] ?? Future<void>.value();
+    final trimming = _trimming[community] = previous
+        .catchError((Object _) {})
+        .then((_) => trimRecorded(community));
+    await trimming;
+  }
+
+  /// Deletes the oldest claim markers of [community] beyond the newest
+  /// [maxRecorded], at most [maxPrunedPerWake] at a time, and touches no
+  /// watermark or accounting marker. Deleting a claim marker can only let a
+  /// later claim win, and a won claim still checks its window, so this is
+  /// safe while a wake runs.
+  @visibleForTesting
+  Future<void> trimRecorded(String community) async {
+    final claims = [
+      for (final marker in await _markers(_directory(community)))
+        if (marker.kind == 'c') marker,
+    ]..sort((a, b) => a.seconds.compareTo(b.seconds));
+    final excess = claims.length - maxRecorded;
+    for (final marker in claims.take(excess.clamp(0, maxPrunedPerWake))) {
+      await _delete(marker.file);
     }
   }
 }
