@@ -8718,15 +8718,22 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
             .expect("bindings");
-        let error =
-            run_behind_events_lock_past_cap(&db, &admin, probe_db.name(), store.purge_postgres(&token))
-                .await
-                .expect_err("a purge batch stays under the writer cap");
+        let error = run_behind_events_lock_past_cap(
+            &db,
+            &admin,
+            probe_db.name(),
+            store.purge_postgres(&token),
+        )
+        .await
+        .expect_err("a purge batch stays under the writer cap");
         let DbError::Sqlx(sqlx_error) = &error else {
             panic!("unexpected error: {error:?}");
         };
         assert_eq!(
-            sqlx_error.as_database_error().and_then(|e| e.code()).as_deref(),
+            sqlx_error
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
             Some("57014"),
             "unexpected error: {error:?}"
         );
@@ -10186,8 +10193,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("park the purge at the users batch");
         let purge_name = format!("batched-purge-{}", Uuid::new_v4().simple());
-        let purge_store = Db::from_pool(crate::test_support::named_pool(&purge_name).await)
-            .deletion_store();
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool(&purge_name).await).deletion_store();
         let purge_token = token.clone();
         let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
         crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
@@ -10195,7 +10202,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let migration_name = format!("batched-purge-migration-{}", Uuid::new_v4().simple());
         let migration_pool = crate::test_support::named_pool(&migration_name).await;
         let migration = tokio::spawn(async move {
-            let mut conn = migration_pool.acquire().await.expect("migration connection");
+            let mut conn = migration_pool
+                .acquire()
+                .await
+                .expect("migration connection");
             sqlx::query("SELECT pg_advisory_lock($1)")
                 .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
                 .execute(&mut *conn)
