@@ -261,6 +261,21 @@ void main() {
     ]);
   });
 
+  test('a relay origin drops only its scheme\'s default port', () {
+    expect(
+      canonicalBuzzPushRelayOrigin('wss://relay.example:443'),
+      'wss://relay.example',
+    );
+    expect(
+      canonicalBuzzPushRelayOrigin('ws://relay.example:80'),
+      'ws://relay.example',
+    );
+    expect(
+      canonicalBuzzPushRelayOrigin('wss://relay.example:8443'),
+      'wss://relay.example:8443',
+    );
+  });
+
   test('community removal journals one precise lease address', () async {
     final outbox = _outbox(
       storage: storage,

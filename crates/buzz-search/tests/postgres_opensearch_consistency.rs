@@ -928,7 +928,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
                 .expect("ensure user");
             community_authors.push(keys);
         }
-        // One author is an agent, so author_is_agent is checked both ways.
+        // One author is an agent, so the author's owner is checked both ways.
         // Its owner never writes: deleting the owner's account deletes the
         // agent's messages too, concurrently with the agent's own writer.
         let owner = Keys::generate();
@@ -1131,14 +1131,14 @@ struct Expected {
     author: String,
     channel: Option<String>,
     channel_type: Option<String>,
-    author_is_agent: bool,
+    author_owner: Option<String>,
     thread_root: Option<String>,
     mentions: Vec<String>,
     created_at: i64,
     content: String,
 }
 
-/// id, kind, pubkey, channel, created_at, channel type, agent, thread root,
+/// id, kind, pubkey, channel, created_at, channel type, agent owner, thread root,
 /// mentions, content.
 type ExpectedRow = (
     Vec<u8>,
@@ -1147,7 +1147,7 @@ type ExpectedRow = (
     Option<Uuid>,
     i64,
     Option<String>,
-    bool,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
     Vec<String>,
     String,
@@ -1160,7 +1160,7 @@ type LatestEdit = (i64, Vec<u8>, String);
 async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<String, Expected> {
     let rows: Vec<ExpectedRow> = sqlx::query_as(
         "SELECT e.id, e.kind, e.pubkey, e.channel_id, extract(epoch FROM e.created_at)::bigint, \
-                    c.channel_type::text, (u.agent_owner_pubkey IS NOT NULL), t.root_event_id, \
+                    c.channel_type::text, u.agent_owner_pubkey, t.root_event_id, \
                     ARRAY(SELECT m.pubkey_hex::text FROM event_mentions m \
                           WHERE m.community_id = e.community_id AND m.event_id = e.id \
                           ORDER BY 1), \
@@ -1228,7 +1228,7 @@ async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<Str
                         author: hex::encode(pubkey),
                         channel: channel.map(|channel| channel.to_string()),
                         channel_type,
-                        author_is_agent: agent,
+                        author_owner: agent.map(hex::encode),
                         thread_root: root.map(hex::encode),
                         mentions,
                         created_at,
@@ -1356,7 +1356,8 @@ async fn verify(db: &Db, world: &World, prefix: &str) -> Vec<String> {
                 "author": row.author,
                 "channel": row.channel,
                 "channel_type": row.channel_type,
-                "author_is_agent": row.author_is_agent,
+                "author_is_agent": row.author_owner.is_some(),
+                "author_owner": row.author_owner,
                 "thread_root": row.thread_root,
                 "mentions": row.mentions,
                 "created_at": row.created_at,
