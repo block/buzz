@@ -1,15 +1,16 @@
 //! Runtime support for `#[datastore_span]`; not a public API.
 //!
 //! Every field here is written to the span exactly once, when the operation
-//! finishes. A second `Span::record` of a field does not replace the first in
-//! exported traces: tracing-opentelemetry appends another attribute with the
-//! same key, so a span could claim both `writer` and `reader`. Route
-//! decisions therefore go to a slot scoped to the innermost datastore span,
-//! where a later decision (a writer re-run after a replica failure) replaces
-//! an earlier one, and the slot is recorded once at the end.
+//! finishes or is dropped unfinished. A second `Span::record` of a field does
+//! not replace the first in exported traces: tracing-opentelemetry appends
+//! another attribute with the same key, so a span could claim both `writer`
+//! and `reader`. Route decisions therefore go to a slot scoped to the
+//! innermost datastore span, where a later decision (a writer re-run after a
+//! replica failure) replaces an earlier one, and the slot is recorded once at
+//! the end.
 
-use std::cell::Cell;
 use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::DatastoreSpanError;
 use crate::DbPoolRole;
@@ -29,8 +30,21 @@ pub struct Route {
     admission_expired: bool,
 }
 
+/// The innermost datastore span's route slot. Shared with that span's
+/// [`RouteOnDrop`], which records it even if the operation is cancelled.
+type RouteSlot = Arc<Mutex<Option<Route>>>;
+
 tokio::task_local! {
-    static ROUTE: Cell<Option<Route>>;
+    static ROUTE: RouteSlot;
+}
+
+fn read_slot(slot: &RouteSlot) -> Option<Route> {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn update_slot(slot: &RouteSlot, update: impl FnOnce(Option<Route>) -> Option<Route>) {
+    let mut route = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    *route = update(*route);
 }
 
 /// Record that the innermost enclosing `#[datastore_span]` was served by
@@ -39,12 +53,14 @@ tokio::task_local! {
 /// span it does nothing.
 pub(crate) fn set_route(pool: DbPoolRole, decision: &'static str, reason: &'static str) {
     let _ = ROUTE.try_with(|slot| {
-        slot.set(Some(Route {
-            pool,
-            decision,
-            reason,
-            admission_expired: false,
-        }))
+        update_slot(slot, |_| {
+            Some(Route {
+                pool,
+                decision,
+                reason,
+                admission_expired: false,
+            })
+        })
     });
 }
 
@@ -54,35 +70,64 @@ pub(crate) fn set_route(pool: DbPoolRole, decision: &'static str, reason: &'stat
 /// [`set_route`]; a later route decision clears the mark.
 pub(crate) fn mark_admission_expired() {
     let _ = ROUTE.try_with(|slot| {
-        slot.set(slot.get().map(|route| Route {
-            admission_expired: true,
-            ..route
-        }))
+        update_slot(slot, |route| {
+            route.map(|route| Route {
+                admission_expired: true,
+                ..route
+            })
+        })
     });
 }
 
 /// Run one datastore operation with its own route slot, returning the route
-/// it recorded, if any.
+/// it recorded, if any, and record that route on `span` (see
+/// [`record_route`]) exactly once: when the operation finishes, or when it is
+/// dropped unfinished. A cancelled read (a sibling filter failed, the client
+/// went away) therefore still exports the pool it was using.
 ///
 /// The operation is boxed before it is wrapped. Unboxed, every datastore
 /// span would add the whole operation's state plus the task-local scope to
 /// its caller's future, and debug builds of deeply nested operations
 /// overflow a 2 MiB test-thread stack.
 #[doc(hidden)]
-pub fn scoped<F: Future>(operation: F) -> impl Future<Output = (F::Output, Option<Route>)> {
+pub fn scoped<F: Future>(
+    operation: F,
+    span: &tracing::Span,
+    default_pool: &'static str,
+) -> impl Future<Output = (F::Output, Option<Route>)> {
     let operation = Box::pin(operation);
-    ROUTE.scope(Cell::new(None), async move {
+    let slot = RouteSlot::default();
+    let on_drop = RouteOnDrop {
+        span: span.clone(),
+        default_pool,
+        slot: Arc::clone(&slot),
+    };
+    ROUTE.scope(slot, async move {
+        // Owned by this future, so it drops when the operation finishes or
+        // when the caller drops the operation.
+        let on_drop = on_drop;
         let output = operation.await;
-        let route = ROUTE.with(Cell::get);
-        (output, route)
+        (output, read_slot(&on_drop.slot))
     })
+}
+
+/// Records a datastore span's route when its operation ends, however it ends.
+struct RouteOnDrop {
+    span: tracing::Span,
+    default_pool: &'static str,
+    slot: RouteSlot,
+}
+
+impl Drop for RouteOnDrop {
+    fn drop(&mut self) {
+        record_route(&self.span, self.default_pool, read_slot(&self.slot));
+    }
 }
 
 /// Record `db.pool.role`, and for a routed operation `db.route.decision`
 /// and `db.route.reason`, on `span`. `default_pool` is the macro's `pool`
 /// argument, used when no route was recorded.
-#[doc(hidden)]
-pub fn record_route(span: &tracing::Span, default_pool: &'static str, route: Option<Route>) {
+fn record_route(span: &tracing::Span, default_pool: &'static str, route: Option<Route>) {
     match route {
         Some(route) => {
             span.record("db.pool.role", route.pool.as_str());

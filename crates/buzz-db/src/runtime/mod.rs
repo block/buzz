@@ -2415,6 +2415,13 @@ mod span_route_tests {
         routed(&[("replica", "covered")]).await
     }
 
+    #[datastore_span(name = "cancelled_test", system = "postgresql")]
+    async fn routed_then_pending() -> crate::Result<()> {
+        crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "covered");
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
     /// Every value a span field was given, with the name of the span it was
     /// given to.
     type NamedRecords = Arc<Mutex<Vec<(String, String, String)>>>;
@@ -2492,6 +2499,33 @@ mod span_route_tests {
             );
             value
         }
+    }
+
+    /// A routed read dropped before it finishes (its history request failed
+    /// on a sibling filter, or the client went away) still exports the pool
+    /// and route it was using, each exactly once, and no error. Fails if the
+    /// route is recorded only after the operation completes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_operation_records_its_route_once() {
+        let ((), fields) = named_records(async {
+            let mut read = Box::pin(routed_then_pending());
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            drop(read);
+        })
+        .await;
+        assert_eq!(
+            fields.once("cancelled_test", "db.pool.role"),
+            Some("reader")
+        );
+        assert_eq!(
+            fields.once("cancelled_test", "db.route.decision"),
+            Some("replica")
+        );
+        assert_eq!(
+            fields.once("cancelled_test", "db.route.reason"),
+            Some("covered")
+        );
+        assert_eq!(fields.once("cancelled_test", "error.type"), None);
     }
 
     /// A lazy reader pool whose server accepts TCP and never answers, so every

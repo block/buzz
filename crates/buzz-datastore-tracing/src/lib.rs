@@ -193,15 +193,10 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
         let __buzz_datastore_started_7f3a9c = ::std::time::Instant::now();
         let (#result, __buzz_datastore_route_7f3a9c): (#return_type, _) =
             ::tracing::Instrument::instrument(
-                ::buzz_db::datastore_span::scoped(async #original_body),
+                ::buzz_db::datastore_span::scoped(async #original_body, &#span, #pool),
                 #span.clone(),
             )
             .await;
-        ::buzz_db::datastore_span::record_route(
-            &#span,
-            #pool,
-            __buzz_datastore_route_7f3a9c,
-        );
         #record_error
         let __buzz_datastore_outcome_7f3a9c = #outcome;
         let __buzz_datastore_elapsed_7f3a9c = __buzz_datastore_started_7f3a9c.elapsed();
