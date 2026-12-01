@@ -72,6 +72,11 @@ class ForegroundShownRecorder {
 
   final _pending = <Future<void>>{};
 
+  /// The relay session does not check live event ids, and the store rejects
+  /// one that is not an event id. Skipped here, so a malformed event does not
+  /// use up the one report a real storage failure needs.
+  static final _eventId = RegExp(r'^[0-9a-f]{64}$');
+
   /// Completes when every record started so far has finished.
   @visibleForTesting
   Future<void> get idle => Future.wait(_pending.toList());
@@ -83,6 +88,7 @@ class ForegroundShownRecorder {
     if (event.channelId == null) return;
     if (!subscriptions.any((s) => pushSubscriptionMatches(s, event))) return;
     final id = event.id;
+    if (!_eventId.hasMatch(id)) return;
     if (!_handled.add(id)) return;
     if (_handled.length > _handledMax) _handled.remove(_handled.first);
     final createdAt = DateTime.fromMillisecondsSinceEpoch(

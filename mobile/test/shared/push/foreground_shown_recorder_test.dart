@@ -1,11 +1,15 @@
 import 'dart:io';
 
+import 'package:buzz/shared/community/community.dart';
+import 'package:buzz/shared/community/community_provider.dart';
 import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/push/foreground_shown_recorder.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
+import 'package:buzz/shared/relay/relay_provider.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -230,6 +234,120 @@ void main() {
     expect(opens, 2);
   });
 
+  test('ignores a live event whose id is not an event id', () async {
+    final reporter = RecordingDiagnostics();
+    final recording = recorder(reporter: reporter);
+    final direct = relay.message(dm, friend, 'hello');
+
+    recording.observe(
+      NostrEvent.fromJson({...direct.toJson(), 'id': 'not-an-event-id'}),
+    );
+    await recording.idle;
+
+    expect(reporter.errors, isEmpty);
+  });
+
+  group('the provider', () {
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    /// Keeps the provider alive with [active] as the active community, and
+    /// returns the claims its store records as `community id`.
+    Future<
+      ({
+        List<String> claims,
+        Future<void> Function(Community) switchTo,
+        Future<void> Function(NostrEvent) deliver,
+      })
+    >
+    install(Community active) async {
+      // The app's foreground state follows the binding's lifecycle.
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final claims = <String>[];
+      final session = RelaySessionNotifier();
+      final container = ProviderContainer(
+        overrides: [
+          relaySessionProvider.overrideWith(() => session),
+          activeCommunityProvider.overrideWith((ref) async => active),
+          myPubkeyProvider.overrideWith((ref) {
+            ref.watch(activeCommunityProvider);
+            return active.pubkey;
+          }),
+          shownMessageStoreOpenerProvider.overrideWithValue(
+            () async => _CommunityStore(claims),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final subscription = container.listen(
+        foregroundShownRecorderProvider,
+        (_, _) {},
+      );
+      addTearDown(subscription.close);
+      var subscriptions = 0;
+      Future<void> switchTo(Community community) async {
+        active = community;
+        container.invalidate(activeCommunityProvider);
+        await container.read(activeCommunityProvider.future);
+        await pumpEventQueue();
+        // A switch restarts the session, which drops its subscriptions.
+        final subscribe = session.subscribe(
+          NostrFilter(kinds: EventKind.channelEventKinds, limit: 0),
+          (_) {},
+        );
+        session.debugHandleMessage(['EOSE', 'l-${++subscriptions}']);
+        addTearDown(await subscribe);
+      }
+
+      await switchTo(active);
+      return (
+        claims: claims,
+        switchTo: switchTo,
+        deliver: (NostrEvent event) async {
+          session.debugHandleMessage([
+            'EVENT',
+            'l-$subscriptions',
+            event.toJson(),
+          ]);
+          session.debugFlushEventBuffer();
+          await pumpEventQueue();
+        },
+      );
+    }
+
+    test('records on Android while push is on, and moves with the active '
+        'community', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final other = fixture.addCommunity();
+      final otherDm = other.dmChannel();
+      final otherFriend = other.person('Other friend');
+      final app = await install(relay.community);
+
+      final first = relay.message(dm, friend, 'one');
+      await app.deliver(first);
+      await app.switchTo(other.community);
+      final second = other.message(otherDm, otherFriend, 'two');
+      await app.deliver(second);
+      await app.switchTo(
+        other.community.copyWith(pushNotificationsEnabled: false),
+      );
+      await app.deliver(other.message(otherDm, otherFriend, 'push off'));
+
+      expect(app.claims, [
+        '${relay.communityId} ${first.id}',
+        '${other.communityId} ${second.id}',
+      ]);
+    });
+
+    test('records nothing on iOS', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final app = await install(relay.community);
+
+      await app.deliver(relay.message(dm, friend, 'hello'));
+
+      expect(app.claims, isEmpty);
+    });
+  });
+
   test(
     'records an event the session delivers to a live subscription',
     () async {
@@ -285,4 +403,25 @@ class _RecordingStore implements ShownMessageStore {
     if (fail-- > 0) throw StateError('storage full');
     claims.add(eventId);
   }
+}
+
+class _CommunityStore implements ShownMessageStore {
+  _CommunityStore(this.claims);
+
+  /// Each record, as `community id`.
+  final List<String> claims;
+
+  @override
+  Future<DateTime?> newestShown(String community) async => null;
+
+  @override
+  Future<bool> claim(String community, String eventId, DateTime createdAt) =>
+      throw UnimplementedError('the app never claims');
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) async => claims.add('$community $eventId');
 }
