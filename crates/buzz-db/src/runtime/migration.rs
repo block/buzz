@@ -879,6 +879,10 @@ mod postgres_tests {
     /// migrations from adding any.
     const LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 104;
 
+    /// The last migration that writes rows. docs/database.md Rule 3 forbids
+    /// later migrations from writing any.
+    const LAST_MIGRATION_WITH_DATA_WRITES: i64 = 55;
+
     /// The words of `sql` as `(line, WORD)`, read the way PostgreSQL reads
     /// them. `--` and nested `/* */` comments are whitespace. Quoted
     /// identifiers and string literals are data, except a literal passed to
@@ -1021,6 +1025,98 @@ mod postgres_tests {
             found.extend(construct.map(|construct| (*line, construct)));
         }
         found
+    }
+
+    /// Each `(line, statement)` in `sql` that writes rows, which
+    /// docs/database.md Rule 3 forbids in a migration: `UPDATE … SET`,
+    /// `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows do not
+    /// come from a `VALUES` list or `DEFAULT VALUES`, and `CREATE TABLE … AS`
+    /// or `CREATE MATERIALIZED VIEW`, which fill a table from existing rows.
+    /// Constant seed rows (`INSERT … VALUES`) are schema and pass. Privileges
+    /// (`GRANT UPDATE ON`), row locks (`FOR UPDATE`) and referential actions
+    /// (`ON DELETE`) are not writes.
+    fn migration_data_writes(sql: &str) -> Vec<(usize, String)> {
+        let tokens = sql_words(sql, 1);
+        let word = |i: usize| tokens.get(i).map_or("", |(_, t)| t.as_str());
+        let mut found = Vec::new();
+        for (i, (line, token)) in tokens.iter().enumerate() {
+            let prev = i.checked_sub(1).map_or("", word);
+            let next = word(i + 1);
+            let write = match token.as_str() {
+                "UPDATE" if !matches!(prev, "ON" | "FOR" | "KEY") => (i + 1..i + 7)
+                    .map(word)
+                    .take_while(|t| !matches!(*t, "" | "ON" | "TO" | "FROM" | "WHERE"))
+                    .any(|t| t == "SET")
+                    .then(|| "UPDATE".to_owned()),
+                "DELETE" if next == "FROM" => Some("DELETE FROM".to_owned()),
+                "MERGE" if next == "INTO" => Some("MERGE INTO".to_owned()),
+                "TRUNCATE" if prev != "ON" && next != "ON" => Some("TRUNCATE".to_owned()),
+                "INSERT" if next == "INTO" => (i + 2..tokens.len())
+                    .map(word)
+                    .find(|t| {
+                        matches!(*t, "VALUES" | "DEFAULT" | "SELECT" | "WITH" | "TABLE" | "EXECUTE")
+                    })
+                    .filter(|source| !matches!(*source, "VALUES" | "DEFAULT"))
+                    .map(|source| format!("INSERT INTO … {source}")),
+                "CREATE" => {
+                    let mut j = i + 1;
+                    while matches!(
+                        word(j),
+                        "OR" | "REPLACE" | "UNLOGGED" | "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL"
+                    ) {
+                        j += 1;
+                    }
+                    match word(j) {
+                        "MATERIALIZED" if word(j + 1) == "VIEW" => {
+                            Some("CREATE MATERIALIZED VIEW".to_owned())
+                        }
+                        "TABLE" => {
+                            j += 1;
+                            if word(j) == "IF" {
+                                j += 3;
+                            }
+                            // `name AS` or `schema.name AS`.
+                            (word(j + 1) == "AS" || word(j + 2) == "AS")
+                                .then(|| "CREATE TABLE … AS".to_owned())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            found.extend(write.map(|write| (*line, write)));
+        }
+        found
+    }
+
+    /// Every migration file after `version`, as `(name, sql)` in order.
+    fn migrations_after(version: i64) -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .expect("read migrations/")
+            .map(|entry| entry.expect("migrations/ entry").file_name())
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| name.ends_with(".sql"))
+            .collect();
+        names.sort();
+        let number = |name: &str| -> i64 {
+            name.split('_')
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("migration file without a version: {name}"))
+        };
+        assert!(
+            names.iter().any(|name| number(name) == version),
+            "migration {version} is missing"
+        );
+        names
+            .into_iter()
+            .filter(|name| number(name) > version)
+            .map(|name| {
+                let sql = fs::read_to_string(dir.join(&name)).expect("read migration");
+                (name, sql)
+            })
+            .collect()
     }
 
     /// Where `file`, a path under `schema/`, breaks docs/database.md Rules 1,
@@ -2461,6 +2557,54 @@ mod postgres_tests {
     }
 
     #[test]
+    fn data_write_lint_reports_each_write_with_its_line() {
+        let sql = "-- A comment may say UPDATE widgets SET x = 1 or DELETE FROM widgets.\n\
+                   UPDATE widgets SET owner = NULL WHERE owner = '';\n\
+                   update only public.widgets as w\n\
+                   set owner = NULL;\n\
+                   DELETE FROM widgets WHERE owner IS NULL;\n\
+                   INSERT INTO widget_counts (community_id, n) SELECT community_id, count(*) FROM widgets GROUP BY 1;\n\
+                   INSERT INTO widget_counts WITH c AS (SELECT 1) SELECT * FROM c;\n\
+                   INSERT INTO _operator_global_tables (table_name, reason) VALUES ('widgets', 'global');\n\
+                   INSERT INTO replica_heartbeat DEFAULT VALUES;\n\
+                   INSERT INTO seeds (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id;\n\
+                   MERGE INTO widgets USING other ON true WHEN MATCHED THEN DELETE;\n\
+                   TRUNCATE widgets;\n\
+                   CREATE TABLE widget_copy AS SELECT * FROM widgets;\n\
+                   CREATE UNLOGGED TABLE IF NOT EXISTS public.widget_copy2 AS TABLE widgets;\n\
+                   CREATE MATERIALIZED VIEW widget_view AS SELECT 1;\n\
+                   DO $$ BEGIN EXECUTE format('UPDATE %I SET owner = NULL', 'widgets'); END $$;\n\
+                   GRANT SELECT, UPDATE, DELETE, TRUNCATE ON widgets TO reader;\n\
+                   GRANT UPDATE (owner) ON widgets TO writer;\n\
+                   SELECT 1 FROM widgets FOR UPDATE;\n\
+                   SELECT 1 FROM widgets FOR NO KEY UPDATE;\n\
+                   ALTER TABLE widgets ALTER COLUMN owner SET DEFAULT '';\n\
+                   CREATE TABLE widget_log (community_id UUID NOT NULL, note text DEFAULT 'DELETE FROM widgets');\n\
+                   CREATE OR REPLACE VIEW widget_names AS SELECT 1;\n\
+                   COMMENT ON TABLE widgets IS 'Never UPDATE widgets SET owner here';\n\
+                   DO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'backfill first'; END IF; END $$;\n";
+        let found = migration_data_writes(sql);
+        let found: Vec<_> = found.iter().map(|(line, w)| (*line, w.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                (2, "UPDATE"),
+                (3, "UPDATE"),
+                (5, "DELETE FROM"),
+                (6, "INSERT INTO … SELECT"),
+                (7, "INSERT INTO … WITH"),
+                (10, "UPDATE"),
+                (11, "MERGE INTO"),
+                (12, "TRUNCATE"),
+                (13, "CREATE TABLE … AS"),
+                (14, "CREATE TABLE … AS"),
+                (15, "CREATE MATERIALIZED VIEW"),
+                (16, "UPDATE"),
+            ]
+        );
+    }
+
+    #[test]
     fn desired_state_file_check_rejects_forbidden_directories_and_objects() {
         let cases = [
             ("functions/placeholder.sql", "-- empty", 1),
@@ -2507,31 +2651,9 @@ mod postgres_tests {
 
     #[test]
     fn migrations_after_retirement_add_no_triggers_functions_or_foreign_keys() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-        let mut names: Vec<String> = fs::read_dir(&dir)
-            .expect("read migrations/")
-            .map(|entry| entry.expect("migrations/ entry").file_name())
-            .filter_map(|name| name.into_string().ok())
-            .filter(|name| name.ends_with(".sql"))
-            .collect();
-        names.sort();
-        let version = |name: &str| -> i64 {
-            name.split('_')
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| panic!("migration file without a version: {name}"))
-        };
-        assert!(
-            names
-                .iter()
-                .any(|name| version(name) == LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION),
-            "the retirement migration is missing"
-        );
-        let violations: Vec<String> = names
-            .iter()
-            .filter(|name| version(name) > LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION)
-            .flat_map(|name| {
-                let sql = fs::read_to_string(dir.join(name)).expect("read migration");
+        let violations: Vec<String> = migrations_after(LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION)
+            .into_iter()
+            .flat_map(|(name, sql)| {
                 forbidden_schema_objects(&sql)
                     .into_iter()
                     .map(move |(line, construct)| format!("migrations/{name}:{line}: {construct}"))
@@ -2541,6 +2663,28 @@ mod postgres_tests {
             violations.is_empty(),
             "docs/database.md Rules 1 and 2: a migration may not add a trigger, function, \
              procedure, rule or foreign key. Do the work in the owning writer's transaction:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// Community deletion skips a tenant table its release does not list,
+    /// on the premise that only application code fills a new table. A
+    /// migration that writes rows, such as `0007`'s backfill, breaks that
+    /// premise and Rule 3.
+    #[test]
+    fn migrations_after_last_data_write_write_no_rows() {
+        let violations: Vec<String> = migrations_after(LAST_MIGRATION_WITH_DATA_WRITES)
+            .into_iter()
+            .flat_map(|(name, sql)| {
+                migration_data_writes(&sql)
+                    .into_iter()
+                    .map(move |(line, write)| format!("migrations/{name}:{line}: {write}"))
+            })
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "docs/database.md Rule 3: a migration may not write rows. Use a backfill \
+             (docs/data-backfills.md); constant seed rows may use INSERT … VALUES:\n{}",
             violations.join("\n")
         );
     }

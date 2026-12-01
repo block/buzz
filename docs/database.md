@@ -292,6 +292,16 @@ holding a write-blocking lock. Scans that do not block writes, such as
   asserted in `scripts/reconcile-schema-after-pgschema.sql`. Rows read only by
   the static lint, such as `_operator_global_tables`, do not go there.
 
+**Enforcement.** `migrations_after_last_data_write_write_no_rows` in
+`crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
+after `0055` contains `UPDATE … SET` (including `ON CONFLICT DO UPDATE`),
+`DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows come from
+anything but `VALUES` or `DEFAULT VALUES`, `CREATE TABLE … AS`, or
+`CREATE MATERIALIZED VIEW`. It names the file and line, and reads SQL the way
+the Rule 1 check does. Constant seed rows (`INSERT … VALUES`) pass. Community
+deletion relies on this rule: it skips a tenant table its release does not
+list, because only application code can fill a new table.
+
 ### 4. Change every schema location
 
 Until the declarative schema is the only source, one logical change spans

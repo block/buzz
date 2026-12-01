@@ -94,7 +94,9 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 ///
 /// Deletion requires every table here to exist. It skips a live table with a
 /// `community_id` column that no list names: schema ships before the code
-/// that writes it, so that table has no rows yet. The exact check,
+/// that writes it, and migrations may not write rows or add triggers
+/// (docs/database.md Rules 1 and 3, both linted), so that table has no rows
+/// yet. The exact check,
 /// [`DeletionStore::validate_catalog`], runs in CI against the fully migrated
 /// schema, so a migration that adds a tenant table must add it here and to
 /// [`PURGE_SCOPED_TABLES`], or to [`EXCLUDED_SCOPED_TABLES`], in the same PR.
@@ -1372,7 +1374,7 @@ impl DeletionStore {
     pub async fn inventory_schema(&self, community: CommunityId) -> Result<SchemaManifest> {
         let live_tables = {
             let mut conn = self.pool.acquire().await?;
-            deletion_catalog_on(&mut conn).await?.known
+            deletion_catalog_on(&mut conn, "inventory", None, community).await?.known
         };
         let mut row_counts = BTreeMap::new();
         for table in &live_tables {
@@ -1813,7 +1815,9 @@ impl DeletionStore {
             return Ok(None);
         };
         let candidate = row_to_request(candidate_row)?;
-        if let Err(error) = deletion_catalog_on(&mut tx).await {
+        if let Err(error) =
+            deletion_catalog_on(&mut tx, "claim", Some(candidate.id), candidate.community_id).await
+        {
             let message = bound_text(&error.to_string(), 4096);
             sqlx::query(
                 r#"INSERT INTO community_deletion_checkpoints
@@ -2415,7 +2419,9 @@ impl DeletionStore {
         let skipped = {
             let mut tx = self.pool.begin().await?;
             lock_schema_destruction_shared(&mut tx).await?;
-            let drift = deletion_catalog_on(&mut tx).await?;
+            let drift =
+                deletion_catalog_on(&mut tx, "purge", Some(token.request_id), token.community_id)
+                    .await?;
             tx.commit().await?;
             drift.unknown
         };
@@ -2707,7 +2713,7 @@ impl DeletionStore {
         // validate the live catalog under the shared schema/destruction lock
         // so a listed table dropped after the purge fails this stage closed.
         lock_schema_destruction_shared(&mut tx).await?;
-        deletion_catalog_on(&mut tx).await?;
+        deletion_catalog_on(&mut tx, "verify", Some(token.request_id), token.community_id).await?;
         verify_lease_and_fence(&mut tx, token, DeletionStage::CachePurged, generation).await?;
         let tombstone: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM communities WHERE id = $1 \
@@ -3928,7 +3934,9 @@ async fn validate_catalog_on(conn: &mut PgConnection) -> Result<()> {
 /// Every [`EXPECTED_SCOPED_TABLES`] entry must exist, because the purge and
 /// the absence proof query each one. A live table that no list names does not
 /// block deletion: schema changes ship before the code that writes them, so
-/// such a table has no rows yet. Coverage is enforced before merge instead:
+/// such a table has no rows yet. CI enforces that premise: migrations may not
+/// add triggers (docs/database.md Rule 1) or write rows (Rule 3), so only
+/// application code fills a new table. Coverage is enforced before merge too:
 /// [`DeletionStore::validate_catalog`] stays exact, and
 /// `deletion_catalog_lists_every_tenant_table` and
 /// `migration_schema_deletion_catalog_lists_every_tenant_table` run it in CI
@@ -3936,14 +3944,25 @@ async fn validate_catalog_on(conn: &mut PgConnection) -> Result<()> {
 ///
 /// Destructive transactions call this on their own transaction after taking
 /// the shared schema/destruction lock, so the validated surface cannot change
-/// before the transaction commits.
-async fn deletion_catalog_on(conn: &mut PgConnection) -> Result<CatalogDrift> {
+/// before the transaction commits. The purge calls this once per attempt and
+/// checks each batch against it with `purge_catalog_on`. `step`, `request`
+/// and `community` only label the skip warning, so an operator can find which
+/// deletions left rows in a skipped table once a later release lists it.
+async fn deletion_catalog_on(
+    conn: &mut PgConnection,
+    step: &'static str,
+    request: Option<Uuid>,
+    community: CommunityId,
+) -> Result<CatalogDrift> {
     let drift = catalog_drift_on(conn).await?;
     if !drift.missing.is_empty() {
         return Err(drift.error());
     }
     if !drift.unknown.is_empty() {
         tracing::warn!(
+            step,
+            request_id = request.map(tracing::field::display),
+            community_id = %community,
             tables = ?drift.unknown,
             "community deletion skips tenant tables this release does not list"
         );
@@ -11309,6 +11328,13 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .execute(&db.pool)
             .await
             .expect("seed bystander row");
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let (request, inventory) = inventoried_request(&db, &store).await;
         assert!(!inventory
             .schema
@@ -11336,6 +11362,73 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("count unlisted rows");
         assert_eq!(remaining, 1, "the bystander row is untouched");
+
+        // Each skip names the step, the community and, once a request
+        // exists, the request, so an operator can later find the deletions
+        // that left rows in the table.
+        let skips: Vec<serde_json::Value> = logs
+            .records()
+            .into_iter()
+            .filter(|record| record["target"] == "buzz_db::store::deletion")
+            .map(|record| record["fields"].clone())
+            .filter(|fields| {
+                fields["message"] == "community deletion skips tenant tables this release does not list"
+            })
+            .collect();
+        let steps: Vec<&str> = skips
+            .iter()
+            .map(|fields| fields["step"].as_str().expect("step"))
+            .collect();
+        for step in ["inventory", "claim", "purge", "verify"] {
+            assert!(steps.contains(&step), "{step} not in {steps:?}");
+        }
+        for fields in &skips {
+            assert_eq!(fields["community_id"], request.community_id.to_string());
+            assert!(
+                fields["tables"]
+                    .as_str()
+                    .is_some_and(|tables| tables.contains("unlisted_tenant_rows")),
+                "{fields}"
+            );
+            if fields["step"] == "inventory" {
+                assert_eq!(fields["request_id"], serde_json::Value::Null, "{fields}");
+            } else {
+                assert_eq!(fields["request_id"], request.id.to_string(), "{fields}");
+            }
+        }
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Each captured line, parsed as a JSON log record.
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     /// Every listed table must exist: the purge and the absence proof query
