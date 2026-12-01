@@ -338,10 +338,10 @@ switch would make everything that was unread under NIP-RS read.
 
 The client carries that unread state over once, with `carry_unread`:
 
-1. When a client first uses v1 for an account, before it sends any other
-   intent, it takes every channel and thread its NIP-RS state shows as unread,
-   manual unread overrides included, and sends one `carry_unread` for each,
-   100 to a request. It retries a request until every outcome is known.
+1. When a client first uses v1 for an account, it takes every channel and
+   thread its NIP-RS state shows as unread, manual unread overrides included,
+   and sends one `carry_unread` for each, 100 to a request. It retries a
+   request until every outcome is known.
 2. Each flags its scope unread on the relay. The row stays unread until the
    person reads it with `mark_through`, on any device. A flag also keeps a
    thread on the list after the 30-day window.
@@ -350,9 +350,19 @@ The client carries that unread state over once, with `carry_unread`:
    it open, so moving mutes over first is safe: a carried flag on a muted
    scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
-   device that upgrades later, cannot undo what the person did since. A client
-   that is still carrying over holds the person's own intents until it is
-   done.
+   device that upgrades later, cannot undo what the person did since.
+4. So from its first v1 start the client holds every intent other than
+   `carry_unread`, automatic ones included: the `mark_through` it sends when a
+   conversation opens or scrolls, and a dwell `mark_read`. It holds them
+   until both:
+   - its NIP-RS state is loaded and decrypted, or confirmed absent (a fetch
+     that failed, or timed out, is not absent: keep holding and retry); and
+   - every `carry_unread` request has returned a known outcome for every
+     intent in it.
+
+   It never puts another intent ahead of a `carry_unread` in the same
+   request: intents apply in request order, and the first mark closes the
+   carryover for the rest.
 
 What does not carry over, by design: the old unread mention counts, where the
 "new messages" line sat, and reads made on a device that has not upgraded
