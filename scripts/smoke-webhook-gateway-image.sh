@@ -35,5 +35,5 @@ gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8081 \
   -e BUZZ_WEBHOOK_SIGNING_KEY -e BUZZ_WEBHOOK_SECRET_KEYRING \
   -e BUZZ_WEBHOOK_RELAY_PUBKEYS=79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 "$image")
 address=$(docker port "$gateway" 8081/tcp)
-curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
+curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
