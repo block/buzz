@@ -3007,12 +3007,22 @@ impl Db {
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
         if let Some(check) = standing {
-            // The channel's TTL lock before the membership list: a settings
-            // edit holds the TTL lock while it reads roster rows, and the
-            // commit-time TTL refresh would otherwise wait under the list lock.
+            // Lock order: channel TTL (shared), channel row, then the
+            // membership list last, as every roster writer and settings edit
+            // takes it. The commit-time TTL refresh then reacquires a lock
+            // and updates a row this transaction already holds, so no
+            // membership-list holder waits on a channel lock.
             if let Some(channel_id) = channel_id {
                 crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
                     .await?;
+                sqlx::query(
+                    "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
+                     FOR NO KEY UPDATE",
+                )
+                .bind(community_id.as_uuid())
+                .bind(channel_id)
+                .execute(tx.conn())
+                .await?;
             }
             crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
         }
