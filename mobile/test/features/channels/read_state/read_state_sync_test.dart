@@ -600,6 +600,31 @@ void main() {
       expect(relay.followEvents(), hasLength(1));
     });
 
+    for (final (reason, goFull) in [
+      (
+        'its cursor expired',
+        () => clock += readStateCompleteReadInterval.inSeconds,
+      ),
+      ('the relay refused its delta', () => relay.rejectDelta = true),
+    ]) {
+      test('joins a full read a sync already has in flight because '
+          '$reason', () async {
+        final phone = await nearlyFull();
+        goFull();
+        final release = Completer<void>();
+        relay.holdComplete = release.future;
+        final reads = relay.reads.length;
+        relay.ready();
+        await pumpEventQueue();
+        final followed = phone.setThreadFollow(channel, 'a' * 64, true);
+        await pumpEventQueue();
+        relay.holdComplete = null;
+        release.complete();
+        expect(await followed, isTrue);
+        expect(relay.reads.skip(reads), [false]);
+      });
+    }
+
     test('shares one complete read among the taps waiting on it', () async {
       final phone = await nearlyFull();
       // Fill the freed slot again, so every tap is refused.
@@ -2372,10 +2397,11 @@ class _MemoryRelay extends RelaySessionNotifier {
     final held = hold;
     if (held != null) await held;
     if (rejectDelta) after = null;
-    final heldComplete = holdComplete;
-    if (after == null && heldComplete != null) await heldComplete;
     final seen = after == null ? null : _cursors[after.value];
+    // The transport reports a complete query before it sends it.
     if (seen == null) onCompleteQuery?.call();
+    final heldComplete = holdComplete;
+    if (seen == null && heldComplete != null) await heldComplete;
     reads.add(seen != null);
     if (failComplete && seen == null) throw TimeoutException('slow link');
     _cursors.add({for (final event in retained.values) event.id});

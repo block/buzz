@@ -37,7 +37,13 @@ extension _ReadStateSync on ReadStateManager {
       // Snapshot transport validates completeness and fences retired sessions.
       final fetched = await _relaySession!.fetchReadStateSnapshot(
         after: after,
-        onCompleteQuery: () => completeQuery = true,
+        // Only the sync loop calls this, so a full query is its pass. The
+        // transport reports one whatever chose it: a null cursor or a delta
+        // the relay refused.
+        onCompleteQuery: () {
+          completeQuery = true;
+          _markCompletePass();
+        },
       );
       if (_disposed || !_servesThisCommunity) return false;
       final events = fetched.events;

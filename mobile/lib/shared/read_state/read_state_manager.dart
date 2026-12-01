@@ -439,9 +439,10 @@ class ReadStateManager {
   /// nothing left to do.
   Future<void> _requestSync({bool complete = false}) {
     // A complete read already in flight serves a request for one.
-    if (!complete || !_completeSnapshotRunning) {
+    if (!complete) {
       _snapshotWanted = true;
-      _completeSnapshotWanted |= complete;
+    } else if (!_completeSnapshotRunning) {
+      _completeSnapshotWanted = true;
     }
     final syncing = _syncing;
     if (syncing != null) return syncing;
@@ -455,7 +456,7 @@ class ReadStateManager {
 
   Future<void> _runSync(Completer<void> done) async {
     try {
-      while (_snapshotWanted && !_disposed) {
+      while ((_snapshotWanted || _completeSnapshotWanted) && !_disposed) {
         if (!_liveOpen) {
           await _startLiveSubscription();
           if (_disposed) return;
@@ -464,8 +465,11 @@ class ReadStateManager {
         final complete = _completeSnapshotWanted;
         _completeSnapshotWanted = false;
         // A failed read is retried by its backoff timer alone, or by a
-        // later ready, resume, reconnect or Retry.
-        _completeSnapshotRunning = complete;
+        // later ready, resume, reconnect or Retry. The pass also counts as
+        // complete once it reads in full for its own reasons
+        // ([_markCompletePass]).
+        _completeSnapshotRunning = false;
+        if (complete) _markCompletePass();
         try {
           await _fetchAndMerge(complete: complete);
         } finally {
@@ -478,6 +482,13 @@ class ReadStateManager {
       _syncing = null;
       done.complete();
     }
+  }
+
+  /// Marks the running pass as a complete read, so it serves complete
+  /// requests queued before and during it instead of queuing another.
+  void _markCompletePass() {
+    _completeSnapshotRunning = true;
+    _completeSnapshotWanted = false;
   }
 
   void dispose({bool flushPending = true}) {
