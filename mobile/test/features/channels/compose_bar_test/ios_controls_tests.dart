@@ -869,10 +869,14 @@ void iosControlsTests() {
     await tester.pump();
     expect(speech.started.isCompleted, isTrue);
     final stale = speech.result;
-    final label = tester.widget<ComposerTranscribingLabel>(
-      find.byType(ComposerTranscribingLabel),
+    final discard = find.byTooltip('Discard transcription');
+    final status = find.text('Transcribing');
+    expect(tester.getCenter(discard).dy, tester.getCenter(status).dy);
+    expect(
+      tester.getRect(discard).left,
+      greaterThan(tester.getRect(status).right),
     );
-    label.onDismiss!();
+    await tester.tap(discard);
     await tester.pumpAndSettle();
     expect(find.text('Saving recording…'), findsNothing);
     await tester.tap(find.text('Message'));

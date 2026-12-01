@@ -85,16 +85,37 @@ class ComposerTranscribingLabel extends StatelessWidget {
   Widget build(BuildContext context) => Semantics(
     liveRegion: true,
     onDismiss: onDismiss,
-    child: const Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: messageBubbleHorizontalInset,
-        vertical: messageBubbleVerticalInset,
-      ),
-      child: Text(
-        label,
-        style: messageBodyTextStyle,
-        textAlign: TextAlign.center,
-      ),
+    child: Stack(
+      alignment: Alignment.center,
+      children: [
+        const SizedBox(
+          width: double.infinity,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: 48,
+              vertical: messageBubbleVerticalInset,
+            ),
+            child: Text(
+              label,
+              style: messageBodyTextStyle,
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+        if (onDismiss != null)
+          Positioned(
+            right: 2,
+            top: 0,
+            bottom: 0,
+            width: 44,
+            child: IconButton(
+              tooltip: 'Discard transcription',
+              padding: EdgeInsets.zero,
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close, size: 20),
+            ),
+          ),
+      ],
     ),
   );
 }
