@@ -506,3 +506,5 @@ async fn unavailable_signer_retries_without_contacting_the_relay() {
 }
 
 mod caller_routing;
+
+mod registered_subscriptions;

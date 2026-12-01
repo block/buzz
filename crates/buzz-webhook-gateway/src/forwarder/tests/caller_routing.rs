@@ -22,7 +22,9 @@ mod postgres_tests {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         PostgresStore::migrate_scratch(&pool).await.unwrap();
         verify_schema(&pool).await;
-        exercise(Arc::new(PostgresStore::new(pool.clone())), Some(&pool)).await;
+        let store: Arc<dyn Store> = Arc::new(PostgresStore::new(pool.clone()));
+        exercise(store.clone(), Some(&pool)).await;
+        super::super::registered_subscriptions::exercise(store, Some(&pool)).await;
     }
 }
 
@@ -234,7 +236,7 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
     }
 }
 
-// Build the same two tables from the desired-state files, then compare the
+// Build the same tables from the desired-state files, then compare the
 // columns, constraints and indexes PostgreSQL actually created.
 async fn verify_schema(pool: &sqlx::PgPool) {
     let mut tx = pool.begin().await.unwrap();
@@ -245,12 +247,13 @@ async fn verify_schema(pool: &sqlx::PgPool) {
     for ddl in [
         include_str!("../../../schema/tables/public/webhook_gateway_deliveries.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_messages.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_agent_bindings.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&mut *tx).await.unwrap();
     }
     let catalog = "WITH tables AS (
         SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1 AND c.relname IN ('webhook_gateway_deliveries','webhook_gateway_messages')
+        WHERE n.nspname = $1 AND c.relname IN ('webhook_gateway_deliveries','webhook_gateway_messages','webhook_gateway_agent_bindings')
     )
     SELECT t.relname || ':' || a.attname || ':' || format_type(a.atttypid,a.atttypmod) || ':' || a.attnotnull
         FROM tables t JOIN pg_attribute a ON a.attrelid = t.oid WHERE a.attnum > 0 AND NOT a.attisdropped

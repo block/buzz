@@ -14,6 +14,8 @@ use uuid::Uuid;
 /// Where a message is going.
 #[derive(Debug, Clone, Copy)]
 pub struct SigningTarget<'a> {
+    /// Bound agent whose key must sign. Relay-provisioned integrations may have no binding.
+    pub source_agent: Option<nostr::PublicKey>,
     pub community_host: &'a str,
     pub integration_id: Uuid,
     pub subscription_id: Uuid,
