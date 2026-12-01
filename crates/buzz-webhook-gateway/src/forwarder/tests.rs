@@ -16,6 +16,7 @@ fn t0() -> DateTime<Utc> {
 
 fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
+        signed_event: None,
         required_author: None,
         target: None,
         key: MessageKey {
@@ -180,6 +181,13 @@ impl MessageSigner for NoSigner {
 
 /// A store holding one fanned-out, queued message.
 async fn seeded_store() -> (Arc<MemoryStore>, MessageKey) {
+    seed_message("acme.communities.example.org", None).await
+}
+
+async fn seed_message(
+    host: &str,
+    registration: Option<crate::store::Registration>,
+) -> (Arc<MemoryStore>, MessageKey) {
     let store = Arc::new(MemoryStore::default());
     let integration_id = Uuid::new_v4();
     store
@@ -189,8 +197,8 @@ async fn seeded_store() -> (Arc<MemoryStore>, MessageKey) {
                 integration_id,
                 revision: 1,
                 mutation: Mutation::PutIntegration {
-                    registration: None,
-                    community_host: "acme.communities.example.org".to_owned(),
+                    registration,
+                    community_host: host.to_owned(),
                     provider: Provider::Github,
                     config: IntegrationConfig::default(),
                 },
@@ -508,3 +516,5 @@ async fn unavailable_signer_retries_without_contacting_the_relay() {
 mod caller_routing;
 
 mod registered_subscriptions;
+
+mod remote_custody;

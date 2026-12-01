@@ -1,10 +1,5 @@
-//! The identity that signs the kind-9 messages the gateway sends.
-//!
-//! The relay's `POST /events` accepts an event only when its author is the
-//! NIP-98 signer of the request, and a kind-9 message only when that author
-//! can write to the channel. One signer therefore signs both the message and
-//! the request that submits it, and may pick a different identity per
-//! community, integration or channel.
+//! Choose the agent responsible for a delivery. A remote custodian signs for
+//! bound agents. A local key can sign both the event and its NIP-98 HTTP submission.
 use async_trait::async_trait;
 use nostr::{Keys, NostrSigner};
 use std::sync::Arc;
@@ -36,6 +31,11 @@ pub enum SignerError {
 /// Resolves the identity that authors a message and signs its submission.
 #[async_trait]
 pub trait MessageSigner: Send + Sync {
+    /// Remote custody for bound source agents, when configured.
+    fn remote(&self) -> Option<&crate::remote_signer::RemoteSigner> {
+        None
+    }
+
     /// Resolve the posting identity before a destination channel is known.
     /// Relay-backed subscription routing needs the same identity for all
     /// destinations of an integration.
@@ -57,41 +57,54 @@ pub trait MessageSigner: Send + Sync {
     ) -> Result<Arc<dyn NostrSigner>, SignerError>;
 }
 
-/// Placeholder [`MessageSigner`] that signs every message with the gateway's
-/// own key.
-///
-/// TODO: replace with a per-community identity. The relay accepts a kind-9
-/// message only from a member with write access to the channel, and the
-/// gateway key is a member of no community, so until a real identity is wired
-/// in the relay rejects these messages unless an operator adds the gateway
-/// pubkey to the community and channel by hand.
+/// Selects remote custody for managed agents and the configured local key for legacy registrations.
 pub struct GatewayKeySigner {
-    signer: Arc<dyn NostrSigner>,
+    signer: Option<Arc<dyn NostrSigner>>,
+    remote: Option<crate::remote_signer::RemoteSigner>,
 }
 
 impl GatewayKeySigner {
-    /// Sign every message with `keys`.
+    /// Sign every message with the local key.
     pub fn new(keys: Keys) -> Self {
+        Self::configured(Some(keys), None)
+    }
+
+    /// Configure either or both sources of signing authority.
+    pub fn configured(
+        keys: Option<Keys>,
+        remote: Option<crate::remote_signer::RemoteSigner>,
+    ) -> Self {
         Self {
-            signer: Arc::new(keys),
+            signer: keys.map(|k| Arc::new(k) as Arc<dyn NostrSigner>),
+            remote,
         }
+    }
+
+    fn local(&self) -> Result<Arc<dyn NostrSigner>, SignerError> {
+        self.signer.clone().ok_or_else(|| {
+            SignerError::Unconfigured("registration has no source-agent or local signer".into())
+        })
     }
 }
 
 #[async_trait]
 impl MessageSigner for GatewayKeySigner {
+    fn remote(&self) -> Option<&crate::remote_signer::RemoteSigner> {
+        self.remote.as_ref()
+    }
+
     async fn signer_for_integration(
         &self,
         _community_host: &str,
         _integration_id: Uuid,
     ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        Ok(Arc::clone(&self.signer))
+        self.local()
     }
 
     async fn signer_for(
         &self,
         _target: &SigningTarget<'_>,
     ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        Ok(Arc::clone(&self.signer))
+        self.local()
     }
 }
