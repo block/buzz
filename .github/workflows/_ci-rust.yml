@@ -69,6 +69,11 @@ jobs:
           tool: cargo-nextest@0.9.136
       - name: Unit tests
         run: just test-unit
+      # Runs here so the unit-lane binaries are already built and the extra
+      # test binaries it lists land in the same rust-cache entry. Being a step
+      # of a required job, it needs no new required check context.
+      - name: Test selection check
+        run: just test-selection-check
 
   server-cross-compile:
     name: Server Cross-Compile

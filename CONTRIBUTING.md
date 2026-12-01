@@ -213,6 +213,12 @@ just test-unit
 Unit tests are self-contained and run without Docker. They cover event
 parsing, filter matching, auth logic, workflow YAML parsing, and more.
 
+CI only runs the tests its lanes select, and `just test-unit` selects by hand.
+`just test-selection-check` lists every lane with nextest and fails when a test
+runs in none. If it flags your new test, select it in `just test-unit` (or
+make it a `postgres_tests` test); don't add it to
+`scripts/test-selection-baseline.txt`, which may only shrink.
+
 ### Integration Tests (requires running infrastructure)
 
 ```bash

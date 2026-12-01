@@ -737,6 +737,11 @@ test-unit:
         ./scripts/run-tests.sh unit
     fi
 
+# Fail when a Rust test is selected by no CI lane (lists each lane with nextest;
+# see scripts/check-test-selection.py). Needs cargo-nextest.
+test-selection-check:
+    python3 scripts/check-test-selection.py
+
 # Run integration tests only (starts services if needed)
 test-integration:
     ./scripts/run-tests.sh integration

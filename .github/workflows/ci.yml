@@ -65,6 +65,8 @@ jobs:
               - 'bin/pgschema'
               - 'bin/.pgschema-*.pkg'
               - 'scripts/check-postgres-test-discovery.py'
+              - 'scripts/check-test-selection.py'
+              - 'scripts/test-selection-baseline.txt'
               - 'scripts/test-postgres-test-discovery.sh'
               - 'scripts/test-postgres-test-wrapper.sh'
               - 'deny.toml'
