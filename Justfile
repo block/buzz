@@ -461,7 +461,7 @@ test-unit:
         # feature; keep checking `buzz-workflow` without `reqwest` so its
         # `#[cfg(not(feature = "reqwest"))]` arms stay compiled in CI.
         cargo check -p buzz-workflow --lib --tests
-        # nextest does not run doctests; keep sealed-authority / AdmittedTx
+        # nextest does not run doctests; keep sealed-authority / CommunityTx
         # compile_fail doctests covered here.
         cargo test -p buzz-auth --doc
         cargo test -p buzz-db --doc

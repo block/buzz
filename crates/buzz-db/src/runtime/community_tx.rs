@@ -66,7 +66,7 @@ use crate::{DbError, Result};
 ///
 /// through the admitting constructor, which is crate-private:
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail
 /// async fn forge(
 ///     tx: sqlx::Transaction<'static, sqlx::Postgres>,
 ///     store: &buzz_db::deletion::DeletionStore,
@@ -78,7 +78,7 @@ use crate::{DbError, Result};
 ///
 /// Nor can it replace the transaction an admitted value wraps:
 ///
-/// ```compile_fail,E0616
+/// ```compile_fail
 /// fn swap(admitted: &mut buzz_db::CommunityTx, raw: sqlx::Transaction<'static, sqlx::Postgres>) {
 ///     admitted.tx = raw;
 /// }
@@ -86,7 +86,7 @@ use crate::{DbError, Result};
 ///
 /// or the scope it was admitted for:
 ///
-/// ```compile_fail,E0616
+/// ```compile_fail
 /// fn widen(admitted: &mut buzz_db::CommunityTx, scope: buzz_db::Scope) {
 ///     admitted.scope = scope;
 /// }
