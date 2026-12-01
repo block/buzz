@@ -254,6 +254,7 @@ impl Store for PostgresStore {
     async fn ready(&self) -> Result<(), StoreError> {
         for table in GATEWAY_TABLES {
             let columns = match table {
+                "webhook_gateway_agent_bindings" => "owner_pubkey, owner_channel_id",
                 "webhook_gateway_deliveries" => "caller_due_at",
                 "webhook_gateway_messages" => "caller_due_at, source_agent",
                 _ => "1",
@@ -399,7 +400,7 @@ impl Store for PostgresStore {
             // The integration advisory lock covers legacy rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
             let bound = if integration.is_some() {
-                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2")
+                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2 AND owner_channel_id IS NULL")
             } else {
                 sqlx::query("INSERT INTO webhook_gateway_agent_bindings (integration_id, agent_pubkey, owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
             }.bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())

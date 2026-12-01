@@ -67,6 +67,9 @@ a new integration, agent key and webhook URL. If the relay cannot answer the own
 
 Channel-owned integrations depend on the relay's proposed countersigned channel
 binding. Direct user configuration currently supports individually owned agents.
+The binding table identifies the author by `agent_pubkey` and stores exactly one owner, either a
+person’s `owner_pubkey` or a future `owner_channel_id`. The person-owned
+registration endpoint can only update a person-owned binding.
 External origin discovery through NIP-11 and publishing as the source-agent are
 separate from this management endpoint.
 
@@ -219,9 +222,12 @@ this mode. A missing value, non-string, malformed UUID or nil UUID fails the
 delivery and records the error in its timeline. The relay checks posting
 permission when the gateway submits the message.
 
-Caller-selected routing requires an owner registration and a signing key that
-matches its bound source-agent. The current single-key sender can exercise one such agent
-locally. Rendering `message_data_expr` is still pending.
+Caller-selected routing requires a source-agent registration. In both routing modes,
+a registered integration publishes with its bound agent’s key. The person who
+owns the agent authorizes registration. Their key grants no signing authority
+for channel posts. A future channel-owned agent can use the same routing and
+publishing path once its ownership and management permissions can be verified.
+The current single-key sender can exercise one registered agent locally. Rendering `message_data_expr` is still pending.
 
 ### 7. Send a webhook
 

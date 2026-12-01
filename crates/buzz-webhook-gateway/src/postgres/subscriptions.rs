@@ -327,9 +327,10 @@ impl SubscriptionStore for PostgresStore {
                            m.content, m.received_at, m.attempts, m.signed_at, m.event_id,
                            m.group_key_action, m.source_agent, due.root_event_id
              )
-             SELECT c.*, i.community_host
+             SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
-             JOIN webhook_gateway_integrations i ON i.id = c.integration_id",
+             JOIN webhook_gateway_integrations i ON i.id = c.integration_id
+             LEFT JOIN webhook_gateway_agent_bindings b ON b.integration_id = c.integration_id",
         )
         .bind(now)
         .bind(now + lease)
@@ -344,7 +345,7 @@ impl SubscriptionStore for PostgresStore {
                 None => None,
             };
             Ok(ClaimedMessage {
-                required_author: super::public_key_column(&row, "source_agent")?,
+                required_author: super::public_key_column(&row, "required_author")?,
                 target,
                 key: MessageKey {
                     integration_id: row.try_get("integration_id")?,
