@@ -2251,8 +2251,6 @@ mod tests {
     ) -> (Result<Config, ConfigError>, String) {
         use std::sync::{Arc, Mutex};
 
-        let _tracing = crate::test_support::tracing_dispatch_lock();
-
         #[derive(Clone)]
         struct CapturingMakeWriter {
             buf: Arc<Mutex<Vec<u8>>>,
@@ -2328,6 +2326,10 @@ mod tests {
 
     #[test]
     fn admin_token_set_is_ignored_and_warns_at_startup() {
+        // Tracing lock before the env locks: other tests hold the tracing lock
+        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
+        // order here deadlocks the suite.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Token authentication was removed. A lingering BUZZ_ADMIN_TOKEN with a
         // host is ignored (logged as a warning) and never changes the resolved
@@ -2455,6 +2457,10 @@ mod tests {
 
     #[test]
     fn admin_token_without_a_host_is_ignored_and_warns() {
+        // Tracing lock before the env locks: other tests hold the tracing lock
+        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
+        // order here deadlocks the suite.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Even without BUZZ_ADMIN_HOST, a lingering BUZZ_ADMIN_TOKEN is ignored
         // (logged as a warning) — token auth was removed and the admin surface
