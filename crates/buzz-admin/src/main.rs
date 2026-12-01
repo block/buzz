@@ -426,7 +426,7 @@ async fn cmd_partition_audit(months_ahead: u32) -> Result<i32> {
     };
     let db = Db::new(&config).await?;
     let identity = db.session_identity().await?;
-    if !identity.default_transaction_read_only || !identity.transaction_read_only {
+    if !identity.is_read_only() {
         anyhow::bail!("partition-audit connection is not read-only");
     }
 

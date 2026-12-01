@@ -608,8 +608,11 @@ struct ReaderWarmReport {
     failed: u32,
 }
 
-/// Which database a session reached and whether it can write, from
-/// [`Db::session_identity`].
+/// Which database a session reached and its read-only session settings,
+/// from [`Db::session_identity`].
+///
+/// The read-only flags are session settings. They do not show what the role
+/// is allowed to write.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionIdentity {
     /// `current_database()`.
@@ -622,6 +625,14 @@ pub struct SessionIdentity {
     pub default_transaction_read_only: bool,
     /// Whether the session's current transaction is read-only.
     pub transaction_read_only: bool,
+}
+
+impl SessionIdentity {
+    /// Whether both read-only settings are on: new transactions start
+    /// read-only, and so does the current one.
+    pub fn is_read_only(&self) -> bool {
+        self.default_transaction_read_only && self.transaction_read_only
+    }
 }
 
 /// Snapshot of Postgres connection pool utilisation.
@@ -1914,11 +1925,11 @@ impl Db {
         crate::search_outbox::enable(&self.pool).await
     }
 
-    /// Report the database, role, schema, and read-only settings of a
-    /// writer-pool session.
+    /// Report the database, role, schema, and read-only session settings of
+    /// a writer-pool session.
     ///
-    /// Operator tools use this to prove which database they reached and that
-    /// the session cannot write.
+    /// Operator tools use this to show which database they reached and to
+    /// refuse to run unless [`SessionIdentity::is_read_only`] holds.
     pub async fn session_identity(&self) -> Result<SessionIdentity> {
         let (database, user, schema, default_transaction_read_only, transaction_read_only) =
             sqlx::query_as(
