@@ -33,26 +33,54 @@ jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$OUT/previe
 diff -u "$OUT/expected.sorted" "$OUT/actual.sorted"
 ```
 
-For example, to spot-check a content event with `psql`, use the full key and community from the file. For a fixture containing a selected event, this should return `1`.
+## Check ownership and expected survivors
+
+Choose examples from the requester’s case or another independent source before looking them up in the completed report. In a community expected to survive, pick an ordinary message by the target user or their directly owned agent and an unrelated message by another user. For each, set `COMMUNITY_ID` and `EVENT_ID` (hex) from that source. Run the SQL in the deployment’s authorized read-only database session. The examples use [psql](https://www.postgresql.org/docs/current/app-psql.html) with the read-only connection in `READONLY_DATABASE_URL`.
 
 ```bash
-event=$(jq -cn 'first(inputs | select(.stage == "purge_content" and .table == "events"))' "$OUT/preview.ndjson")
-if [[ -n "$event" ]]; then
-  psql "$DATABASE_URL" -XAt -v ON_ERROR_STOP=1 \
-    -v community="$(jq -r '.community' <<< "$event")" \
-    -v event_id="$(jq -r '.key.id' <<< "$event")" \
-    -v created_at="$(jq -r '.key.created_at' <<< "$event")" <<'SQL'
-SELECT count(*) FROM events
-WHERE community_id = :'community'::uuid AND id = decode(:'event_id', 'hex')
-  AND created_at = :'created_at'::timestamptz;
+psql "$READONLY_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v community="$COMMUNITY_ID" -v event_id="$EVENT_ID" <<'SQL'
+SELECT e.created_at, e.kind, encode(e.pubkey, 'hex') AS author_hex,
+       encode(u.agent_owner_pubkey, 'hex') AS owner_in_community_hex
+FROM events AS e
+LEFT JOIN users AS u ON u.community_id = e.community_id AND u.pubkey = e.pubkey
+WHERE e.community_id = :'community'::uuid AND e.id = decode(:'event_id', 'hex');
 SQL
-fi
+
+jq -c --arg community "$COMMUNITY_ID" --arg id "$EVENT_ID" '
+  select(.stage == "purge_content" and .community == $community and
+         .table == "events" and .key.id == $id) | {action, key}' "$OUT/preview.ndjson"
 ```
 
-To spot-check a storage version, configure the AWS CLI for the same bucket, credentials, and region as the preview. This lookup covers both object versions and delete markers. A match prints `true`.
+Confirm both messages exist and their authors match the expected keys. For an agent, compare the owner in that community with the target’s verified hex key. The target message should have a `would_delete` or `would_scrub` entry with the same timestamp as the database row. The [content rules](operator-user-deletion-executor.md#content-batches) explain when an event becomes a tombstone to preserve replies or reactions. The unrelated message should return a database row and no matching report entry. Investigate a missing target or an unexpected selection.
+
+For a shared upload, set `FILE_HASH` to a SHA-256 known to have been uploaded by both the target and someone outside the deletion scope. Query claims across communities and compare them with the file-level decision.
 
 ```bash
-version=$(jq -cn 'first(inputs | select(.stage == "purge_media" and .version != null) | .version)' "$OUT/preview.ndjson")
+psql "$READONLY_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v hash="$FILE_HASH" <<'SQL'
+WITH claims AS (
+    SELECT community_id, pubkey, 'uploader row' AS source
+    FROM media_uploaders WHERE sha256 = :'hash'
+    UNION
+    SELECT community_id, actor_pubkey, 'upload audit' AS source
+    FROM audit_log WHERE action = 'media_uploaded' AND object_id = :'hash'
+)
+SELECT c.source, c.community_id, encode(c.pubkey, 'hex') AS uploader_hex,
+       encode(u.agent_owner_pubkey, 'hex') AS owner_in_community_hex
+FROM claims AS c
+LEFT JOIN users AS u ON u.community_id = c.community_id AND u.pubkey = c.pubkey;
+SQL
+
+jq -c --arg hash "$FILE_HASH" '
+  select(.stage == "purge_media" and .file_hash == $hash and .version == null) |
+  {file_hash, action, uploader_action}' "$OUT/preview.ndjson"
+```
+
+An independently confirmed outside uploader protects the shared file. Expect `keep` for the file and `remove_target_claims` for the target’s uploader rows. If the SQL does not explain the decision, check the storage upload claims described in the [media discovery rules](operator-user-deletion-executor.md#media-discovery-and-remaining-limits). Record unresolved ownership or a missing example in the case.
+
+To verify one of that file’s versions, use the deployment’s read-only storage role and the preview’s bucket, endpoint and region. The [AWS CLI version lookup](https://docs.aws.amazon.com/cli/latest/reference/s3api/list-object-versions.html) covers object versions and delete markers. A match prints `true`. If the report has no version for this hash, record that the version check was unavailable.
+
+```bash
+version=$(jq -cn --arg hash "$FILE_HASH" 'first(inputs | select(.stage == "purge_media" and .file_hash == $hash and .version != null) | .version)' "$OUT/preview.ndjson")
 if [[ -n "$version" ]]; then
   aws --endpoint-url "$BUZZ_S3_ENDPOINT" s3api list-object-versions \
     --bucket "$BUZZ_S3_BUCKET" --prefix "$(jq -r '.key' <<< "$version")" --output json |
