@@ -166,6 +166,14 @@ enum ProductFeedbackCommand {
     },
 }
 
+/// Without `RUST_LOG`, keep warnings from the operator's own crates and
+/// errors from everything else.
+fn log_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(
+        rust_log.unwrap_or("error,buzz_admin=warn,buzz_db=warn,buzz_deletion=warn"),
+    )
+}
+
 #[tokio::main]
 async fn main() {
     // Install the ring CryptoProvider for rustls. The workspace redis TLS
@@ -175,6 +183,15 @@ async fn main() {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
+
+    // Logs go to stderr as JSON, so commands that print JSON results keep
+    // stdout clean. Without a subscriber, warnings such as a deletion request
+    // blocked at claim would be dropped.
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(log_env_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .init();
 
     let cli = Cli::parse();
 
@@ -958,6 +975,17 @@ mod storage_snapshot_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default filter keeps the deletion executor's warnings, such as a
+    /// request blocked at claim, and RUST_LOG replaces it.
+    #[test]
+    fn log_filter_keeps_deletion_warnings_by_default() {
+        let default = log_env_filter(None).to_string();
+        for target in ["buzz_admin=warn", "buzz_db=warn", "buzz_deletion=warn"] {
+            assert!(default.contains(target), "{default}");
+        }
+        assert_eq!(log_env_filter(Some("debug")).to_string(), "debug");
+    }
 
     /// A committed removal whose disconnect was not published exits nonzero
     /// so the operator reruns it; a published one exits 0.

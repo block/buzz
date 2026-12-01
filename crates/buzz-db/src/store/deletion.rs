@@ -1839,6 +1839,15 @@ impl DeletionStore {
             deletion_catalog_on(&mut tx, "claim", Some(candidate.id), candidate.community_id).await
         {
             let message = bound_text(&error.to_string(), 4096);
+            // The drain run still exits 0 and prints nothing for this
+            // request, so this line is what operators and monitors see.
+            tracing::warn!(
+                request_id = %candidate.id,
+                community_id = %candidate.community_id,
+                stage = %candidate.stage,
+                blocked_reason = %message,
+                "community deletion request blocked at claim"
+            );
             sqlx::query(
                 r#"INSERT INTO community_deletion_checkpoints
                     (request_id, stage, unit_key, status, lease_generation, error)
@@ -10420,6 +10429,82 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("count bystander rows");
             assert_eq!(kept, 1, "{table} keeps the bystander's row");
+        }
+    }
+
+    /// A request the catalog check blocks at claim is logged, because the
+    /// drain run that blocked it prints nothing and exits 0.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn claim_logs_a_request_it_blocks() {
+        let (db, store, _scratch) = scratch_retiring_store("deletion_claim_log").await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        sqlx::query("DROP TABLE search_backfill")
+            .execute(&db.pool)
+            .await
+            .expect("drop a listed table");
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let claim = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            store
+                .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+                .await
+                .expect("claim")
+        };
+        assert!(claim.is_none(), "catalog drift blocks the claim");
+
+        let logged = logs.text();
+        assert!(
+            logged.contains("community deletion request blocked at claim"),
+            "{logged}"
+        );
+        assert!(logged.contains(&request.id.to_string()), "{logged}");
+        assert!(logged.contains("search_backfill"), "{logged}");
+        let blocked = store.get(request.id).await.expect("load request");
+        assert!(
+            blocked
+                .blocked_reason
+                .is_some_and(|reason| reason.contains("search_backfill")),
+            "the request records the same reason"
+        );
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
         }
     }
 
