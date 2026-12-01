@@ -47,17 +47,12 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
     .await
 }
 
-/// Migrations that only add a tenant table, applied after the fence
-/// retirement (0090). Append each new one here.
+/// Add later schema required by the deletion catalog to fixtures that retain
+/// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 2] = [106, 107];
-
-/// Create the tenant tables added since the fence retirement, without
-/// recording their migrations. For tests that stop before the retirement but
-/// exercise the whole deletion catalog, and never migrate further.
-#[cfg(test)]
-pub(crate) async fn create_tenant_tables_added_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    for version in TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT {
+pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
+    // Tenant tables (0106, 0107) and upload lease attribution (0111).
+    for version in [106, 107, 111] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1062,7 +1057,13 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 109);
+        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations[110].version, 111);
+        assert!(migrations[110]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN actor_pubkey"));
+        assert_eq!(migrations[109].version, 110);
         assert_eq!(migrations[108].version, 109);
         assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
         assert_eq!(migrations[107].version, 108);
@@ -2916,10 +2917,28 @@ mod postgres_tests {
                 .tables
                 .get(table)
                 .unwrap_or_else(|| panic!("schema.sql is missing deletion table {table}"));
+            // 0111 adds upload attribution. Compare the original surface here;
+            // live admin_schema_parity checks all new columns and constraints.
+            let original_schema = if table == "community_serving_write_leases" {
+                let open = in_schema.find('(').expect("table body");
+                let close = find_matching_paren(in_schema, open).expect("table body end");
+                let elements: Vec<_> = split_top_level_csv(&in_schema[open + 1..close])
+                    .into_iter()
+                    .filter(|element| !element.starts_with("actor_pubkey "))
+                    .collect();
+                format!(
+                    "{}({}){}",
+                    &in_schema[..open],
+                    elements.join(", "),
+                    &in_schema[close + 1..]
+                )
+            } else {
+                in_schema.clone()
+            };
             // 0102-0104 dropped every foreign key; the rest must not drift.
             if table != "community_deletion_requests" && table != "community_deletion_approvals" {
                 assert_eq!(
-                    without_foreign_keys(in_schema),
+                    without_foreign_keys(&original_schema),
                     without_foreign_keys(definition),
                     "schema.sql definition of {table} drifted from migration 0029"
                 );
@@ -3528,6 +3547,7 @@ mod postgres_tests {
             .expect("apply migrations for schema parity");
 
         for table in [
+            "community_serving_write_leases",
             "media_uploaders",
             "audit_log",
             "media_publications",
@@ -3620,6 +3640,7 @@ mod postgres_tests {
         for table in [
             "communities",
             "community_auth_upgrades",
+            "community_serving_write_leases",
             "entity_deletion_requests",
             "entity_deletion_stage_history",
             "user_deletion_fences",
@@ -4512,10 +4533,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         let store = crate::deletion::DeletionStore::new(pool.clone());
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new runtime must accept pre-retirement catalog");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4599,10 +4622,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         assert_eq!(present(&pool).await, (true, true));
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new code must boot before the drop");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4624,6 +4649,23 @@ mod postgres_tests {
             .validate_catalog()
             .await
             .expect("deletion must accept the catalog after the drop");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn upload_readiness_requires_migration_0111() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 110).await.unwrap();
+        let store = crate::deletion::DeletionStore::new(pool.clone());
+        assert!(store
+            .validate_serving_catalog()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
+        run_migrations_through(&pool, 111).await.unwrap();
+        store.validate_serving_catalog().await.unwrap();
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in
