@@ -18,6 +18,7 @@ import 'frosted_scroll_under_scope.dart';
 class FrostedScaffold extends HookWidget {
   /// The frosted app bar displayed at the top of the screen.
   final FrostedAppBar appBar;
+  final bool showAppBar;
 
   /// The primary content of the scaffold. Must handle its own top spacing
   /// using [frostedAppBarHeight] — the scaffold does NOT add automatic padding.
@@ -56,6 +57,7 @@ class FrostedScaffold extends HookWidget {
   const FrostedScaffold({
     super.key,
     required this.appBar,
+    this.showAppBar = true,
     required this.body,
     this.foreground,
     this.floatingActionButton,
@@ -298,7 +300,7 @@ class FrostedScaffold extends HookWidget {
     return [
       ...backdrop,
       Padding(padding: bodyInsets, child: bodyMotion),
-      appBar,
+      if (showAppBar) appBar,
       if (foreground != null)
         Positioned.fill(
           child: Padding(

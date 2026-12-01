@@ -738,10 +738,26 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       relaySummaries: timeline.summaries,
     );
 
+    // The native header receives every touch inside its platform view.
+    // Yield that space when the landscape keyboard crowds the composer.
+    final viewport = MediaQuery.sizeOf(context);
+    final keyboardHeight = MediaQuery.viewInsetsOf(context).bottom;
+    final headerCoversComposer =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        showsComposer &&
+        viewport.width > viewport.height &&
+        keyboardHeight > 0 &&
+        viewport.height - keyboardHeight - composerDockHeight.value <
+            _conversationHeaderHeight(
+              context,
+              titleContentHeight: appBarTitleContentHeight,
+            );
     return FrostedScaffold(
+      showAppBar: !headerCoversComposer,
       extendHeaderUnderRail: true,
       foreground:
-          !resolvedChannel.isForum &&
+          !headerCoversComposer &&
+              !resolvedChannel.isForum &&
               timelineEntries.isNotEmpty &&
               !showInitialConnectionSkeleton &&
               !messagesState.isLoading

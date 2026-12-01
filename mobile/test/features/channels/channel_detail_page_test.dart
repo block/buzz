@@ -8006,6 +8006,59 @@ void main() {
     });
 
     testWidgets(
+      'landscape keyboard leaves the draft caret and Send reachable',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(844, 390);
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(_buildTestable(messages: []));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Message'));
+        await tester.pumpAndSettle();
+        final field = find.byType(TextField).first;
+        for (final withPhoto in [false, true]) {
+          if (withPhoto) {
+            tester
+                .widget<TextField>(field)
+                .contentInsertionConfiguration!
+                .onContentInserted(
+                  KeyboardInsertedContent(
+                    mimeType: 'image/png',
+                    uri: 'content://clipboard/photo.png',
+                    data: _transparentPng,
+                  ),
+                );
+            await tester.pumpAndSettle();
+            expect(find.byTooltip('Remove attachment'), findsOneWidget);
+          }
+          for (final inset in [210.0, 224.0, 273.0]) {
+            await tester.enterText(field, 'Sounds good');
+            tester.view.viewInsets = FakeViewPadding(bottom: inset);
+            await tester.pumpAndSettle();
+            final editor = find.byType(EditableText).first;
+            await tester.tapAt(
+              tester.getRect(editor).centerLeft + const Offset(1, 0),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              tester
+                  .widget<EditableText>(editor)
+                  .controller
+                  .selection
+                  .extentOffset,
+              0,
+            );
+            expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+          }
+        }
+        tester.view.viewInsets = FakeViewPadding.zero;
+        await tester.pumpAndSettle();
+        expect(find.byType(FrostedAppBar), findsWidgets);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
       'keeps the followed tail anchored through composer and keyboard resize',
       (tester) async {
         tester.view.physicalSize = const Size(400, 800);
