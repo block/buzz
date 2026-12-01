@@ -36,6 +36,10 @@ fn receipt(value: &Value, request_id: Uuid, pubkey: &str) -> Result<Receipt> {
     Ok(receipt)
 }
 
+pub(super) fn confirmed(value: &Value, request_id: Uuid, pubkey: &str) -> bool {
+    receipt(value, request_id, pubkey).is_ok()
+}
+
 pub(super) async fn handle(
     store: &EntityDeletionStore,
     lease: &EntityLease,
@@ -60,7 +64,10 @@ pub(super) async fn handle(
         let saved_receipt = saved
             .get("identity_receipt")
             .context("missing saved identity receipt")?;
-        receipt(saved_receipt, request.id, &request.target)?;
+        let revoked = receipt(saved_receipt, request.id, &request.target)?;
+        store
+            .save_stage_success(lease, row.id, json!({"identity_receipt":revoked}))
+            .await?;
         return Ok(());
     }
     ensure!(
@@ -79,17 +86,8 @@ pub(super) async fn handle(
         .await?;
     let revoked = receipt(&config.send(outbound).await?, request.id, &request.target)?;
     store
-        .save_stage_waiting(
-            lease,
-            row.id,
-            json!({
-                "identity_receipt": revoked,
-                "reason": "awaiting_access_enforcement_and_writer_drain",
-            }),
-        )
+        .save_stage_success(lease, row.id, json!({"identity_receipt":revoked}))
         .await?;
-    // Identity revocation alone cannot certify Buzz's writer drain or relay enforcement.
-    // Keep this stage current; a future readiness integration must supply that evidence.
     Ok(())
 }
 

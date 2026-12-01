@@ -1,5 +1,5 @@
 //! Final account deletion after an operator verifies cleanup for this request.
-use super::{handlers::DispatchOutcome, worker::RunOptions};
+use super::{handlers::HandlerProgress, worker::RunOptions};
 use anyhow::{ensure, Context, Result};
 use buzz_db::entity_deletion::{EntityDeletionStore, EntityLease, EntityStage};
 use buzz_db::user_deletion::UserDeletionInventory;
@@ -10,11 +10,12 @@ pub(super) async fn handle(
     lease: &EntityLease,
     row: &EntityStage,
     options: &RunOptions,
-) -> Result<DispatchOutcome> {
+) -> Result<HandlerProgress> {
     let request = store.get(lease.request_id).await?;
     ensure!(
         options.delete
-            && !request.target.starts_with("demo:")
+            && !request.is_user_preview()
+            && row.stage == "delete_builderlab"
             && row.request_id == request.id
             && row.target_community_id.is_none()
             && row.metadata_json["inputs"]
@@ -48,7 +49,7 @@ pub(super) async fn handle(
     };
     if !options.cleanup_verified {
         if saved_login.is_some() {
-            return Ok(DispatchOutcome::Waiting);
+            return Ok(HandlerProgress::Waiting);
         }
         store.start_stage(lease, row.id).await?;
         store
@@ -58,7 +59,7 @@ pub(super) async fn handle(
                 json!({"reason":"awaiting_verified_buzz_cleanup"}),
             )
             .await?;
-        return Ok(DispatchOutcome::Waiting);
+        return Ok(HandlerProgress::Waiting);
     }
     let identity = options
         .identity
@@ -114,7 +115,7 @@ pub(super) async fn handle(
             json!({"login_receipt":login,"account_receipt":account}),
         )
         .await?;
-    Ok(DispatchOutcome::Completed)
+    Ok(HandlerProgress::Advance)
 }
 
 pub(super) fn confirmed(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {

@@ -30,7 +30,11 @@ impl EntityDeletionStore {
         validate_approved_inventory(&mut tx, &request).await?;
         let current = require_running_stage(&mut tx, lease, current_id).await?;
         if request.entity_type != "user"
-            || (current.id != owned_id && current.stage != "global_cleanup")
+            || (current.id != owned_id
+                && !matches!(
+                    current.stage.as_str(),
+                    "wait_for_completion" | "global_cleanup"
+                ))
         {
             return Err(invalid("unexpected owner of community observation"));
         }

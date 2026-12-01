@@ -12,6 +12,7 @@ pub(super) struct Fixture {
     pub fail_listing: Arc<AtomicBool>,
     pub requests: Arc<AtomicUsize>,
     pub deleted: Arc<AtomicBool>,
+    identity_base: String,
     storage: Arc<buzz_media::MediaStorage>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -24,6 +25,16 @@ impl Fixture {
     pub fn options(&self) -> RunOptions {
         RunOptions {
             db: Db::from_pool(self.pool.clone()),
+            identity: Some(
+                crate::user::gate::IdentityGateConfig::new(
+                    &format!("{}/block-user-auth-login", self.identity_base),
+                    &format!("{}/delete-user-auth-login", self.identity_base),
+                    &format!("{}/delete-builderlab-account", self.identity_base),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
+            cleanup_verified: true,
             media: Some(self.storage.clone()),
             row_ids: None,
             delete: true,
@@ -94,7 +105,7 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let storage = Arc::new(
         buzz_media::MediaStorage::new(&buzz_media::MediaConfig {
-            s3_endpoint: endpoint,
+            s3_endpoint: endpoint.clone(),
             s3_bucket: "test".into(),
             s3_access_key: "test".into(),
             s3_secret_key: "test".into(),
@@ -141,6 +152,23 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
                     request.extend_from_slice(&chunk[..n]);
                 }
                 let request = String::from_utf8(request).unwrap();
+                if request.starts_with("POST /v1/identity/") {
+                    let body: serde_json::Value = serde_json::from_str(&request[headers_end..]).unwrap();
+                    let mut reply = serde_json::json!({"request_id":body["request_id"], "pubkey":body["pubkey"]});
+                    match request.split_whitespace().nth(1).unwrap() {
+                        "/v1/identity/block-user-auth-login" => {
+                            reply["identity_blocked"] = true.into();
+                            reply["identity_revoked"] = true.into();
+                            reply["revoked_at"] = "2026-11-18T23:00:00Z".into();
+                        }
+                        "/v1/identity/delete-user-auth-login" => reply["auth0_deleted"] = true.into(),
+                        "/v1/identity/delete-builderlab-account" => reply["account_deleted"] = true.into(),
+                        path => panic!("unexpected identity route {path}"),
+                    }
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.to_string().len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    return;
+                }
                 calls.fetch_add(1, Ordering::SeqCst);
                 let hash = "a".repeat(64);
                 let body = if request.starts_with("POST ") {
@@ -173,6 +201,7 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
         fail_listing,
         requests,
         deleted,
+        identity_base: format!("{endpoint}/v1/identity"),
         storage,
         server,
     };

@@ -80,6 +80,19 @@ const RULES: &[Rule] = &[
         decide: |_| Ok(Decision::CommunityComplete),
     },
     Rule {
+        name: "delete_builderlab",
+        community_scope: false,
+        allowed: &[Decision::Stage("wait_for_completion")],
+        decide: |_| Ok(Decision::Stage("wait_for_completion")),
+    },
+    Rule {
+        name: "wait_for_completion",
+        community_scope: false,
+        allowed: &[Decision::RequestComplete],
+        decide: |_| Ok(Decision::RequestComplete),
+    },
+    // Older requests retain their original terminal review.
+    Rule {
         name: "global_cleanup",
         community_scope: false,
         allowed: &[Decision::RequestComplete],
@@ -110,6 +123,29 @@ pub(super) fn decision(stage: &EntityStage) -> Result<Decision> {
         .metadata_json
         .get("result")
         .ok_or_else(|| invalid("completed stage has no saved result"))?;
+    if stage.stage == INITIAL_STAGE {
+        if let Some(receipt) = result.get("identity_receipt") {
+            let target = stage.metadata_json["inputs"]["target"]
+                .as_str()
+                .ok_or_else(|| invalid("missing gate target"))?;
+            if !super::gate::confirmed(receipt, stage.request_id, target) {
+                return Err(invalid("invalid saved identity revocation receipt"));
+            }
+        }
+    }
+    if stage.stage == "delete_builderlab" {
+        let target = stage.metadata_json["inputs"]["target"]
+            .as_str()
+            .ok_or_else(|| invalid("missing finalization target"))?;
+        let confirmed = if target.starts_with("read-only:") {
+            result["execution_mode"] == "read-only" && result["skipped"] == true
+        } else {
+            super::delete_builderlab::confirmed(result, stage.request_id, target)
+        };
+        if !confirmed {
+            return Err(invalid("invalid saved finalization result"));
+        }
+    }
     let next = if rule.community_scope && result["community_state"] == "tombstone" {
         Decision::CommunityComplete
     } else {
@@ -131,6 +167,7 @@ pub(super) struct Progress {
     pub current: Option<EntityStage>,
     pub visited_communities: HashSet<Uuid>,
     pub terminal: bool,
+    legacy_cleanup: bool,
 }
 
 impl Progress {
@@ -145,6 +182,14 @@ impl Progress {
             current: None,
             visited_communities: HashSet::new(),
             terminal: false,
+            // A rehearsal that skipped the real gate must never gain an account deletion on resume.
+            legacy_cleanup: history.iter().any(|row| {
+                row.stage == INITIAL_STAGE
+                    && row.metadata_json.get("result").is_some_and(|result| {
+                        result.get("identity_receipt").is_none()
+                            && !(request.is_user_preview() && result["skipped"] == true)
+                    })
+            }),
         };
         let mut successors = HashMap::new();
         for row in history {
@@ -261,7 +306,11 @@ impl Progress {
                         community: Some(*id),
                     })),
                     None => Ok(Some(Step {
-                        name: "global_cleanup",
+                        name: if self.legacy_cleanup {
+                            "global_cleanup"
+                        } else {
+                            "delete_builderlab"
+                        },
                         community: None,
                     })),
                 }

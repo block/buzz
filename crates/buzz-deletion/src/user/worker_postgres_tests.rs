@@ -176,7 +176,7 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
     assert_eq!(paused.stage_history[1].stage, "wait_for_draining");
     assert_eq!(paused.stage_history[1].status, "pending");
     let gate = serde_json::to_value(&paused.stage_history[0]).unwrap();
-    for completed_handlers in 2..=10 {
+    for completed_handlers in 2..=11 {
         run(store, id, "worker-b", &one, &CancellationToken::new())
             .await
             .unwrap();
@@ -190,13 +190,13 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 .count(),
             completed_handlers
         );
-        if completed_handlers < 10 {
+        if completed_handlers < 11 {
             assert_eq!(after.stage_history.len(), completed_handlers + 1);
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
             assert!(current.started_at.is_none());
         } else {
-            assert_eq!(after.stage_history.len(), 10);
+            assert_eq!(after.stage_history.len(), 11);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }
@@ -223,6 +223,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options();
     options.delete = false;
+    options.identity = None;
     options.row_ids = Some(path.clone());
     options.next_step = true;
     run(
@@ -248,6 +249,18 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let done = f.store.inspect(preview.id).await.unwrap();
     assert_eq!(done.request.status, "completed");
     assert!(done.approvals.is_empty());
+    assert_eq!(
+        done.stage_history.last().unwrap().stage,
+        "wait_for_completion"
+    );
+    for name in ["gate_user", "delete_builderlab"] {
+        let skipped = done
+            .stage_history
+            .iter()
+            .find(|row| row.stage == name)
+            .unwrap();
+        assert_eq!(skipped.metadata_json["result"]["skipped"], true);
+    }
     let rows = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let rows: Vec<serde_json::Value> = rows

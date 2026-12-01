@@ -67,18 +67,16 @@ impl Fixture {
         )
         .unwrap();
         RunOptions {
-            db: Some(Db::from_pool(self.db.pool().clone())),
+            db: Db::from_pool(self.db.pool().clone()),
+            row_ids: None,
             media: None,
             identity: Some(identity),
             cleanup_verified: false,
             delete: true,
-            relay_pubkey: None,
+            relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
             batch_size: 100,
             max_items: 1_000_000,
             next_step: false,
-            fail_stage: None,
-            stage_delay: Duration::ZERO,
-            no_agents_in: Vec::new(),
         }
     }
 
@@ -204,28 +202,12 @@ fn only_current_gate(inspection: &EntityInspection) -> &EntityStage {
     stage
 }
 
-fn assert_receipt_saved(inspection: &EntityInspection, receipt: &Value) -> Uuid {
-    assert_eq!(inspection.request.status, "running");
-    assert!(inspection.execution.lease_owner.is_none());
-    assert!(inspection.execution.next_attempt_at.is_none());
-    let stage = only_current_gate(inspection);
-    assert_eq!(stage.status, "running");
-    assert!(stage.metadata_json["waiting"]
-        .get("identity_binding")
-        .is_none());
-    let mut expected = receipt.clone();
-    let fields = expected.as_object_mut().unwrap();
-    fields.remove("message");
-    fields.remove("blocked_login");
-    assert_eq!(stage.metadata_json["waiting"]["identity_receipt"], expected);
-    stage.id
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn identity_revocation_is_saved_without_starting_cleanup_or_repeating_http() {
+async fn confirmed_revocation_advances_to_drain_without_repeating_http() {
     let f = Fixture::new().await;
     let mut options = f.options();
+    options.next_step = true;
     let receipt = receipt(&f.subject());
     let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
         let revoke = f
@@ -238,31 +220,33 @@ async fn identity_revocation_is_saved_without_starting_cleanup_or_repeating_http
         );
         respond(revoke, &receipt).await;
     });
-    assert_eq!(result.unwrap(), 1);
-    let stage_id = assert_receipt_saved(&f.inspect().await, &receipt);
-
-    // A restart can verify the saved receipt without credentials.
+    assert_eq!(result.unwrap(), 0);
+    let saved = f.inspect().await;
+    let gate = &saved.stage_history[0];
+    assert_eq!(gate.status, "completed");
+    let saved_receipt = &gate.metadata_json["result"]["identity_receipt"];
+    assert_eq!(saved_receipt["pubkey"], f.pubkey);
+    assert_eq!(saved_receipt["identity_blocked"], true);
+    assert!(saved_receipt.get("blocked_login").is_none());
+    assert_eq!(saved.stage_history[1].stage, "wait_for_draining");
     options.identity = None;
-    assert_eq!(f.run("worker-b", &options).await.unwrap(), 1);
-    assert_eq!(assert_receipt_saved(&f.inspect().await, &receipt), stage_id);
-    f.assert_no_more_http().await;
-
-    // A corrupted saved receipt must fail rather than retrying the mutation.
+    assert_eq!(f.run("worker-b", &options).await.unwrap(), 0);
+    assert_eq!(f.inspect().await.stage_history[2].stage, "purge_media");
+    // Replay validates the receipt before it can resume cleanup.
     sqlx::query(
-        r#"UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{waiting,identity_receipt,pubkey}', '"different-key"') WHERE id = $1"#,
+        r#"UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json,
+        '{result,identity_receipt,pubkey}', '"wrong-key"') WHERE id = $1"#,
     )
-    .bind(stage_id)
+    .bind(gate.id)
     .execute(f.db.pool())
     .await
     .unwrap();
-    options.identity = Some(f.options().identity.unwrap());
     assert!(f
         .run("worker-c", &options)
         .await
         .unwrap_err()
         .to_string()
-        .contains("identity revocation receipt does not match this request"));
-    assert!(f.inspect().await.execution.lease_owner.is_none());
+        .contains("invalid saved identity revocation receipt"));
     f.assert_no_more_http().await;
 }
 
@@ -369,7 +353,7 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
         .unwrap();
     let transitions = UserDeletionTransition::new(&f.store);
     let mut previous = None;
-    for name in ["gate_user", "purge_media"] {
+    for name in ["gate_user", "wait_for_draining", "purge_media"] {
         let NextStage::Stage(row) = transitions.get_next_stage(&lease, previous).await.unwrap()
         else {
             panic!("missing {name}")
@@ -377,7 +361,15 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
         assert_eq!(row.stage, name);
         f.store.start_stage(&lease, row.id).await.unwrap();
         f.store
-            .save_stage_success(&lease, row.id, json!({"fixture":true}))
+            .save_stage_success(
+                &lease,
+                row.id,
+                if name == "gate_user" {
+                    json!({"identity_receipt":receipt(&f.subject())})
+                } else {
+                    json!({"drained":true})
+                },
+            )
             .await
             .unwrap();
         previous = Some(row.id);
@@ -385,7 +377,7 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
     let NextStage::Stage(row) = transitions.get_next_stage(&lease, previous).await.unwrap() else {
         panic!("missing final stage")
     };
-    assert_eq!(row.stage, "purge_builderlab");
+    assert_eq!(row.stage, "delete_builderlab");
     assert_eq!(row.target_community_id, None);
     if login_deleted {
         let mut login = f.subject();
@@ -417,7 +409,7 @@ async fn independent_deletions_require_ordered_matching_confirmations() {
         let f = at_final_stage(false).await;
         let mut options = f.options();
         if case != "success" {
-            assert_eq!(f.run("waiting", &options).await.unwrap(), 1);
+            assert_eq!(f.run("waiting", &options).await.unwrap(), 3);
             f.assert_no_more_http().await;
         }
         options.cleanup_verified = true;

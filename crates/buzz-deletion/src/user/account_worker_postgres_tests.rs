@@ -126,6 +126,8 @@ impl Fixture {
     fn options(&self, max_items: u32) -> RunOptions {
         RunOptions {
             db: Db::from_pool(self.pool.clone()),
+            identity: None,
+            cleanup_verified: false,
             media: None,
             row_ids: None,
             delete: true,

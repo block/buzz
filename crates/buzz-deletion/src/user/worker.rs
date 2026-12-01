@@ -17,6 +17,8 @@ pub(super) struct RunOptions {
     pub db: buzz_db::Db,
     pub media: Option<std::sync::Arc<buzz_media::MediaStorage>>,
     pub delete: bool,
+    pub identity: Option<super::gate::IdentityGateConfig>,
+    pub cleanup_verified: bool,
     pub row_ids: Option<std::path::PathBuf>,
     pub relay_pubkey: Option<String>,
     pub batch_size: u16,

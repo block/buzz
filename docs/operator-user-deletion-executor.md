@@ -2,12 +2,11 @@
 
 **Never stop or restart a relay for user deletion, including rehearsals and production.**
 
-The workflow orders account gating, media cleanup, and per-community content,
-account and profile cleanup. Both modes record the account gate as unimplemented and continue.
-The gate does not prevent new writes by the user or their agents. Use read-only mode
-for live data until the write gate blocks new writes by the user and their agents and waits for previously admitted writes to finish. Both modes finish `global_cleanup` with
-`implemented: false`. Final inspection lists the skipped steps under `skipped_unimplemented`. The parent can
-complete while global operator roles, listener registrations and feedback remain.
+In delete mode the worker blocks the login, waits for media uploads to drain,
+and runs the media and per-community cleanup stages. It then deletes the external
+login and account and checks outstanding community deletions. Read-only previews
+skip both identity stages. Global operator roles, listener registrations and
+feedback can remain after completion.
 The workflow enforces stage order. Standalone content, account, profile and media
 commands also support explicit deletion. Finish the prerequisite stages before
 calling a handler directly. Use a disposable database and versioned storage bucket for tests.
@@ -212,8 +211,11 @@ New requests run `gate_user`, `wait_for_draining`, then `purge_media` across com
 For each participant the order is `purge_content`, `purge_account`, then
 `purge_profile`. For an owner it is `delete_owned_community`. The worker picks
 the next uncovered community from the frozen inventory. After the last one it
-reaches `global_cleanup`. In both modes the gate and global cleanup record
-that their destructive handlers are unimplemented. In read-only mode the profile stage
+reaches `delete_builderlab`. After independently verifying the Buzz cleanup for
+this request, rerun with `--delete --cleanup-verified`. The worker first deletes
+the login, saves the matching receipt, and then deletes the account. Both
+receipts advance the request to `wait_for_completion`. Read-only mode records a
+successful skip at both identity stages and advances without contacting the provider. In read-only mode the profile stage
 records outstanding prerequisites it observes while previous stages leave rows in place.
 
 The final stage also saves a summary. In delete mode it checks each outstanding
@@ -266,7 +268,7 @@ its result may repeat that handler.
 Build `buzz-admin`, configure `DATABASE_URL` and the `BUZZ_S3_*` variables, and
 apply the schema using the operator procedure in [database.md](database.md).
 Use a test public key, an isolated test database and a versioned test bucket.
-Neither the placeholder gate nor a database lease prevents new uploads. Never point these examples at a live account for a smoke test.
+Configure the identity provider for the test environment before a delete rehearsal. Never point these examples at a live account for a smoke test.
 
 The direct command uses the same media implementation without creating a workflow:
 
@@ -291,7 +293,30 @@ INVENTORY_DIGEST=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.inventory_digest')
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete
 ```
 
-Approval creates no stages. The first delete step saves `implemented: false`
+Configure the three POST endpoints on the same origin and route prefix.
+
+| Setting | Required path suffix |
+| --- | --- |
+| `BUZZ_USER_DELETION_IDENTITY_BLOCK_URL` | `/v1/identity/block-user-auth-login` |
+| `BUZZ_USER_DELETION_IDENTITY_DELETE_LOGIN_URL` | `/v1/identity/delete-user-auth-login` |
+| `BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL` | `/v1/identity/delete-builderlab-account` |
+
+The HTTP deadline defaults to 30 seconds. Set `BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS`
+to a value from 1 to 120 to override it. The worker uses its workload identity. In a
+relay pod it uses the relay service account. Configure mutual TLS and permit that
+identity to POST to the three routes. The client accepts HTTPS, mesh HTTP to a
+cluster Service, and HTTP to numeric loopback. It disables redirects, proxies
+and automatic retries.
+
+Each call sends the request ID and the saved target key. The block response
+must match both and confirm that the login was blocked and access revoked.
+Each deletion also sends `cleanup_verified: true` and requires its own matching
+HTTP 200 confirmation. If the provider acted but its response was lost, the
+worker preserves an inspection marker and stops. Check the provider's record
+for the saved request before recovery. A saved login-deletion receipt lets
+the worker resume at account deletion.
+
+Approval creates no stages. The first delete step saves the verified block receipt
 for `gate_user` and advances to `wait_for_draining`. The second step checks
 current upload tickets for the user and their agents. Active matching tickets
 or tickets with an unknown uploader keep the stage current. The worker records
@@ -438,7 +463,7 @@ The real gate must coordinate closing admission with ticket creation on every
 serving replica. An upload that passed authentication just before the gate
 closed must either have a visible ticket or be refused before writing.
 Disconnecting sessions alone leaves a gap between authentication and ticket
-creation. The dummy gate does not enforce this guarantee.
+creation. The block receipt confirms the identity operation. Verify admission enforcement on the serving replicas when testing the deployment.
 
 The drain counts the user's own tickets and tickets from agents they currently
 own in the upload's community, matching media cleanup's ownership rule.
