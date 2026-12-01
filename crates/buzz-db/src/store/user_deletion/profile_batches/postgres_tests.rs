@@ -547,7 +547,7 @@ async fn changed_source_rolls_back_batch_and_changed_owner_is_refused() {
     let mut tx = crate::CommunityTx::admit(
         raw,
         &crate::deletion::DeletionStore::new(f.pool.clone()),
-        buzz_core::CommunityId::from_uuid(f.community),
+        crate::Scope::Home(buzz_core::CommunityId::from_uuid(f.community)),
     )
     .await
     .unwrap();

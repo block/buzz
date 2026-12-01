@@ -215,7 +215,7 @@ impl UserDeletionStore {
                 let mut tx = crate::CommunityTx::admit(
                     raw,
                     &crate::deletion::DeletionStore::new(self.pool.clone()),
-                    buzz_core::CommunityId::from_uuid(plan.scope.community),
+                    crate::Scope::Home(buzz_core::CommunityId::from_uuid(plan.scope.community)),
                 )
                 .await?;
                 ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;

@@ -773,9 +773,12 @@ impl Db {
                 nip_fi_issuers,
             )
             .await?;
-            let tx =
-                crate::CommunityTx::admit(tx, &self.deletion_store(), CommunityId::from_uuid(id))
-                    .await?;
+            let tx = crate::CommunityTx::admit(
+                tx,
+                &self.deletion_store(),
+                crate::Scope::Home(CommunityId::from_uuid(id)),
+            )
+            .await?;
             let record = CreateCommunityWithOwnerResult::Created(CreatedCommunityRecord {
                 id: CommunityId::from_uuid(id),
                 host,
