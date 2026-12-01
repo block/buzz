@@ -1,4 +1,5 @@
-//! NIP-43 relay membership admin command handler (kinds 9030–9032).
+//! NIP-43 relay membership and Buzz community admin command handler (kinds
+//! 9030–9034).
 //!
 //! These events are processed directly — they mutate the `relay_members` table
 //! and return without being stored as regular Nostr events.
@@ -11,18 +12,20 @@
 //! | 9031 | Remove member   | admin or owner       |
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
+//! | 9034 | Set grant (such as maintainer) | owner for an admin or member target; admin for a member target |
 
 use std::sync::Arc;
 
 use nostr::Event;
 use tracing::{info, warn};
 
+use buzz_core::community::CommunityGrant;
 use buzz_core::kind::{
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
-use buzz_db::relay_members::RemoveResult;
+use buzz_db::relay_members::{GrantResult, RemoveResult};
 
 use crate::handlers::side_effects::{
     auto_join_default_channels, fan_out_nip43_membership_list, publish_nip43_member_added,
@@ -44,6 +47,33 @@ fn extract_p_tag_hex(event: &Event) -> Option<String> {
         }
     }
     None
+}
+
+/// The `["grant", <name>, "true"|"false"]` tag of a kind:9034.
+fn extract_grant_change(event: &Event) -> Result<(CommunityGrant, bool), String> {
+    let mut tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("grant"));
+    let (Some(tag), None) = (tags.next(), tags.next()) else {
+        return Err("kind:9034 requires exactly one grant tag".to_string());
+    };
+    match tag.as_slice() {
+        [_, name, value] => {
+            let grant = name.parse::<CommunityGrant>()?;
+            let enabled = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(format!(
+                        "invalid grant value: {other} (must be \"true\" or \"false\")"
+                    ))
+                }
+            };
+            Ok((grant, enabled))
+        }
+        _ => Err("grant tag must be [\"grant\", <name>, \"true\"|\"false\"]".to_string()),
+    }
 }
 
 /// Extract the value of the first tag with the given name.
@@ -508,6 +538,48 @@ async fn execute_relay_admin_command(
                 "relay member role changed"
             );
 
+            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+        }
+
+        // kind:9034 — Grant or revoke a community grant on an existing member.
+        k if k == RELAY_ADMIN_SET_GRANT => {
+            let (grant, enabled) = extract_grant_change(event)?;
+            if sender_role != "admin" && sender_role != "owner" {
+                return Err("actor not authorized: must be admin or owner".to_string());
+            }
+            let write = state
+                .db
+                .set_relay_member_grant(
+                    tenant.community(),
+                    &sender_hex,
+                    &target_hex,
+                    grant,
+                    enabled,
+                    &state.relay_keypair,
+                )
+                .await
+                .map_err(|e| format!("failed to set grant: {e}"))?;
+            match write.outcome {
+                GrantResult::Changed | GrantResult::Unchanged => {}
+                GrantResult::ActorNotAllowed => {
+                    return Err("actor not authorized: must be admin or owner".to_string());
+                }
+                GrantResult::NotFound => {
+                    return Err("target is not a member of this community".to_string());
+                }
+                GrantResult::RoleNotAllowed => {
+                    return Err(
+                        "actor not authorized: cannot change this member's grants".to_string()
+                    );
+                }
+            }
+            info!(
+                sender = %sender_hex,
+                target_pubkey = %target_hex,
+                grant = grant.as_str(),
+                enabled,
+                "community grant changed"
+            );
             fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 
