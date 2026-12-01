@@ -601,6 +601,35 @@ void main() {
       contains('another'),
     );
     expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
+    // Desktop moves a newly filed chat back before mobile receives the ACK.
+    final freshReads = relay.writerQueries.length;
+    final beforeMove = relay.published.last;
+    final heldAck = relay.holdOk = Completer<void>();
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('lost-ack', 'later');
+    await tester.pumpAndSettle();
+    expect(relay.writerQueries, hasLength(freshReads));
+    final sent = relay.published.last;
+    expect(sent.id, isNot(beforeMove.id));
+    relay.stored.removeWhere((e) => e.getTagValue('d') == 'channel-workspaces');
+    relay.stored.add(
+      relay.event(
+        'channel-workspaces',
+        relay.decrypt(beforeMove)!,
+        sent.createdAt + 1,
+      ),
+    );
+    await relay.session.fetchReadStateSnapshot();
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    heldAck.complete();
+    await tester.pumpAndSettle();
+    expect(relay.published.last.id, sent.id);
+    expect(
+      container.read(channelSectionsProvider).filingErrors,
+      contains('lost-ack'),
+    );
     await tester.pumpWidget(const SizedBox());
   });
 }

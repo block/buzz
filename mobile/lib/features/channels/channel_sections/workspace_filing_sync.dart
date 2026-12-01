@@ -55,7 +55,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     return update;
   }
 
-  void _resumeFilings() {
+  void _resumeFilings({String? freshToken}) {
     if (_disposed || !_remoteEnabled || _workspace == null || !supportsFiling) {
       return;
     }
@@ -75,7 +75,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
               entry.key,
               entry.value['target'] as String?,
               token,
-              recovering: true,
+              recovering: token != freshToken,
             )
             .catchError((Object error) {
               debugPrint('[Workspace] $error');
@@ -89,8 +89,9 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   }
 
   Future<void> enqueueFiling(String id, String target) async {
-    await _rememberFiling(id, target, null, _uuid.v4());
-    _resumeFilings();
+    final token = _uuid.v4();
+    await _rememberFiling(id, target, null, token);
+    _resumeFilings(freshToken: token);
   }
 
   Future<void> _rememberFiling(
@@ -115,14 +116,14 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     }
     final token = _uuid.v4();
     await _rememberFiling(id, target, previous, token);
-    await _submitPending(id, target, token, recovering: false);
+    await _submitPending(id, target, token);
   }
 
   Future<void> _submitPending(
     String id,
     String? target,
     String token, {
-    required bool recovering,
+    bool recovering = false,
   }) {
     final next = _filing.then((_) async {
       await _journal;
@@ -201,7 +202,8 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     final intent = _pending[id] as Map;
     if (!intent.containsKey('previous')) throw WorkspaceFilingConflict();
     final previous = intent['previous'] as String?;
-    var conflict = recovering;
+    var uncertainRevision = intent['revision'] as String?;
+    var conflict = recovering || uncertainRevision != null;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (conflict) {
         conflict = false;
@@ -257,7 +259,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       ).assignments[id];
       if (placement == target) return;
       if (placement != previous ||
-          (intent['revision'] != null && intent['revision'] != revision)) {
+          (uncertainRevision != null && uncertainRevision != revision)) {
         throw WorkspaceFilingConflict();
       }
       final payload = workspaceFilingPayload(
@@ -268,8 +270,15 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
         solo,
       );
       if (!active()) return;
+      // A reconnect may dispose this manager before the socket returns its ACK.
+      await _updatePending(
+        (moves) => moves[id]['revision'] = revision,
+        current: active,
+      );
+      if (!active()) return;
+      late final NostrEvent accepted;
       try {
-        final accepted = await session.publishWorkspace(
+        accepted = await session.publishWorkspace(
           content: _crypto.encrypt(payload, maxBytes: 128 * 1024),
           revision: revision,
           soloCoordinate: importsLegacy ? MeGroups.coordinate(community) : null,
@@ -278,23 +287,14 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
           createdAt: max(currentUnixSeconds(), _workspaceCreatedAt + 1),
           active: () => active() && legacyCurrent(),
         );
-        if (!active()) return;
-        _mergeWorkspace(accepted);
-        _onChanged();
-        return;
       } on SignedEventUnacknowledged {
-        await _updatePending(
-          (moves) => moves[id]['revision'] = revision,
-          current: active,
-        );
         rethrow;
       } on RelayEventRejectedException catch (error) {
-        if (intent.remove('revision') != null) {
-          await _updatePending(
-            (moves) => moves[id].remove('revision'),
-            current: active,
-          );
-        }
+        uncertainRevision = null;
+        await _updatePending(
+          (moves) => moves[id].remove('revision'),
+          current: active,
+        );
         if (error.message.endsWith('conflict: workspace dependency changed')) {
           continue;
         }
@@ -303,10 +303,19 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
           continue;
         }
         rethrow;
-      } on StateError {
-        if (active() && !legacyCurrent()) continue;
+      } catch (error) {
+        await _updatePending(
+          (moves) => moves[id].remove('revision'),
+          current: active,
+        );
+        uncertainRevision = null;
+        if (error is StateError && active() && !legacyCurrent()) continue;
         rethrow;
       }
+      if (!active()) return;
+      _mergeWorkspace(accepted);
+      _onChanged();
+      return;
     }
     throw StateError('Workspaces are changing. Try the move again.');
   }
