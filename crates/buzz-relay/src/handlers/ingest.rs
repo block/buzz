@@ -613,6 +613,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // Community moderation commands are direct, mod-authz-gated writes.
         // Scope only proves the transport can submit message writes; the
         // command handler owns role/capability authorization.
+        buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
         k if buzz_core::kind::is_moderation_command_kind(k) => Ok(Scope::MessagesWrite),
         // NIP-51 standard lists and NIP-65 relay list — user-owned global state,
         // same ownership shape as kind:3 (contacts) and kind:0 (profile).
@@ -858,6 +859,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             // direct commands, same model as the NIP-43 9030-series. A stray
             // `h` tag must never channel-scope them (pinned contract —
             // handlers/moderation_commands.rs routing docs).
+            | buzz_core::kind::KIND_GIT_GRANT
             | KIND_MODERATION_BAN
             | KIND_MODERATION_UNBAN
             | KIND_MODERATION_TIMEOUT
@@ -2796,6 +2798,34 @@ async fn ingest_event_inner(
     // timeout/write-block gate below so a timed-out admin can lift a timeout.
     // The handler independently checks the durable ban state before executing
     // any command, which also covers NIP-98 and missed live disconnects.
+    if kind_u32 == buzz_core::kind::KIND_GIT_GRANT {
+        if auth.channel_ids().is_some() {
+            return Err(IngestError::AuthFailed(
+                "restricted: git grants require an unscoped credential".into(),
+            ));
+        }
+        buzz_db::git_grants::apply_command(
+            &state.db,
+            tenant.community(),
+            &event,
+            !state.config.require_relay_membership,
+        )
+        .await
+        .map_err(|error| match error {
+            buzz_db::DbError::AccessDenied(message) => IngestError::AuthFailed(message),
+            buzz_db::DbError::InvalidData(message) => IngestError::Rejected(message),
+            error => {
+                error!(%error, "git grant command failed");
+                IngestError::Internal("error: git grants unavailable".into())
+            }
+        })?;
+        return Ok(IngestResult {
+            event_id: event_id_hex,
+            accepted: true,
+            message: String::new(),
+        });
+    }
+
     if buzz_core::kind::is_moderation_command_kind(kind_u32) {
         super::moderation_commands::handle_moderation_command(tenant, state, &event).await?;
         return Ok(IngestResult {

@@ -4,6 +4,7 @@
 //! authenticated via NIP-98 signed events.
 
 mod effective_edit;
+mod git_grants;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
@@ -1756,6 +1757,10 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    if git_grants::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_grants::query(state, tenant, &pubkey, &raw_filters).await;
+    }
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return membership_snapshot::query(

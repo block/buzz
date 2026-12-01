@@ -133,6 +133,9 @@ pub mod verified_profiles;
 /// Live reference authorization and upload possession.
 pub mod media;
 
+/// Relay-side, signed, time-bounded Git repository grants.
+pub mod git_grants;
+
 #[cfg(test)]
 mod media_postgres_tests;
 #[cfg(test)]

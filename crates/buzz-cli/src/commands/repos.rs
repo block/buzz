@@ -418,6 +418,9 @@ async fn cmd_bind_repo(client: &BuzzClient, repo_id: &str, channel: &str) -> Res
 pub async fn dispatch(cmd: crate::ReposCmd, client: &BuzzClient) -> Result<(), CliError> {
     use crate::{ReposCmd, ReposProtectCmd};
     match cmd {
+        ReposCmd::Grant(args) => super::repo_grant::grant(args, client).await,
+        ReposCmd::Revoke(args) => super::repo_grant::revoke(args, client).await,
+        ReposCmd::Grants { repo } => super::repo_grant::list(repo, client).await,
         ReposCmd::Create {
             id,
             name,

@@ -386,18 +386,21 @@ pub async fn hook_policy_check(
                 return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
             }
             Some(ch_id) => {
-                match state
-                    .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
-                    .await
+                let coord = buzz_core::git_grant::RepoCoordinate {
+                    owner: repo_owner_hex.clone(),
+                    name: req.repo_id.clone(),
+                };
+                match buzz_db::git_grants::effective_git_role(
+                    &state.db,
+                    community,
+                    ch_id,
+                    &coord,
+                    &pusher_bytes,
+                    !state.config.require_relay_membership,
+                )
+                .await
                 {
-                    Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
-                        Ok(role) => role,
-                        Err(_) => {
-                            error!(role = %role_str, "hook callback: unknown role");
-                            return (StatusCode::FORBIDDEN, "internal error").into_response();
-                        }
-                    },
+                    Ok(Some(role)) => role,
                     Ok(None) => {
                         return (StatusCode::FORBIDDEN, "not a channel member").into_response();
                     }

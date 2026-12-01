@@ -821,12 +821,22 @@ pub(super) async fn authorize_git_read(
         }
     };
 
-    match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
-        .await
+    let coord = buzz_core::git_grant::RepoCoordinate {
+        owner: owner_hex.to_string(),
+        name: repo_name.to_string(),
+    };
+    match buzz_db::git_grants::effective_git_role(
+        db,
+        community,
+        channel_id,
+        &coord,
+        &caller.to_bytes(),
+        true,
+    )
+    .await
     {
-        Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),
-        Ok(_) => Err(denied()),
+        Ok(Some(_)) => Ok(repo_event.event),
+        Ok(None) => Err(denied()),
         Err(e) => {
             error!(repo = %repo_name, error = %e, "git read gate: role lookup failed (deny)");
             Err(denied())
@@ -840,6 +850,7 @@ pub(super) async fn authorize_git_read(
 /// `None` = not an active member (removed, left, never joined) ⇒ deny.
 /// An unrecognized role string ⇒ deny (fail-closed, same as the push
 /// policy endpoint).
+#[cfg(test)]
 fn read_role_allows(role: Option<&str>) -> bool {
     match role {
         Some(r) => r.parse::<buzz_core::channel::MemberRole>().is_ok(),
