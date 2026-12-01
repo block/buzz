@@ -2614,7 +2614,8 @@ impl DeletionStore {
     /// `lock_rows` locks what it picks; `FOR UPDATE` follows a row a
     /// concurrent write replaced to its newest version and holds it. Each
     /// batch adds its rows to the unit's checkpoint, and a batch that changed
-    /// rows resets the request's retry streak. The unit is done, and its
+    /// rows marks the attempt as one that made progress (see
+    /// `record_retry`). The unit is done, and its
     /// checkpoint completed, when the sweep finishes or an optional table is
     /// gone.
     async fn purge_in_batches(
@@ -10802,7 +10803,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             checkpoint: "purge:events".to_owned(),
         };
         store
-            .purge_in_batches(&token, fence_generation.expect("fenced"), &unit, 2)
+            .purge_in_batches(&token, fence_generation.expect("fenced"), &[], &unit, 2)
             .await
             .expect("events batches commit");
         let fail = |lease: LeaseToken| {
