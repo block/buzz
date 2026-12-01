@@ -12,11 +12,14 @@
 --   psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill-activity.sql
 -- Then run `buzz-admin warm-activity` for each community.
 --
--- Safe to rerun and to stop: it works through each community in windows of at
+-- Run it before any client uses /buzz/v1, and never after. Until then it is
+-- safe to rerun and to stop: it works through each community in windows of at
 -- most one hour and 5,000 messages, each committed on its own. A window fills
 -- only what is missing and never moves a read position or an engagement time
 -- backward. A failed window (a lock wait, for example) stops the script; run
--- it again.
+-- it again. Once clients use /buzz/v1, a person can move their read position
+-- back ("mark unread from here"), and a rerun would move it forward again
+-- (GREATEST) in any thread they replied in during the last 30 days.
 --
 -- A thread it adds to a person's list reaches a client that already holds a
 -- marker: the person's change counter is advanced as their own writes do.
