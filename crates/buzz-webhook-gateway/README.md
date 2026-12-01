@@ -440,3 +440,7 @@ pkill -f target/debug/buzz-webhook-gateway; pkill -f target/debug/buzz-relay
 docker exec buzz-postgres psql -U buzz -c "DROP DATABASE buzz_gateway" -c "DROP ROLE gateway_runtime"
 rm -rf /tmp/buzz-gw
 ```
+
+### Development-only relay CA
+
+For local relay testing, build with `cargo build -p buzz-webhook-gateway --features dev-extra-ca` and set `BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE` to a PEM file containing the extra CA certificates. This adds trust for relay WebSockets only and logs a warning at startup. The feature is off by default: a default build rejects this variable and cannot enable extra trust.

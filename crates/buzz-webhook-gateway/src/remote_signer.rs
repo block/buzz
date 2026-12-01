@@ -176,6 +176,15 @@ impl RemoteSigner {
         url: &str,
         agent: PublicKey,
     ) -> Result<RelaySession, WsClientError> {
+        self.session_with_connector(url, agent, None).await
+    }
+
+    pub(crate) async fn session_with_connector(
+        &self,
+        url: &str,
+        agent: PublicKey,
+        connector: Option<buzz_ws_client::Connector>,
+    ) -> Result<RelaySession, WsClientError> {
         let origin =
             Url::parse(url).map_err(|_| WsClientError::Url("invalid community origin".into()))?;
         let origin = origin.as_str();
@@ -201,7 +210,9 @@ impl RemoteSigner {
             headers.insert("nostr-federated-identity", value);
         }
         timeout(Duration::from_secs(30), async {
-            let mut connection = NostrWsConnection::connect_with_headers(origin, headers).await?;
+            let mut connection =
+                NostrWsConnection::connect_with_headers_and_connector(origin, headers, connector)
+                    .await?;
             connection
                 .authenticate_with(|challenge| self.sign_challenge(origin, agent, challenge))
                 .await?;

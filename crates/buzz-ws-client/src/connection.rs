@@ -9,7 +9,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::{header::USER_AGENT, HeaderMap, HeaderValue};
 use tokio_tungstenite::{
-    client_async, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+    client_async, connect_async_tls_with_config, tungstenite::Message, Connector, MaybeTlsStream,
+    WebSocketStream,
 };
 use tracing::debug;
 
@@ -105,13 +106,22 @@ impl NostrWsConnection {
         url: &str,
         headers: HeaderMap,
     ) -> Result<Self, WsClientError> {
+        Self::connect_with_headers_and_connector(url, headers, None).await
+    }
+
+    /// Connect with caller-supplied TLS configuration and upgrade headers.
+    pub async fn connect_with_headers_and_connector(
+        url: &str,
+        headers: HeaderMap,
+        connector: Option<Connector>,
+    ) -> Result<Self, WsClientError> {
         let parsed = url
             .parse::<url::Url>()
             .map_err(|e| WsClientError::Url(e.to_string()))?;
 
         let request = upgrade_request(&parsed, headers)?;
 
-        let (ws, _response) = connect_async(request)
+        let (ws, _response) = connect_async_tls_with_config(request, None, false, connector)
             .await
             .map_err(WsClientError::WebSocket)?;
 

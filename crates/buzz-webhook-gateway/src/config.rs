@@ -38,6 +38,9 @@ pub struct Config {
     pub relay_pubkeys: Vec<PublicKey>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
+    /// Optional additional trust roots for development relay WebSockets.
+    #[cfg(feature = "dev-extra-ca")]
+    pub dev_extra_ca: Option<std::sync::Arc<rustls::ClientConfig>>,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
@@ -89,6 +92,37 @@ impl Config {
     }
 
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, ConfigError> {
+        #[cfg(not(feature = "dev-extra-ca"))]
+        if env.contains_key("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE") {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE"));
+        }
+        #[cfg(feature = "dev-extra-ca")]
+        let dev_extra_ca = env
+            .get("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE")
+            .map(|path| {
+                let invalid = || ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE");
+                let file = std::fs::File::open(path).map_err(|_| invalid())?;
+                let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(file))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| invalid())?;
+                if certs.is_empty() {
+                    return Err(invalid());
+                }
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                for cert in certs {
+                    roots.add(cert).map_err(|_| invalid())?;
+                }
+                let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| invalid())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                Ok(std::sync::Arc::new(config))
+            })
+            .transpose()?;
         let listen_addr = env
             .get("BUZZ_WEBHOOK_LISTEN_ADDR")
             .map(String::as_str)
@@ -179,6 +213,8 @@ impl Config {
             }
         }
         Ok(Self {
+            #[cfg(feature = "dev-extra-ca")]
+            dev_extra_ca,
             management_origins,
             listen_addr,
             private_addr,
@@ -311,6 +347,56 @@ mod tests {
                 RELAY_PUBKEY.to_owned(),
             ),
         ])
+    }
+
+    #[cfg(not(feature = "dev-extra-ca"))]
+    #[test]
+    fn extra_ca_is_rejected_without_the_feature() {
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(),
+            "example.pem".into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE")
+        );
+    }
+
+    #[cfg(feature = "dev-extra-ca")]
+    #[test]
+    fn extra_ca_loads_certificates_and_rejects_unreadable_or_empty_files() {
+        let mut env = base();
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../buzz-push-gateway/tests/fixtures/apple-app-attestation-root.pem"
+        );
+        env.insert("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(), fixture.into());
+        assert!(Config::from_map(&env).unwrap().dev_extra_ca.is_some());
+        let path = std::env::temp_dir().join(format!("buzz-empty-ca-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"").unwrap();
+        env.insert(
+            "BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(),
+            path.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE")
+        );
+        std::fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE")
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE")
+        );
     }
 
     #[test]

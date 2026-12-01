@@ -34,6 +34,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// The relay-backed source of candidates for webhook fan-out.
 pub struct ChannelSubscriptions {
     scheme: RelayScheme,
+    connector: Option<buzz_ws_client::Connector>,
     signer: Arc<dyn MessageSigner>,
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
 }
@@ -176,9 +177,17 @@ impl ChannelSubscriptions {
     pub fn new(scheme: RelayScheme, signer: Arc<dyn MessageSigner>) -> Self {
         Self {
             scheme,
+            connector: None,
             signer,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Configure the TLS connector used for relay subscription sessions.
+    #[cfg(feature = "dev-extra-ca")]
+    pub fn with_connector(mut self, connector: buzz_ws_client::Connector) -> Self {
+        self.connector = Some(connector);
+        self
     }
 }
 
@@ -223,7 +232,7 @@ impl SubscriptionSource for ChannelSubscriptions {
                 let sessions = self.sessions.clone();
                 let task = tokio::spawn(run_until_idle(
                     url,
-                    signer,
+                    (signer, self.connector.clone()),
                     sender,
                     activity_rx,
                     sessions,
@@ -254,7 +263,7 @@ impl SubscriptionSource for ChannelSubscriptions {
 
 async fn run_until_idle(
     url: String,
-    signer: Identity,
+    connection: (Identity, Option<buzz_ws_client::Connector>),
     sender: watch::Sender<Option<Arc<RuleSet>>>,
     mut activity: watch::Receiver<Instant>,
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
@@ -262,7 +271,7 @@ async fn run_until_idle(
     identity: Arc<()>,
 ) {
     tokio::select! {
-        () = supervise(url, signer, key.agent, sender.clone()) => {},
+        () = supervise(url, connection.0, connection.1, key.agent, sender.clone()) => {},
         () = async {
             loop {
                 let deadline = *activity.borrow_and_update() + IDLE_TIMEOUT;
@@ -289,6 +298,7 @@ async fn run_until_idle(
 async fn supervise(
     url: String,
     signer: Identity,
+    connector: Option<buzz_ws_client::Connector>,
     agent: PublicKey,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
 ) {
@@ -296,7 +306,15 @@ async fn supervise(
     tokio::time::sleep(jitter(cap_ms)).await;
     loop {
         let mut healthy_since = None;
-        let result = sync_session(&url, &signer, agent, &sender, &mut healthy_since).await;
+        let result = sync_session(
+            &url,
+            &signer,
+            connector.clone(),
+            agent,
+            &sender,
+            &mut healthy_since,
+        )
+        .await;
         sender.send_replace(None);
         let (next, wait) = reconnect_wait(
             cap_ms,
@@ -332,13 +350,18 @@ fn jitter(cap_ms: u64) -> Duration {
 async fn sync_session(
     url: &str,
     signer: &Identity,
+    connector: Option<buzz_ws_client::Connector>,
     agent: PublicKey,
     sender: &watch::Sender<Option<Arc<RuleSet>>>,
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), WsClientError> {
     let mut relay = match signer {
-        Identity::Local(s) => RelaySession::connect(url, s, None).await?,
-        Identity::Remote { custodian, agent } => custodian.session(url, *agent).await?,
+        Identity::Local(s) => RelaySession::connect_with_connector(url, s, connector).await?,
+        Identity::Remote { custodian, agent } => {
+            custodian
+                .session_with_connector(url, *agent, connector)
+                .await?
+        }
     };
     let (channels, mut rules) = timeout(SYNC_TIMEOUT, initial_sync(&mut relay, agent))
         .await
@@ -798,7 +821,7 @@ mod tests {
             Duration::from_secs(1),
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                Identity::Local(signer),
+                (Identity::Local(signer), None),
                 sender,
                 activity_rx,
                 sessions,
@@ -852,7 +875,7 @@ mod tests {
             start_rx.await.unwrap();
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                Identity::Local(signer),
+                (Identity::Local(signer), None),
                 sender,
                 activity_rx,
                 task_sessions,
