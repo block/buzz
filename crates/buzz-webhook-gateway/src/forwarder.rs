@@ -178,6 +178,7 @@ impl Sender {
             return failed(None, "community host is not a valid relay URL".to_owned());
         };
         let target = SigningTarget {
+            source_agent: message.required_author,
             community_host: host,
             integration_id: message.key.integration_id,
             subscription_id: message.key.subscription_id,

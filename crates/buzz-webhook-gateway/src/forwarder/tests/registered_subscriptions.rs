@@ -1,0 +1,153 @@
+//! A managed subscription selects and verifies its signer by agent pubkey.
+use super::*;
+use crate::fanout::Fanout;
+use crate::store::{ApplyOutcome, Registration, SubscriptionChange, SubscriptionWrite};
+
+struct SelectedSigner {
+    expected: PublicKey,
+    key: Keys,
+}
+
+#[async_trait]
+impl MessageSigner for SelectedSigner {
+    async fn signer_for(
+        &self,
+        target: &SigningTarget<'_>,
+    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
+        assert_eq!(target.source_agent, Some(self.expected));
+        Ok(Arc::new(self.key.clone()))
+    }
+}
+
+#[tokio::test]
+async fn person_owned_subscription() {
+    exercise(Arc::new(MemoryStore::default()), None).await;
+}
+
+pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    let integration_id = Uuid::new_v4();
+    let channel_id = Uuid::new_v4();
+    let mut registration = Operation {
+        operation_id: Uuid::new_v4(),
+        revision: 1,
+        integration_id,
+        mutation: Mutation::PutIntegration {
+            registration: Some(Registration {
+                agent: agent.public_key(),
+                owner: owner.public_key(),
+                secret: Some(("test".into(), vec![1])),
+            }),
+            community_host: "relay.example.org".into(),
+            provider: Provider::Github,
+            config: IntegrationConfig::default(),
+        },
+    };
+    assert!(matches!(
+        store.apply(registration.clone(), t0()).await.unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
+    store
+        .write_subscription(
+            SubscriptionWrite {
+                id: Uuid::new_v4(),
+                integration_id,
+                revision: 1,
+                change: SubscriptionChange::Put {
+                    channel_id,
+                    filter: None,
+                },
+            },
+            t0(),
+        )
+        .await
+        .unwrap();
+    let item = |id: &str| NewDelivery {
+        integration_id,
+        delivery_id: id.into(),
+        event_type: "push".into(),
+        provider_timestamp: None,
+        headers: serde_json::json!({}),
+        body: b"{}".to_vec(),
+        received_at: t0(),
+    };
+    let fanout = Fanout {
+        store: store.clone(),
+        concurrency: 1,
+        retry_max_age: Duration::hours(1),
+        now: one_second_later,
+    };
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+    let mut sender = Sender {
+        client: relay.clone(),
+        signer: Arc::new(SelectedSigner {
+            expected: agent.public_key(),
+            key: owner,
+        }),
+        scheme: RelayScheme::Https,
+        retry_max_age: Duration::hours(1),
+        now: one_second_later,
+    };
+
+    store.insert_delivery(item("person")).await.unwrap();
+    fanout.run_once().await.unwrap();
+    let claim = || store.claim_due_messages(one_second_later(), Duration::minutes(1), 1);
+    let message = claim().await.unwrap().pop().unwrap();
+    assert!(matches!(
+        sender.attempt(&message).await,
+        ForwardOutcome::Failed { .. }
+    ));
+    assert!(relay.seen.lock().unwrap().is_empty());
+    sender.signer = Arc::new(SelectedSigner {
+        expected: agent.public_key(),
+        key: agent.clone(),
+    });
+    let result = sender.attempt(&message).await;
+    assert!(matches!(result, ForwardOutcome::Accepted { .. }));
+    store
+        .complete_message(&message, result, one_second_later())
+        .await
+        .unwrap();
+    {
+        let seen = relay.seen.lock().unwrap();
+        let (_, event, request_key) = &seen[0];
+        event.verify().unwrap();
+        assert_eq!(
+            (event.pubkey, *request_key),
+            (agent.public_key(), agent.public_key())
+        );
+        assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
+        assert_eq!(event.content, "github: push");
+        assert!(event
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["h", &channel_id.to_string()]));
+    }
+
+    if let Some(pool) = pool {
+        // A fixture stands in for future channel enrolment. Person authorization
+        // cannot adopt the binding, and the worker still selects the same agent.
+        let channel_owner = Uuid::new_v4();
+        let mixed = sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_channel_id = $2 WHERE integration_id = $1")
+            .bind(integration_id).bind(channel_owner).execute(pool).await.unwrap_err();
+        assert_eq!(
+            mixed.as_database_error().unwrap().constraint(),
+            Some("webhook_gateway_one_owner")
+        );
+        sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = NULL, owner_channel_id = $2 WHERE integration_id = $1")
+            .bind(integration_id).bind(channel_owner).execute(pool).await.unwrap();
+        registration.revision += 1;
+        registration.operation_id = Uuid::new_v4();
+        assert_eq!(
+            store.apply(registration, t0()).await.unwrap(),
+            ApplyOutcome::BindingConflict
+        );
+        store.insert_delivery(item("channel")).await.unwrap();
+        fanout.run_once().await.unwrap();
+        assert_eq!(
+            claim().await.unwrap()[0].required_author,
+            Some(agent.public_key())
+        );
+    }
+}
