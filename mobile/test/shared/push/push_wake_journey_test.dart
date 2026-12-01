@@ -409,6 +409,148 @@ void main() {
     expect(unnamed.conversationTitle, isNull);
   });
 
+  test('a channel title is taken only from the relay key', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final real = relay.channel();
+    // Validly signed, but by a key that is not the relay's.
+    final lookalike = relay.channel(signedBy: nostr.Keys.generate());
+    // A relay that ignores the `authors` it was asked for still can't pass
+    // another key's channel name off as its own.
+    relay.ignoresAuthors = true;
+    final fromReal = relay.message(real, friend, 'one', mention: relay.me);
+    final fromLookalike = relay.message(
+      lookalike,
+      friend,
+      'two',
+      mention: relay.me,
+    );
+
+    final result = await fixture.wake();
+    final titles = {
+      for (final n in result.notifications) n.eventId: n.conversationTitle,
+    };
+    expect(titles, {fromReal.id: '#${real.name}', fromLookalike.id: isNull});
+    final lookup = relay.queries
+        .expand((filters) => filters)
+        .singleWhere((filter) => (filter['kinds'] as List).contains(39000));
+    expect(lookup['authors'], [relay.relayKey.public]);
+  });
+
+  test('without a known relay key, channel titles are not looked up', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final channel = relay.channel();
+    final message = relay.message(channel, friend, 'one', mention: relay.me);
+
+    final result = await fixture.wake(relayMetadataKey: (_) async => null);
+
+    final notification = result.notifications.single;
+    expect(notification.eventId, message.id);
+    expect(notification.conversationTitle, isNull);
+    // The sender's name is still looked up and still verified.
+    expect(notification.title, 'Friend');
+    expect(
+      relay.queries.expand((filters) => filters),
+      everyElement(
+        predicate<Map<String, dynamic>>(
+          (filter) => !(filter['kinds'] as List).contains(39000),
+        ),
+      ),
+    );
+  });
+
+  test('a relay key that fails to read costs no sender name', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final message = relay.message(relay.dmChannel(), friend, 'hi');
+
+    final result = await fixture.wake(
+      relayMetadataKey: (_) async => throw const FormatException('corrupt'),
+    );
+
+    final notification = result.notifications.single;
+    expect(notification.eventId, message.id);
+    expect(notification.title, 'Friend');
+    expect(result.incomplete, isFalse);
+  });
+
+  test('a direct message does not wait for the relay key', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final message = relay.message(relay.dmChannel(), friend, 'hi');
+
+    final result = await fixture.wake(
+      relayMetadataKey: (_) => Completer<String?>().future,
+    );
+
+    final notification = result.notifications.single;
+    expect(notification.eventId, message.id);
+    expect(notification.title, 'Friend');
+    expect(result.incomplete, isFalse);
+  });
+
+  test('the names step does not wait for the relay key', () async {
+    final relay = fixture.addCommunity();
+    final friend = relay.person('Friend');
+    final mention = relay.message(
+      relay.channel(),
+      friend,
+      'hi',
+      mention: relay.me,
+    );
+    final dm = relay.message(relay.dmChannel(), friend, 'hello');
+
+    final watch = Stopwatch()..start();
+    final result = await fixture.wake(
+      relayMetadataKey: (_) => Completer<String?>().future,
+      timeouts: const PushWakeTimeouts(
+        metadata: Duration(seconds: 3),
+        total: Duration(seconds: 5),
+      ),
+    );
+
+    expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    final byId = {for (final n in result.notifications) n.eventId: n};
+    expect(byId.keys, unorderedEquals([mention.id, dm.id]));
+    expect(byId[mention.id]!.title, 'Friend');
+    expect(byId[dm.id]!.title, 'Friend');
+    expect(byId[mention.id]!.conversationTitle, isNull);
+    expect(result.incomplete, isFalse);
+  });
+
+  test(
+    'a pending relay key leaves a short names budget to the profiles',
+    () async {
+      final relay = fixture.addCommunity();
+      final friend = relay.person('Friend');
+      final mention = relay.message(
+        relay.channel(),
+        friend,
+        'hi',
+        mention: relay.me,
+      );
+      final dm = relay.message(relay.dmChannel(), friend, 'hello');
+
+      final result = await fixture.wake(
+        relayMetadataKey: (_) => Completer<String?>().future,
+        timeouts: const PushWakeTimeouts(metadata: Duration(milliseconds: 100)),
+      );
+
+      final profileQueries = relay.queries.where(
+        (filters) => filters.any(
+          (filter) => (filter['kinds'] as List).contains(EventKind.profile),
+        ),
+      );
+      expect(profileQueries, hasLength(1));
+      final byId = {for (final n in result.notifications) n.eventId: n};
+      expect(byId.keys, unorderedEquals([mention.id, dm.id]));
+      expect(byId[mention.id]!.title, 'Friend');
+      expect(byId[dm.id]!.title, 'Friend');
+      expect(result.incomplete, isFalse);
+    },
+  );
+
   test('shown messages stay shown, and a missed wake is recovered', () async {
     final relay = fixture.addCommunity();
     final first = relay.dmChannel();
