@@ -10010,9 +10010,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn destructive_stages_serialize_with_migrations_and_fail_closed_on_new_scoped_tables() {
-        // The probe table below mutates the live catalog, which every other
-        // test in the shared database validates against. Run the whole
+    async fn destructive_stages_serialize_with_migrations_and_revalidate_listed_tables() {
+        // The migration below renames a listed table and adds an unlisted
+        // one, which every other test in the shared database would see. Run the whole
         // scenario in a dedicated database so concurrent purge/verify tests
         // never observe the drifted surface; advisory locks are also
         // per-database, so the parked migration lock cannot stall them.
@@ -10058,25 +10058,28 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         // Park a migration mid-run through the production lock path: the op
         // runs on the same connection that owns the exclusive session lock,
-        // exactly as `run_migrations` executes migration SQL.
+        // exactly as `run_migrations` executes migration SQL. It hides a
+        // listed table and adds one no list names.
+        const HIDE_LISTED: &str = "ALTER TABLE search_backfill RENAME TO search_backfill_hidden";
+        const RESTORE_LISTED: &str = "ALTER TABLE search_backfill_hidden RENAME TO search_backfill";
         let probe_table = format!("deletion_probe_{}", Uuid::new_v4().simple());
         let create_probe =
             format!("CREATE TABLE {probe_table} (community_id UUID NOT NULL, payload TEXT)");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let migration_pool = db.pool.clone();
-        let create_probe_sql = create_probe.clone();
         let migration_run = tokio::spawn(async move {
             crate::migration::with_exclusive_schema_destruction_lock(
                 &migration_pool,
                 move |mut conn| async move {
                     let _ = started_tx.send(());
                     let _ = release_rx.await;
-                    // Explicit DDL transaction: the new scoped table commits
+                    // Explicit DDL transaction: the schema change commits
                     // before the production path releases the exclusive lock.
                     let outcome: Result<()> = async {
                         let mut ddl = sqlx::Connection::begin(&mut conn).await?;
-                        sqlx::query(AssertSqlSafe(create_probe_sql))
+                        sqlx::query(HIDE_LISTED).execute(&mut *ddl).await?;
+                        sqlx::query(AssertSqlSafe(create_probe))
                             .execute(&mut *ddl)
                             .await?;
                         ddl.commit().await?;
@@ -10096,64 +10099,72 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "purge must wait for the in-flight migration instead of validating a stale surface"
         );
 
-        // The migration commits its new scoped table, then finishes.
+        // The migration commits, then finishes.
         release_tx.send(()).expect("unpark migration");
         migration_run
             .await
             .expect("join migration run")
             .expect("locked migration op");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {probe_table} (community_id, payload) VALUES ($1, 'unlisted')"
+        )))
+        .bind(request.community_id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("seed unlisted row");
 
-        // Purge revalidates inside its own transaction and fails closed on
-        // the surface this executor does not know.
+        // Purge revalidates inside its own transaction, after the migration,
+        // and fails closed on the listed table that is gone.
         let denied = store.purge_postgres(&token).await;
-        let denied_on_probe = matches!(
-            &denied,
-            Err(DbError::DeletionSafety(message)) if message.contains(&probe_table)
-        );
-        sqlx::query(AssertSqlSafe(format!("DROP TABLE {probe_table}")))
+        sqlx::query(RESTORE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("drop probe table");
+            .expect("restore listed table");
         assert!(
-            denied_on_probe,
-            "purge must fail closed on a migration-committed scoped table: {denied:?}"
+            matches!(
+                &denied,
+                Err(DbError::DeletionSafety(message)) if message.contains("missing=search_backfill")
+            ),
+            "purge must fail closed on a missing listed table: {denied:?}"
         );
         let after_denied = store.get(request.id).await.expect("request after denial");
         assert_eq!(after_denied.stage, DeletionStage::BindingsRemoved);
 
-        store
+        // The unlisted table does not block the purge, and the purge does not
+        // touch it.
+        let deleted = store
             .purge_postgres(&token)
             .await
-            .expect("purge after catalog restored");
+            .expect("purge skips the unlisted table");
+        assert!(!deleted.contains_key(&probe_table));
         store
             .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
             .await
             .expect("cache");
 
-        // A scoped table committed after the purge must fail the absence
-        // proof closed rather than silently escaping verification.
-        sqlx::query(AssertSqlSafe(create_probe))
+        // Verification revalidates too: a listed table that is gone after the
+        // purge fails the absence proof closed.
+        sqlx::query(HIDE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("recreate probe scoped table");
+            .expect("hide listed table again");
         let verify_denied = store.verify_postgres_logically_deleted(&token).await;
-        let verify_denied_on_probe = matches!(
-            &verify_denied,
-            Err(DbError::DeletionSafety(message)) if message.contains(&probe_table)
-        );
-        sqlx::query(AssertSqlSafe(format!("DROP TABLE {probe_table}")))
+        sqlx::query(RESTORE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("drop probe table again");
+            .expect("restore listed table again");
         assert!(
-            verify_denied_on_probe,
-            "verification must fail closed on a post-purge scoped table: {verify_denied:?}"
+            matches!(
+                &verify_denied,
+                Err(DbError::DeletionSafety(message)) if message.contains("missing=search_backfill")
+            ),
+            "verification must fail closed on a missing listed table: {verify_denied:?}"
         );
 
         store
             .verify_postgres_logically_deleted(&token)
             .await
-            .expect("verify after catalog restored");
+            .expect("verification skips the unlisted table");
         store
             .mark_logically_verified(&token, serde_json::json!({"all": true}))
             .await
@@ -10162,6 +10173,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .mark_retention_pending(&token, serde_json::json!({"probe": "clean"}))
             .await
             .expect("terminal");
+        let unlisted: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {probe_table}")))
+                .fetch_one(&db.pool)
+                .await
+                .expect("count unlisted rows");
+        assert_eq!(unlisted, 1, "deletion does not touch an unlisted table");
     }
 
     /// Seed one report-backed and one direct staff action, each with an outbox
