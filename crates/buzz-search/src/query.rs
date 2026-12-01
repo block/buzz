@@ -86,6 +86,26 @@ pub enum SearchSort {
     Newest,
 }
 
+/// The kind of author a search keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorKind {
+    /// Authors with no agent owner, other than the relay itself.
+    Person,
+    /// Authors with an agent owner (`users.agent_owner_pubkey`), and the
+    /// relay, which signs workflow output.
+    Agent,
+}
+
+/// Keep only the messages one kind of author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorFilter {
+    /// The kind of author to keep.
+    pub kind: AuthorKind,
+    /// The relay's own public key. Workflow output is signed with it and
+    /// counts as an agent's.
+    pub relay: [u8; 32],
+}
+
 /// A community-scoped FTS query.
 ///
 /// The community is REQUIRED at the type level — there is no construction path
@@ -119,6 +139,8 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     /// Result ordering. Paging is over this order.
     pub sort: SearchSort,
+    /// Keep only one kind of author. None = every author.
+    pub from: Option<AuthorFilter>,
 }
 
 /// A single FTS hit. The relay refetches the canonical `StoredEvent` and
@@ -457,6 +479,26 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
         if !authors.is_empty() {
             qb.push(" AND pubkey = ANY(");
             qb.push_bind(authors.clone());
+            qb.push(")");
+        }
+    }
+
+    if let Some(from) = query.from {
+        // A primary-key probe per candidate; a pubkey with no users row is a
+        // person.
+        let agent = "EXISTS (SELECT 1 FROM users u WHERE u.community_id = events.community_id \
+                     AND u.pubkey = events.pubkey AND u.agent_owner_pubkey IS NOT NULL)";
+        qb.push(match from.kind {
+            AuthorKind::Person => " AND pubkey <> ",
+            AuthorKind::Agent => " AND (pubkey = ",
+        });
+        qb.push_bind(from.relay.to_vec());
+        qb.push(match from.kind {
+            AuthorKind::Person => " AND NOT ",
+            AuthorKind::Agent => " OR ",
+        });
+        qb.push(agent);
+        if from.kind == AuthorKind::Agent {
             qb.push(")");
         }
     }

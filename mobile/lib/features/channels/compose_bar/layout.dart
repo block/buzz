@@ -150,24 +150,17 @@ class _ComposeBarLayout extends HookWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Expanded(child: _buildTextField(context)),
+                Expanded(
+                  child: defaultTargetPlatform == TargetPlatform.android
+                      ? _withHeightMotion(_buildTextField(context))
+                      : _buildTextField(context),
+                ),
                 _IosEmptyComposerActions(onEmoji: onEmoji, enabled: !readOnly),
               ],
             ),
           )
         else if (isExpanded)
-          resizeDuration == Duration.zero
-              ? KeyedSubtree(
-                  key: const ValueKey('composer-text-height-motion'),
-                  child: _buildTextField(context),
-                )
-              : AnimatedSize(
-                  key: const ValueKey('composer-text-height-motion'),
-                  alignment: Alignment.topCenter,
-                  duration: resizeDuration,
-                  curve: Curves.easeOutCubic,
-                  child: _buildTextField(context),
-                )
+          _withHeightMotion(_buildTextField(context))
         else
           ConstrainedBox(
             constraints: BoxConstraints(minHeight: keyboardToolbar ? 28 : 0),
@@ -312,6 +305,22 @@ class _ComposeBarLayout extends HookWidget {
           ),
       ],
     );
+    Widget withControls(Widget body) => _IosComposerControls(
+      showSend:
+          controller.text.isNotEmpty ||
+          attachments.isNotEmpty ||
+          hasPendingUploads ||
+          isSending,
+      isSending: isSending,
+      canSend: canSend && !hasPendingUploads && !readOnly,
+      enabled: !readOnly,
+      onAttachments: onAttachmentTap,
+      attachmentSurface: attachmentSurface,
+      onSend: onSend,
+      onVoiceNote: onVoiceNote,
+      child: body,
+    );
+    final android = defaultTargetPlatform == TargetPlatform.android;
     final contentMotionDuration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 140);
@@ -334,7 +343,7 @@ class _ComposeBarLayout extends HookWidget {
           ),
         ),
         child: voiceNoteRecorder == null
-            ? composerContent
+            ? (android ? withControls(composerContent) : composerContent)
             : KeyedSubtree(
                 key: const ValueKey('composer-voice-note-content'),
                 child: voiceNoteRecorder!,
@@ -348,8 +357,7 @@ class _ComposeBarLayout extends HookWidget {
         final progress = expansionAnimation.value.clamp(0.0, 1.0).toDouble();
         final usesCapsule =
             !hasDraft && attachments.isEmpty && uploadError == null;
-        final composerRadius =
-            defaultTargetPlatform == TargetPlatform.iOS && usesCapsule
+        final composerRadius = _usesMobileComposer && usesCapsule
             ? Radii.full
             : Radii.dialog + Grid.quarter * (1 - progress);
         final radius = BorderRadius.lerp(
@@ -357,13 +365,13 @@ class _ComposeBarLayout extends HookWidget {
           BorderRadius.circular(Radii.full),
           Curves.easeInOutCubic.transform(recordingTransition.value),
         )!;
-        final usesIosConcentricSurface =
-            defaultTargetPlatform == TargetPlatform.iOS;
+        final usesIosConcentricSurface = _usesMobileComposer;
         final voiceNoteInsetProgress = hasVoiceNoteAttachment
             ? 1.0
             : recordingTransition.value;
         // Both draft presentations include four points around the text.
         final messageInsets =
+            defaultTargetPlatform != TargetPlatform.android &&
             (hasDraft || (!keyboardToolbar && isExpanded)) &&
             voiceNoteRecorder == null &&
             voiceNoteInsetProgress == 0;
@@ -372,7 +380,7 @@ class _ComposeBarLayout extends HookWidget {
           child: Container(
             key: const ValueKey('composer-surface'),
             decoration: BoxDecoration(
-              color: usesIosConcentricSurface
+              color: defaultTargetPlatform == TargetPlatform.iOS
                   ? Colors.transparent
                   : context.colors.surfaceContainerHighest,
               borderRadius: radius,
@@ -414,27 +422,28 @@ class _ComposeBarLayout extends HookWidget {
           contentClipRadius: radius.topLeft.x,
           child: composer,
         );
-        if (voiceNoteRecorder != null || recordingTransition.value > 0.001) {
-          return iosComposer;
+        if (android ||
+            voiceNoteRecorder != null ||
+            recordingTransition.value > 0.001) {
+          return _withRemoveAction(context, iosComposer);
         }
-        return _IosComposerControls(
-          showSend:
-              controller.text.isNotEmpty ||
-              attachments.isNotEmpty ||
-              hasPendingUploads ||
-              isSending,
-          isSending: isSending,
-          canSend: canSend && !hasPendingUploads && !readOnly,
-          enabled: !readOnly,
-          onAttachments: onAttachmentTap,
-          attachmentSurface: attachmentSurface,
-          onSend: onSend,
-          onVoiceNote: onVoiceNote,
-          child: _withRemoveAction(context, iosComposer),
-        );
+        return withControls(_withRemoveAction(context, iosComposer));
       },
     );
   }
+
+  Widget _withHeightMotion(Widget field) => resizeDuration == Duration.zero
+      ? KeyedSubtree(
+          key: const ValueKey('composer-text-height-motion'),
+          child: field,
+        )
+      : AnimatedSize(
+          key: const ValueKey('composer-text-height-motion'),
+          alignment: Alignment.topCenter,
+          duration: resizeDuration,
+          curve: Curves.easeOutCubic,
+          child: field,
+        );
 
   Widget _withRemoveAction(BuildContext context, Widget composer) => Column(
     mainAxisSize: MainAxisSize.min,
