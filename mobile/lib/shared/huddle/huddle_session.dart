@@ -309,13 +309,19 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
 
   Future<void> setMuted(bool muted) async {
     final call = _call;
-    if (call == null || !state.isConnected || state.isMuted == muted) return;
+    final reconnecting = state.phase == HuddleSessionPhase.reconnecting;
+    if (call == null ||
+        !(state.isConnected || reconnecting) ||
+        state.isMuted == muted) {
+      return;
+    }
     state = state.copyWith(isMuted: muted);
     // Each Room serializes its own publication changes. Calling both in the
     // same turn prevents one Room's network operation delaying the other.
+    // Side rooms stay live while main reconnects; main applies on resume.
     try {
       await Future.wait([
-        call.main!.setMuted(muted),
+        if (!reconnecting) call.main!.setMuted(muted),
         for (final side in call.sides.values)
           if (side.ready) side.room.setMuted(muted),
       ]);
@@ -375,6 +381,7 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
       case HuddleRoomChange.reconnected:
         if (state.phase == HuddleSessionPhase.reconnecting) {
           state = state.copyWith(phase: HuddleSessionPhase.connected);
+          unawaited(_resumeMute(call));
         }
         _updateRoster(call);
         _queueSideRefresh(call);
@@ -384,6 +391,14 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
         _queueSideRefresh(call);
       case HuddleRoomChange.deadline:
         break;
+    }
+  }
+
+  Future<void> _resumeMute(_HuddleCall call) async {
+    try {
+      await call.main!.setMuted(state.isMuted);
+    } catch (_) {
+      await _fail(call, 'Unable to apply the microphone setting.');
     }
   }
 

@@ -161,6 +161,27 @@ void main() {
     expect(harness.state.phase, HuddleSessionPhase.idle);
   });
 
+  test('mute reaches a live side room while main reconnects', () async {
+    final harness = _Harness();
+    harness.admissions.side = _grant('side');
+    await harness.controller.join(_parameters);
+    await harness.side.applied.future;
+    expect(harness.side.muteChanges, [false]);
+
+    harness.main.emit(HuddleRoomChange.reconnecting);
+    expect(harness.state.phase, HuddleSessionPhase.reconnecting);
+    await harness.controller.setMuted(true);
+    expect(harness.state.isMuted, isTrue);
+    expect(harness.side.muteChanges, [false, true]);
+    expect(harness.main.muteChanges, [false], reason: 'main is resuming');
+
+    harness.main.emit(HuddleRoomChange.reconnected);
+    await Future<void>.delayed(Duration.zero);
+    expect(harness.state.phase, HuddleSessionPhase.connected);
+    expect(harness.main.muteChanges, [false, true]);
+    expect(harness.side.closed.isCompleted, isFalse);
+  });
+
   test('one failed side lookup recovers without another hint', () {
     fakeAsync((time) {
       final harness = _Harness();
