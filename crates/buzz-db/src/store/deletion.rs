@@ -4679,7 +4679,11 @@ mod tests {
     #[test]
     fn purge_list_matches_expected_tables() {
         let purged = PURGE_SCOPED_TABLES.iter().collect::<BTreeSet<_>>();
-        assert_eq!(purged.len(), PURGE_SCOPED_TABLES.len(), "duplicate purge entry");
+        assert_eq!(
+            purged.len(),
+            PURGE_SCOPED_TABLES.len(),
+            "duplicate purge entry"
+        );
         let expected = EXPECTED_SCOPED_TABLES.iter().collect::<BTreeSet<_>>();
         assert_eq!(
             expected.len(),
@@ -11336,7 +11340,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect_err("inventory needs every listed table")
             .to_string();
-        assert!(error.contains("(missing=search_backfill, unknown=)"), "{error}");
+        assert!(
+            error.contains("(missing=search_backfill, unknown=)"),
+            "{error}"
+        );
         assert!(store
             .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
             .await

@@ -1487,14 +1487,12 @@ fn validate_approved_schema(
     let removed = frozen_tables
         .difference(&live_tables)
         .any(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
-    let unlisted_addition = live_tables
-        .difference(&frozen_tables)
-        .any(|table| {
-            !buzz_db::deletion::EXPECTED_SCOPED_TABLES
-                .iter()
-                .chain(buzz_db::deletion::PENDING_SCOPED_TABLES)
-                .any(|purged| purged == table)
-        });
+    let unlisted_addition = live_tables.difference(&frozen_tables).any(|table| {
+        !buzz_db::deletion::EXPECTED_SCOPED_TABLES
+            .iter()
+            .chain(buzz_db::deletion::PENDING_SCOPED_TABLES)
+            .any(|purged| purged == table)
+    });
     if removed || unlisted_addition {
         return Err(permanent(
             "approved structural catalog drifted before fencing",
