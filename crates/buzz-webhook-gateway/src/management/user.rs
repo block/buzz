@@ -184,35 +184,6 @@ fn individual_owner(profile: &Event, agent: PublicKey, now: Timestamp) -> Option
     verify(&tag, &agent, now.as_secs()).ok()
 }
 
-// Read the mode only after the profile signature and individual ownership have been verified.
-fn source_profile_mode(profile: &Event) -> Option<DeliveryMode> {
-    let mut source = false;
-    let mut mode = None;
-    for tag in profile.tags.iter() {
-        let fields = tag.as_slice();
-        match fields.first()?.as_str() {
-            "t" if fields
-                .get(1)
-                .is_some_and(|value| value == "buzz:integration-source") =>
-            {
-                source = true
-            }
-            "delivery_mode" => {
-                if fields.len() != 2 || mode.is_some() {
-                    return None;
-                }
-                mode = Some(DeliveryMode::parse(&fields[1])?);
-            }
-            _ => {}
-        }
-    }
-    if source {
-        mode
-    } else {
-        None
-    }
-}
-
 async fn configure(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -277,12 +248,14 @@ async fn configure(
     else {
         return error(StatusCode::FORBIDDEN, "not_integration_owner");
     };
-    match source_profile_mode(&profile) {
-        None => return error(StatusCode::CONFLICT, "invalid_source_profile"),
-        Some(mode) if mode != request.delivery_mode => {
-            return error(StatusCode::CONFLICT, "delivery_mode_mismatch")
-        }
-        Some(_) => {}
+    if !profile.tags.iter().any(|tag| {
+        let fields = tag.as_slice();
+        fields.first().is_some_and(|key| key == "t")
+            && fields
+                .get(1)
+                .is_some_and(|value| value == "buzz:integration-source")
+    }) {
+        return error(StatusCode::CONFLICT, "invalid_source_profile");
     }
     let config = IntegrationConfig {
         delivery_mode: request.delivery_mode,
