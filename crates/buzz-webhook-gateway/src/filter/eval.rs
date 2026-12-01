@@ -18,7 +18,7 @@ use std::time::Duration;
 use cel::objects::{Key, Map};
 use cel::{Context, Deadline, Env, ExecutionError, Interrupt, Value};
 
-use super::{Filter, MessageExpr, PARSE_STACK_BYTES};
+use super::{Filter, MessageDataExpr, MessageExpr, PARSE_STACK_BYTES};
 
 /// Why evaluating an expression failed. Each is the expression's fault, or its
 /// input's, except [`EvalError::Unavailable`].
@@ -105,6 +105,19 @@ impl MessageExpr {
     }
 }
 
+impl MessageDataExpr {
+    /// The structured data this expression renders for `delivery`.
+    pub fn render(
+        &self,
+        delivery: &Delivery,
+        budget: &Budget,
+    ) -> Result<serde_json::Value, EvalError> {
+        evaluate(self.expression(), delivery, budget)?
+            .json()
+            .map_err(|_| EvalError::WrongResult("a value that converts to JSON"))
+    }
+}
+
 /// The environment every expression runs in: the standard library. Its own
 /// iteration limit is unset; [`evaluate`]'s interrupt counts iterations
 /// against each budget instead.
@@ -183,7 +196,7 @@ fn to_value(json: &serde_json::Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter::{compile_filter, compile_message_expr};
+    use crate::filter::{compile_filter, compile_message_data_expr, compile_message_expr};
     use serde_json::json;
 
     const BUDGET: Budget = Budget {
@@ -295,5 +308,24 @@ mod tests {
             render(r#"payload.title + "!""#, &tight),
             Err(EvalError::TooLarge(13))
         );
+    }
+
+    #[test]
+    fn message_data_renders_deliveries_as_json() {
+        let delivery = delivery();
+        let render = |source: &str| {
+            compile_message_data_expr(source)
+                .unwrap()
+                .render(&delivery, &BUDGET)
+        };
+        assert_eq!(
+            render(r#"{"number": payload.number, "labels": payload.labels.map(l, l.name)}"#),
+            Ok(json!({"number": 42, "labels": ["sev1"]}))
+        );
+        assert_eq!(render("payload.title"), Ok(json!("Fix the build")));
+        assert!(matches!(
+            render("payload.missing"),
+            Err(EvalError::Failed(_))
+        ));
     }
 }
