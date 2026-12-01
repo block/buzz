@@ -1183,7 +1183,7 @@ const BEGIN_WITH_READ_DEADLINE_SQL: &str = concat!(
 pub(crate) enum ReadDeadline {
     /// The session already runs under it: every reader-pool connection
     /// tightens its session `statement_timeout` once, at connect (see
-    /// `Db::read_pool_options`), so the read skips the tighten.
+    /// `Db::read_pool_options_with`), so the read skips the tighten.
     Session,
     /// Tighten it for this read only, as writer sessions run under a longer
     /// timeout of their own.

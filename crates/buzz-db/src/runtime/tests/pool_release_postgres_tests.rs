@@ -193,7 +193,7 @@ async fn silence_after_release_hook_does_not_strand_sqlx_ping() {
     );
     let hook_proxy = proxy.clone();
     let first = std::sync::atomic::AtomicBool::new(true);
-    let pool = Db::default_read_pool_options(1)
+    let pool = Db::read_pool_options(1)
         .min_connections(0)
         .acquire_timeout(TEST_LANE_ACQUIRE_TIMEOUT)
         .after_release(move |conn, _| {

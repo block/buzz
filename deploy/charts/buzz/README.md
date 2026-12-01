@@ -413,6 +413,27 @@ The pre-existing unlabelled `buzz_db_pool_*` (writer) and `buzz_db_read_pool_*`
 reader family remains absent when no read replica is configured; use
 `buzz_db_pool_configured{pool_role="reader"}` for the explicit signal.
 
+Writer, reader, and audit connections retire before `max_lifetime`
+(`BUZZ_DB_MAX_LIFETIME_SECS`, default 300s) at a random point in the
+preceding jitter window (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`, default 60s), the
+first time they are released past that point. Connections opened together in
+a burst therefore close, and are re-dialed, across the window rather than in
+one cliff. Each such close increments one counter:
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_lifetime_retired_total` | counter | `pool_role`: `writer`, `reader`, `audit` |
+
+Under steady load expect roughly pool size ÷ (lifetime − jitter/2) retirements
+per pod per second. A connection above the pool's floor
+(`BUZZ_DB_READ_POOL_MIN` for the reader, `min_connections` for the writer) is
+replaced only when a later checkout finds no idle connection, so that dial
+happens on the request path, spread across the window. Below the floor, sqlx
+dials the replacement in the background. Connections that are never released
+(an idle pool with no traffic) are closed by sqlx's reaper instead, which is
+not counted here. Set the jitter to `0` to restore a fixed lifetime; only the
+relay reads that variable.
+
 Pool sizing and the aggregate connection budget across all four roles remain
 deployment configuration concerns. The relay does not enforce a combined
 connection ceiling.

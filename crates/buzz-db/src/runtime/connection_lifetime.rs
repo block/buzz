@@ -7,8 +7,12 @@
 //! request path). [`ConnectionLifetime`] gives each connection its own
 //! retirement point in `[max_lifetime - jitter, max_lifetime]`, checked in
 //! the pools' `after_release` hooks: retiring on release closes a connection
-//! after its request is done, and sqlx's floor maintenance dials any
-//! replacement in the background. sqlx's `max_lifetime` still applies, but
+//! after its request is done. Below the pool's `min_connections` floor,
+//! sqlx's floor maintenance dials the replacement in the background. Above
+//! the floor nothing replaces it until a later checkout finds the idle queue
+//! empty and dials on the request path, which a spread of retirement points
+//! turns from one cliff into occasional dials across the window. sqlx's
+//! `max_lifetime` still applies, but
 //! sqlx checks it only on release and in its reaper pass, not on idle
 //! checkout, so a connection past it is recycled on release or at the next
 //! reaper pass.
@@ -17,9 +21,13 @@
 //! connections too while the pool serves any traffic: sqlx's idle queue is
 //! FIFO, so each checkout takes the connection that has been idle longest,
 //! and a trickle of queries cycles every idle connection through release.
-//! A pool with no traffic at all is left to sqlx's reaper, which closes its
-//! idle connections past `max_lifetime` (or `idle_timeout`) in one pass per
-//! period. That costs nothing until traffic returns, and a connection past
+//! A pool with no traffic at all is left to sqlx's reaper, which runs every
+//! `min(max_lifetime, idle_timeout)` and closes idle connections past
+//! `max_lifetime` in one pass, so an untouched cohort closes at an age of up
+//! to about twice `max_lifetime`. (The reaper re-queues each connection it
+//! keeps with a fresh idle timestamp, so with `idle_timeout` above
+//! `max_lifetime` it never closes one for idleness.) That costs nothing
+//! until traffic returns, and a connection past
 //! its point is closed by then whether or not points were spread. Spreading
 //! retirement inside the reaper itself would need a per-connection deadline
 //! in sqlx's own maintenance, which sqlx 0.9 does not offer.
@@ -43,16 +51,27 @@ pub(crate) struct ConnectionLifetime {
 /// connection's retirement point is a hash of its creation instant, which
 /// sqlx records when the connection is established. Each check recomputes
 /// that instant as `now - age`. The two clock reads are a synchronous call
-/// apart, well under this resolution, so the recomputed instant lands in at
-/// most two adjacent buckets. A connection's point is therefore one of at
-/// most two independent draws, both inside the window. Two connections share
+/// apart, almost always well under this resolution, so the recomputed
+/// instant almost always lands in one of two adjacent buckets. A thread
+/// preempted between the reads gets a fresh draw instead, still inside the
+/// window, so a connection's point can move but never leaves it. Two
+/// connections share
 /// a point only if they were established within the same 10 µs.
 const CREATION_RESOLUTION_NS: u128 = 10_000;
 
 impl ConnectionLifetime {
     /// Policy for `max_lifetime_secs` with a retirement window of
-    /// `jitter_secs`, clamped to the lifetime.
+    /// `jitter_secs`, clamped to the lifetime. A window wider than half the
+    /// lifetime is allowed but logged: it lets some connections retire soon
+    /// after they open, which costs reconnects without spreading them more.
     pub(crate) fn new(max_lifetime_secs: u64, jitter_secs: u64) -> Self {
+        if jitter_secs > max_lifetime_secs / 2 {
+            tracing::warn!(
+                max_lifetime_secs,
+                jitter_secs,
+                "connection lifetime jitter exceeds half the lifetime; some connections will retire soon after opening"
+            );
+        }
         // Pin the clock anchor before the pool dials its first connection,
         // so every connection is created after it (see `retire_on_release`).
         anchor();
@@ -92,8 +111,8 @@ impl ConnectionLifetime {
     /// The age at which a connection created `created` after the process
     /// anchor retires: a point in `[max - jitter, max]` derived from its
     /// creation time. Because the creation time is recomputed on each check,
-    /// a connection's point is approximately fixed: one of at most two
-    /// candidates, both in the window (see [`CREATION_RESOLUTION_NS`]).
+    /// a connection's point is approximately fixed: almost always one of two
+    /// candidates, and always in the window (see [`CREATION_RESOLUTION_NS`]).
     /// Connections created together get different points.
     fn retire_at(&self, created: Duration) -> Duration {
         let bucket = (created.as_nanos() / CREATION_RESOLUTION_NS) as u64;

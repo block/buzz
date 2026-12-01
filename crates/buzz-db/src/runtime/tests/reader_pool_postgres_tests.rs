@@ -112,7 +112,7 @@ async fn reader_boot_ping_warms_pool_to_max_in_background() {
     // test host miss; this test is about the warm pass reaching the ceiling,
     // so give each dial room.
     db.read_pool = Some(
-        Db::default_read_pool_options(max)
+        Db::read_pool_options(max)
             .acquire_timeout(Duration::from_secs(5))
             .connect_lazy_with(Db::reader_connect_options(
                 scratch.url().parse().expect("parse scratch url"),
@@ -339,7 +339,7 @@ async fn proof_timeout_mid_begin_leaves_no_reader_transaction_open() {
         writer_options.get_port(),
     )
     .await;
-    let read_pool = Db::default_read_pool_options(5).connect_lazy_with(Db::reader_connect_options(
+    let read_pool = Db::read_pool_options(5).connect_lazy_with(Db::reader_connect_options(
         (*writer_options).clone().host("127.0.0.1").port(proxy.port),
     ));
     let mut db = Db::from_pools(writer.clone(), read_pool.clone());
@@ -419,7 +419,7 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
     )
     .await;
     // Floor 1, ceiling 2: both slots end up on stalled sessions.
-    let read_pool = Db::default_read_pool_options(2).connect_lazy_with(Db::reader_connect_options(
+    let read_pool = Db::read_pool_options(2).connect_lazy_with(Db::reader_connect_options(
         (*writer_options).clone().host("127.0.0.1").port(proxy.port),
     ));
     let mut db = Db::from_pools(writer.clone(), read_pool.clone());
@@ -603,4 +603,114 @@ async fn reader_spills_are_counted_by_cause() {
         spills.is_empty(),
         "disabled routing is not a spill: {spills:?}"
     );
+}
+
+/// The reader pool retires connections at jittered points on release, as the
+/// writer pool does. A cohort warmed in a burst that then serves a trickle
+/// of reads retires across the jitter window, not in one reaper pass, and
+/// the floor holds. Built through [`Db::connect_read_pool`], so
+/// `max_lifetime_secs`, `max_lifetime_jitter_secs` and `read_min_connections`
+/// reach the reader hook from `DbConfig`.
+///
+/// Mutation oracles: dropping the reader hook's early `Ok(false)` leaves the
+/// cohort to sqlx's reaper, which closes it in one pass (the spread
+/// assertion fails). Dropping its `retire_on_release` call leaves
+/// `buzz_db_pool_lifetime_retired_total{pool_role="reader"}` at zero. A
+/// retiring release closes before `reader_release_check` runs, so it never
+/// counts a `buzz_db_reader_release_closed_total` close.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn reader_trickle_cycles_idle_cohort_through_jittered_retirement() {
+    const MAX: u32 = 12;
+    const FLOOR: u32 = 3;
+    let scratch = ScratchDb::create(&crate::test_support::database_url(), "reader_cohort").await;
+    let config = DbConfig {
+        max_lifetime_secs: 4,
+        max_lifetime_jitter_secs: 3,
+        read_min_connections: Some(FLOOR),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), MAX).expect("production reader pool");
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    // Burst-warm the whole cohort. Each acquire has the production 150ms
+    // reader budget, which a cold dial on a loaded test host can miss, so
+    // retry until every slot is held instead of failing on one slow dial.
+    let warm_deadline = Instant::now() + Duration::from_secs(30);
+    let mut held = Vec::new();
+    while held.len() < MAX as usize {
+        assert!(
+            Instant::now() < warm_deadline,
+            "could not warm the reader cohort; held {}",
+            held.len()
+        );
+        if let Ok(mut conn) = read_pool.acquire().await {
+            sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+            held.push(conn);
+        }
+    }
+    drop(held);
+
+    let started = Instant::now();
+    let mut previous = read_pool.size();
+    let mut drops = Vec::new();
+    while started.elapsed() < Duration::from_secs(6) {
+        // One short read every 20ms: far below the pool's capacity.
+        sqlx::query("SELECT 1").execute(&read_pool).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let size = read_pool.size();
+        if size < previous {
+            drops.push(started.elapsed());
+        }
+        previous = size;
+    }
+    eprintln!("reader idle cohort: retirement samples at {drops:?}");
+    assert!(
+        drops.len() >= 3,
+        "the reader cohort must retire over several releases, got {drops:?}"
+    );
+    // Retirement points are random, so a valid run can cluster: assert a
+    // spread well above one reaper pass, not a share of the 3s window.
+    let span = drops[drops.len() - 1] - drops[0];
+    assert!(
+        span >= Duration::from_millis(500),
+        "reader retirements must spread beyond one reaper pass, got {drops:?}"
+    );
+    await_idle_floor(&read_pool, FLOOR).await;
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let counter = |name: &str, label: Option<(&str, &str)>| -> u64 {
+        snapshot
+            .iter()
+            .filter_map(|(key, _, _, value)| {
+                let DebugValue::Counter(n) = value else {
+                    return None;
+                };
+                let key = key.key();
+                let labelled =
+                    label.is_none_or(|(k, v)| key.labels().any(|l| l.key() == k && l.value() == v));
+                (key.name() == name && labelled).then_some(*n)
+            })
+            .sum()
+    };
+    let retired = counter(
+        "buzz_db_pool_lifetime_retired_total",
+        Some(("pool_role", "reader")),
+    );
+    assert!(
+        retired >= 3,
+        "reader retirements must be counted by pool_role=reader, got {retired}"
+    );
+    assert_eq!(
+        counter("buzz_db_reader_release_closed_total", None),
+        0,
+        "a retiring release must close before the release check runs"
+    );
+
+    read_pool.close().await;
 }

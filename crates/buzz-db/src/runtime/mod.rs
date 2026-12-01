@@ -1095,7 +1095,7 @@ impl Db {
     /// (`BEGIN ... READ ONLY` in [`Db::proved_reader`]) already proves the
     /// connection and fails closed to the writer as `reader_validation_error`,
     /// and every released connection still passes the bounded release check
-    /// in [`Db::read_pool_options`].
+    /// in [`Db::read_pool_options_with`].
     ///
     /// No writer-isolation assertion: replica sessions are read-only, so the
     /// write fence that depends on READ COMMITTED is never reached here.
@@ -1107,7 +1107,7 @@ impl Db {
     fn connect_read_pool(config: &DbConfig, url: &str, max_connections: u32) -> Result<PgPool> {
         let options: sqlx::postgres::PgConnectOptions = url.parse()?;
         let lifetime = config.connection_lifetime();
-        Ok(Self::read_pool_options(
+        Ok(Self::read_pool_options_with(
             max_connections,
             Self::reader_min_connections(max_connections, config.read_min_connections),
             lifetime,
@@ -1120,7 +1120,7 @@ impl Db {
     /// Reader session options: pins `default_transaction_isolation` to
     /// `read committed` in the startup packet (no extra round trip), which
     /// overrides any database or role default. The release check in
-    /// [`Db::read_pool_options`] relies on it: routed reads begin
+    /// [`Db::read_pool_options_with`] relies on it: routed reads begin
     /// `REPEATABLE READ`, so a session default of `read committed` is what
     /// makes a transaction left open by a dropped `BEGIN` visible.
     pub(crate) fn reader_connect_options(
@@ -1156,7 +1156,7 @@ impl Db {
     ///
     /// A connection past its retirement point under `lifetime` closes before
     /// the check runs (see [`connection_lifetime`]).
-    pub(crate) fn read_pool_options(
+    pub(crate) fn read_pool_options_with(
         max_connections: u32,
         min_connections: u32,
         lifetime: connection_lifetime::ConnectionLifetime,
@@ -1180,18 +1180,18 @@ impl Db {
             })
     }
 
-    /// [`Db::read_pool_options`] with the production floor and lifetime
+    /// [`Db::read_pool_options_with`] with the production floor and lifetime
     /// defaults, for tests that build a reader pool by hand.
     #[cfg(test)]
-    pub(crate) fn default_read_pool_options(max_connections: u32) -> PgPoolOptions {
-        Self::read_pool_options(
+    pub(crate) fn read_pool_options(max_connections: u32) -> PgPoolOptions {
+        Self::read_pool_options_with(
             max_connections,
             Self::reader_min_connections(max_connections, None),
             DbConfig::default().connection_lifetime(),
         )
     }
 
-    /// The reader pool's release check (see [`Db::read_pool_options`]):
+    /// The reader pool's release check (see [`Db::read_pool_options_with`]):
     /// `Ok(true)` returns the connection to the pool; anything else closes it
     /// and counts the close in `buzz_db_reader_release_closed_total` by
     /// `reason`. A rise in `timeout` means reader sockets stopped answering.
@@ -1609,7 +1609,7 @@ impl Db {
         // ping, see `connect_read_pool`), so it carries the liveness bound:
         // a half-open socket to a vanished reader would otherwise hang the
         // request until TCP gives up. An expired proof is simply dropped:
-        // the reader pool's release check (`read_pool_options`) bounds how
+        // the reader pool's release check (`read_pool_options_with`) bounds how
         // long its connection holds a slot and closes it if `BEGIN` landed.
         let proof = async move {
             let aurora = self.reader_aurora_capability_on(&mut conn).await;
@@ -2136,7 +2136,7 @@ mod reader_warm_tests {
         });
         let url = format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable");
         let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parse url");
-        Db::default_read_pool_options(max_connections).connect_lazy_with(options)
+        Db::read_pool_options(max_connections).connect_lazy_with(options)
     }
 
     /// Table test for the wave sizing: the remaining shortfall, capped at the
