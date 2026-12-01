@@ -460,3 +460,42 @@ async fn a_claim_looks_past_a_held_queue_head() {
     drop(second);
     drop(first);
 }
+
+/// A claim reports the session's idle-transaction limit, which the indexer
+/// keeps its index write inside, and no limit when the session sets none.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_claim_reports_the_session_idle_limit() {
+    let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
+        .expect("Postgres wrapper must provide an isolated database URL");
+    for (idle_txn_timeout_ms, expected) in [
+        (0, None),
+        (90_000, Some(std::time::Duration::from_secs(90))),
+    ] {
+        let db = Db::new(&DbConfig {
+            database_url: database_url.clone(),
+            idle_txn_timeout_ms,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect to isolated database");
+        let pool = db.pool();
+        search_outbox::enable(pool).await.expect("enable outbox");
+        let community = create_community(pool).await;
+        db.insert_event(
+            community,
+            &signed(&Keys::generate(), 9, "hello", vec![]),
+            None,
+        )
+        .await
+        .expect("insert");
+
+        let batch = search_outbox::claim_batch_share(pool, 1000, &[], 1)
+            .await
+            .expect("claim")
+            .expect("a batch");
+        // Mutation: report the raw setting without the zero filter → RED.
+        assert_eq!(batch.idle_limit, expected, "{idle_txn_timeout_ms}");
+        batch.complete().await.expect("complete");
+    }
+}

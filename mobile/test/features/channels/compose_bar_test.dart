@@ -1,3 +1,5 @@
+import 'package:buzz/features/channels/message_content.dart';
+import 'package:buzz/features/channels/message_mention_pill.dart';
 import 'package:buzz/features/channels/voice_note_composer_recorder.dart';
 import 'package:clock/clock.dart';
 import 'package:buzz/features/channels/composer_transcription.dart';
@@ -5,6 +7,7 @@ import 'package:buzz/shared/transcription/device_transcription.dart';
 import 'package:buzz/shared/emoji/emoji_data.dart';
 import 'package:buzz/shared/emoji/emoji_data_provider.dart';
 import 'package:buzz/shared/emoji/emoji_picker.dart';
+import 'package:buzz/shared/relay/gif_capability.dart';
 import 'package:buzz/shared/widgets/concentric_sheet_surface.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
@@ -1899,7 +1902,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('@Scout '));
+      await tester.tap(_collapsedInput);
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '');
       await tester.pumpAndSettle();
@@ -6805,7 +6808,7 @@ void main() {
 
       // The prompt took focus; reopen the composer to edit the draft.
       await tester.pump(const Duration(milliseconds: 200));
-      await tester.tap(find.text('hello @Helper Bot '));
+      await tester.tap(_collapsedInput);
       await tester.pump(const Duration(milliseconds: 200));
       await tester.enterText(find.byType(TextField), 'newer draft');
       addMemberAcknowledgement.complete();
@@ -7151,6 +7154,7 @@ void main() {
         tester,
       ) async {
         final signer = nostr.Keys.generate();
+        String? sentContent;
         List<String>? sentRecipients;
         List<List<String>>? sentTags;
         await tester.pumpWidget(
@@ -7167,7 +7171,12 @@ void main() {
             ],
             searchPeople: (query) async => [maryJane],
             onSend:
-                (_, recipients, {mediaTags = const <List<String>>[]}) async {
+                (
+                  content,
+                  recipients, {
+                  mediaTags = const <List<String>>[],
+                }) async {
+                  sentContent = content;
                   sentRecipients = recipients;
                   sentTags = mediaTags;
                 },
@@ -7178,6 +7187,45 @@ void main() {
         expect(find.byType(AlertDialog), findsNothing);
         expect(sentRecipients, isNot(contains(maryJane.pubkey)));
         expect(sentTags, contains(orderedEquals(['mention', maryJane.pubkey])));
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        );
+        expect(sentContent, 'hello @Mary Jane');
+        // The picker has a portrait before the timeline has a hydrated profile.
+        container.read(mentionSearchCacheProvider).put('Mary J', [
+          UserProfile(
+            pubkey: maryJane.pubkey,
+            displayName: 'Mary Jane',
+            avatarUrl: 'https://example.org/mary.png',
+          ),
+        ]);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              home: Scaffold(
+                body: AppMarkdownTheme(
+                  child: MessageContent(
+                    content: sentContent!,
+                    tags: sentTags!,
+                    bubble: true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        final chip = tester.widget<MessageMentionPill>(
+          find.byType(MessageMentionPill),
+        );
+        expect(chip.label, 'Mary Jane');
+        expect(chip.pubkey, maryJane.pubkey);
+        expect(chip.isAgent, isFalse);
+        expect(
+          tester.widget<AvatarImage>(find.byType(AvatarImage)).imageUrl,
+          'https://example.org/mary.png',
+        );
       });
 
       testWidgets('a DM without membership uses its participants and sends', (
@@ -7595,9 +7643,10 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('hello @Helper Bot ', findRichText: true),
+          find.textContaining('hello', findRichText: true),
           findsOneWidget,
         );
+        expect(find.byType(MessageMentionPill), findsOneWidget);
 
         // The add the prompt gave up on never leaves once the relay frees it.
         relayAnswer.complete();
@@ -7755,9 +7804,10 @@ void main() {
         expect(sent.recipients, isNull);
         // The collapsed composer still holds the draft, mention and all.
         expect(
-          find.text('hello @Helper Bot ', findRichText: true),
+          find.textContaining('hello', findRichText: true),
           findsOneWidget,
         );
+        expect(find.byType(MessageMentionPill), findsOneWidget);
       });
 
       for (final lost in [
@@ -7812,9 +7862,10 @@ void main() {
           expect(uploads, 0);
           expect(find.byTooltip('Remove attachment'), findsOneWidget);
           expect(
-            find.text('hello @Helper Bot ', findRichText: true),
+            find.textContaining('hello', findRichText: true),
             findsOneWidget,
           );
+          expect(find.byType(MessageMentionPill), findsOneWidget);
         },
       );
 
@@ -9091,9 +9142,12 @@ AgentDirectoryEntry _testAgent(String pubkey) {
   );
 }
 
+Finder get _collapsedInput =>
+    find.byKey(const ValueKey('collapsed-composer-input'));
+
 Future<void> _expandComposer(WidgetTester tester) async {
   if (find.byType(TextField).evaluate().isNotEmpty) return;
-  await tester.tap(find.text('Message'));
+  await tester.tap(_collapsedInput);
   await tester.pumpAndSettle();
 }
 
