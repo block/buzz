@@ -326,12 +326,14 @@ void main() {
       );
     });
 
-    test('links stay links when asked, labelled as without', () {
+    test('links stay links when asked, with their emphasis', () {
       final message = 'buzz://message?channel=$_channelId&id=${'ab' * 32}';
       expect(
         messagePreviewPieces(
           '[**docs**](https://x.y/docs) [https://x.y/a_b_c](https://x.y/a_b_c) '
-          '[$message]($message)',
+          '[$message]($message) [Team](buzz://channel/$_channelId) '
+          '[Diagram](https://x.y/d.png) ![](https://x.y/a.png) '
+          '**escalate** in _quiet ~~hours~~_',
           maxLines: 2,
           links: true,
         ),
@@ -341,6 +343,16 @@ void main() {
           const PreviewLink('https://x.y/a_b_c', 'https://x.y/a_b_c'),
           const PreviewText(' '),
           PreviewLink('0b5e2c3a · abababab', message),
+          const PreviewText(' '),
+          const PreviewLink('Team', 'buzz://channel/$_channelId'),
+          const PreviewText(' '),
+          const PreviewLink('Diagram', 'https://x.y/d.png'),
+          const PreviewText(' '),
+          const PreviewMedia(MessageMediaKind.image),
+          const PreviewText(' '),
+          const PreviewText('escalate', PreviewEmphasis.bold),
+          const PreviewText(' in '),
+          const PreviewText('quiet hours', PreviewEmphasis.italic),
         ],
       );
     });

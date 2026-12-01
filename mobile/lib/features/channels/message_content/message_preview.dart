@@ -102,7 +102,24 @@ class MessagePreview extends HookConsumerWidget {
         children: [
           for (final piece in pieces)
             switch (piece) {
-              PreviewText(:final text) => TextSpan(text: text),
+              PreviewText(:final text, :final emphasis) => TextSpan(
+                text: text,
+                style: switch (emphasis) {
+                  null => null,
+                  PreviewEmphasis.bold => const TextStyle(
+                    fontWeight: FontWeight.w600,
+                  ),
+                  PreviewEmphasis.italic => const TextStyle(
+                    fontStyle: FontStyle.italic,
+                  ),
+                  PreviewEmphasis.strikethrough => const TextStyle(
+                    decoration: TextDecoration.lineThrough,
+                  ),
+                  PreviewEmphasis.underline => const TextStyle(
+                    decoration: TextDecoration.underline,
+                  ),
+                },
+              ),
               PreviewLink(:final label) => TextSpan(
                 text: label,
                 style: TextStyle(

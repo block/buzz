@@ -18,16 +18,22 @@ sealed class PreviewPiece {
   const PreviewPiece();
 }
 
+/// Inline emphasis a [PreviewText] keeps when links are kept.
+enum PreviewEmphasis { bold, italic, strikethrough, underline }
+
 final class PreviewText extends PreviewPiece {
   final String text;
-  const PreviewText(this.text);
+  final PreviewEmphasis? emphasis;
+  const PreviewText(this.text, [this.emphasis]);
 
   @override
-  bool operator ==(Object other) => other is PreviewText && other.text == text;
+  bool operator ==(Object other) =>
+      other is PreviewText && other.text == text && other.emphasis == emphasis;
   @override
-  int get hashCode => text.hashCode;
+  int get hashCode => Object.hash(text, emphasis);
   @override
-  String toString() => 'PreviewText($text)';
+  String toString() =>
+      emphasis == null ? 'PreviewText($text)' : 'PreviewText($text, $emphasis)';
 }
 
 final class PreviewMention extends PreviewPiece {
@@ -121,8 +127,9 @@ final class PreviewMedia extends PreviewPiece {
 ///
 /// [mentionBindings] and [channelNames] are keyed by lowercase name,
 /// [customEmoji] maps a lowercase shortcode to its image URL, and
-/// [imetaByUrl] is keyed by normalized URL. With [links], other links are
-/// [PreviewLink]s instead of their label's text.
+/// [imetaByUrl] is keyed by normalized URL. With [links], links other than
+/// embeds and identity links are [PreviewLink]s instead of their label's text,
+/// and outermost emphasis keeps its [PreviewEmphasis].
 List<PreviewPiece> messagePreviewPieces(
   String content, {
   required int maxLines,
@@ -311,6 +318,14 @@ final _emphasis = [
   RegExp(r'~~(?=\S)(.+?)(?<=\S)~~'),
   RegExp(r'<u>(.+?)</u>', caseSensitive: false),
 ];
+const _emphasisKinds = [
+  PreviewEmphasis.bold,
+  PreviewEmphasis.bold,
+  PreviewEmphasis.italic,
+  PreviewEmphasis.italic,
+  PreviewEmphasis.strikethrough,
+  PreviewEmphasis.underline,
+];
 
 /// Unwraps emphasis in [shielded] text.
 String _unwrapEmphasis(String shielded) {
@@ -337,6 +352,7 @@ class _PreviewBuilder {
   final Map<String, String> channelNames;
   final Map<String, ImetaEntry> imetaByUrl;
   final bool links;
+  PreviewEmphasis? _style;
   late final RegExp _channel = channelTokenPattern(channelNames.keys);
   final pieces = <PreviewPiece>[];
 
@@ -353,10 +369,10 @@ class _PreviewBuilder {
   void text(String text) {
     if (text.isEmpty) return;
     final last = pieces.isEmpty ? null : pieces.last;
-    if (last is PreviewText) {
-      pieces[pieces.length - 1] = PreviewText(last.text + text);
+    if (last is PreviewText && last.emphasis == _style) {
+      pieces[pieces.length - 1] = PreviewText(last.text + text, _style);
     } else {
-      pieces.add(PreviewText(text));
+      pieces.add(PreviewText(text, _style));
     }
   }
 
@@ -426,7 +442,7 @@ class _PreviewBuilder {
     final source = shieldMarkdownEscapes(text);
     var start = 0;
     for (final match in _link.allMatches(source)) {
-      _tokens(_unwrapEmphasis(source.substring(start, match.start)));
+      _prose(source.substring(start, match.start));
       start = match.end;
       final isImage = match[1]!.isNotEmpty;
       final label = reescapeMarkdownEscapes(match[2]!);
@@ -435,7 +451,8 @@ class _PreviewBuilder {
       final kind =
           classifyMediaUrl(url, imeta: imeta) ??
           (isImage ? MessageMediaKind.image : null);
-      if (kind != null) {
+      // Kept links stay links unless they embed.
+      if (kind != null && (isImage || !links)) {
         add(PreviewMedia(kind));
         continue;
       }
@@ -448,7 +465,7 @@ class _PreviewBuilder {
       final deepLink = uri?.scheme == 'buzz'
           ? parseBuzzDeepLink(uri!) ?? parseEntityDeepLink(uri)
           : null;
-      if (deepLink is ChannelDeepLink) {
+      if (deepLink is ChannelDeepLink && !links) {
         add(PreviewChannel(buzzChannelLabel(deepLink.channelId, _channelName)));
         continue;
       }
@@ -467,6 +484,29 @@ class _PreviewBuilder {
       } else {
         _tokens(_unwrapEmphasis(shieldMarkdownEscapes(shown)));
       }
+    }
+    _prose(source.substring(start));
+  }
+
+  /// Shielded prose between links. With [links], each outermost emphasis run
+  /// keeps its style; emphasis nested inside it is unwrapped.
+  void _prose(String source) {
+    var start = 0;
+    while (links) {
+      ({Match match, PreviewEmphasis kind})? first;
+      for (final (index, pattern) in _emphasis.indexed) {
+        final match = pattern.allMatches(source, start).firstOrNull;
+        if (match != null &&
+            (first == null || match.start < first.match.start)) {
+          first = (match: match, kind: _emphasisKinds[index]);
+        }
+      }
+      if (first == null) break;
+      _tokens(_unwrapEmphasis(source.substring(start, first.match.start)));
+      _style = first.kind;
+      _tokens(_unwrapEmphasis(first.match[1]!));
+      _style = null;
+      start = first.match.end;
     }
     _tokens(_unwrapEmphasis(source.substring(start)));
   }
