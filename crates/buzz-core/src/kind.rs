@@ -405,6 +405,9 @@ pub const KIND_NIP29_LEAVE_REQUEST: u32 = 9022;
 /// Buzz: Conditionally change the role of an existing Solo member.
 pub const KIND_SOLO_MEMBER_ROLE: u32 = 9050;
 
+/// Signed relay-side Git repository grant or revocation command; never ordinary content.
+pub const KIND_GIT_GRANT: u32 = 9062;
+
 // Buzz community moderation commands (mod-signed, processed like 9030-series:
 // validated + executed directly, never stored as regular events; every
 // accepted command writes a `moderation_actions` audit row).
@@ -723,6 +726,7 @@ pub const KIND_PROJECT: u32 = 30621;
 
 /// All registered kind constants — used for duplicate detection and iteration.
 pub const ALL_KINDS: &[u32] = &[
+    KIND_GIT_GRANT,
     KIND_PROFILE,
     KIND_TEXT_NOTE,
     KIND_CONTACT_LIST,

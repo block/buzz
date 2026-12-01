@@ -18,6 +18,8 @@ pub mod error;
 pub mod event;
 /// NIP-01 subscription filter matching.
 pub mod filter;
+/// Signed relay-side Git repository grant and revocation commands (`kind:9062`).
+pub mod git_grant;
 /// Git permission types — ref patterns, protection rules, policy evaluation.
 pub mod git_perms;
 /// Shared invite-link contract constants.

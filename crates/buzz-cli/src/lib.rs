@@ -1787,8 +1787,47 @@ pub enum NotesCmd {
     },
 }
 
+#[derive(clap::Args)]
+pub struct RepoGrantArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long)]
+    repo: String,
+    /// Agent's lowercase hexadecimal public key
+    #[arg(long)]
+    agent: String,
+    /// Maximum Git authority (each level includes the levels below it)
+    #[arg(long, value_parser = ["read", "push", "manage"])]
+    git: String,
+    /// Grant duration such as 30m, 2h, or 7d (capped at 7d by default)
+    #[arg(long = "for", default_value = "24h")]
+    duration: String,
+}
+
+#[derive(clap::Args)]
+pub struct RepoRevokeArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long)]
+    repo: String,
+    /// Specific grant UUID to revoke
+    #[arg(long, required_unless_present = "agent")]
+    grant: Option<String>,
+    /// Agent's lowercase hexadecimal public key whose active grants to revoke
+    #[arg(long, required_unless_present = "grant")]
+    agent: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum ReposCmd {
+    /// Grant an agent time-bounded relay-side access to one repository
+    Grant(RepoGrantArgs),
+    /// Revoke an active relay-side repository grant (owner or repo admin)
+    Revoke(RepoRevokeArgs),
+    /// List active relay-side grants for a repository
+    Grants {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
     /// Announce a git repository (NIP-34)
     Create {
         /// Repository identifier: [a-zA-Z0-9._-]{1,64}
