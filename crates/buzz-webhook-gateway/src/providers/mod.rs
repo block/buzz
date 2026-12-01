@@ -34,10 +34,21 @@ pub enum VerifyError {
     UnsupportedEvent,
 }
 
+/// When the owner must supply the shared secret that signs deliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPolicy {
+    /// The owner chooses the secret and must send it when creating the integration.
+    Required,
+    /// The provider generates the secret after the delivery URL exists; the owner adds it later.
+    Optional,
+}
+
 /// Provider-specific verification and naming.
 pub trait ProviderAdapter: Send + Sync {
     /// The provider this adapter serves.
     fn provider(&self) -> Provider;
+    /// Whether creating an integration for this provider requires a secret.
+    fn secret_policy(&self) -> SecretPolicy;
     /// Header names (lowercase) worth persisting with the delivery for the
     /// forwarder and the admin timeline. Everything else is dropped.
     fn retained_headers(&self) -> &'static [&'static str];

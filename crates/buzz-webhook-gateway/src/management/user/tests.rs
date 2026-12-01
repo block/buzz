@@ -344,3 +344,149 @@ async fn public_put_postgres() {
     PostgresStore::migrate_scratch(&pool).await.unwrap();
     exercise(Arc::new(PostgresStore::new(pool))).await;
 }
+
+const ORIGIN: &str = "https://gateway.example.org";
+
+struct Harness {
+    app: Router,
+    store: Arc<MemoryStore>,
+    owner: Keys,
+    agent: Keys,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        let profile = profile(&owner, &agent, "");
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = relay.local_addr().unwrap().to_string();
+        let relay = tokio::spawn(async move {
+            let router = Router::new().route(
+                "/query",
+                post(move || {
+                    let profile = profile.clone();
+                    async move { Json(vec![profile]) }
+                }),
+            );
+            axum::serve(relay, router).await.unwrap();
+        });
+        let store = Arc::new(MemoryStore::default());
+        let state = AppState {
+            store: store.clone(),
+            secrets: Arc::new(
+                SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
+            ),
+            user_management: Some(Arc::new(
+                UserManagement::new(
+                    HashMap::from([(ORIGIN.into(), address)]),
+                    RelayScheme::Http,
+                    Keys::generate(),
+                )
+                .unwrap(),
+            )),
+            relay_pubkeys: Arc::new(vec![]),
+            intake: IntakeLimits {
+                max_body_bytes: 1024,
+                timestamp_tolerance_seconds: 30,
+            },
+            rate_limiter: Arc::new(RateLimiter::new(100)),
+            now: chrono::Utc::now,
+            accepting: Arc::new(AtomicBool::new(true)),
+            public_scheme: RelayScheme::Https,
+        };
+        let (app, _) = crate::router(state);
+        Self {
+            app,
+            store,
+            owner,
+            agent,
+            relay,
+        }
+    }
+
+    async fn put(&self, id: Uuid, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::to_vec(body).unwrap();
+        let header = super::super::tests::signed_header(
+            &self.owner,
+            "PUT",
+            &format!("{ORIGIN}/v1/integrations/{id}"),
+            Some(&body),
+        );
+        let request = Request::put(format!("/v1/integrations/{id}"))
+            .header("host", "gateway.example.org")
+            .header(AUTHORIZATION, header)
+            .body(Body::from(body))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn configure(&self, provider: &str, revision: i64) -> serde_json::Value {
+        serde_json::json!({
+            "operation_id": Uuid::new_v4(),
+            "revision": revision,
+            "source_agent": self.agent.public_key(),
+            "delivery_mode": "channel_subscriptions",
+            "provider": provider,
+            "message_expr": "payload.message",
+        })
+    }
+}
+
+#[tokio::test]
+async fn secret_can_be_added_after_creation_with_the_next_revision() {
+    let h = Harness::new().await;
+    let id = Uuid::new_v4();
+    let (status, created) = h.put(id, &h.configure("pagerduty", 1)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["has_secret"], false);
+    assert_eq!(
+        created["delivery_url"],
+        format!(
+            "https://{}/webhooks/{id}",
+            h.store
+                .integration(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .community_host
+        )
+    );
+
+    let mut with_secret = h.configure("pagerduty", 2);
+    with_secret["secret"] = "provider-generated-secret".into();
+    let (status, updated) = h.put(id, &with_secret).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["has_secret"], true);
+    assert_eq!(updated["revision"], 2);
+    assert!(updated["delivery_url"].is_string());
+    assert!(!updated.to_string().contains("provider-generated-secret"));
+    assert_eq!(
+        h.store
+            .verifying_secrets(id, chrono::Utc::now())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
+    let h = Harness::new().await;
+    let id = Uuid::new_v4();
+    let (status, body) = h.put(id, &h.configure("github", 1)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "secret_required");
+    assert!(h.store.integration(id).await.unwrap().is_none());
+}

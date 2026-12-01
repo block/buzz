@@ -3,7 +3,8 @@
 //! `X-GitHub-Delivery` alone.
 use super::MAX_EVENT_TYPE_BYTES;
 use super::{
-    any_secret_signs, header_str, valid_delivery_id, ProviderAdapter, Verified, VerifyError,
+    any_secret_signs, header_str, valid_delivery_id, ProviderAdapter, SecretPolicy, Verified,
+    VerifyError,
 };
 use crate::store::Provider;
 use axum::http::HeaderMap;
@@ -21,6 +22,10 @@ pub struct GitHub;
 impl ProviderAdapter for GitHub {
     fn provider(&self) -> Provider {
         Provider::Github
+    }
+
+    fn secret_policy(&self) -> SecretPolicy {
+        SecretPolicy::Required
     }
 
     fn retained_headers(&self) -> &'static [&'static str] {

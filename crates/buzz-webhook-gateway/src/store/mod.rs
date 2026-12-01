@@ -505,7 +505,10 @@ pub fn transition(
             provider,
             ..
         } => {
+            let secret_added_later = crate::providers::adapter(*provider)
+                .is_some_and(|a| a.secret_policy() == crate::providers::SecretPolicy::Optional);
             if registration.secret.is_none()
+                && !secret_added_later
                 && integration
                     .as_ref()
                     .is_none_or(|old| old.provider != *provider)
