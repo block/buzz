@@ -3088,6 +3088,7 @@ impl Db {
             targets,
             relay_signer,
             None,
+            None,
         )
         .await
     }
@@ -3105,6 +3106,7 @@ impl Db {
         targets: &[crate::event::DeletionTarget<'_>],
         relay_signer: &nostr::Keys,
         audit: Option<crate::moderation::NewAction<'_>>,
+        standing: Option<&crate::relay_members::StandingCheck<'_>>,
     ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
         let (community_id, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
@@ -3114,6 +3116,9 @@ impl Db {
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
+        if let Some(check) = standing {
+            crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
+        }
         let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
             &mut tx,
             event,
