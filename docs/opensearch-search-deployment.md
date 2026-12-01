@@ -12,7 +12,7 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE`, in an open transaction, for the length of a bulk request, so the relay refuses to start with more workers than half the pool. |
-| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL for now, because deleting a community leaves its messages in the index. Use it only on relays without real data. |
+| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL while OpenSearch indexing is in preview (see known gaps below for late writes and Postgres failover). |
 
 ## AWS request signing
 
@@ -55,8 +55,19 @@ not enough: the backfill reads only live messages, so it would leave the
 documents of messages deleted in the meantime. Deleting one community's row
 backfills that community again.
 
-To turn indexing off, unset the URL and restart the relays. Queued rows stay
-until it is back on.
+To pause indexing, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
+rows stay until it is back on. Keep `BUZZ_OPENSEARCH_URL` (and its auth or
+SigV4 settings) configured on `buzz-admin deletions` while the index still
+exists: once indexing has ever run, the database marks the index as maintained
+and community deletion fails closed if `BUZZ_OPENSEARCH_URL` is unset.
+
+To permanently decommission OpenSearch after stopping every indexing relay and
+deleting the cluster or index, clear the queues and mark the version sequence
+uncalled (preserving its high-water mark in case indexing is ever re-enabled):
+
+```sh
+psql -c "TRUNCATE search_outbox, search_backfill; SELECT setval('search_index_version', (SELECT last_value FROM search_index_version), false);"
+```
 
 ## Operating
 
@@ -184,9 +195,6 @@ fail, and the outbox grows. To move to a new version:
 
 ## Known gaps
 
-- **Deleted communities.** Deleting a community does not remove its
-  documents from the index. No search can return them, but their words stay
-  in the index.
 - **Postgres crash or failover.** The version sequence can hand out values
   again after a Postgres crash or the promotion of an asynchronous replica.
   Rows then stay queued until the sequence passes the versions the index
@@ -196,6 +204,11 @@ fail, and the outbox grows. To move to a new version:
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
+  Similarly, if a timed-out indexer bulk request is applied by OpenSearch
+  after a community deletion's 90-second verification settle window, its
+  documents can remain in the index after deletion verifies empty (a
+  retention gap rather than exposure, since search queries filter by
+  communities the caller belongs to and a deleted community has no members).
 - **Lease drop during index deletion.** The indexer re-checks its lease
   between steps and batches, but a single bulk batch already in flight when
   the lease drops during an index deletion could still land on a newly
@@ -207,6 +220,18 @@ fail, and the outbox grows. To move to a new version:
 In the two cases before this one, a search can match text a message no longer has. Every
 hit is re-read from Postgres before it is returned, so that text is never
 shown.
+
+## Community deletion
+
+When OpenSearch indexing is enabled, pass the same `BUZZ_OPENSEARCH_URL`
+(and basic-auth or AWS SigV4) environment variables to `buzz-admin deletions
+drain` / `run`. Community deletion fails closed if the database has a
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion,
+the executor scans and bulk-deletes the community's documents with monotonic
+versions, then verifies that zero documents remain after a 90-second settle
+window and a second purge pass so late in-flight bulk writes become
+searchable before counting. If any documents remain, the executor logs a
+warning, records the error on the deletion request, and retries.
 
 ## Local run
 
