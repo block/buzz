@@ -186,7 +186,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   RelayConfig get _snapshotConfig => ref.read(relayConfigProvider);
   HostedRelayAuth get _snapshotAuth => ref.read(hostedRelayAuthProvider);
 
-  /// Fetches a validated own-author kind-30078 snapshot (see the part file).
   Future<ReadStateRead> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
     ReadStateCursor? after,
