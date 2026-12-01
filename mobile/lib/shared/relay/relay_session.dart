@@ -134,7 +134,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   /// session in place, so work begun for another community compares this
   /// before reading from or publishing through it.
   String? get relayUrl => _relayUrl;
-  RelayConfig get _currentConfig => ref.read(relayConfigProvider);
 
   /// Changes when a rebuild (e.g. auth completing) drops every live
   /// subscription without a CLOSED, so a holder can tell its own is gone.

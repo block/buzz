@@ -12,7 +12,7 @@ extension RelayHuddleRequests on RelaySessionNotifier {
         !_disposed &&
         !_ageRestricted &&
         generation == _contextGeneration &&
-        scope.isSameCommunity(_currentConfig);
+        scope.isSameCommunity(_snapshotConfig);
     if (!current()) throw StateError('Relay session is unavailable');
     final pubkey = _signingPubkey;
     if (pubkey == null) throw StateError('Relay session has no signing key');
