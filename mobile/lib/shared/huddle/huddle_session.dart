@@ -413,7 +413,8 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
   void _queueSideRefresh(_HuddleCall call) {
     if (!state.isConnected) return;
     call.sideRefreshRequested = true;
-    if (call.sideRefreshRunning) return;
+    // A pending retry honours its delay; it drains this request when it fires.
+    if (call.sideRefreshRunning || (call.sideRetry?.isActive ?? false)) return;
     call.sideRefreshRunning = true;
     unawaited(_refreshSides(call));
   }

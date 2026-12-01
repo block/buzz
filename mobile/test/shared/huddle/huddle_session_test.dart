@@ -192,8 +192,15 @@ void main() {
       expect(harness.state.issue, 'Agent audio is unavailable.');
       expect(harness.side.connects, 0);
 
-      // Retry-After schedules recovery; no hint or reconnect is needed.
-      time.elapse(const Duration(seconds: 3));
+      // Hints during the Retry-After window coalesce into its one retry.
+      time.elapse(const Duration(seconds: 1));
+      harness.main.emit(HuddleRoomChange.hint);
+      harness.main.emit(HuddleRoomChange.hint);
+      time.elapse(const Duration(milliseconds: 1999));
+      expect(harness.admissions.sideLookups, 1);
+      time.elapse(const Duration(milliseconds: 1));
+      expect(harness.admissions.sideLookups, 2);
+      time.elapse(const Duration(seconds: 30));
       expect(harness.admissions.sideLookups, 2);
       expect(harness.side.connects, 1);
       expect(harness.state.issue, isNull);
