@@ -367,11 +367,13 @@ mod tests {
     #[test]
     fn extra_ca_loads_certificates_and_rejects_unreadable_or_empty_files() {
         let mut env = base();
-        let fixture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../buzz-push-gateway/tests/fixtures/apple-app-attestation-root.pem"
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(fixture.path(), cert.cert.pem()).unwrap();
+        env.insert(
+            "BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(),
+            fixture.path().to_string_lossy().into_owned(),
         );
-        env.insert("BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(), fixture.into());
         assert!(Config::from_map(&env).unwrap().dev_extra_ca.is_some());
         let path = std::env::temp_dir().join(format!("buzz-empty-ca-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"").unwrap();

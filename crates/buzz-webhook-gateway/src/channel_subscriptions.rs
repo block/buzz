@@ -625,6 +625,132 @@ mod tests {
     use crate::{fanout::BUDGET, filter::Delivery};
     use nostr::{EventBuilder, Keys, Kind, NostrSigner, Tag};
 
+    #[cfg(feature = "dev-extra-ca")]
+    #[tokio::test]
+    async fn subscription_connector_trusts_only_the_configured_ca_and_hostname() {
+        use futures_util::{SinkExt, StreamExt};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca.pem()).unwrap();
+        let env = HashMap::from([
+            ("DATABASE_URL".into(), "postgres://localhost/ingress".into()),
+            (
+                "BUZZ_WEBHOOK_SIGNING_KEY".into(),
+                "0000000000000000000000000000000000000000000000000000000000000001".into(),
+            ),
+            (
+                "BUZZ_WEBHOOK_SECRET_KEYRING".into(),
+                format!(
+                    "k1:{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32])
+                ),
+            ),
+            (
+                "BUZZ_WEBHOOK_RELAY_PUBKEYS".into(),
+                "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+            ),
+            (
+                "BUZZ_WEBHOOK_DEV_EXTRA_CA_FILE".into(),
+                ca_file.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let config = crate::config::Config::from_map(&env).unwrap();
+        let connector = buzz_ws_client::Connector::Rustls(config.dev_extra_ca.unwrap());
+
+        for (host, use_connector, expected) in [
+            ("localhost", true, true),
+            ("localhost", false, false),
+            ("127.0.0.1", true, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config.clone()));
+            let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(socket).await;
+                handshake_tx.send(tls.is_ok()).unwrap();
+                if let Ok(tls) = tls {
+                    let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+                    ws.send(Message::Text(
+                        json!(["AUTH", "challenge"]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let auth: serde_json::Value =
+                        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                            .unwrap();
+                    let id = auth[1]["id"].as_str().unwrap();
+                    ws.send(Message::Text(
+                        json!(["OK", id, true, ""]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    for _ in 0..2 {
+                        let req: serde_json::Value = serde_json::from_str(
+                            ws.next().await.unwrap().unwrap().to_text().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(req[0], "REQ");
+                        ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    // Keep the session alive until the snapshot has been observed.
+                    let _ = ws.next().await;
+                    std::future::pending::<()>().await;
+                }
+            });
+            let signer = Arc::new(crate::signer::GatewayKeySigner::new(Keys::generate()));
+            let mut source = ChannelSubscriptions::new(RelayScheme::Https, signer);
+            if use_connector {
+                source = source.with_connector(connector.clone());
+            }
+            let address = format!("{host}:{port}");
+            let snapshot = source.snapshot(&address, Uuid::new_v4(), None);
+            tokio::pin!(snapshot);
+            let handshake = tokio::select! {
+                result = &mut snapshot => panic!("snapshot completed before handshake observation: {:?}", result.err()),
+                result = timeout(Duration::from_secs(5), handshake_rx) => result.unwrap().unwrap(),
+            };
+            assert_eq!(
+                handshake, expected,
+                "host={host}, connector={use_connector}"
+            );
+            if expected {
+                assert!(timeout(Duration::from_secs(5), &mut snapshot)
+                    .await
+                    .unwrap()
+                    .is_ok());
+            }
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn heads_replace_cached_filters_and_invalid_heads_do_not_keep_old_rules() {
         let author = Keys::generate();
