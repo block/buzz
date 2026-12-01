@@ -19,6 +19,9 @@
 //! past every earlier list's. Concurrent CLI processes therefore serialize in
 //! the database; the CLI only pushes the committed list to Redis.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod communities;
 mod deletions;
 mod nip_fi;

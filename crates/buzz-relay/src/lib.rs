@@ -9,6 +9,8 @@
 pub(crate) mod access;
 mod admission;
 mod build_info;
+#[cfg(test)]
+mod clippy_ban_witness;
 mod community_active;
 mod fenced_cache;
 mod host_cache;

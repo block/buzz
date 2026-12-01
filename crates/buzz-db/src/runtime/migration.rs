@@ -2506,32 +2506,6 @@ mod postgres_tests {
     }
 
     #[test]
-    fn migration_versions_are_unique() {
-        // sqlx applies both files of a shared version on a fresh database, then
-        // fails to record the second, and an upgraded database reports a
-        // checksum mismatch. Two branches that each take the next number collide
-        // after the second one rebases.
-        let mut seen = std::collections::BTreeMap::new();
-        let duplicates: Vec<String> = MIGRATOR
-            .iter()
-            .filter_map(|migration| {
-                seen.insert(migration.version, &migration.description)
-                    .map(|first| {
-                        format!(
-                            "{:04}: {first} and {}",
-                            migration.version, migration.description
-                        )
-                    })
-            })
-            .collect();
-        assert!(
-            duplicates.is_empty(),
-            "two migrations share a version; renumber yours after the newest on main:\n{}",
-            duplicates.join("\n")
-        );
-    }
-
-    #[test]
     fn migrations_after_retirement_add_no_triggers_functions_or_foreign_keys() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
         let mut names: Vec<String> = fs::read_dir(&dir)

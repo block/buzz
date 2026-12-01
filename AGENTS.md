@@ -164,16 +164,18 @@ See CONTRIBUTING.md for full setup details and dependency requirements.
 Run `just ci` before every PR — it runs repository-wide formatting, lint,
 and static checks; Rust, Tauri, desktop, and mobile tests; and desktop and web
 builds. Clippy passing does not mean fmt passes; run both.
-
-`clippy.toml` bans raw calls that review has caught before, and each error
-names the replacement. When you fix a class of bug, or a reviewer asks how to
-keep it from happening again, add a ban there or a check in the same PR. To
-keep a banned call in production code, use
-`#[expect(clippy::disallowed_methods, reason = "...")]`, not `#[allow]`.
 For changes limited to Flutter/Dart code in the mobile app, run
 `just mobile-install mobile-check mobile-test` instead of `just ci`.
 Native code and build-configuration changes also require the corresponding
 platform checks.
+
+`clippy.toml` bans raw calls that review has caught before, and each error
+names the replacement. When you fix a class of bug, or a reviewer asks how to
+keep it from happening again, add a ban there or a check in the same PR, plus a
+line in `crates/buzz-relay/src/clippy_ban_witness.rs`. To keep a banned call in
+production code, use `#[expect(clippy::disallowed_methods, reason = "...")]`,
+not `#[allow]`. Test code may use banned calls, but a new file under `tests/`
+needs the `#![allow(...)]` line the other test files start with.
 
 Run `just test` for integration tests if you touched `buzz-relay`,
 `buzz-db`, or `buzz-auth` — these require a running Postgres and Redis.

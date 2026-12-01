@@ -4,16 +4,22 @@
 # that adds its own clippy.toml must copy everything below. The desktop
 # workspace has its own, empty clippy.toml and is not covered.
 #
-# Each ban names what to use instead. The bans cover production code: test
-# targets and `#[cfg(test)]` modules allow them at the crate root or file top,
-# because a test client or a blocking sleep in a test cannot hurt the relay.
+# Each ban names what to use instead. The bans cover production code, because
+# a test client or a blocking sleep in a test cannot hurt the relay. Every crate
+# root allows them under `cfg(test)`. Each file under `tests/` is its own crate,
+# so a new one starts with:
+#
+#     #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+#
 # A production exception is fine when the call site says why. Use `expect`, not
 # `allow`, so the exception fails the build once the banned call is gone:
 #
 #     #[expect(clippy::disallowed_methods, reason = "one-shot startup probe")]
 #
 # Add a ban when review keeps catching the same raw call. Write the reason as
-# the bug it prevents, so the error teaches the fix.
+# the bug it prevents, so the error teaches the fix. Clippy ignores a ban whose
+# path it cannot resolve, so add a line to crates/buzz-relay/src/clippy_ban_witness.rs
+# too: it fails the build if the ban never fires.
 
 disallowed-methods = [
     # Outbound HTTP. reqwest's default client follows up to ten redirects and
