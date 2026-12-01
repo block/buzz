@@ -368,7 +368,11 @@ What does not carry over, by design: the old unread mention counts, where the
 "new messages" line sat, and reads made on a device that has not upgraded
 yet, which reach the relay only once that device upgrades. The counts and the
 line come back with the next new message. A carryover cut short by another
-device's intent leaves the scopes it had not reached read.
+device's intent leaves the scopes it had not reached read. A "mark unread"
+made on a device that has not upgraded yet, after another device has
+upgraded, does not carry over once the person has marked or flagged unread
+on the upgraded device: the carryover is closed by the time the older device
+upgrades and sends it.
 
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
