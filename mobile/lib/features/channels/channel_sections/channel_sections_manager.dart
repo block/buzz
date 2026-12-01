@@ -56,8 +56,16 @@ class ChannelSectionsManager {
 
   /// Desktop's unified layout head. Once one exists, desktop no longer reads
   /// `channel-sections` edits, so this manager stops making them.
-  bool _filingChat = false;
+  Future<void> _filing = Future.value();
+  Timer? _filingRetry;
+  final _backgroundFilings = <String>{};
+  final NostrEvent? Function()? latestSolo;
+  bool _checkingLegacy = false;
+  bool _checkingCapability = false;
+  bool supportsFiling = false;
+  final SharedPreferences _prefs;
   WorkspaceRecord? _workspace;
+  String? _workspacePlaintext;
   int _workspaceCreatedAt = 0;
   String _workspaceEventId = '';
   Timer? _publishDebounce;
@@ -81,6 +89,7 @@ class ChannelSectionsManager {
 
   ChannelSectionsManager({
     required this.pubkey,
+    this.latestSolo,
     required this.relayUrl,
     required SharedPreferences prefs,
     required ChannelSectionsCrypto crypto,
@@ -90,7 +99,8 @@ class ChannelSectionsManager {
     required VoidCallback onChanged,
     @visibleForTesting
     Duration startupRetryBaseDelay = const Duration(seconds: 2),
-  }) : _storage = ChannelSectionsStorage(prefs),
+  }) : _prefs = prefs,
+       _storage = ChannelSectionsStorage(prefs),
        _crypto = crypto,
        _relaySession = relaySession,
        _signedEventRelay = signedEventRelay,
@@ -103,6 +113,7 @@ class ChannelSectionsManager {
     if (cached != null) {
       try {
         _workspace = WorkspaceRecord.decode(cached.plaintext);
+        _workspacePlaintext = cached.plaintext;
         _workspaceCreatedAt = cached.createdAt;
         _workspaceEventId = cached.eventId;
       } on FormatException {
@@ -125,7 +136,9 @@ class ChannelSectionsManager {
       return;
     }
 
+    unawaited(_discoverFiling());
     await _syncWithRelay();
+    _resumeFilings();
     _onChanged();
   }
 
@@ -134,6 +147,7 @@ class ChannelSectionsManager {
   /// pending and discarded if one lands before the read returns.
   void refreshFromRelay() {
     if (_disposed || !_remoteEnabled) return;
+    if (!supportsFiling) unawaited(_discoverFiling());
     final revision = _localRevision;
     final legacyCurrent = !_publishPending;
     unawaited(
@@ -232,6 +246,7 @@ class ChannelSectionsManager {
   void dispose({bool flushPending = true}) {
     if (_disposed) return;
     _disposed = true;
+    _filingRetry?.cancel();
     _subscriptionGeneration++;
     _syncAgain = false;
 
@@ -510,6 +525,9 @@ class ChannelSectionsManager {
     try {
       final plaintext = _crypto.decrypt(event.content);
       _workspace = WorkspaceRecord.decode(plaintext);
+      final first = _workspacePlaintext == null;
+      _workspacePlaintext = plaintext;
+      if (first) unawaited(_discoverFiling());
       _workspaceCreatedAt = event.createdAt;
       _workspaceEventId = event.id;
       // Desktop never saw an unpublished Team edit, so its layout omits it.

@@ -713,6 +713,34 @@ impl Db {
             .await
     }
 
+    /// Lock and compare a dependency of a conditional multi-register edit.
+    /// The lock is held until the caller's transaction finishes.
+    pub async fn parameterized_head_matches(
+        &self,
+        tx: &mut AdmittedTx,
+        event: &nostr::Event,
+        coordinate: &str,
+        expected: Option<&nostr::EventId>,
+    ) -> Result<bool> {
+        let community = tx.community();
+        let kind = buzz_core::kind::event_kind_i32(event);
+        let author = event.pubkey.to_bytes();
+        let key = event_replacement_lock_key(community, kind, &author, Some(coordinate.as_bytes()));
+        observability::observe_event_lock(
+            LockType::Replacement,
+            kind,
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(key)
+                .execute(tx.conn()),
+        )
+        .await?;
+        let head: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        ).bind(community.as_uuid()).bind(kind).bind(author.as_slice()).bind(coordinate)
+         .fetch_optional(tx.conn()).await?;
+        Ok(head.as_deref() == expected.map(|id| id.as_bytes().as_slice()))
+    }
+
     /// Replace a NIP-33 event inside a caller-owned transaction.
     ///
     /// The caller owns commit or rollback. Requiring [`AdmittedTx`] here and

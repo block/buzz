@@ -118,6 +118,16 @@ void main() {
       await tester.tap(find.byKey(const Key('settings-sign-out')));
       await tester.pumpAndSettle();
       // Only iOS shares the session with its notification extension.
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          null,
+        ),
+      );
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       await tester.tap(find.widgetWithText(FilledButton, 'Sign out'));

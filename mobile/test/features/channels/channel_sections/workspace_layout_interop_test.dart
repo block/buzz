@@ -128,6 +128,50 @@ void main() {
       );
     },
   );
+  test('a fallback filing stays movable by an older client', () {
+    const team = ChannelSectionStore();
+    final initial = jsonEncode({
+      'version': 1,
+      'sections': [
+        {'id': 'a', 'name': 'A', 'order': 0},
+      ],
+      'sectionOrder': [],
+      'assignments': {},
+    });
+    final moved = workspaceFilingPayload(initial, 'phone', 'a', team, null);
+    final withLegacy = workspaceFilingPayload(
+      moved,
+      'second',
+      'a',
+      team,
+      const MeGroups(
+        groups: [
+          {'id': 'a', 'name': 'A'},
+        ],
+        assignments: {'phone': 'a', 'third': 'a'},
+      ),
+    );
+    expect(jsonDecode(withLegacy)['assignments'], {
+      'phone': 'a',
+      'second': 'a',
+    });
+    final removed = workspaceFilingPayload(
+      withLegacy,
+      'phone',
+      null,
+      team,
+      null,
+    );
+    expect(jsonDecode(removed)['unfiled'], ['phone']);
+    final withoutLegacy = workspaceFilingPayload(
+      moved,
+      'phone',
+      null,
+      team,
+      null,
+    );
+    expect(jsonDecode(withoutLegacy).containsKey('unfiled'), false);
+  });
   for (final raw in fixture['invalid'] as List) {
     final c = raw as Map<String, dynamic>;
     test('rejects what desktop rejects: ${c['name']}', () {

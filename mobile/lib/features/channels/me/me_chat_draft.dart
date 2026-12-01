@@ -146,27 +146,6 @@ class _MeChatDraft extends HookConsumerWidget {
         if (context.mounted) {
           manualAgent.value = recipient;
           created.value = result;
-          if (workspaceId != null &&
-              !sync.disposed &&
-              !ref.read(channelSectionsProvider).editable) {
-            unawaited(
-              ref
-                  .read(channelSectionsProvider.notifier)
-                  .fileSoloChat(result.id, workspaceId)
-                  .catchError((Object error) {
-                    if (context.mounted && !sync.disposed) {
-                      ScaffoldMessenger.of(context).showFeedbackSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            'Couldn’t move this chat. Choose a workspace in Chat settings to retry.',
-                          ),
-                        ),
-                        kind: ToastKind.error,
-                      );
-                    }
-                  }),
-            );
-          }
         }
       } catch (failure) {
         if (context.mounted) {

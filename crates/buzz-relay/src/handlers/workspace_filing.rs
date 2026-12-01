@@ -34,6 +34,43 @@ pub(super) async fn persist(
         .begin_event_write_transaction(community)
         .await
         .map_err(internal)?;
+    // Lock Team then Solo before unified, in the same order on every filing.
+    // Ordinary legacy writes take these same NIP-33 locks.
+    for (tag_name, team) in [("expected-team", true), ("expected-solo", false)] {
+        let mut tags = event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice())
+            .filter(|tag| tag.first().is_some_and(|k| k == tag_name));
+        let invalid = || IngestError::Rejected("invalid: malformed workspace dependency".into());
+        let Some([_, coordinate, revision]) = tags.next() else {
+            return Err(invalid());
+        };
+        let valid_coordinate = if team {
+            coordinate == "channel-sections"
+        } else {
+            coordinate.len() <= 2048
+                && coordinate.starts_with("buzz-me-kit-v1:")
+                && coordinate.ends_with(":groups:me")
+        };
+        if !valid_coordinate || tags.next().is_some() {
+            return Err(invalid());
+        }
+        let expected = if revision == "-" {
+            None
+        } else {
+            Some(nostr::EventId::from_hex(revision).map_err(|_| invalid())?)
+        };
+        if !db
+            .parameterized_head_matches(&mut tx, event, coordinate, expected.as_ref())
+            .await
+            .map_err(internal)?
+        {
+            return Err(IngestError::Rejected(
+                "conflict: workspace dependency changed".into(),
+            ));
+        }
+    }
     let result = db
         .replace_parameterized_event_in_transaction(
             &mut tx,
@@ -66,6 +103,10 @@ mod tests {
         let mut tags = vec![Tag::parse(["d", "channel-workspaces"]).unwrap()];
         if let Some(base) = base {
             tags.push(Tag::parse(["expected-revision", &base.id.to_hex()]).unwrap());
+            tags.push(Tag::parse(["expected-team", "channel-sections", "-"]).unwrap());
+            tags.push(
+                Tag::parse(["expected-solo", "buzz-me-kit-v1:example:groups:me", "-"]).unwrap(),
+            );
         }
         EventBuilder::new(Kind::Custom(30078), content)
             .tags(tags)
@@ -125,6 +166,20 @@ mod tests {
                     .await
                     .unwrap()
                     .1
+            );
+            let team = EventBuilder::new(Kind::Custom(30078), "new legacy layout")
+                .tag(Tag::parse(["d", "channel-sections"]).unwrap())
+                .sign_with_keys(&keys)
+                .unwrap();
+            state
+                .db
+                .replace_parameterized_event(community, &team, "channel-sections", None)
+                .await
+                .unwrap();
+            let stale_import = workspace(&keys, Some(&rebased), "stale legacy import", 5);
+            assert!(
+                matches!(persist(&state.db, community, &stale_import, None).await,
+                Err(IngestError::Rejected(message)) if message == "conflict: workspace dependency changed")
             );
         }
     }

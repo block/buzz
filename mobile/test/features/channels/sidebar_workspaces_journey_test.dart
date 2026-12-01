@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_activity.dart';
 import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
 import 'package:buzz/features/channels/channel_stars/channel_stars_provider.dart';
@@ -538,6 +539,33 @@ void main() {
       'solo-plan': 'later',
     });
     expect(saved['legacyImportClosed'], true);
+    expect(
+      relay.writerQueries.where((c) => c == 'channel-workspaces'),
+      hasLength(1),
+    );
+    relay.supportsWorkspaceFiling = false;
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    expect(container.read(channelSectionsProvider).supportsFiling, false);
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('solo-scratch', 'later');
+    expect(
+      container.read(channelSectionsProvider).pendingFilings,
+      contains('solo-scratch'),
+    );
+    final sends = relay.published.length;
+    relay.supportsWorkspaceFiling = true;
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    expect(container.read(channelSectionsProvider).supportsFiling, true);
+    expect(relay.published, hasLength(sends + 1));
+    expect(
+      (relay.decrypt(relay.published.last)
+          as Map)['assignments']['solo-scratch'],
+      'later',
+    );
+    expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });
 }

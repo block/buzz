@@ -106,6 +106,8 @@ Future<Channel> _createMeChat(
   List<List<String>> initialMediaTags = const [],
 }) async {
   sync = _currentMeSync(ref, sync);
+  final container = ProviderScope.containerOf(ref.context, listen: false);
+  final messenger = ScaffoldMessenger.maybeOf(ref.context);
   final pending = MeChatCreation.pending(sync);
   final initialMessage = initialContent == null
       ? null
@@ -150,6 +152,26 @@ Future<Channel> _createMeChat(
       .encode(sync.community);
   return intent.complete<Channel>(
     sync,
+    rememberWorkspace: () async {
+      if (project != null) {
+        sync.check();
+        await container
+            .read(channelSectionsProvider.notifier)
+            .rememberFiling(channelId, project);
+      }
+    },
+    onWorkspacePending: (_) {
+      if (messenger?.mounted == true && !sync.disposed) {
+        messenger!.showFeedbackSnackBar(
+          const SnackBar(
+            content: Text(
+              'Message sent. Resume chat setup to finish saving its workspace.',
+            ),
+          ),
+          kind: ToastKind.error,
+        );
+      }
+    },
     findChannel: () async => preflight[2] as Channel?,
     createChannel: () => actions.createChannel(
       channelId: channelId,

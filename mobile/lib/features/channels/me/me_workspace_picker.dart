@@ -38,6 +38,17 @@ useMeWorkspace(
   final unified = enabled
       ? ref.watch(channelSectionsProvider.select((s) => !s.editable))
       : false;
+  final supported =
+      !unified ||
+      ref.watch(channelSectionsProvider.select((s) => s.supportsFiling));
+  final pending =
+      unified &&
+      channelId != null &&
+      ref.watch(
+        channelSectionsProvider.select(
+          (s) => s.pendingFilings.contains(channelId),
+        ),
+      );
   final layout = unified ? ref.watch(sidebarLayoutProvider) : null;
   final current = channelId == null
       ? selected
@@ -56,6 +67,7 @@ useMeWorkspace(
     // Read now: a menu opened before the unified record arrived is stale.
     if (sync == null ||
         busy.value ||
+        (unified && !ref.read(channelSectionsProvider).supportsFiling) ||
         unified == ref.read(channelSectionsProvider).editable) {
       return;
     }
@@ -101,12 +113,17 @@ useMeWorkspace(
 
   final available =
       enabled &&
+      supported &&
       !locked &&
       !busy.value &&
       (unified || groups != null || groupState?.hasError == true);
   return (
     busy: busy.value,
-    name: current == null ? 'No workspace' : name ?? 'Unavailable workspace',
+    name: pending
+        ? 'Workspace change pending'
+        : current == null
+        ? 'No workspace'
+        : name ?? 'Unavailable workspace',
     openPicker: !available
         ? null
         : ({MeSettingsPresenter? present}) async {

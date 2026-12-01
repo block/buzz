@@ -56,30 +56,35 @@ String workspaceFilingPayload(
     }
   }
   if (templates.isNotEmpty) data['legacyTemplates'] = templates;
-  assignments.addAll(layout.assignments);
+  // Leave other fallback filings in their own register. Copying one here
+  // would shadow a later legacy move, even when the unified CAS succeeds.
+  final legacy = legacyWorkspaceLayout(team, solo ?? const MeGroups());
+  for (final section in legacy.sections) {
+    origins.remove('s:${section.id}');
+  }
+  for (final id in legacy.assignments.keys) {
+    origins.remove('a:$id');
+  }
   final unfiled = {...record._unfiled};
   if (target == null) {
     final previous = assignments.remove(channelId);
-    final legacy = solo == null
-        ? null
-        : legacyWorkspaceLayout(team, solo).assignments[channelId];
+    final legacyTarget = legacy.assignments[channelId];
     if (!record._legacyImportClosed &&
         ((previous != null &&
                 !origins.contains('a:$channelId') &&
                 !record._removedSections.contains(previous)) ||
-            (legacy != null && !record._removedSections.contains(legacy)))) {
+            (legacyTarget != null &&
+                !record._removedSections.contains(legacyTarget)))) {
       unfiled.add(channelId);
     }
   } else {
     if (layout.section(target) == null) {
-      throw StateError('This workspace is no longer available.');
+      throw WorkspaceUnavailable();
     }
     if (!record._legacyImportClosed &&
         !assignments.containsKey(channelId) &&
         !unfiled.contains(channelId) &&
-        solo != null &&
-        !solo.assignments.containsKey(channelId) &&
-        !team.assignments.containsKey(channelId)) {
+        !legacy.assignments.containsKey(channelId)) {
       origins.add('a:$channelId');
     }
     if (solo?.assignments.containsKey(channelId) == true ||
@@ -100,14 +105,16 @@ String workspaceFilingPayload(
   if (bits.any((b) => b != 0)) {
     data['unifiedOnly'] = base64.encode(bits).replaceAll('=', '');
   }
-  if (wire.containsKey('filings')) {
+  final exceedsLimit = utf8.encode(jsonEncode(data)).length > 128 * 1024;
+  if (wire.containsKey('filings') || exceedsLimit) {
     data.remove('assignments');
     final filings = <String, List<String>>{};
     for (final e in assignments.entries) {
       (filings[e.value] ??= []).add(_packWorkspaceId(e.key));
     }
     data['filings'] = filings;
-    if (wire.containsKey('packedUnfiled') && unfiled.isNotEmpty) {
+    if ((wire.containsKey('packedUnfiled') || exceedsLimit) &&
+        unfiled.isNotEmpty) {
       data.remove('unfiled');
       data['packedUnfiled'] = unfiled.map(_packWorkspaceId).toList();
     }
@@ -137,4 +144,8 @@ String _packWorkspaceId(String id) {
     return '~${base64.encode(bytes).replaceAll('=', '')}';
   }
   return id.startsWith('~') ? '~$id' : id;
+}
+
+class WorkspaceUnavailable extends StateError {
+  WorkspaceUnavailable() : super('This workspace is no longer available.');
 }

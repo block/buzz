@@ -125,6 +125,8 @@ class MeChatCreation {
     required Future<void> Function() addAgent,
     required Future<bool> Function() isPlaced,
     required Future<void> Function() place,
+    Future<void> Function()? rememberWorkspace,
+    void Function(Object)? onWorkspacePending,
   }) async {
     await save(sync);
     var record = sync.prefs!.getString(storageKey(sync))!;
@@ -148,6 +150,15 @@ class MeChatCreation {
     if (initialMessage != null) {
       record = await _deliverInitialMessage(sync, record);
       sync.check();
+    }
+    try {
+      await rememberWorkspace?.call();
+    } catch (error) {
+      // Delivery is confirmed. The creation journal still holds the selected
+      // workspace, so Resume can hand it off without a second message.
+      if (initialMessage == null) rethrow;
+      onWorkspacePending?.call(error);
+      return result;
     }
     await clearMeJournal(
       sync.prefs!,
