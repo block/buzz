@@ -522,3 +522,99 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
     assert!(deleted.is_none(), "the message stays");
     assert!(home.audit(&state).await.is_empty());
 }
+
+/// A moderated removal on an ephemeral channel takes the channel row before
+/// the membership-list lock, so while it waits behind a settings edit holding
+/// that row, a roster writer can still take the list lock and commit. Taking
+/// the list lock first would hold it into the commit-time TTL refresh, which
+/// waits on the same row: the cycle with a settings edit that rechecks
+/// authority under the list lock at its own commit.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-ephemeral-order",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    let message = home.post(&state, &member).await.expect("member posts");
+    sqlx::query("UPDATE channels SET ttl_seconds = 3600 WHERE community_id = $1 AND id = $2")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(state.db.pool())
+        .await
+        .expect("make the channel ephemeral");
+
+    let mut settings = state.db.pool().begin().await.expect("begin settings edit");
+    let editor: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *settings)
+        .await
+        .expect("settings backend");
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(&mut *settings)
+        .await
+        .expect("hold the channel row");
+
+    let removal = tokio::spawn({
+        let (state, home, moderator, message) = (
+            state.clone(),
+            (home.tenant.clone(), home.channel),
+            moderator.clone(),
+            message.clone(),
+        );
+        async move {
+            let home = Community {
+                tenant: home.0,
+                channel: home.1,
+                owner: String::new(),
+            };
+            home.remove(&state, &moderator, &message).await
+        }
+    });
+    let blocked = async {
+        loop {
+            let waits: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(editor)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read lock waits");
+            if waits > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+        .await
+        .expect("the removal waits on the settings edit's channel row");
+
+    let mut roster = state.db.pool().begin().await.expect("begin roster write");
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *roster)
+        .await
+        .expect("bound the wait");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::relay_members::membership_list_lock_key(
+            home.tenant.community(),
+            &state.relay_keypair.public_key().to_bytes(),
+        ))
+        .execute(&mut *roster)
+        .await
+        .expect("a roster writer takes the membership list while the removal waits");
+    roster.commit().await.expect("commit roster write");
+
+    settings.commit().await.expect("commit settings edit");
+    removal
+        .await
+        .expect("removal task")
+        .expect("the removal completes after the edit");
+}
