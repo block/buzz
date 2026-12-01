@@ -687,13 +687,13 @@ class ComposeBar extends HookConsumerWidget {
         final cancellation = UploadCancellationToken();
         final uploadService = ref.read(mediaUploadServiceProvider);
         activeUploadCancellation.value = cancellation;
-        final delivery = sendWithOrigin;
         unawaited(() async {
           var retainedForRetry = false;
           try {
             final uploaded = <BlobDescriptor>[];
             for (var index = 0; index < queuedAttachments.length; index++) {
               final attachment = queuedAttachments[index];
+              if (attachment.gif != null) continue;
               final descriptor = await _uploadPendingAttachment(
                 uploadService,
                 attachment,
@@ -712,18 +712,19 @@ class ComposeBar extends HookConsumerWidget {
               }
             }
             final payload = _ComposeDraftPayload.fromDraft(
-              text: text,
+              text: _withGifMarkdown(text, queuedAttachments),
               attachments: uploaded,
               customEmoji: customEmoji,
             );
             if (queueGeneration != uploadGeneration.value) return;
             await addMentionedNonMembers();
             if (queueGeneration != uploadGeneration.value) return;
-            await delivery(
+            await sendWithOrigin(
               payload.content,
               outgoing.pubkeys,
               mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
             );
+            _reportSentGifs(queuedAttachments);
           } catch (error) {
             if (cancellation.isCancelled) return;
             if (context.mounted) uploadError.value = _formatUploadError(error);
@@ -842,18 +843,8 @@ class ComposeBar extends HookConsumerWidget {
         onPasteImage: pasteClipboardImage,
       );
     }, [clipboardHasImage, pasteClipboardImage, controller, focusNode]);
-    void uploadPastedImage(KeyboardInsertedContent content) {
-      final bytes = content.data;
-      if (bytes == null || bytes.isEmpty) {
-        uploadError.value = 'Unable to read pasted image';
-        return;
-      }
-
-      queueAttachment(
-        XFile.fromData(bytes, name: 'Pasted image'),
-        _PendingAttachmentKind.image,
-      );
-    }
+    void uploadPastedImage(KeyboardInsertedContent content) =>
+        _queuePastedImage(content, queueAttachment, uploadError);
 
     void chooseAttachment(
       Future<void> Function() choose, {
@@ -1073,6 +1064,13 @@ class ComposeBar extends HookConsumerWidget {
       attachmentSurface,
       isEmojiPickerOpen,
       insertEmoji,
+      _stageComposerGif(
+        rejectsAttachment,
+        attachments,
+        draftRevision,
+        voiceNoteRef,
+        uploadError,
+      ),
     );
 
     return _ComposerDockFrame(
