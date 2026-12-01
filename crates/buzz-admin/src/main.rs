@@ -166,12 +166,19 @@ enum ProductFeedbackCommand {
     },
 }
 
-/// Without `RUST_LOG`, keep warnings from the operator's own crates and
-/// errors from everything else.
-fn log_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::new(
-        rust_log.unwrap_or("error,buzz_admin=warn,buzz_db=warn,buzz_deletion=warn"),
-    )
+/// JSON log subscriber. Without `RUST_LOG`, it keeps warnings from the
+/// operator's own crates and errors from everything else.
+fn log_subscriber<W>(rust_log: Option<&str>, writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(writer)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            rust_log.unwrap_or("error,buzz_admin=warn,buzz_db=warn,buzz_deletion=warn"),
+        ))
+        .finish()
 }
 
 #[tokio::main]
@@ -187,11 +194,10 @@ async fn main() {
     // Logs go to stderr as JSON, so commands that print JSON results keep
     // stdout clean. Without a subscriber, warnings such as a deletion request
     // blocked at claim would be dropped.
-    tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::io::stderr)
-        .with_env_filter(log_env_filter(std::env::var("RUST_LOG").ok().as_deref()))
-        .init();
+    tracing_subscriber::util::SubscriberInitExt::init(log_subscriber(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::io::stderr,
+    ));
 
     let cli = Cli::parse();
 
@@ -976,15 +982,37 @@ mod storage_snapshot_tests {
 mod tests {
     use super::*;
 
-    /// The default filter keeps the deletion executor's warnings, such as a
-    /// request blocked at claim, and RUST_LOG replaces it.
+    /// The default subscriber writes the deletion executor's warnings, such
+    /// as a request blocked at claim, as one JSON record with their fields,
+    /// and drops other crates' warnings. RUST_LOG replaces the default.
     #[test]
-    fn log_filter_keeps_deletion_warnings_by_default() {
-        let default = log_env_filter(None).to_string();
-        for target in ["buzz_admin=warn", "buzz_db=warn", "buzz_deletion=warn"] {
-            assert!(default.contains(target), "{default}");
-        }
-        assert_eq!(log_env_filter(Some("debug")).to_string(), "debug");
+    fn log_subscriber_writes_deletion_warnings_as_json() {
+        let emit = |rust_log: Option<&str>| -> Vec<serde_json::Value> {
+            let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            tracing::subscriber::with_default(log_subscriber(rust_log, logs.clone()), || {
+                tracing::warn!(
+                    target: "buzz_db::store::deletion",
+                    request_id = "request-1",
+                    blocked_reason = "catalog drift",
+                    "community deletion request blocked at claim"
+                );
+                tracing::info!(target: "buzz_db::store::deletion", "below the default level");
+                tracing::warn!(target: "sqlx::query", "another crate's warning");
+            });
+            let text = String::from_utf8(logs.lock().expect("log buffer").clone()).expect("UTF-8");
+            text.lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        };
+
+        let logged = emit(None);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(logged[0]["target"], "buzz_db::store::deletion");
+        assert_eq!(logged[0]["fields"]["request_id"], "request-1");
+        assert_eq!(logged[0]["fields"]["blocked_reason"], "catalog drift");
+        assert!(emit(Some("off")).is_empty());
+        assert_eq!(emit(Some("info")).len(), 3);
     }
 
     /// A committed removal whose disconnect was not published exits nonzero

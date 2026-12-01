@@ -522,9 +522,10 @@ test-unit:
             -E 'test(=bucket_index::tests::bucket_snapshot_json_round_trip_preserves_community_keys)'
         # buzz-admin: storage-snapshot worker, the community archive command
         # parser, validation, and propagation-evidence tests, and the partition
-        # audit outcome contract, NIP-FI policy/backfill, and user-deletion intake.
+        # audit outcome contract, NIP-FI policy/backfill, user-deletion intake,
+        # and the JSON log subscriber.
         cargo nextest run -p buzz-admin \
-            -E 'test(storage_snapshot) + test(/^communities::tests::/) + test(/^tests::communities_/) + test(=tests::partition_audit_outcomes_keep_their_json_names_and_exit_codes) + test(/^nip_fi::tests::/) + test(/^nip_fi_policy::tests::/) + test(/^user_deletions::tests::/)'
+            -E 'test(storage_snapshot) + test(/^communities::tests::/) + test(/^tests::communities_/) + test(=tests::partition_audit_outcomes_keep_their_json_names_and_exit_codes) + test(/^nip_fi::tests::/) + test(/^nip_fi_policy::tests::/) + test(/^user_deletions::tests::/) + test(=tests::log_subscriber_writes_deletion_warnings_as_json)'
         # Multi-tenant conformance gate (buzz-conformance): the independent
         # replay checker + golden fixtures. No infra — pure in-process trace
         # replay — so it belongs in the unit job. Run all targets (lib + the

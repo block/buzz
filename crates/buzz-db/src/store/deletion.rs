@@ -1839,15 +1839,6 @@ impl DeletionStore {
             deletion_catalog_on(&mut tx, "claim", Some(candidate.id), candidate.community_id).await
         {
             let message = bound_text(&error.to_string(), 4096);
-            // The drain run still exits 0 and prints nothing for this
-            // request, so this line is what operators and monitors see.
-            tracing::warn!(
-                request_id = %candidate.id,
-                community_id = %candidate.community_id,
-                stage = %candidate.stage,
-                blocked_reason = %message,
-                "community deletion request blocked at claim"
-            );
             sqlx::query(
                 r#"INSERT INTO community_deletion_checkpoints
                     (request_id, stage, unit_key, status, lease_generation, error)
@@ -1873,6 +1864,17 @@ impl DeletionStore {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            // The drain run still exits 0 and prints nothing for this
+            // request, so this line is what operators and monitors see.
+            // It follows the commit so it never reports a block that
+            // rolled back.
+            tracing::warn!(
+                request_id = %candidate.id,
+                community_id = %candidate.community_id,
+                stage = %candidate.stage,
+                blocked_reason = %message,
+                "community deletion request blocked at claim"
+            );
             return Ok(None);
         }
         let row = sqlx::query(
@@ -10432,8 +10434,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    /// A request the catalog check blocks at claim is logged, because the
-    /// drain run that blocked it prints nothing and exits 0.
+    /// A request the catalog check blocks at claim is logged once, after the
+    /// block commits, because the drain run that blocked it prints nothing
+    /// and exits 0. A block that rolls back is not logged.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn claim_logs_a_request_it_blocks() {
@@ -10448,64 +10451,59 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("drop a listed table");
 
-        let logs = CapturedLogs::default();
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let subscriber = tracing_subscriber::fmt()
             .json()
             .with_writer(logs.clone())
             .with_max_level(tracing::Level::WARN)
             .finish();
-        let claim = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            store
-                .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
-                .await
-                .expect("claim")
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let warnings = || -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&logs.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
         };
+
+        // A block that fails to commit is not reported.
+        sqlx::query(
+            "ALTER TABLE community_deletion_requests \
+             ADD CONSTRAINT test_refuse_block CHECK (blocked_at IS NULL) NOT VALID",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("refuse the block update");
+        store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect_err("the block update fails");
+        assert!(warnings().is_empty(), "{:?}", warnings());
+        sqlx::query("ALTER TABLE community_deletion_requests DROP CONSTRAINT test_refuse_block")
+            .execute(&db.pool)
+            .await
+            .expect("allow the block update");
+
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim");
         assert!(claim.is_none(), "catalog drift blocks the claim");
-
-        let logged = logs.text();
-        assert!(
-            logged.contains("community deletion request blocked at claim"),
-            "{logged}"
-        );
-        assert!(logged.contains(&request.id.to_string()), "{logged}");
-        assert!(logged.contains("search_backfill"), "{logged}");
         let blocked = store.get(request.id).await.expect("load request");
-        assert!(
-            blocked
-                .blocked_reason
-                .is_some_and(|reason| reason.contains("search_backfill")),
-            "the request records the same reason"
+        let reason = blocked.blocked_reason.expect("blocked reason");
+        assert!(reason.contains("search_backfill"), "{reason}");
+
+        let logged = warnings();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let fields = &logged[0]["fields"];
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(
+            fields["message"],
+            "community deletion request blocked at claim"
         );
-    }
-
-    /// Log output captured from a test subscriber.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
-        }
-    }
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
+        assert_eq!(fields["request_id"], request.id.to_string());
+        assert_eq!(fields["community_id"], request.community_id.to_string());
+        assert_eq!(fields["stage"], "approved");
+        assert_eq!(fields["blocked_reason"], reason.as_str());
     }
 
     /// Scratch desired-state database and a store on it.
