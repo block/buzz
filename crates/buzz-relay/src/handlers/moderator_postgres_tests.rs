@@ -703,3 +703,143 @@ async fn a_removal_waiting_on_a_pin_command_does_not_hold_the_channel_row() {
         .expect("removal task")
         .expect("the removal completes after the pin command");
 }
+
+/// An admin removing their own message from a private channel they left
+/// relies on community authority, not the self-delete path, so the removal is
+/// audited and rechecked like any other moderated removal.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_admin_removing_their_own_message_after_leaving_is_moderated() {
+    let state = state().await;
+    let (owner, admin) = (Keys::generate(), Keys::generate());
+    let home = Community::new(&state, "moderator-own-left", &owner, &[(&admin, "admin")]).await;
+    let message = home.post(&state, &admin).await.expect("admin posts");
+    sqlx::query("UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(state.db.pool())
+        .await
+        .expect("make the channel private");
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now() \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(home.tenant.community().as_uuid())
+    .bind(home.channel)
+    .bind(admin.public_key().as_bytes().as_slice())
+    .execute(state.db.pool())
+    .await
+    .expect("the admin leaves");
+    state.invalidate_membership(&home.tenant, home.channel, &admin.public_key().to_bytes());
+
+    let removal = EventBuilder::new(Kind::Custom(9005), "")
+        .tags([
+            Tag::parse(["e", &message.id.to_hex()]).unwrap(),
+            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&admin)
+        .expect("sign removal");
+    home.send(&state, &admin, removal)
+        .await
+        .expect("community authority removes the admin's own message");
+    assert_eq!(
+        home.audit(&state).await,
+        vec![(
+            "delete_message".into(),
+            key(&admin),
+            Some(key(&admin)),
+            None
+        )],
+        "the removal used community authority, so it is audited"
+    );
+}
+
+/// A moderated removal updates its target before it takes the pin list, as an
+/// author's own deletion does, so while it waits on a target another deletion
+/// holds, it holds no pin list that deletion needs next.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_removal_waiting_on_another_deletion_does_not_hold_the_pin_list() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-target-order",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    let message = home.post(&state, &member).await.expect("member posts");
+
+    let mut author = state
+        .db
+        .pool()
+        .begin()
+        .await
+        .expect("begin author deletion");
+    let deleter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *author)
+        .await
+        .expect("author backend");
+    sqlx::query("SELECT 1 FROM events WHERE community_id = $1 AND id = $2 FOR UPDATE")
+        .bind(home.tenant.community().as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .execute(&mut *author)
+        .await
+        .expect("hold the target, as a deletion updating it does");
+
+    let removal = tokio::spawn({
+        let (state, home, moderator, message) = (
+            state.clone(),
+            (home.tenant.clone(), home.channel),
+            moderator.clone(),
+            message.clone(),
+        );
+        async move {
+            let home = Community {
+                tenant: home.0,
+                channel: home.1,
+                owner: String::new(),
+            };
+            home.remove(&state, &moderator, &message).await
+        }
+    });
+    let blocked = async {
+        loop {
+            let waits: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(deleter)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read lock waits");
+            if waits > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+        .await
+        .expect("the removal waits on the target the other deletion holds");
+
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *author)
+        .await
+        .expect("bound the wait");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::pins::pin_list_lock_key(
+            home.tenant.community(),
+            home.channel,
+            &state.relay_keypair.public_key().to_bytes(),
+        ))
+        .execute(&mut *author)
+        .await
+        .expect("the other deletion takes the pin list while the removal waits");
+    author.commit().await.expect("commit the other deletion");
+    removal
+        .await
+        .expect("removal task")
+        .expect("the removal completes after the other deletion");
+}
