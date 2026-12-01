@@ -45,6 +45,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/thread_ids.dart';
 
+part 'activity_page_test/reminders_journey.dart';
 part 'activity_page_test/tabs_journey.dart';
 
 void main() {
@@ -1468,46 +1469,7 @@ void main() {
     expect(remindersNotifier.refreshes, 1);
   });
 
-  testWidgets('long-press reschedules an existing reminder instead of adding '
-      'one', (tester) async {
-    final reminders = _CapturingReminderService();
-    final existing = Reminder(
-      id: 'reminder-d1',
-      notBefore: now + 600,
-      status: 'pending',
-      target: const ReminderTarget(
-        eventId: 'm1',
-        channelId: 'ch1',
-        preview: 'Hey check this out',
-        authorPubkey:
-            'a11ce00000000000000000000000000000000000000000000000000000000000',
-      ),
-      note: 'Reply after standup',
-      createdAt: now - 60,
-      eventId: 'reminder-event-1',
-    );
-    await tester.pumpWidget(
-      await buildTestable(
-        reminders: [existing],
-        overrides: [
-          reminder.reminderServiceProvider.overrideWithValue(reminders),
-        ],
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.longPress(find.byKey(const ValueKey('inbox-row-m1')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Remind me'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('In 1 hour'));
-    await tester.pumpAndSettle();
-
-    final saved = reminders.saved.single;
-    expect(saved.dTag, 'reminder-d1');
-    expect(saved.note, 'Reply after standup');
-    expect(find.text('Reminder updated'), findsOneWidget);
-  });
+  _reminderJourney(buildTestable, now);
 
   testWidgets('long-press omits Follow in a Solo chat', (tester) async {
     await tester.pumpWidget(

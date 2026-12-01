@@ -490,9 +490,23 @@ class ActivityPage extends HookConsumerWidget {
     void openReminder(Reminder reminder) {
       final target = reminder.target;
       if (target == null) {
-        ScaffoldMessenger.maybeOf(context)?.showFeedbackSnackBar(
-          const SnackBar(content: Text('Reminder has no linked message')),
-          kind: ToastKind.error,
+        showBuzzModalBottomSheet<void>(
+          context: context,
+          title: 'Reminder',
+          isScrollControlled: true,
+          useSafeArea: true,
+          builder: (sheetContext) => SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(
+              Grid.gutter,
+              0,
+              Grid.gutter,
+              Grid.xs,
+            ),
+            child: SelectableText(
+              reminder.note ?? '',
+              style: sheetContext.textTheme.bodyLarge,
+            ),
+          ),
         );
         return;
       }
