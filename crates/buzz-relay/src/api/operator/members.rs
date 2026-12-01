@@ -12,7 +12,8 @@
 use axum::{
     body::Bytes,
     extract::Path,
-    http::{Method, Uri},
+    http::{header, HeaderValue, Method, Uri},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -21,13 +22,13 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use super::identity_archive::{self, ArchiveOperation};
 use super::*;
-use crate::api::admin::{self, CommunityQuery, MemberSearchQuery};
+use crate::api::admin::{self, ApiError, CommunityQuery, MemberSearchQuery};
 
 /// Same cap as the admin API: mutation bodies are a few hundred bytes.
 const BODY_LIMIT: usize = 4096;
 
 /// The operator member routes, with their own body limit.
-pub fn router(state: Arc<AppState>) -> Router {
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/operator/communities/members/search", get(search_members))
         .route(
@@ -43,7 +44,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(unarchive),
         )
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            },
+        ))
         .with_state(state)
+}
+
+fn operator_error(error: ApiError) -> (StatusCode, Json<Value>) {
+    coded_api_error(error.status, error.code, &error.message)
 }
 
 /// Authorize an allowlisted operator for this exact request and return its
@@ -95,6 +108,7 @@ async fn search_members(
     admin::search_members_in(&state, &query)
         .await
         .map(Json)
+        .map_err(operator_error)
         .into_response()
 }
 
@@ -114,6 +128,7 @@ async fn identity_inventory(
     admin::identity_inventory_in(&state, &pubkey, &query.community_host)
         .await
         .map(Json)
+        .map_err(operator_error)
         .into_response()
 }
 
@@ -143,6 +158,7 @@ async fn change_visibility(
         &body,
     )
     .await
+    .map_err(operator_error)
     .into_response()
 }
 

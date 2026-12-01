@@ -53,6 +53,11 @@ lowercase ASCII letters, digits, and hyphens.
 
 ## Responses and retries
 
+Operator member responses include `Cache-Control: no-store`. Authentication
+refusals and handler errors use the flat operator JSON format, with `error`
+as the message and `code` as the machine-readable value when available. For
+example, `{"error":"record was not found","code":"not_found"}`.
+
 A successful write returns `requestId`, `operation`, `communityHost`, the
 target `pubkey`, and `identities`. Each identity reports `pubkey`, `role`
 (`root` or `agent`), `archived`, and whether this attempt `changed` it.

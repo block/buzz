@@ -86,6 +86,7 @@ mod postgres_tests {
             )
             .await
             .expect("response");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
         (
@@ -112,8 +113,9 @@ mod postgres_tests {
         send(state, method, target, body, auth).await
     }
 
-    fn lifecycle_code(json: &Value) -> Option<&str> {
-        json["error"]["code"].as_str()
+    fn error_code(json: &Value) -> Option<&str> {
+        assert!(json["error"].is_string(), "{json}");
+        json["code"].as_str()
     }
 
     #[tokio::test]
@@ -293,8 +295,7 @@ mod postgres_tests {
         for (case, auth, status, code) in refusals {
             let (actual, json) = send(&state, "POST", &unarchive, Some(body.clone()), auth).await;
             assert_eq!(actual, status, "{case}: {json}");
-            assert_eq!(json["code"], code, "{case}: {json}");
-            assert!(json["error"].is_string(), "{case}: {json}");
+            assert_eq!(error_code(&json), Some(code), "{case}: {json}");
         }
 
         // A replayed signature is refused, on reads too.
@@ -305,11 +306,31 @@ mod postgres_tests {
         );
         let (status, json) = send(&state, "GET", &ownership, None, auth).await;
         assert_eq!(
-            (status, &json["code"]),
-            (StatusCode::UNAUTHORIZED, &"unauthorized".into())
+            (status, error_code(&json)),
+            (StatusCode::UNAUTHORIZED, Some("unauthorized"))
         );
 
-        // Lifecycle refusals use the admin envelope.
+        // Read and write validation use the same envelope as auth refusals.
+        for (target, expected_status, code) in [
+            (
+                format!("{BASE}/search?communityHost={host}&q="),
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+            ),
+            (
+                format!("{BASE}/invalid/ownership?communityHost={host}"),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+        ] {
+            let (status, json) = call(&state, &operator, "GET", &target, None).await;
+            assert_eq!(
+                (status, error_code(&json)),
+                (expected_status, Some(code)),
+                "{json}"
+            );
+        }
+
         let unknown = format!("{BASE}/{root}/unarchive?communityHost=unmapped.example");
         let (status, json) = call(
             &state,
@@ -320,7 +341,7 @@ mod postgres_tests {
         )
         .await;
         assert_eq!(
-            (status, lifecycle_code(&json)),
+            (status, error_code(&json)),
             (StatusCode::BAD_REQUEST, Some("unknown_community_host"))
         );
 
@@ -380,11 +401,7 @@ mod postgres_tests {
             ),
         ] {
             let (actual, json) = call(&state, &operator, "POST", &archive, Some(&body)).await;
-            assert_eq!(
-                (actual, lifecycle_code(&json)),
-                (status, Some(code)),
-                "{json}"
-            );
+            assert_eq!((actual, error_code(&json)), (status, Some(code)), "{json}");
         }
 
         // The grant lands after preview and before the archive request.
@@ -398,7 +415,7 @@ mod postgres_tests {
         });
         let (status, json) = call(&state, &operator, "POST", &archive, Some(&body)).await;
         assert_eq!(
-            (status, lifecycle_code(&json)),
+            (status, error_code(&json)),
             (StatusCode::CONFLICT, Some("target_is_staff")),
             "{json}"
         );
@@ -416,7 +433,7 @@ mod postgres_tests {
         });
         let (status, json) = call(&state, &operator, "POST", &archive, Some(&body)).await;
         assert_eq!(
-            (status, lifecycle_code(&json)),
+            (status, error_code(&json)),
             (StatusCode::CONFLICT, Some("target_is_staff")),
             "{json}"
         );
