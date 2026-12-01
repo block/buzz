@@ -281,8 +281,9 @@ substitute a newer message. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
 in the list's row shape; a target in a channel you have not joined, or a thread
 the list would not show, has no row.
-Mention rows in a marked scope are not returned: flip them locally or read
-`since`. `rows` is omitted when the rows could not be read within the request's
+Mention rows in a marked scope are not returned: flip them locally or reload
+`GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
+updated `totals`. `rows` is omitted when the rows could not be read within the request's
 deadline after the writes committed.
 
 A read position is the relay arrival time of its anchor, never the author's
