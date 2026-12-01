@@ -163,6 +163,10 @@ pub struct Claim {
     pub items: Vec<ClaimedItem>,
     /// Due items that expired or used every attempt; they are now failed.
     pub abandoned: Vec<AbandonedItem>,
+    /// Community admission refused the claim because the community's
+    /// deletion has started. The claim is then empty. An empty claim with
+    /// this unset means the scope had nothing free to claim.
+    pub refused: bool,
 }
 
 /// How a worker ends a claim.
@@ -486,8 +490,9 @@ type DueRow = (
 /// items that expired or used every attempt are failed instead and reported
 /// in [`Claim::abandoned`].
 ///
-/// Returns an empty claim when the scope has no due items free to claim, or
-/// when the community's deletion has started.
+/// Returns an empty claim when the scope has no due items free to claim,
+/// and an empty claim marked [`Claim::refused`] when the community's
+/// deletion has started.
 ///
 /// A lease that ends without a finish or release counts as an attempt, the
 /// same as a crash; the worker releases a late batch at once, so this
@@ -511,7 +516,10 @@ pub async fn claim_due(
         crate::begin_community_sweep_transaction(pool, community, WriterOperation::Maintenance)
             .await?
     else {
-        return Ok(Claim::default());
+        return Ok(Claim {
+            refused: true,
+            ..Claim::default()
+        });
     };
     let claim = claim_in_scope(&mut tx, channel_id, kinds, limit, interval(lease)).await?;
     if claim.items.is_empty() && claim.abandoned.is_empty() {

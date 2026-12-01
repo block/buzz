@@ -619,8 +619,9 @@ channel and kind.
 
 A `Worker` for one kind scans for scopes with due items, the one read across
 scopes, and claims up to one batch from them in turn, each claim keyed by its
-scope. It runs its `Handler` on every item of the batch at once, so the batch
-size is also the handler concurrency, and records each outcome: done
+scope. It runs its `Handler` on every item of the batch at once, starting
+each scope's items as soon as its claim returns, so the batch size is also
+the handler concurrency, and records each outcome: done
 (deleted, or kept as a record that holds its dedup key), retry with jittered
 exponential backoff, defer (due again later on the same attempt), or fail. A
 claim fails items that expired or used every attempt. Each claim's deadline
@@ -645,9 +646,10 @@ itself, one scope at a time.
 Every claim, finish and prune runs under community admission, so a community
 whose deletion has started is refused and its rows go with the deletion
 purge. The scans apply no admission; the worker leaves a community whose
-claims come back empty out of its scans for a minute, and scans again at once
-when a full page of scopes yields nothing, so such rows cannot hide other
-scopes. The crate has no SQL: `Queue` is the storage seam, and `buzz_db::Db`
+claim admission refuses out of its scans for a minute, and scans again at
+once when a full page of scopes yields nothing, so such rows cannot hide
+other scopes. A scope whose claim comes back empty without a refusal is left
+out only for the rest of that tick. The crate has no SQL: `Queue` is the storage seam, and `buzz_db::Db`
 implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
 `buzz_outbox_age_seconds{kind}`.
 

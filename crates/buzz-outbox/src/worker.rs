@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 use buzz_db::outbox::MAX_BATCH;
-use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AbandonReason, ClaimedItem, DbError, Finish, Finished, Handler, Outcome, Policy, Queue,
+    AbandonReason, ClaimedItem, DbError, Finish, Finished, Handler, Outcome, Policy, Queue, Scope,
 };
 
 /// Scope scans one prune pass makes at most, so a large backlog of old
@@ -59,7 +60,7 @@ pub struct Worker<Q, H> {
     handler: H,
     policy: Policy,
     wake: Arc<Notify>,
-    /// Communities whose claims came back empty, left out of scans until
+    /// Communities whose claims admission refused, left out of scans until
     /// the instant beside each, so a fenced community's rows cannot hide
     /// other scopes.
     skipped: Vec<(CommunityId, Instant)>,
@@ -114,17 +115,21 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
     }
 
     /// Find scopes with due items, claim up to one batch across them in
-    /// turn, run the handler on every claimed item at once, and record each
-    /// outcome.
+    /// turn, run the handler on each claimed item, and record each outcome.
+    /// A scope's items start as soon as its claim returns, and run while
+    /// later scopes are claimed, so slow claims cannot use up the leases of
+    /// items claimed early.
     ///
     /// Each claim's deadline is its lease, less a margin, from just before
     /// the claim. A handler still running at its deadline is abandoned and
     /// its item retried; an item whose deadline passed before its handler
     /// started, such as one from a claim that came back late, is released
-    /// with its attempt. A community whose claim comes back empty is left
+    /// with its attempt. A community whose claim admission refuses is left
     /// out of scans for `refused_skip`, and when a full page of scopes
     /// yields nothing because of such communities, the tick scans again at
-    /// once without them, a few times at most.
+    /// once without them, a few times at most. A scope whose claim comes
+    /// back empty without a refusal is left out only for the rest of the
+    /// tick, since another worker most likely took its items.
     ///
     /// On a database error the items already claimed are still run and
     /// finished, then the first error is returned; items a failed finish
@@ -135,23 +140,36 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         let margin = self.policy.lease_margin();
         let now = Instant::now();
         self.skipped.retain(|(_, until)| *until > now);
+        let Self {
+            queue,
+            handler,
+            policy,
+            skipped,
+            ..
+        } = self;
+        let (queue, handler, policy) = (&*queue, &*handler, &*policy);
 
         let mut report = TickReport::default();
         let mut error = None;
-        let mut items: Vec<(ClaimedItem, Instant)> = Vec::new();
-        let mut budget = self.policy.batch;
+        let mut in_flight = FuturesUnordered::new();
+        let mut results = Vec::new();
+        let mut empty: Vec<Scope> = Vec::new();
+        let mut budget = policy.batch;
         let mut filled = false;
         for _ in 0..SCANS_PER_TICK {
-            let skip: Vec<CommunityId> = self
-                .skipped
-                .iter()
-                .map(|(community, _)| *community)
-                .collect();
-            let scopes = self.queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await?;
-            let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
-            let full_page = scope_count >= SCOPES_PER_TICK;
+            let skip: Vec<CommunityId> = skipped.iter().map(|(community, _)| *community).collect();
+            let scan = match queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await {
+                Ok(scan) => scan,
+                Err(failure) => {
+                    error = Some(failure);
+                    break;
+                }
+            };
+            let full_page = i64::try_from(scan.len()).unwrap_or(i64::MAX) >= SCOPES_PER_TICK;
             filled = full_page;
-            let share = (self.policy.batch / scope_count.max(1)).max(1);
+            let scopes: Vec<Scope> = scan.into_iter().filter(|s| !empty.contains(s)).collect();
+            let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
+            let share = (policy.batch / scope_count.max(1)).max(1);
             let (mut took, mut refused) = (false, false);
             for scope in scopes {
                 if budget == 0 {
@@ -160,7 +178,21 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 }
                 let limit = share.min(budget);
                 let deadline = Instant::now() + lease - margin;
-                let claim = match self.queue.claim(scope, kind, limit, lease).await {
+                // Run the items already claimed while this claim is pending.
+                // The claim future is never dropped before it completes, so
+                // rows it has leased are always returned.
+                let pending = queue.claim(scope, kind, limit, lease);
+                tokio::pin!(pending);
+                let claim = loop {
+                    tokio::select! {
+                        biased;
+                        claim = &mut pending => break claim,
+                        Some(result) = in_flight.next(), if !in_flight.is_empty() => {
+                            results.push(result);
+                        }
+                    }
+                };
+                let claim = match claim {
                     Ok(claim) => claim,
                     Err(failure) => {
                         error = Some(failure);
@@ -171,9 +203,11 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 let taken_i64 = i64::try_from(taken).unwrap_or(i64::MAX);
                 budget = budget.saturating_sub(taken_i64);
                 filled |= taken_i64 >= limit;
-                if taken == 0 {
+                if claim.refused {
                     refused = true;
-                    self.skip(scope.0, Instant::now() + self.policy.refused_skip);
+                    skip_community(skipped, scope.0, Instant::now() + policy.refused_skip);
+                } else if taken == 0 {
+                    empty.push(scope);
                 } else {
                     took = true;
                 }
@@ -185,7 +219,14 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                     count(kind, outcome);
                 }
                 report.abandoned += claim.abandoned.len();
-                items.extend(claim.items.into_iter().map(|item| (item, deadline)));
+                report.claimed += claim.items.len();
+                let now = chrono::Utc::now();
+                for item in claim.items {
+                    let age = (now - item.created_at).to_std().unwrap_or(Duration::ZERO);
+                    metrics::histogram!("buzz_outbox_age_seconds", "kind" => kind)
+                        .record(age.as_secs_f64());
+                    in_flight.push(run_item(queue, handler, policy, item, deadline, shutdown));
+                }
             }
             // Scan again only when a full page held nothing but communities
             // that are now skipped.
@@ -193,20 +234,10 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 break;
             }
         }
-        report.claimed = items.len();
-
-        let now = chrono::Utc::now();
-        for (item, _) in &items {
-            let age = (now - item.created_at).to_std().unwrap_or(Duration::ZERO);
-            metrics::histogram!("buzz_outbox_age_seconds", "kind" => kind)
-                .record(age.as_secs_f64());
+        while let Some(result) = in_flight.next().await {
+            results.push(result);
         }
-        let results = join_all(
-            items
-                .iter()
-                .map(|(item, deadline)| self.run_item(item, *deadline, shutdown)),
-        )
-        .await;
+
         for result in results {
             let (finished, deferred) = match result {
                 Ok(finished) => finished,
@@ -236,49 +267,6 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
             Some(error) => Err(error),
             None => Ok(report),
         }
-    }
-
-    /// Run the handler on `item` until `deadline` and finish the claim. An
-    /// item whose deadline has passed, or whose worker is stopping, is
-    /// released without calling the handler. Returns what the finish did
-    /// and whether the handler deferred the item.
-    async fn run_item(
-        &self,
-        item: &ClaimedItem,
-        deadline: Instant,
-        shutdown: &CancellationToken,
-    ) -> Result<(Finished, bool), DbError> {
-        let (finish, deferred) = if shutdown.is_cancelled() || Instant::now() >= deadline {
-            let release = Finish::Release {
-                after: Duration::ZERO,
-            };
-            (release, false)
-        } else {
-            let outcome = tokio::time::timeout_at(deadline, self.handler.handle(item))
-                .await
-                .unwrap_or_else(|_| Outcome::Retry {
-                    error: "handler ran past its lease".to_owned(),
-                    after: None,
-                });
-            let deferred = matches!(outcome, Outcome::Defer { .. });
-            (self.policy.finish_for(item, outcome), deferred)
-        };
-        Ok((self.queue.finish(item, finish).await?, deferred))
-    }
-
-    /// Skip `community` in scans until `until`.
-    fn skip(&mut self, community: CommunityId, until: Instant) {
-        if self
-            .skipped
-            .iter()
-            .any(|(skipped, _)| *skipped == community)
-        {
-            return;
-        }
-        if self.skipped.len() >= MAX_SKIPPED {
-            self.skipped.remove(0);
-        }
-        self.skipped.push((community, until));
     }
 
     /// `poll_interval` doubled per consecutive failure, at most
@@ -350,6 +338,51 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
             }
         }
     }
+}
+
+/// Run the handler on `item` until `deadline` and finish the claim. An item
+/// whose deadline has passed, or whose worker is stopping, is released
+/// without calling the handler. Returns what the finish did and whether the
+/// handler deferred the item.
+async fn run_item<Q: Queue, H: Handler>(
+    queue: &Q,
+    handler: &H,
+    policy: &Policy,
+    item: ClaimedItem,
+    deadline: Instant,
+    shutdown: &CancellationToken,
+) -> Result<(Finished, bool), DbError> {
+    let (finish, deferred) = if shutdown.is_cancelled() || Instant::now() >= deadline {
+        let release = Finish::Release {
+            after: Duration::ZERO,
+        };
+        (release, false)
+    } else {
+        let outcome = tokio::time::timeout_at(deadline, handler.handle(&item))
+            .await
+            .unwrap_or_else(|_| Outcome::Retry {
+                error: "handler ran past its lease".to_owned(),
+                after: None,
+            });
+        let deferred = matches!(outcome, Outcome::Defer { .. });
+        (policy.finish_for(&item, outcome), deferred)
+    };
+    Ok((queue.finish(&item, finish).await?, deferred))
+}
+
+/// Skip `community` in scans until `until`.
+fn skip_community(
+    skipped: &mut Vec<(CommunityId, Instant)>,
+    community: CommunityId,
+    until: Instant,
+) {
+    if skipped.iter().any(|(skipped, _)| *skipped == community) {
+        return;
+    }
+    if skipped.len() >= MAX_SKIPPED {
+        skipped.remove(0);
+    }
+    skipped.push((community, until));
 }
 
 fn count(kind: &'static str, outcome: &'static str) {

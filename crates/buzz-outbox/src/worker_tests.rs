@@ -18,7 +18,8 @@ const KIND: &str = "test.kind";
 /// `finish` answers as the store would for a claim it still holds.
 #[derive(Default)]
 struct FakeQueue {
-    /// `due_scopes` answers in order; an empty scan once they run out.
+    /// `due_scopes` answers in order, less skipped communities; an empty
+    /// scan once they run out.
     scans: Mutex<VecDeque<Result<Vec<Scope>, DbError>>>,
     /// `claim` answers in order; an empty claim once they run out.
     claims: Mutex<VecDeque<Claim>>,
@@ -51,7 +52,7 @@ impl FakeQueue {
             [Ok(vec![scope(1)])],
             [Claim {
                 items,
-                abandoned: Vec::new(),
+                ..Claim::default()
             }],
         )
     }
@@ -82,11 +83,18 @@ impl Queue for Arc<FakeQueue> {
             .lock()
             .expect("scan calls")
             .push((Instant::now(), skip.to_vec()));
-        self.scans
+        let scan = self
+            .scans
             .lock()
             .expect("scans")
             .pop_front()
-            .unwrap_or_else(|| Ok(Vec::new()))
+            .unwrap_or_else(|| Ok(Vec::new()));
+        scan.map(|scopes| {
+            scopes
+                .into_iter()
+                .filter(|(community, _)| !skip.contains(community))
+                .collect()
+        })
     }
 
     async fn claim(
@@ -277,6 +285,7 @@ async fn tick_records_each_outcome_as_its_finish_and_metric() {
                 reason: AbandonReason::Expired,
                 created_at: chrono::Utc::now(),
             }],
+            refused: false,
         }],
     );
     let policy = policy();
@@ -430,17 +439,21 @@ async fn shutdown_releases_unstarted_items_and_lets_started_ones_finish() {
 }
 
 /// Claims take turns over the scanned scopes, each up to its share of the
-/// batch. A community whose claim comes back empty, such as a fenced one, is
-/// left out of later scans for `refused_skip`, across ticks.
+/// batch. A community whose claim admission refuses, such as a fenced one,
+/// is left out of later scans for `refused_skip`, across ticks.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn claims_share_the_batch_and_skip_empty_communities() {
+async fn claims_share_the_batch_and_skip_refused_communities() {
     let full = |n: usize| Claim {
         items: (0..n).map(|_| item("done", 1)).collect(),
-        abandoned: Vec::new(),
+        ..Claim::default()
+    };
+    let refused = Claim {
+        refused: true,
+        ..Claim::default()
     };
     let queue = FakeQueue::new(
         [Ok(vec![scope(1), scope(2), scope(3)]), Ok(vec![scope(1)])],
-        [full(3), Claim::default(), full(1), full(2)],
+        [full(3), refused, full(1), full(2)],
     );
     let policy = Policy {
         batch: 10,
@@ -473,7 +486,101 @@ async fn claims_share_the_batch_and_skip_empty_communities() {
     assert_eq!(
         skips,
         vec![Vec::new(), vec![scope(2).0], vec![scope(2).0], Vec::new()],
-        "the empty community is skipped for a minute, across ticks"
+        "the refused community is skipped for a minute, across ticks"
+    );
+}
+
+/// An empty claim that admission did not refuse means another worker took
+/// the scope's items, so it skips only that scope, only for the tick: a due
+/// item in a sibling channel of the same community is claimed on the next
+/// tick, well before `refused_skip`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_empty_claim_skips_only_its_scope_for_the_tick() {
+    let community = scope(1).0;
+    let (a, b) = (
+        (community, Some(Uuid::from_u128(1))),
+        (community, Some(Uuid::from_u128(2))),
+    );
+    let ready = item("done", 1);
+    let queue = FakeQueue::new(
+        [Ok(vec![a]), Ok(vec![b])],
+        [
+            Claim::default(),
+            Claim {
+                items: vec![ready.clone()],
+                ..Claim::default()
+            },
+        ],
+    );
+    let policy = Policy {
+        poll_interval: Duration::from_secs(1),
+        ..policy()
+    };
+    let mut worker = worker(&queue, policy);
+    let shutdown = CancellationToken::new();
+
+    let report = worker.tick(&shutdown).await.expect("first tick");
+    assert_eq!((report.claimed, report.more), (0, false));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let report = worker.tick(&shutdown).await.expect("second tick");
+    assert_eq!(report.done, 1, "the sibling channel's item is claimed");
+    let claimed: Vec<Scope> = queue
+        .claim_calls
+        .lock()
+        .expect("claim calls")
+        .iter()
+        .map(|(scope, _)| *scope)
+        .collect();
+    assert_eq!(claimed, vec![a, b]);
+    let skips: Vec<Vec<CommunityId>> = queue
+        .scan_calls
+        .lock()
+        .expect("scan calls")
+        .iter()
+        .map(|(_, skip)| skip.clone())
+        .collect();
+    assert_eq!(skips, vec![Vec::<CommunityId>::new(); 2]);
+    assert_eq!(
+        queue.finishes(),
+        vec![(ready.id, Finish::Done { keep: true })]
+    );
+}
+
+/// A scope's items start as soon as its claim returns, while later scopes
+/// are still being claimed. With 16 scopes whose claims each take an eighth
+/// of the lease, the first scope's item would pass its deadline if it waited
+/// for every claim; instead every item runs and is done.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn slow_claims_do_not_use_up_earlier_scopes_leases() {
+    let scopes: Vec<Scope> = (1..=16).map(scope).collect();
+    let items: Vec<ClaimedItem> = (0..16).map(|_| item("done", 1)).collect();
+    let queue = FakeQueue::new(
+        [Ok(scopes)],
+        items.iter().map(|item| Claim {
+            items: vec![item.clone()],
+            ..Claim::default()
+        }),
+    );
+    let policy = policy();
+    queue
+        .claim_delays
+        .lock()
+        .expect("claim delays")
+        .extend(std::iter::repeat_n(policy.lease / 8, 16));
+    let handler = Arc::new(ScriptedHandler::default());
+    let mut worker = Worker::new(Arc::clone(&queue), Arc::clone(&handler), policy.clone());
+    let started = Instant::now();
+
+    let report = worker.tick(&CancellationToken::new()).await.expect("tick");
+    assert_eq!((report.claimed, report.done, report.released), (16, 16, 0));
+    let finishes = queue.finishes.lock().expect("finishes").clone();
+    let (id, finish, at) = &finishes[0];
+    assert_eq!(*id, items[0].id);
+    assert_eq!(*finish, Finish::Done { keep: true });
+    assert_eq!(
+        *at,
+        started + policy.lease / 8,
+        "the first scope's item runs while the second scope is claimed"
     );
 }
 
@@ -489,12 +596,12 @@ async fn a_late_claim_releases_its_items_without_running_them() {
         [
             Claim {
                 items: vec![first.clone(), last.clone()],
-                abandoned: Vec::new(),
+                ..Claim::default()
             },
             // The store hands the released item back on the same attempt.
             Claim {
                 items: vec![last.clone()],
-                abandoned: Vec::new(),
+                ..Claim::default()
             },
         ],
     );
@@ -563,7 +670,7 @@ async fn a_deferral_waits_its_floor_and_does_not_hurry_the_loop() {
 }
 
 /// A queue whose 16 oldest due scopes belong to a fenced community, whose
-/// claims come back empty, and whose 17th scope, in another community,
+/// claims admission refuses, and whose 17th scope, in another community,
 /// holds one due item. Scans honour `skip` and the page limit, as the store
 /// does.
 struct FencedQueue {
@@ -608,6 +715,7 @@ impl Queue for Arc<FencedQueue> {
         Ok(Claim {
             items,
             abandoned: Vec::new(),
+            refused: self.fenced.contains(&scope),
         })
     }
 

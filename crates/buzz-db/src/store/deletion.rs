@@ -10863,10 +10863,16 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             Err(crate::DbError::AccessDenied(_))
         ));
         assert_eq!(queued(community).await, 3);
+        let fenced = outbox::claim_due(&db.pool, community, None, &["test.fence"], 10, lease)
+            .await
+            .expect("claim after fence");
         assert_eq!(
-            claim(community).await,
-            Vec::new(),
-            "a claim of a scope the scan found before the fence takes nothing"
+            fenced,
+            outbox::Claim {
+                refused: true,
+                ..outbox::Claim::default()
+            },
+            "a claim of a scope the scan found before the fence is refused"
         );
         assert_eq!(
             outbox::finish(&db.pool, &claimed[0], Finish::Done { keep: false })

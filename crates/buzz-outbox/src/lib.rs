@@ -72,8 +72,9 @@ pub enum Outcome {
 /// Does the work of one outbox kind.
 pub trait Handler: Send + Sync + 'static {
     /// Do the work `item` describes. Must tolerate seeing the same item
-    /// again. The worker runs every item of a batch at once, and abandons
-    /// the call, retrying the item, shortly before the claim's lease ends.
+    /// again. The worker runs the items of a batch at once, each starting
+    /// as soon as its claim returns, and abandons the call, retrying the
+    /// item, shortly before the claim's lease ends.
     /// It starts no call once that deadline has passed; it releases the
     /// item instead.
     fn handle(&self, item: &ClaimedItem) -> impl Future<Output = Outcome> + Send;
