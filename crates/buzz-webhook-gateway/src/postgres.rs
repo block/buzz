@@ -1,6 +1,6 @@
 //! Postgres-backed store: migrations, runtime-role grants, readiness, and
 //! retention for the gateway's own tables.
-mod subscriptions;
+mod outbox;
 
 use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
@@ -15,12 +15,11 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 9] = [
+const GATEWAY_TABLES: [&str; 8] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
     "webhook_gateway_deliveries",
-    "webhook_gateway_subscriptions",
     "webhook_gateway_messages",
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
@@ -83,8 +82,8 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// Delete terminal deliveries and messages, applied operations, retired
-    /// secrets, and subscription tombstones older than the retention window.
+    /// Delete terminal deliveries and messages, applied operations, and retired
+    /// secrets older than the retention window.
     /// Queued deliveries and messages are never reaped here.
     pub async fn reap_expired(
         &self,
@@ -108,14 +107,6 @@ impl PostgresStore {
         let messages = sqlx::query(
             "DELETE FROM webhook_gateway_messages
              WHERE state <> 'queued' AND completed_at < $1",
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let tombstones = sqlx::query(
-            "DELETE FROM webhook_gateway_subscriptions
-             WHERE deleted_at IS NOT NULL AND deleted_at < $1",
         )
         .bind(cutoff)
         .execute(&self.pool)
@@ -145,7 +136,7 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(proofs + deliveries + messages + tombstones + operations + secrets + groups)
+        Ok(proofs + deliveries + messages + operations + secrets + groups)
     }
 }
 
@@ -640,7 +631,7 @@ impl Store for PostgresStore {
                            d.received_at, d.attempts
              )
              SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.received_at,
-                    c.attempts, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
+                    c.attempts, i.community_host, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
                     i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM claimed c
              JOIN webhook_gateway_integrations i ON i.id = c.integration_id
@@ -655,6 +646,7 @@ impl Store for PostgresStore {
         .map(|row| {
             let provider: String = row.try_get("provider")?;
             Ok(ClaimedDelivery {
+                community_host: row.try_get("community_host")?,
                 source_agent: public_key_column(&row, "agent_pubkey")?,
                 config: config_from_row(&row)?,
                 integration_id: row.try_get("integration_id")?,
