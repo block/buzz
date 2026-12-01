@@ -3039,15 +3039,18 @@ impl Db {
         if let Some(check) = standing {
             // After the deletion's own writes, in the order every writer
             // takes them: target and thread rows, the pin list, then the
-            // channel's TTL lock and row (which the commit-time refresh would
-            // otherwise take), and the membership list last, as roster writers
-            // and settings edits do. Commit then updates a row already held.
+            // channel's TTL lock and the row the commit-time refresh updates,
+            // and the membership list last, as roster writers and settings
+            // edits do. The row lock matches the refresh's own predicate, so a
+            // permanent channel's row is never locked, as before; commit then
+            // updates a row already held.
             if let Some(channel_id) = channel_id {
                 crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
                     .await?;
                 sqlx::query(
                     "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
-                     FOR NO KEY UPDATE",
+                     AND ttl_seconds IS NOT NULL AND archived_at IS NULL \
+                     AND deleted_at IS NULL FOR NO KEY UPDATE",
                 )
                 .bind(community_id.as_uuid())
                 .bind(channel_id)
