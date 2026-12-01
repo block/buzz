@@ -229,9 +229,12 @@ class ReadStateManager {
   // The highest timestamp reserved here; every edit and packet takes a
   // strictly later one, so a wall-clock rollback cannot reuse a version.
   int _lastReserved = 0;
-  // The newest full snapshot a publish read: the shared size basis that
-  // follow acceptance checks against.
+  // The newest complete snapshot, with later deltas folded in by
+  // coordinate: the shared size basis that follow acceptance checks against.
   List<NostrEvent> _capacitySnapshot = const [];
+  // Whether a delta was folded into [_capacitySnapshot] since its complete
+  // read, so a coordinate deleted since may still count against it.
+  bool _capacityIncludesDelta = false;
 
   Timer? _debounceTimer;
   Timer? _snapshotRetryTimer;
@@ -759,6 +762,7 @@ class ReadStateManager {
         _mergeEvents(events);
         if (newest) {
           _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
+          _capacityIncludesDelta = false;
           _readCursor = fetched.cursor;
           _completeReadAt = _now();
         }

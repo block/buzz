@@ -518,6 +518,42 @@ void main() {
     expect((phone.syncError as StateError?)?.message, threadFollowsFullMessage);
     expect(phone.threadFollows, isEmpty);
     expect(relay.followEvents(), isEmpty);
+
+    // A slot frees up. The delta re-sync cannot show that, so the refusal
+    // waits for one complete read, which accepts the follow.
+    relay.retained.remove('other-0');
+    await reconnect(phone);
+    expect(relay.reads.last, isTrue);
+    final reads = relay.reads.length;
+    expect(await phone.setThreadFollow(channel, 'a' * 64, true), isTrue);
+    expect(relay.reads.skip(reads).first, isFalse);
+    await phone.flush();
+    expect(relay.followEvents(), hasLength(1));
+  });
+
+  test('a follow is refused after a delta re-sync shows the snapshot '
+      'filled', () async {
+    final phone = await device('phone');
+    final free = readStateSnapshotMaxEvents - relay.retained.length;
+    for (var i = 0; i < free; i++) {
+      relay.retained['other-$i'] = NostrEvent(
+        id: 'other-$i',
+        pubkey: keys.public,
+        createdAt: clock - 1000,
+        kind: EventKind.readState,
+        tags: [
+          ['d', 'other-$i'],
+        ],
+        content: '',
+        sig: 'sig',
+      );
+    }
+    await reconnect(phone);
+    expect(relay.reads.last, isTrue);
+
+    expect(await phone.setThreadFollow(channel, 'a' * 64, true), isFalse);
+    expect((phone.syncError as StateError?)?.message, threadFollowsFullMessage);
+    expect(relay.followEvents(), isEmpty);
   });
 
   test('a peer read that never saw the mark unread deactivates it', () async {

@@ -23,23 +23,28 @@ extension _ReadStateSync on ReadStateManager {
   /// merged, this reads only what the relay received since the newest merged
   /// read ([_deltaCursor]), so a resume with nothing new downloads almost
   /// nothing. A delta proves nothing absent, so only a complete read feeds
-  /// follow absence and the capacity basis; the publish path still reads
-  /// complete snapshots for every decision that needs one.
-  Future<bool> _fetchAndMerge() async {
+  /// follow absence; a delta's events are folded into the capacity basis,
+  /// which a refusal confirms with a complete read. The publish path still
+  /// reads complete snapshots for every decision that needs one.
+  ///
+  /// [complete] reads the full snapshot even when a delta would do.
+  Future<bool> _fetchAndMerge({bool complete = false}) async {
     final read = ++_snapshotsStarted;
     final heads = Map.of(_followHeads);
+    final after = complete ? null : _deltaCursor;
     try {
       // Snapshot transport validates completeness and fences retired sessions.
-      final fetched = await _relaySession!.fetchReadStateSnapshot(
-        after: _deltaCursor,
-      );
+      final fetched = await _relaySession!.fetchReadStateSnapshot(after: after);
       if (_disposed || !_servesThisCommunity) return false;
       final events = fetched.events;
       final newest = _settleSnapshot(read, succeeded: true);
       _mergeEvents(events);
       if (newest) {
-        if (!fetched.delta) {
+        if (fetched.delta) {
+          _foldIntoCapacitySnapshot(events);
+        } else {
           _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
+          _capacityIncludesDelta = false;
           _completeReadAt = _now();
         }
         _readCursor = fetched.cursor;

@@ -17,15 +17,31 @@ extension ReadStateCapacity on ReadStateManager {
     return _lastReserved = next;
   }
 
+  /// Folds a delta's events into the capacity basis, replacing each
+  /// coordinate it carries. A delta shows no deletion, so the basis can only
+  /// overcount until the next complete read.
+  void _foldIntoCapacitySnapshot(List<NostrEvent> events) {
+    _capacityIncludesDelta = true;
+    if (events.isEmpty) return;
+    final folded = {
+      for (final event in _capacitySnapshot) _coordinate(event): event,
+    };
+    for (final event in events) {
+      folded[_coordinate(event)] = event;
+    }
+    _capacitySnapshot = List.unmodifiable(folded.values);
+  }
+
+  String _coordinate(NostrEvent event) =>
+      '${event.kind}:${event.pubkey}:${event.tags.where((tag) => tag.length >= 2 && tag.first == 'd').map((tag) => tag[1]).firstOrNull ?? ''}';
+
   void _checkSnapshotCapacity(
     List<NostrEvent> snapshot,
     Iterable<NostrEvent> writes,
   ) {
-    String coordinate(NostrEvent event) =>
-        '${event.kind}:${event.pubkey}:${event.tags.where((tag) => tag.length >= 2 && tag.first == 'd').map((tag) => tag[1]).firstOrNull ?? ''}';
-    final projected = {for (final event in snapshot) coordinate(event): event};
+    final projected = {for (final event in snapshot) _coordinate(event): event};
     for (final event in writes) {
-      projected[coordinate(event)] = event;
+      projected[_coordinate(event)] = event;
       if (projected.length > readStateSnapshotMaxEvents ||
           utf8
                   .encode(

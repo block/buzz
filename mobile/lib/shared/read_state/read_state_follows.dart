@@ -47,11 +47,15 @@ extension ReadStateFollows on ReadStateManager {
   /// false, leaving the previous choice, before [threadFollowsReady], when the
   /// slots are full, no later timestamp can be reserved, or the journal write
   /// fails.
-  Future<bool> setThreadFollow(
+  Future<bool> setThreadFollow(String channelId, String rootId, bool follow) =>
+      _setThreadFollow(channelId, rootId, follow, refreshed: false);
+
+  Future<bool> _setThreadFollow(
     String channelId,
     String rootId,
-    bool follow,
-  ) async {
+    bool follow, {
+    required bool refreshed,
+  }) async {
     final key = threadFollowKey(channelId, rootId);
     if (_disposed || !isValidThreadFollowKey(key)) return false;
     if (!threadFollowsReady) {
@@ -100,6 +104,12 @@ extension ReadStateFollows on ReadStateManager {
         ..clear()
         ..addAll(previousSlots);
       _followPlacement = previousPlacement;
+      // A basis with deltas folded in may still count a deleted coordinate,
+      // so refuse only after one complete read agrees.
+      if (_capacityIncludesDelta && !refreshed) {
+        if (!await _fetchAndMerge(complete: true)) return false;
+        return _setThreadFollow(channelId, rootId, follow, refreshed: true);
+      }
       syncError = StateError(threadFollowsFullMessage);
       _onChanged();
       return false;
