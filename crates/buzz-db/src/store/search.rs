@@ -941,3 +941,36 @@ mod tests {
         assert_eq!(cleaned.chars().count(), SEARCH_TEXT_MAX_CHARS);
     }
 }
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    /// Every connection the production constructor opens gets the read
+    /// statement timeout, which bounds a search that a cancel cannot reach.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn search_store_bounds_every_statement() {
+        let store = SearchStore::connect(&DbConfig {
+            database_url: crate::test_support::database_url(),
+            ..DbConfig::default()
+        })
+        .expect("build search store");
+        let mut conns = Vec::new();
+        for _ in 0..2 {
+            let mut conn = store.pool.acquire().await.expect("search connection");
+            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("read statement_timeout");
+            assert_eq!(
+                timeout,
+                crate::event::READ_STATEMENT_TIMEOUT,
+                "every search connection is bounded"
+            );
+            conns.push(conn);
+        }
+        drop(conns);
+        store.pool.close().await;
+    }
+}

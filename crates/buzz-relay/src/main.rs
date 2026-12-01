@@ -57,11 +57,6 @@ async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic:
     }
 }
 
-/// The search pool. Search is lag-tolerant, so it prefers the read replica
-/// when one is configured. Like the main read pool it is lazy, so a reader
-/// that is down at boot fails searches, not startup, and it waits no longer
-/// than the writer pool for a connection, so a dead reader fails each search
-/// within that bound instead of sqlx's 30s default.
 fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<nostr::Keys> {
     let hex = relay_private_key.ok_or_else(|| {
         anyhow::anyhow!(

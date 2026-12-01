@@ -628,26 +628,6 @@ where
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn search_pool_bounds_every_statement() {
-    let (pool, schema) = setup().await;
-    let search = search_pool().await;
-    let mut conns = Vec::new();
-    for _ in 0..2 {
-        let mut conn = search.acquire().await.expect("search connection");
-        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-            .fetch_one(&mut *conn)
-            .await
-            .expect("read statement_timeout");
-        assert_eq!(timeout, "20s", "every search connection is bounded");
-        conns.push(conn);
-    }
-    drop(conns);
-    search.close().await;
-    teardown(pool, &schema).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
 async fn abandoned_search_cancels_its_statement() {
     let (pool, schema) = setup().await;
     let c = mk_community(&pool, "abandoned-search.example").await;
