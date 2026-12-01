@@ -20,6 +20,7 @@
 //!                                       or failed once the budget is spent
 //! ```
 mod event;
+mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -90,6 +91,7 @@ impl Forwarder {
         for message in batch {
             let store = Arc::clone(&self.store);
             let send = Sender {
+                store: Arc::clone(&store),
                 client: Arc::clone(&self.client),
                 signer: Arc::clone(&self.signer),
                 scheme: self.scheme,
@@ -129,6 +131,7 @@ impl Forwarder {
 
 /// One attempt's collaborators.
 struct Sender {
+    store: Arc<dyn Store>,
     client: Arc<dyn RelayClient>,
     signer: Arc<dyn MessageSigner>,
     scheme: RelayScheme,
@@ -177,6 +180,9 @@ impl Sender {
         ) else {
             return failed(None, "community host is not a valid relay URL".to_owned());
         };
+        if let (Some(remote), Some(agent)) = (self.signer.remote(), message.required_author) {
+            return self.remote_attempt(remote, agent, message).await;
+        }
         let target = SigningTarget {
             source_agent: message.required_author,
             community_host: host,
@@ -206,17 +212,29 @@ impl Sender {
         if (self.now)() - message.signed_at >= RESTAMP_AFTER {
             return self.recover(&query, &author, message).await;
         }
-        let event = match build_message_event(&author, message).await {
-            Ok(event) => event,
-            Err(error) => {
-                let error = format!("event signing failed: {error}");
-                return self.retry_or_fail(message, None, error, None);
-            }
+        let event = match &message.signed_event {
+            Some(event) => event.clone(),
+            None => match build_message_event(&author, message).await {
+                Ok(event) => event,
+                Err(error) => {
+                    let error = format!("event signing failed: {error}");
+                    return self.retry_or_fail(message, None, error, None);
+                }
+            },
         };
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
-        let elapsed = started.elapsed().as_secs_f64();
+        self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
+    }
+
+    fn submitted(
+        &self,
+        message: &ClaimedMessage,
+        event_id: String,
+        result: SubmitResult,
+        elapsed: f64,
+    ) -> ForwardOutcome {
         match result {
             SubmitResult::Accepted => {
                 record_forward(ForwardResult::Accepted, Some(elapsed));
@@ -232,6 +250,19 @@ impl Sender {
             SubmitResult::Retry(error) => {
                 self.retry_or_fail(message, Some(event_id), error, Some(elapsed))
             }
+        }
+    }
+
+    fn restamp(&self, message: &ClaimedMessage) -> ForwardOutcome {
+        if self.budget_spent(message, (self.now)()) {
+            return failed(
+                None,
+                "retry budget exhausted: signed timestamp expired".into(),
+            );
+        }
+        record_forward(ForwardResult::Retry, None);
+        ForwardOutcome::Restamp {
+            error: "signed timestamp expired; re-signing".into(),
         }
     }
 
@@ -251,10 +282,7 @@ impl Sender {
                 return self.retry_or_fail(message, None, error, None);
             }
         };
-        let mut ids = vec![message_event_id(pubkey, message).to_hex()];
-        if let Some(sent) = message.event_id.as_ref().filter(|id| !ids.contains(id)) {
-            ids.push(sent.clone());
-        }
+        let ids = recovery_ids(pubkey, message);
         let checking = |e: String| format!("could not check for an earlier send: {e}");
         match self
             .client
@@ -265,18 +293,20 @@ impl Sender {
                 record_forward(ForwardResult::Accepted, None);
                 ForwardOutcome::Accepted { event_id }
             }
-            LookupResult::Missing if self.budget_spent(message, (self.now)()) => failed(
-                None,
-                "retry budget exhausted: signed timestamp expired".to_owned(),
-            ),
-            LookupResult::Missing => {
-                record_forward(ForwardResult::Retry, None);
-                ForwardOutcome::Restamp {
-                    error: "signed timestamp expired; re-signing".to_owned(),
-                }
-            }
+            LookupResult::Missing => self.restamp(message),
             LookupResult::Retry(error) => self.retry_or_fail(message, None, checking(error), None),
             LookupResult::Rejected(error) => failed(None, checking(error)),
         }
     }
+}
+
+fn recovery_ids(agent: nostr::PublicKey, message: &ClaimedMessage) -> Vec<String> {
+    let mut ids = vec![message.signed_event.as_ref().map_or_else(
+        || message_event_id(agent, message).to_hex(),
+        |event| event.id.to_hex(),
+    )];
+    if let Some(sent) = message.event_id.as_ref().filter(|id| !ids.contains(id)) {
+        ids.push(sent.clone());
+    }
+    ids
 }

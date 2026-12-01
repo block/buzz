@@ -17,6 +17,17 @@ pub struct RelaySession {
 }
 
 impl RelaySession {
+    pub(crate) fn from_connection(connection: NostrWsConnection) -> Self {
+        Self { connection }
+    }
+
+    pub(crate) async fn send_event(
+        &mut self,
+        event: Event,
+    ) -> Result<buzz_ws_client::OkResponse, WsClientError> {
+        self.connection.send_event(event).await
+    }
+
     /// Connect and complete NIP-42 authentication within a bounded time.
     pub async fn connect(
         url: &str,

@@ -328,7 +328,7 @@ impl SubscriptionStore for PostgresStore {
                    AND m.subscription_id = due.subscription_id
                  RETURNING m.integration_id, m.delivery_id, m.subscription_id, m.channel_id,
                            m.content, m.received_at, m.attempts, m.signed_at, m.event_id,
-                           m.group_key_action, m.source_agent, due.root_event_id
+                           m.group_key_action, m.source_agent, m.signed_event, due.root_event_id
              )
              SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
@@ -350,6 +350,7 @@ impl SubscriptionStore for PostgresStore {
             Ok(ClaimedMessage {
                 required_author: super::public_key_column(&row, "required_author")?,
                 target,
+                signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
                 key: MessageKey {
                     integration_id: row.try_get("integration_id")?,
                     delivery_id: row.try_get("delivery_id")?,
@@ -367,6 +368,27 @@ impl SubscriptionStore for PostgresStore {
         .collect()
     }
 
+    async fn save_signed_event(
+        &self,
+        message: &ClaimedMessage,
+        event: &nostr::Event,
+    ) -> Result<bool, StoreError> {
+        let saved = sqlx::query(
+            "UPDATE webhook_gateway_messages SET signed_event = $5
+             WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
+               AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
+               AND signed_event IS NULL",
+        )
+        .bind(message.key.integration_id)
+        .bind(&message.key.delivery_id)
+        .bind(message.key.subscription_id)
+        .bind(message.attempts)
+        .bind(sqlx::types::Json(event))
+        .execute(&self.pool)
+        .await?;
+        Ok(saved.rows_affected() == 1)
+    }
+
     async fn complete_message(
         &self,
         message: &ClaimedMessage,
@@ -379,7 +401,7 @@ impl SubscriptionStore for PostgresStore {
             sqlx::query(
                 "WITH edited AS (
                      UPDATE webhook_gateway_messages
-                     SET group_key_action = 'reply_in_thread', signed_at = NULL, event_id = NULL,
+                     SET group_key_action = 'reply_in_thread', signed_at = NULL, signed_event = NULL, event_id = NULL,
                          last_error = NULL,
                          next_attempt_at = CASE WHEN source_agent IS NULL THEN $5 END,
                          caller_due_at = CASE WHEN source_agent IS NOT NULL THEN $5 END
@@ -430,6 +452,7 @@ impl SubscriptionStore for PostgresStore {
              SET state = $5,
                  event_id = CASE WHEN $10 THEN NULL ELSE COALESCE($6, event_id) END,
                  signed_at = CASE WHEN $10 THEN NULL ELSE signed_at END,
+                 signed_event = CASE WHEN $10 THEN NULL ELSE signed_event END,
                  last_error = $7,
                  next_attempt_at = CASE WHEN source_agent IS NULL THEN $8 END,
                  caller_due_at = CASE WHEN source_agent IS NOT NULL THEN $8 END,

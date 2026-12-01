@@ -35,7 +35,14 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub struct ChannelSubscriptions {
     scheme: RelayScheme,
     signer: Arc<dyn MessageSigner>,
-    sessions: Arc<Mutex<HashMap<(String, PublicKey), Session>>>,
+    sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct SessionKey {
+    community: String,
+    agent: PublicKey,
+    remote: bool,
 }
 
 struct Session {
@@ -164,6 +171,11 @@ impl Snapshot {
     }
 }
 
+enum SessionSigner {
+    Local(Arc<dyn NostrSigner>),
+    Remote(crate::remote_signer::RemoteSigner),
+}
+
 impl ChannelSubscriptions {
     /// Construct a source. A relay socket is opened lazily on the first lookup.
     pub fn new(scheme: RelayScheme, signer: Arc<dyn MessageSigner>) -> Self {
@@ -178,18 +190,34 @@ impl ChannelSubscriptions {
         &self,
         host: &str,
         integration: Uuid,
+        bound_agent: Option<PublicKey>,
     ) -> Result<Snapshot, SignerError> {
-        let signer = self
-            .signer
-            .signer_for_integration(host, integration)
-            .await?;
-        let agent = signer
-            .get_public_key()
-            .await
-            .map_err(|error| SignerError::Unavailable(error.to_string()))?;
+        let (signer, agent) = match (self.signer.remote(), bound_agent) {
+            (Some(remote), Some(agent)) => (SessionSigner::Remote(remote.clone()), agent),
+            _ => {
+                let signer = self
+                    .signer
+                    .signer_for_integration(host, integration)
+                    .await?;
+                let agent = signer
+                    .get_public_key()
+                    .await
+                    .map_err(|e| SignerError::Unavailable(e.to_string()))?;
+                if bound_agent.is_some_and(|bound| bound != agent) {
+                    return Err(SignerError::Unconfigured(
+                        "signer does not match the registered source-agent".into(),
+                    ));
+                }
+                (SessionSigner::Local(signer), agent)
+            }
+        };
         let mut receiver = {
             let mut sessions = self.sessions.lock().await;
-            let key = (host.to_owned(), agent);
+            let key = SessionKey {
+                community: host.to_owned(),
+                agent,
+                remote: matches!(signer, SessionSigner::Remote(_)),
+            };
             if sessions
                 .get(&key)
                 .is_some_and(|session| session.task.is_finished() || session.activity.is_closed())
@@ -236,15 +264,15 @@ impl ChannelSubscriptions {
 
 async fn run_until_idle(
     url: String,
-    signer: Arc<dyn NostrSigner>,
+    signer: SessionSigner,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
     mut activity: watch::Receiver<Instant>,
-    sessions: Arc<Mutex<HashMap<(String, PublicKey), Session>>>,
-    key: (String, PublicKey),
+    sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
+    key: SessionKey,
     identity: Arc<()>,
 ) {
     tokio::select! {
-        () = supervise(url, signer, key.1, sender.clone()) => {},
+        () = supervise(url, signer, key.agent, sender.clone()) => {},
         () = async {
             loop {
                 let deadline = *activity.borrow_and_update() + IDLE_TIMEOUT;
@@ -270,7 +298,7 @@ async fn run_until_idle(
 
 async fn supervise(
     url: String,
-    signer: Arc<dyn NostrSigner>,
+    signer: SessionSigner,
     agent: PublicKey,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
 ) {
@@ -313,12 +341,15 @@ fn jitter(cap_ms: u64) -> Duration {
 
 async fn sync_session(
     url: &str,
-    signer: &Arc<dyn NostrSigner>,
+    signer: &SessionSigner,
     agent: PublicKey,
     sender: &watch::Sender<Option<Arc<RuleSet>>>,
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), WsClientError> {
-    let mut relay = RelaySession::connect(url, signer, None).await?;
+    let mut relay = match signer {
+        SessionSigner::Local(s) => RelaySession::connect(url, s, None).await?,
+        SessionSigner::Remote(remote) => remote.session(url, agent).await?,
+    };
     let (channels, mut rules) = timeout(SYNC_TIMEOUT, initial_sync(&mut relay, agent))
         .await
         .map_err(|_| WsClientError::Timeout)??;
@@ -708,7 +739,11 @@ mod tests {
         let (sender, receiver) = watch::channel(Some(Arc::new(RuleSet::default())));
         let (activity, activity_rx) = watch::channel(Instant::now() - IDLE_TIMEOUT);
         let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let key = ("example.org".to_owned(), agent);
+        let key = SessionKey {
+            community: "example.org".to_owned(),
+            agent,
+            remote: false,
+        };
         let identity = Arc::new(());
         sessions.lock().await.insert(
             key.clone(),
@@ -723,7 +758,7 @@ mod tests {
             Duration::from_secs(1),
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                signer,
+                SessionSigner::Local(signer),
                 sender,
                 activity_rx,
                 sessions,
@@ -758,7 +793,11 @@ mod tests {
             RelayScheme::Http,
             Arc::new(GatewayKeySigner::new(keys)),
         ));
-        let key = ("example.org".to_owned(), agent);
+        let key = SessionKey {
+            community: "example.org".to_owned(),
+            agent,
+            remote: false,
+        };
         let identity = Arc::new(());
         let old = Arc::new(RuleSet::default());
         let (sender, receiver) = watch::channel(Some(old.clone()));
@@ -773,7 +812,7 @@ mod tests {
             start_rx.await.unwrap();
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                signer,
+                SessionSigner::Local(signer),
                 sender,
                 activity_rx,
                 task_sessions,
@@ -792,10 +831,11 @@ mod tests {
             },
         );
         let lookup_source = source.clone();
-        let lookup =
-            tokio::spawn(
-                async move { lookup_source.snapshot("example.org", Uuid::new_v4()).await },
-            );
+        let lookup = tokio::spawn(async move {
+            lookup_source
+                .snapshot("example.org", Uuid::new_v4(), None)
+                .await
+        });
         tokio::task::yield_now().await;
         start_tx.send(()).unwrap();
         tokio::task::yield_now().await;

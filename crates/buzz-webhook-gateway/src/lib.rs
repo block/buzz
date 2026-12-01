@@ -15,6 +15,7 @@ pub mod postgres;
 pub mod providers;
 pub mod relay_client;
 pub mod relay_ws;
+pub mod remote_signer;
 pub mod secrets;
 pub mod signer;
 pub mod store;
