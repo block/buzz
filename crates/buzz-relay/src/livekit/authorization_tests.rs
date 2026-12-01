@@ -29,7 +29,7 @@ impl Fixture {
         Arc::make_mut(&mut state.config).require_relay_membership = false;
         Arc::make_mut(&mut state.config).allow_nip_oa_auth = true;
         let mock = Mock::start().await;
-        state.livekit = Some(mock.control.clone());
+        state.livekit = Arc::new(mock.control.clone().into());
         let host = format!("auth-{}.local", Uuid::new_v4());
         let community = state
             .db

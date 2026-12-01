@@ -11,30 +11,28 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Probe before exposing the control, and spawn eviction before returning
-    /// the shared state to any listener. FI restoration remains independent:
-    /// its unavailable state refuses admissions and invalidates old seats.
+    /// Probe before exposing the control, and spawn its owner before returning
+    /// the shared state to any listener. A failed probe keeps mint gated and is
+    /// retried with backoff, so eviction resumes once RoomService recovers. FI
+    /// restoration remains independent: its unavailable state refuses
+    /// admissions and invalidates old seats.
     pub async fn start(mut state: AppState) -> (Arc<AppState>, Option<Self>) {
-        state.livekit = match state.config.livekit.clone() {
-            Some(config) => match Control::connect(config).await {
-                Ok(control) => Some(Arc::new(control)),
-                Err(_) => {
-                    tracing::warn!("LiveKit revocation probe failed; huddles unavailable");
-                    None
-                }
-            },
-            None => None,
-        };
+        // This runtime owns the slot; never inherit one set through another clone.
+        state.livekit = Default::default();
         let state = Arc::new(state);
-        let runtime = state.livekit.as_ref().map(|control| {
-            let shutdown = CancellationToken::new();
-            let task = tokio::spawn(control.clone().run(state.clone(), shutdown.clone()));
-            Self {
+        let Some(config) = state.config.livekit.clone() else {
+            return (state, None);
+        };
+        probe(&state, &config).await;
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(own(state.clone(), config, shutdown.clone()));
+        (
+            state,
+            Some(Self {
                 shutdown,
                 task: Some(task),
-            }
-        });
-        (state, runtime)
+            }),
+        )
     }
 
     /// Drain on both normal shutdown and listener failure. Bound the wait if a
@@ -58,6 +56,35 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+/// Install the control only once its revocation probe passes.
+async fn probe(state: &AppState, config: &super::LiveKitConfig) {
+    match Control::connect(config.clone()).await {
+        Ok(control) => {
+            let _ = state.livekit.set(Arc::new(control));
+        }
+        Err(_) => tracing::warn!("LiveKit revocation probe failed; huddles unavailable, retrying"),
+    }
+}
+
+/// Retry the probe until it passes, then run eviction until shutdown.
+async fn own(state: Arc<AppState>, config: super::LiveKitConfig, shutdown: CancellationToken) {
+    let mut delay = Duration::from_secs(1);
+    let control = loop {
+        if let Some(control) = state.livekit.get() {
+            break control.clone();
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = async {
+                tokio::time::sleep(delay).await;
+                probe(&state, &config).await;
+            } => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    };
+    control.run(state, shutdown).await;
 }
 
 const RENEW_LEASE: &str = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('EXPIRE',KEYS[1],ARGV[2]) else return 0 end";
@@ -203,49 +230,82 @@ mod postgres_tests {
         let mut disabled = (*fixture).clone();
         Arc::make_mut(&mut disabled.config).livekit = None;
         let (disabled, runtime) = Runtime::start(disabled).await;
-        assert!(disabled.livekit.is_none());
+        assert!(disabled.livekit.get().is_none());
         assert!(runtime.is_none());
 
+        // A seat that expired while no replica could reach RoomService.
         let mock = crate::livekit::test_support::Mock::start().await;
-        let mut config = mock.control.config.clone();
-        config.api_url = "http://127.0.0.1:0".into();
-        let mut unavailable = (*disabled).clone();
-        Arc::make_mut(&mut unavailable.config).livekit = Some(config);
-        let (unavailable, runtime) = Runtime::start(unavailable).await;
+        let party = buzz_huddle_gate::Party {
+            key: buzz_huddle_gate::Key::from_bytes([7; 32]),
+            admission: 1,
+            community: 1,
+            owner: None,
+            authorized: true,
+        };
+        let room = buzz_huddle_gate::Room::Main {
+            community: 1,
+            huddle: 2,
+        };
+        let name = buzz_huddle_gate::room_name(
+            "buzz-http-test",
+            buzz_huddle_gate::Name::Main {
+                community: 1,
+                huddle: 2,
+            },
+        );
+        let mut expired = crate::livekit::sweep_postgres_tests::participant(
+            &mock,
+            &party,
+            &room,
+            uuid::Uuid::new_v4(),
+            vec![],
+            true,
+            (chrono::Utc::now().timestamp() + 10) as u64,
+        );
+        expired.attributes.insert(
+            "buzz.deadline".into(),
+            (chrono::Utc::now().timestamp() - 1).to_string(),
+        );
+        let identity = expired.identity.clone();
+        mock.rooms
+            .lock()
+            .unwrap()
+            .insert(name.clone(), vec![expired]);
+        let evicted = || {
+            mock.removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, who)| *r == name && *who == identity)
+        };
+
+        mock.fail_probes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut outage = (*disabled).clone();
+        Arc::make_mut(&mut outage.config).livekit = Some(mock.control.config.clone());
+        let (outage, runtime) = Runtime::start(outage).await;
         assert!(
-            unavailable.livekit.is_none(),
+            outage.livekit.get().is_none(),
             "failed probe must not expose mint"
         );
-        assert!(runtime.is_none());
+        let runtime = runtime.expect("configured startup must own probe recovery");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!evicted(), "no eviction before a probe passes");
 
-        mock.rooms.lock().unwrap().insert(
-            "buzz-http-test:malformed".into(),
-            vec![livekit_protocol::ParticipantInfo {
-                identity: "invalid".into(),
-                ..Default::default()
-            }],
-        );
-        let mut enabled = (*disabled).clone();
-        Arc::make_mut(&mut enabled.config).livekit = Some(mock.control.config.clone());
-        let (enabled, runtime) = Runtime::start(enabled).await;
-        assert!(enabled.livekit.is_some());
-        let runtime = runtime.expect("mint-capable startup must own eviction");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if mock
-                    .removed
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(room, who)| room == "buzz-http-test:malformed" && who == "invalid")
-                {
-                    break;
-                }
+        // RoomService recovers: the same process exposes mint and evicts.
+        mock.fail_probes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !evicted() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("startup must actually run eviction");
+        .expect("eviction must resume once the probe passes");
+        assert!(
+            outage.livekit.get().is_some(),
+            "recovered probe exposes mint"
+        );
         runtime.shutdown().await;
         mock.server.abort();
         let _ = mock.server.await;
@@ -259,7 +319,7 @@ mod postgres_tests {
             .unwrap();
         let mock = crate::livekit::test_support::Mock::start().await;
         let mut state = (*fixture).clone();
-        state.livekit = Some(mock.control.clone());
+        state.livekit = Arc::new(mock.control.clone().into());
         let state = Arc::new(state);
         let key = mock.control.lease_key();
         assert_eq!(

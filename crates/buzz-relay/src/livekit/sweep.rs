@@ -266,7 +266,7 @@ pub(super) async fn main_seat(
     info: &ParticipantInfo,
 ) -> Result<Option<Seat>, ControlError> {
     #[cfg(test)]
-    if state.livekit.as_ref().is_some_and(|control| {
+    if state.livekit.get().is_some_and(|control| {
         control.unavailable_main.lock().unwrap().as_deref() == Some(&info.identity)
     }) {
         return Err(ControlError::Unavailable);

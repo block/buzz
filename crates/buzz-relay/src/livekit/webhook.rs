@@ -17,10 +17,7 @@ pub(crate) async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    let control = state
-        .livekit
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let control = state.livekit.get().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     if body.len() > 64 * 1024 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }

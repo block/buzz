@@ -24,7 +24,7 @@ pub(super) async fn post(
     body: &str,
     token: &str,
 ) -> StatusCode {
-    let control = state.livekit.as_ref().unwrap().clone();
+    let control = state.livekit.get().unwrap().clone();
     let before = control.trace_steps.lock().unwrap().len();
     let status = crate::router::build_router(state)
         .oneshot(

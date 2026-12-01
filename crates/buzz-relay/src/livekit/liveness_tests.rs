@@ -69,7 +69,7 @@ pub(super) async fn query_presence(
         "unauthorized reader saw liveness"
     );
     let mut disabled = state.clone();
-    disabled.livekit = None;
+    disabled.livekit = Default::default();
     Arc::make_mut(&mut disabled.config).livekit = None;
     assert_eq!(
         query(&disabled, community, parent, child, creator).await,

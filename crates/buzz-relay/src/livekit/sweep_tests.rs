@@ -264,7 +264,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
 
     // A known owner main still bounds its side seat when the agent check is unavailable.
     let mut unavailable_state = state.clone();
-    unavailable_state.livekit = Some(mock.control.clone());
+    unavailable_state.livekit = Arc::new(mock.control.clone().into());
     *mock.control.unavailable_main.lock().unwrap() = Some(agent_main.identity.clone());
     for conflict in [false, true] {
         let mut rooms = baseline.clone();
@@ -337,7 +337,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let mut direct = state.clone();
     Arc::make_mut(&mut direct.config).allow_nip_oa_auth = false;
     Arc::make_mut(&mut direct.config).nip_fi.mode = buzz_auth::NipFiMode::Off;
-    direct.livekit = Some(mock.control.clone());
+    direct.livekit = Arc::new(mock.control.clone().into());
     let path = format!("/huddle/{huddle}");
     let body = br#"{"op":"join"}"#;
     let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner_key, &agent_key.public_key(), "").unwrap();

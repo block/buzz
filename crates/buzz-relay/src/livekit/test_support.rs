@@ -15,6 +15,7 @@ pub(super) struct Mock {
     pub data: Arc<Mutex<Vec<livekit_protocol::SendDataRequest>>>,
     pub updates: Arc<Mutex<Vec<livekit_protocol::UpdateParticipantRequest>>>,
     pub fail_rooms: Arc<std::sync::atomic::AtomicBool>,
+    pub fail_probes: Arc<std::sync::atomic::AtomicBool>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
@@ -53,6 +54,8 @@ impl Mock {
         let room_failure = fail_rooms.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let removal_failures = fail_removals.clone();
+        let fail_probes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_failures = fail_probes.clone();
         let data = Arc::new(Mutex::new(Vec::<livekit_protocol::SendDataRequest>::new()));
         let sent_data = data.clone();
         let written = updates.clone();
@@ -176,7 +179,9 @@ impl Mock {
                                 livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
                             let key = (req.room, req.identity);
                             removals.lock().unwrap().push(key.clone());
-                            let fail = removal_failures.lock().unwrap().contains(&key);
+                            let fail = removal_failures.lock().unwrap().contains(&key)
+                                || key.0.starts_with("buzz-http-test:probe:")
+                                    && probe_failures.load(std::sync::atomic::Ordering::Relaxed);
                             async move {
                                 if fail {
                                     (
@@ -219,6 +224,7 @@ impl Mock {
             fail_removals,
             fail_lists,
             fail_rooms,
+            fail_probes,
             server,
         }
     }

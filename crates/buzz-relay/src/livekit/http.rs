@@ -46,7 +46,7 @@ pub(crate) async fn handle(
     let (principal, evidence) =
         auth::authorize_with_evidence(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
     let request: Request = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
-    let control = state.livekit.as_ref().ok_or_else(Error::unavailable)?;
+    let control = state.livekit.get().ok_or_else(Error::unavailable)?;
     let actor = principal.actor.to_bytes();
     let renewing = matches!(request, Request::Renew { .. });
     let (parent_channel_id, side_id) = match request {

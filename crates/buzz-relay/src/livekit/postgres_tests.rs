@@ -82,7 +82,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let mock = super::test_support::Mock::start().await;
     let rooms = &mock.rooms;
     let removed = &mock.removed;
-    state.livekit = Some(mock.control.clone());
+    state.livekit = Arc::new(mock.control.clone().into());
     let state = Arc::new(state);
     let host = format!("lk-{}.local", uuid::Uuid::new_v4());
     let community = state
@@ -203,7 +203,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         .lock()
         .unwrap()
         .insert(room.clone(), vec![participant.clone()]);
-    let control = state.livekit.as_ref().unwrap();
+    let control = state.livekit.get().unwrap();
     control.sweep(&state).await.unwrap();
     assert!(
         removed.lock().unwrap().is_empty(),

@@ -1680,7 +1680,7 @@ async fn handle_huddle_liveness_req(
     };
 
     for (session_id, parent_channel_id, _creator) in linked_sessions {
-        let generation = if let Some(control) = &state.livekit {
+        let generation = if let Some(control) = state.livekit.get() {
             match control
                 .live_generation(state, conn.tenant.community(), session_id)
                 .await

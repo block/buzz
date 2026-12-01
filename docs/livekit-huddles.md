@@ -320,7 +320,8 @@ falling back to legacy media state. Join authority never comes from either.
 
 The executable probes LiveKit before enabling huddle requests and starts the
 owned eviction task before opening listeners. A failed probe leaves huddles
-unavailable for that process; restart after correcting the LiveKit deployment.
+unavailable and retries with backoff up to 30 seconds; the first passing probe
+enables huddle requests and eviction in the same process.
 FI restoration recovers independently through its existing consumer, with
 admission denied while required authority is unavailable. The eviction task is
 cancelled and drained on shutdown, including listener failure. Sweep concurrency

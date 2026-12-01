@@ -71,7 +71,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         }
     }
     let mock = Mock::start().await;
-    state.livekit = Some(mock.control.clone());
+    state.livekit = Arc::new(mock.control.clone().into());
     let party = Party {
         key: Key::from_bytes(creator.public_key().to_bytes()),
         admission: 1,
