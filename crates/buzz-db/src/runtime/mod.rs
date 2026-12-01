@@ -36,7 +36,7 @@ use buzz_core::{CommunityId, StoredEvent};
 ///
 /// Duplicate inserts are silently skipped with `INSERT ... ON CONFLICT DO
 /// NOTHING`.
-pub async fn insert_mentions(
+pub(crate) async fn insert_mentions(
     pool: &PgPool,
     community_id: CommunityId,
     event: &nostr::Event,
@@ -606,6 +606,22 @@ struct ReaderWarmReport {
     held: u32,
     /// Acquires that errored or timed out.
     failed: u32,
+}
+
+/// Which database a session reached and whether it can write, from
+/// [`Db::session_identity`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionIdentity {
+    /// `current_database()`.
+    pub database: String,
+    /// `current_user`.
+    pub user: String,
+    /// `current_schema()`.
+    pub schema: String,
+    /// Whether new transactions on the session start read-only.
+    pub default_transaction_read_only: bool,
+    /// Whether the session's current transaction is read-only.
+    pub transaction_read_only: bool,
 }
 
 /// Snapshot of Postgres connection pool utilisation.
@@ -1866,12 +1882,59 @@ impl Db {
 
     /// Return a reference to the writer pool.
     ///
-    /// Callers that need a pool handle for standalone free functions (e.g.,
-    /// `buzz_db::insert_mentions`) can use this. Prefer the `Db` method
-    /// equivalents when they exist; use `pool()` only for functions that have
-    /// no `Db` wrapper yet.
+    /// Production code outside this crate must not use this: every
+    /// database operation goes through a named `Db` method. Tests use it to
+    /// seed and inspect rows directly.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// How long a writer-pool acquire waits for a connection before it fails.
+    pub fn acquire_timeout(&self) -> Duration {
+        self.pool.options().get_acquire_timeout()
+    }
+
+    /// Index `event`'s `p`-tag mentions in a new admitted transaction, after
+    /// the event itself has committed.
+    ///
+    /// Writes that must commit the event and its mentions together use
+    /// the event write transaction instead.
+    pub async fn insert_mentions(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+    ) -> Result<()> {
+        insert_mentions(&self.pool, community_id, event, channel_id).await
+    }
+
+    /// Start writing search outbox rows on admission, for the life of the
+    /// process. See [`crate::search_outbox`] for when to call it.
+    pub async fn enable_search_outbox(&self) -> Result<()> {
+        crate::search_outbox::enable(&self.pool).await
+    }
+
+    /// Report the database, role, schema, and read-only settings of a
+    /// writer-pool session.
+    ///
+    /// Operator tools use this to prove which database they reached and that
+    /// the session cannot write.
+    pub async fn session_identity(&self) -> Result<SessionIdentity> {
+        let (database, user, schema, default_transaction_read_only, transaction_read_only) =
+            sqlx::query_as(
+                "SELECT current_database()::text, current_user::text, current_schema()::text, \
+                        current_setting('default_transaction_read_only') = 'on', \
+                        current_setting('transaction_read_only') = 'on'",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(SessionIdentity {
+            database,
+            user,
+            schema,
+            default_transaction_read_only,
+            transaction_read_only,
+        })
     }
 
     /// Refresh all expected operation-specific waiter gauges, including zero.

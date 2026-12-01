@@ -3711,7 +3711,7 @@ mod postgres_tests {
         let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
         let (db, mut services, claim) = claimed_test_deletion("deletion-search-purge").await;
-        buzz_db::search_outbox::enable(db.pool())
+        db.enable_search_outbox()
             .await
             .expect("enable search outbox");
 
@@ -3942,7 +3942,7 @@ mod postgres_tests {
 
         let (db, mut services, mut claim) =
             claimed_test_deletion("deletion-search-stage-wiring").await;
-        buzz_db::search_outbox::enable(db.pool())
+        db.enable_search_outbox()
             .await
             .expect("enable search outbox");
         services.media = Arc::new(
