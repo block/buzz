@@ -72,8 +72,8 @@ binding. Direct user configuration currently supports individually owned agents.
 The binding table identifies the author by `agent_pubkey` and stores exactly one owner, either a
 person’s `owner_pubkey` or a future `owner_channel_id`. The person-owned
 registration endpoint can only update a person-owned binding.
-External origin discovery through NIP-11 and publishing as the source-agent are
-separate from this management endpoint.
+Clients find the management origin in the relay's NIP-11 `webhook_gateway_api`
+field, which the relay reads from `BUZZ_WEBHOOK_GATEWAY_API`.
 
 ## Run it locally
 
