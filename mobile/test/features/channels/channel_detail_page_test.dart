@@ -8160,7 +8160,9 @@ void main() {
 
         expect(
           tester.getSize(composerDock).height,
-          greaterThan(compactDockHeight),
+          defaultTargetPlatform == TargetPlatform.iOS
+              ? greaterThan(compactDockHeight)
+              : equals(compactDockHeight),
         );
         expect(
           tester.getBottomLeft(latestMessage).dy,
@@ -16620,13 +16622,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsNothing);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
 
       await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsOneWidget);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
     });
 
     testWidgets('shows hint text', (tester) async {
@@ -19606,6 +19608,8 @@ void main() {
       await tester.tap(find.text('Reply in thread…').hitTestable());
       await tester.pumpAndSettle();
 
+      await tester.enterText(find.byType(TextField), 'one\ntwo\nthree');
+      await tester.pumpAndSettle();
       expect(tester.getSize(dock).height, greaterThan(compactDockHeight));
       expect(latestReply, findsOneWidget);
       expect(

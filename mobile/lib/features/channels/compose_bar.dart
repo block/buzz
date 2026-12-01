@@ -100,6 +100,7 @@ part 'compose_bar/send_button.dart';
 part 'compose_bar/voice_note.dart';
 part 'compose_bar/input_tray.dart';
 part 'compose_bar/layout.dart';
+part 'compose_bar/android_layout.dart';
 part 'compose_bar/ios_controls.dart';
 part 'compose_bar/selection_menu.dart';
 part 'compose_bar/hardware_keyboard.dart';

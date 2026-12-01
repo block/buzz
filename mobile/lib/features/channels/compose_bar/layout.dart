@@ -78,7 +78,7 @@ class _ComposeBarLayout extends HookWidget {
   });
 
   bool get inlineDictation =>
-      keyboardToolbar &&
+      defaultTargetPlatform == TargetPlatform.iOS &&
       voiceNoteRecorder is VoiceNoteComposerRecorder &&
       (voiceNoteRecorder! as VoiceNoteComposerRecorder).isDictation;
 
@@ -107,7 +107,9 @@ class _ComposeBarLayout extends HookWidget {
       return null;
     }, [voiceNoteRecorder != null, compactRecording, motionDuration]);
     return _DragDownToDismissKeyboard(
-      child: _buildBar(context, recordingTransition, stripKey),
+      child: defaultTargetPlatform == TargetPlatform.android
+          ? _buildAndroidBar(context, recordingTransition)
+          : _buildBar(context, recordingTransition, stripKey),
     );
   }
 
@@ -595,7 +597,9 @@ class _ComposeBarLayout extends HookWidget {
 
   Widget _buildEditableField(BuildContext context) {
     return TextField(
-      textAlignVertical: keyboardToolbar ? TextAlignVertical.center : null,
+      textAlignVertical: defaultTargetPlatform == TargetPlatform.iOS
+          ? TextAlignVertical.center
+          : null,
       onTap: onTextTap,
       controller: controller,
       focusNode: focusNode,
@@ -617,7 +621,7 @@ class _ComposeBarLayout extends HookWidget {
         onContentInserted: onContentInserted,
       ),
       minLines: 1,
-      maxLines: keyboardToolbar ? 10 : 5,
+      maxLines: defaultTargetPlatform == TargetPlatform.iOS ? 10 : 5,
       style: textStyle,
       decoration: InputDecoration(
         hintText: resolvedHint,

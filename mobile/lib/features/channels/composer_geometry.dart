@@ -4,10 +4,16 @@ import '../../shared/theme/grid.dart';
 
 const composerHorizontalGutter = Grid.twelve;
 double get closedComposerExtraInset =>
-    defaultTargetPlatform == TargetPlatform.iOS ? 2 * Grid.twelve : 0;
+    (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android)
+    ? 2 * Grid.twelve
+    : 0;
 
 double get collapsedComposerWidthFactor =>
-    defaultTargetPlatform == TargetPlatform.iOS ? 1.0 : 0.85;
+    (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android)
+    ? 1.0
+    : 0.85;
 
 double get messageListHorizontalGutter =>
     defaultTargetPlatform == TargetPlatform.iOS
