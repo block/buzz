@@ -453,7 +453,9 @@ pub async fn dispatch(cmd: crate::ReposCmd, client: &BuzzClient) -> Result<(), C
         } => super::governance::receipts(repo, before, limit, client).await,
         ReposCmd::Rules(args) => super::governance::repo("rules", args, client).await,
         ReposCmd::Labels(args) => super::governance::repo("labels", args, client).await,
-        ReposCmd::Grant(args) => super::repo_grant::grant(args, client),
+        ReposCmd::Grant(args) => super::repo_grant::grant(args, client).await,
+        ReposCmd::Revoke(args) => super::repo_grant::revoke(args, client).await,
+        ReposCmd::Grants { repo } => super::repo_grant::list(repo, client).await,
         ReposCmd::Create {
             id,
             name,

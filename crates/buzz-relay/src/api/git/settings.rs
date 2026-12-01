@@ -105,14 +105,12 @@ impl DefaultBranchSnapshot {
         tenant: &TenantContext,
         repo: RepoCoordinate,
         reader: &nostr::PublicKey,
-        grant: Option<&buzz_core::governance::GitGrant>,
     ) -> Result<Self, Response> {
         let picked = super::transport::read_picked(
             &state.db,
             tenant.community(),
             &repo,
             reader,
-            grant,
             !state.config.require_relay_membership,
             super::reads::Door::State,
             || async {
@@ -186,7 +184,6 @@ impl DefaultBranchSnapshot {
         state: &AppState,
         serving_write: &buzz_deletion::ServingWriteGuard,
         caller: &[u8],
-        grant: Option<&buzz_core::governance::GitGrant>,
         request: SetDefaultBranch,
     ) -> Result<(Self, bool), Response> {
         let (digest, manifest) = serving_write
@@ -203,7 +200,6 @@ impl DefaultBranchSnapshot {
                 kind: "default_branch",
                 repo: &self.repo,
                 actor: caller,
-                grant,
                 seen: Some(&self.digest),
                 new: &digest,
                 updates: &[],
@@ -273,7 +269,6 @@ impl DefaultBranchSnapshot {
 struct SettingsAuth {
     tenant: TenantContext,
     caller: nostr::PublicKey,
-    grant: Option<buzz_core::governance::GitGrant>,
 }
 
 async fn authenticate(
@@ -321,20 +316,21 @@ async fn authenticate(
         .rate_limit_and_replay(state, &tenant)
         .await
         .map_err(IntoResponse::into_response)?;
-    // One owner, and one grant, per request, as smart Git transport proves them.
     let tag = relay_members::extract_auth_tag_header(headers);
-    let membership = relay_members::enforce_git_membership(
+    let membership = relay_members::enforce_relay_membership(
         state,
         &tenant,
-        &pubkey,
+        pubkey.as_bytes(),
         tag,
         signed_created_at,
         token_owner,
     )
     .await;
-    let (owner, grant) = caller
+    let owner = caller
         .check(membership, relay_members::MembershipRefusal::auth_result)
         .map_err(IntoResponse::into_response)?;
+    let owner = owner
+        .or_else(|| relay_members::extract_nip_oa_owner(pubkey.as_bytes(), tag, signed_created_at));
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(tenant.community()).await;
     let ban =
@@ -359,7 +355,6 @@ async fn authenticate(
     Ok(SettingsAuth {
         tenant,
         caller: pubkey,
-        grant,
     })
 }
 
@@ -386,21 +381,13 @@ async fn get_default_branch(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
-        auth.grant.as_ref(),
         &owner,
         repo_name,
         !state.config.require_relay_membership,
     )
     .await?;
     let repo = super::land::coordinate(&owner, repo_name);
-    let snapshot = DefaultBranchSnapshot::read(
-        &state,
-        &auth.tenant,
-        repo,
-        &auth.caller,
-        auth.grant.as_ref(),
-    )
-    .await?;
+    let snapshot = DefaultBranchSnapshot::read(&state, &auth.tenant, repo, &auth.caller).await?;
     Ok(Json(snapshot.response()))
 }
 
@@ -419,7 +406,6 @@ async fn set_default_branch(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
-        auth.grant.as_ref(),
         &owner,
         repo_name,
         !state.config.require_relay_membership,
@@ -432,14 +418,7 @@ async fn set_default_branch(
         )
     })?;
     let repo = super::land::coordinate(&owner, repo_name);
-    let snapshot = DefaultBranchSnapshot::read(
-        &state,
-        &auth.tenant,
-        repo,
-        &auth.caller,
-        auth.grant.as_ref(),
-    )
-    .await?;
+    let snapshot = DefaultBranchSnapshot::read(&state, &auth.tenant, repo, &auth.caller).await?;
     let serving_write = buzz_deletion::acquire_serving_write(
         &state.db,
         auth.tenant.community(),
@@ -453,13 +432,7 @@ async fn set_default_branch(
         )
     })?;
     let (snapshot, changed) = snapshot
-        .set(
-            &state,
-            &serving_write,
-            &auth.caller.to_bytes(),
-            auth.grant.as_ref(),
-            request,
-        )
+        .set(&state, &serving_write, &auth.caller.to_bytes(), request)
         .await?;
     let publication = async {
         if changed {

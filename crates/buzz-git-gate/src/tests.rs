@@ -110,9 +110,20 @@ fn a_moved_ref_or_a_dirty_scan_denies() {
 
 #[test]
 fn an_agent_acts_on_its_own_role_or_on_a_grant_capped_by_its_owner() {
-    // Its own channel role, uncapped by its owner's, with no grant at all.
-    assert!(decide(&push(agent(3, Role::Member, 2, Role::None), vec![])));
+    // Its own channel role is always capped by its owner's current role in the channel.
     assert!(decide(&push(
+        agent(3, Role::Member, 2, Role::Member),
+        vec![]
+    )));
+    assert!(!decide(&push(
+        agent(3, Role::Member, 2, Role::None),
+        vec![]
+    )));
+    assert!(decide(&push(
+        agent(3, Role::Admin, 2, Role::Admin),
+        vec![rule(Req::AdminPush)]
+    )));
+    assert!(!decide(&push(
         agent(3, Role::Admin, 2, Role::Guest),
         vec![rule(Req::AdminPush)]
     )));

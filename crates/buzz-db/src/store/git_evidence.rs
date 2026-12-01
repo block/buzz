@@ -60,11 +60,9 @@ pub async fn read_in_transaction(
 
 /// Validate and fence an evidence append. The caller must append its audit row
 /// and commit in this same transaction. True means an already recorded event.
-/// `grant` is the Git grant the event's signer presented, verified.
 pub async fn prepare(
     tx: &mut AdmittedTx,
     event: &nostr::Event,
-    grant: Option<&buzz_core::governance::GitGrant>,
     open: bool,
 ) -> Result<(Evidence, bool)> {
     use super::governance;
@@ -80,14 +78,7 @@ pub async fn prepare(
     governance::fence_community_shared(tx, community).await?;
     // Every kind can supersede evidence a land counted. One exclusive rule.
     governance::fence_repo_exclusive(tx, &repo).await?;
-    governance::authorize_read(
-        tx,
-        &DocumentId::Rules(repo),
-        event.pubkey.as_bytes(),
-        grant,
-        open,
-    )
-    .await?;
+    governance::authorize_read(tx, &DocumentId::Rules(repo), event.pubkey.as_bytes(), open).await?;
     let replay: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE community_id=$1 AND action='git_evidence' AND object_id=$2)")
         .bind(community.as_uuid()).bind(event.id.to_hex()).fetch_one(tx.conn()).await?;
     if !replay {

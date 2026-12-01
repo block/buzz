@@ -1,31 +1,26 @@
 //! Repository authority is the greater of direct channel membership and a
-//! live owner grant capped by the owner's channel role. The read door checks
-//! community and owner admission; the land rechecks under its authority locks.
-//! Announcing a repository grants no authority.
+//! live relay-side grant, always capped by the recorded owner's channel role.
+//! The read door checks community and owner admission; the land rechecks under
+//! its authority locks. Announcing a repository grants no authority.
 
 use buzz_core::channel::MemberRole;
-use buzz_core::governance::{GitGrant, GrantAction, RepoCoordinate};
+use buzz_core::governance::{GrantAction, RepoCoordinate};
 use tracing::warn;
 use uuid::Uuid;
 
 /// Why a key is credited with nothing.
 pub(crate) const NOT_A_MEMBER: &str = "not a channel member";
 
-/// Resolve the hook's channel roles. Its HMAC authenticates the grant level;
-/// the final land rechecks the grant's owner, repo, clock and floor.
+/// Resolve the hook's channel role, including any active relay-side grant.
 pub(crate) async fn channel_role(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     channel: Uuid,
+    repo: &RepoCoordinate,
     key: &[u8],
-    grant: Option<MemberRole>,
+    open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
-    let own = db.get_member_role(community, channel, key).await?;
-    let owner = match db.get_agent_channel_policy(community, key).await? {
-        Some((_, Some(owner))) => Some(db.get_member_role(community, channel, &owner).await?),
-        _ => None,
-    };
-    Ok(credit(own.as_deref(), owner.as_ref().map(|r| r.as_deref()), grant).ok_or(NOT_A_MEMBER))
+    credited_role(db, community, channel, repo, key, open).await
 }
 
 /// Resolve read authority with current community and recorded-owner admission.
@@ -35,30 +30,32 @@ pub(crate) async fn credited_role(
     channel: Uuid,
     repo: &RepoCoordinate,
     key: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     let mut tx = db.begin_event_write_transaction(community).await?;
     let facts = buzz_db::git_land::key_facts_for_read(&mut tx, channel, key).await?;
-    let role = credited(&mut tx, &facts, repo, grant, open).await?;
+    let role = credited(&mut tx, &facts, repo, key, open).await?;
     tx.rollback().await?;
     Ok(role)
 }
 
 /// The role `facts` earn in `repo`: their admission, then the greater of
-/// direct membership and a live grant capped by the recorded owner's role.
+/// direct membership and a live relay-side grant, capped by the recorded
+/// owner's role in the bound channel.
 pub(crate) async fn credited(
     tx: &mut buzz_db::AdmittedTx,
     facts: &buzz_db::git_land::KeyFacts,
     repo: &RepoCoordinate,
-    grant: Option<&GitGrant>,
+    key: &[u8],
     open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     if !facts.git_admitted(open) {
         return Ok(Err(NOT_A_MEMBER));
     }
     let level = match &facts.owner {
-        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, grant, repo, owner).await?,
+        Some((owner, _)) => buzz_db::git_grants::active_grant_for_repo(tx, repo, key, owner)
+            .await?
+            .map(|g| g.level),
         None => None,
     };
     let role = credit(
@@ -81,7 +78,8 @@ pub(crate) fn grant_role(level: GrantAction) -> MemberRole {
     }
 }
 
-/// Combine direct membership with a grant capped by the recorded owner's role.
+/// Combine direct membership with a relay-side grant, always capped by the
+/// recorded owner's role in the bound channel.
 /// Admission (including owner bans) is checked by the caller.
 pub(crate) fn credit(
     own: Option<&str>,
@@ -89,14 +87,17 @@ pub(crate) fn credit(
     grant: Option<MemberRole>,
 ) -> Option<MemberRole> {
     let own = own.and_then(git_role);
-    let delegated = owner
-        .flatten()
-        .and_then(git_role)
-        .zip(grant)
-        .map(|(owner, grant)| lesser(owner, grant));
-    own.into_iter()
-        .chain(delegated)
-        .max_by_key(|r| r.permission_level())
+    match owner {
+        None => own,
+        Some(owner_role) => {
+            let cap = owner_role.and_then(git_role)?;
+            let candidate = own
+                .into_iter()
+                .chain(grant)
+                .max_by_key(|r| r.permission_level())?;
+            Some(lesser(cap, candidate))
+        }
+    }
 }
 
 /// The Git role a stored channel role carries. A bot is credited as a member;

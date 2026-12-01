@@ -193,54 +193,18 @@ pub mod relay_members {
         value.to_str().ok()
     }
 
-    /// The NIP-OA owner a request offers: a tag still to verify, or an owner
-    /// a Git door already proved with [`git_owner`].
+    /// The NIP-OA owner a request offers: a tag still to verify.
     #[derive(Clone, Copy)]
     pub(crate) enum NipOa<'a> {
         /// A tag and its signed auth time, checked by the plain verifier.
         Tag(Option<&'a str>, Option<u64>),
-        /// An owner already proved, if any.
-        Proven(Option<nostr::PublicKey>),
     }
 
     impl NipOa<'_> {
         pub(crate) fn owner(self, pubkey_bytes: &[u8]) -> Option<nostr::PublicKey> {
             match self {
                 Self::Tag(tag, at) => extract_nip_oa_owner(pubkey_bytes, tag, at),
-                Self::Proven(owner) => owner,
             }
-        }
-    }
-
-    /// The one owner, and the Git grant if any, that a Git request proves.
-    ///
-    /// A verified agent token names the owner, and a Git grant alongside it
-    /// must name the same one. A plain tag (an owner with no grant) carries
-    /// no authority of its own, so a verified token's owner wins over it.
-    /// Without a token the tag names the owner: a Git grant, or a plain tag.
-    /// An unverifiable tag supplies no authority; independent membership and
-    /// a verified token remain usable.
-    pub(crate) fn git_owner(
-        agent: &nostr::PublicKey,
-        tag: Option<&str>,
-        signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
-    ) -> Result<GitOwner, &'static str> {
-        let Some(tag) = tag else {
-            return Ok((token_owner, None));
-        };
-        let Some(at) = signed_auth_created_at else {
-            return Ok((token_owner, None));
-        };
-        if let Ok(grant) = buzz_sdk::nip_oa::verify_git_grant(tag, agent, at) {
-            return match token_owner {
-                Some(owner) if owner != grant.owner => Err(OWNER_MISMATCH),
-                _ => Ok((Some(grant.owner), Some(grant))),
-            };
-        }
-        match buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(tag, agent, at) {
-            Ok(owner) => Ok((token_owner.or(Some(owner)), None)),
-            Err(_) => Ok((token_owner, None)),
         }
     }
 
@@ -358,7 +322,6 @@ pub mod relay_members {
                     .ok()
                 }
                 NipOa::Tag(None, _) => None,
-                NipOa::Proven(owner) => owner,
             };
             if let Some(owner_pubkey) = owner {
                 let owner_hex = owner_pubkey.to_hex();
@@ -404,67 +367,6 @@ pub mod relay_members {
             pubkey_bytes,
             NipOa::Tag(auth_tag_header, signed_auth_created_at),
             token_owner,
-        )
-        .await
-    }
-
-    /// [`enforce_relay_membership`] for a Git door: the one owner, and the
-    /// Git grant, that [`git_owner`] proves from `auth_tag`. Returns them.
-    pub(crate) async fn enforce_git_membership(
-        state: &AppState,
-        tenant: &TenantContext,
-        pubkey: &nostr::PublicKey,
-        auth_tag: Option<&str>,
-        signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
-    ) -> Result<GitOwner, MembershipRefusal> {
-        let (owner, grant) = git_owner(pubkey, auth_tag, signed_auth_created_at, token_owner)
-            .map_err(|refusal| {
-                let reason = match refusal {
-                    OWNER_MISMATCH => AuthReason::OwnerMismatch,
-                    _ => AuthReason::Restricted,
-                };
-                match token_owner {
-                    None => MembershipRefusal::Api(
-                        reason,
-                        super::api_error(StatusCode::FORBIDDEN, refusal),
-                    ),
-                    Some(_) => MembershipRefusal::NipFi(reason, DenialClass::AuthorizationDenied),
-                }
-            })?;
-        enforce_membership(
-            state,
-            tenant,
-            pubkey.as_bytes(),
-            NipOa::Proven(owner),
-            token_owner,
-        )
-        .await?;
-        Ok((owner, grant))
-    }
-
-    /// The owner and Git grant a Git request proves.
-    pub(crate) type GitOwner = (
-        Option<nostr::PublicKey>,
-        Option<buzz_core::governance::GitGrant>,
-    );
-
-    /// [`check_relay_membership`] for a Git door, with the owner
-    /// [`git_owner`] proved.
-    pub(crate) async fn check_git_membership(
-        state: &AppState,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
-        owner: Option<nostr::PublicKey>,
-        token_owner: Option<nostr::PublicKey>,
-    ) -> Result<MembershipDecision, String> {
-        check_membership(
-            state,
-            community,
-            pubkey_bytes,
-            NipOa::Proven(owner),
-            token_owner,
-            false,
         )
         .await
     }
@@ -787,6 +689,8 @@ pub mod relay_members {
             Ok(false) => stored_owner_link(state, tenant.community(), agent, owner)
                 .await
                 .unwrap_or(OwnerLink::Unavailable),
+            // Single-hop owner invariant violated (e.g. owned agent used as owner).
+            Err(buzz_db::DbError::AccessDenied(_)) => OwnerLink::Conflict,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to backfill agent_owner_pubkey");
                 OwnerLink::Unavailable

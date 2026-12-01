@@ -30,7 +30,6 @@ pub(super) async fn query(
     state: &AppState,
     tenant: &TenantContext,
     actor: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     filters: &[Value],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let invalid = || {
@@ -48,9 +47,9 @@ pub(super) async fn query(
     }
     let repo: RepoCoordinate = request.repo.parse().map_err(|_| invalid())?;
     let open = !state.config.require_relay_membership;
-    let page = super::governance::read_state(state, tenant, &repo, actor, grant, async |tx| {
+    let page = super::governance::read_state(state, tenant, &repo, actor, async |tx| {
         let (before, limit) = (request.before, request.limit);
-        let page = git_receipts::read_page(tx, &repo, actor.as_bytes(), grant, before, limit, open);
+        let page = git_receipts::read_page(tx, &repo, actor.as_bytes(), before, limit, open);
         page.await.map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
                 api_error(StatusCode::FORBIDDEN, "restricted: repository read denied")

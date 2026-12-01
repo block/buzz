@@ -149,5 +149,8 @@ pub mod governance;
 /// Git approval and check evidence.
 pub mod git_evidence;
 
+/// Relay-side, signed, time-bounded Git repository grants.
+pub mod git_grants;
+
 /// Authorized Git decision receipt pages.
 pub mod git_receipts;

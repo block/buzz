@@ -42,13 +42,12 @@ impl Db {
         community: CommunityId,
         repo: &RepoCoordinate,
         actor: &[u8],
-        grant: Option<&buzz_core::governance::GitGrant>,
         before: Option<i64>,
         limit: u32,
         open: bool,
     ) -> Result<Page> {
         let mut tx = self.begin_event_write_transaction(community).await?;
-        let page = read_page(&mut tx, repo, actor, grant, before, limit, open).await?;
+        let page = read_page(&mut tx, repo, actor, before, limit, open).await?;
         // A binding resolver may initialize a legacy pin in this transaction.
         tx.commit().await?;
         Ok(page)
@@ -56,12 +55,10 @@ impl Db {
 }
 
 /// [`Db::git_receipts`] in the caller's transaction, which commits it.
-#[allow(clippy::too_many_arguments)]
 pub async fn read_page(
     tx: &mut crate::AdmittedTx,
     repo: &RepoCoordinate,
     actor: &[u8],
-    grant: Option<&buzz_core::governance::GitGrant>,
     before: Option<i64>,
     limit: u32,
     open: bool,
@@ -73,8 +70,7 @@ pub async fn read_page(
     crate::git_land::hold(tx, repo)
         .await?
         .ok_or_else(|| DbError::AccessDenied("restricted: repository read denied".into()))?;
-    crate::governance::authorize_read(tx, &DocumentId::Rules(repo.clone()), actor, grant, open)
-        .await?;
+    crate::governance::authorize_read(tx, &DocumentId::Rules(repo.clone()), actor, open).await?;
     let rows = sqlx::query("SELECT seq,action,encode(actor_pubkey,'hex') AS actor,detail,created_at FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action IN ('git_landed','git_refused') AND ($3::bigint IS NULL OR seq<$3) ORDER BY seq DESC LIMIT $4")
             .bind(community.as_uuid()).bind(repo.to_string()).bind(before).bind(i64::from(limit)+1).fetch_all(tx.conn()).await?;
     let more = rows.len() > limit as usize;
