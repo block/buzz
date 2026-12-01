@@ -231,8 +231,8 @@ async fn configure(
         return invalid();
     }
     let Ok(query) = Url::parse(&format!(
-        "{}://{community}/query",
-        management.relay_scheme.as_str()
+        "{}/query",
+        management.relay_scheme.origin(community, false)
     )) else {
         return invalid();
     };

@@ -1,7 +1,17 @@
 use buzz_webhook_gateway::{
-    config::Config, fanout::Fanout, forwarder::Forwarder, http::IntakeLimits, intake::RateLimiter,
-    postgres::PostgresStore, relay_client::HttpRelayClient, router_with_metrics,
-    secrets::SecretKeyring, signer::GatewayKeySigner, store::Store, AppState,
+    channel_subscriptions::ChannelSubscriptions,
+    config::Config,
+    fanout::Fanout,
+    forwarder::Forwarder,
+    http::IntakeLimits,
+    intake::RateLimiter,
+    postgres::PostgresStore,
+    relay_client::HttpRelayClient,
+    router_with_metrics,
+    secrets::SecretKeyring,
+    signer::{GatewayKeySigner, MessageSigner},
+    store::Store,
+    AppState,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,8 +25,15 @@ fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
     EnvFilter::new(rust_log.unwrap_or("error,buzz_webhook_gateway=warn"))
 }
 
+/// Both ring and aws-lc-rs are compiled in, so rustls cannot choose a
+/// process-wide provider and the first TLS connection would panic.
+fn install_crypto_provider() {
+    let _already_installed = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_crypto_provider();
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(log_env_filter(std::env::var("RUST_LOG").ok().as_deref()))
@@ -60,20 +77,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
-    let fanout = tokio::spawn(
-        Fanout {
-            store: Arc::clone(&store) as Arc<dyn Store>,
-            concurrency: c.forward_concurrency,
-            retry_max_age,
-            now: chrono::Utc::now,
-        }
-        .run(),
-    );
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(c.signing_keys.clone()));
+    let fanout = Fanout {
+        store: Arc::clone(&store) as Arc<dyn Store>,
+        concurrency: c.forward_concurrency,
+        retry_max_age,
+        now: chrono::Utc::now,
+    };
+    let fanout = if c.channel_subscriptions {
+        let source = Arc::new(ChannelSubscriptions::new(
+            c.relay_scheme,
+            Arc::clone(&signer),
+        ));
+        tokio::spawn(fanout.run_with_channel_subscriptions(source))
+    } else {
+        tokio::spawn(fanout.run())
+    };
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
             client: Arc::new(HttpRelayClient::new()?),
-            signer: Arc::new(GatewayKeySigner::new(c.signing_keys.clone())),
+            signer,
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
             retry_max_age,
@@ -159,6 +183,13 @@ async fn shutdown_signal() -> std::io::Result<()> {
 mod tests {
     use super::log_env_filter;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn startup_lets_rustls_build_a_client_config() {
+        super::install_crypto_provider();
+        // Panics when no process-wide provider is installed.
+        let _config = rustls::ClientConfig::builder();
+    }
 
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
