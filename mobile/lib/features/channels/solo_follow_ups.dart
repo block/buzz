@@ -491,8 +491,9 @@ class _QueueView {
             },
             () async {
               if (!identical(editing, row) ||
-                  (row['text'] as String).trim().isNotEmpty)
+                  (row['text'] as String).trim().isNotEmpty) {
                 return;
+              }
               editing = null;
               try {
                 await save();

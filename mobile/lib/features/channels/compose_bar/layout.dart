@@ -398,8 +398,9 @@ class _ComposeBarLayout extends HookWidget {
             child: child,
           ),
         );
-        if (!usesIosConcentricSurface)
+        if (!usesIosConcentricSurface) {
           return _withRemoveAction(context, composer);
+        }
         final iosComposer = ConcentricSheetSurface(
           key: const ValueKey('composer-ios-concentric-surface'),
           animateGeometry: true,
@@ -445,7 +446,7 @@ class _ComposeBarLayout extends HookWidget {
             : const Duration(milliseconds: 150),
         transitionBuilder: (child, animation) => SizeTransition(
           sizeFactor: animation,
-          axisAlignment: 1,
+          alignment: Alignment.bottomCenter,
           child: FadeTransition(opacity: animation, child: child),
         ),
         child:
