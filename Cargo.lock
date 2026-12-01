@@ -1726,6 +1726,22 @@ name = "buzz-migration-lint"
 version = "0.1.0"
 
 [[package]]
+name = "buzz-outbox"
+version = "0.1.0"
+dependencies = [
+ "buzz-core",
+ "buzz-db",
+ "chrono",
+ "metrics",
+ "metrics-util",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "buzz-pair-relay"
 version = "0.1.0"
 dependencies = [

@@ -143,6 +143,7 @@ buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
 buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
+buzz-outbox         (workers that drain the buzz-db outbox; not yet used by the relay)
 ```
 
 **Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every crate reaches Postgres only through `buzz-db`, except `buzz-push-gateway`, a separate service that builds its own pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
@@ -472,6 +473,7 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `reaction.rs` | Reaction storage and retrieval |
 | `thread.rs` | Thread/reply tracking |
 | `user.rs` | User profile storage |
+| `outbox.rs` | Generic transactional outbox: enqueue in an admitted transaction, leased claims, claim-fenced finish, prune |
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
@@ -604,6 +606,30 @@ script, which must happen before the emoji migration rollout.
 
 **Does NOT:** enforce channel membership or access control. Does NOT write
 events (indexing is the `search_tsv` generated column on the `events` insert).
+
+---
+
+### buzz-outbox — Outbox Workers
+
+Runs the generic transactional outbox in `buzz-db` (`store/outbox.rs`). A
+writer queues an item in the admitted transaction that makes the change, so
+the change and its follow-up work commit together. A `Worker` for one kind
+claims due items with a lease, runs its `Handler`, and records the outcome:
+done (deleted, or kept as a record that holds its dedup key), retry with
+jittered exponential backoff, or fail. A claim fails items that expired or
+used every attempt. A finish changes an item only while its claim still holds
+it, so a worker whose lease ended changes nothing. Delivery is at least once.
+Each `Policy` sets a kind's batch, lease, poll interval, backoff and record
+retention; the worker prunes old records itself.
+
+Every claim, finish and prune runs under community admission, one community
+at a time, so a community whose deletion has started is skipped and its rows
+go with the deletion purge. The crate has no SQL: `Queue` is the storage
+seam, and `buzz_db::Db` implements it. Metrics:
+`buzz_outbox_items_total{kind,outcome}` and `buzz_outbox_age_seconds{kind}`.
+
+**Does NOT:** run in the relay yet. The existing per-feature outboxes keep
+their own tables until each moves here in its own change.
 
 ---
 

@@ -123,6 +123,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "media_publications",
     "moderation_actions",
     "moderation_reports",
+    "outbox",
     "parameterized_event_watermarks",
     "personal_read_accounts",
     "personal_read_frontiers",
@@ -222,6 +223,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "scheduled_workflow_fires",
     "workflow_runs",
     "push_wake_outbox",
+    "outbox",
     "search_backfill",
     "search_outbox",
     "join_policy_acceptances",
@@ -10770,6 +10772,100 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 0);
         assert_eq!(backfill(community).await, 0);
         assert_eq!(backfill(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, its outbox admits no new item, a
+    /// claim made before the fence can no longer finish, claims pass over
+    /// its due items, and the purge removes its rows and no one else's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn outbox_is_fenced_and_purged() {
+        use crate::outbox::{self, Finish, Finished, NewOutboxItem};
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id;
+        let payload = serde_json::json!({});
+        let item = NewOutboxItem {
+            channel_id: None,
+            kind: "test.fence",
+            dedup_key: None,
+            payload: &payload,
+            max_attempts: 3,
+            run_after: Duration::ZERO,
+            expires_after: None,
+        };
+        let enqueue = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            let item = item.clone();
+            async move {
+                let mut tx = crate::begin_community_write_transaction(
+                    &pool,
+                    owner,
+                    crate::observability::WriterOperation::EventWrite,
+                )
+                .await?;
+                outbox::enqueue_in_transaction(&mut tx, &item).await?;
+                tx.commit().await
+            }
+        };
+        let queued = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE community_id = $1")
+                    .bind(owner.as_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count outbox rows")
+            }
+        };
+        let lease = Duration::from_secs(300);
+
+        enqueue(community).await.expect("enqueue before fence");
+        let claimed = outbox::claim_due(&db.pool, &["test.fence"], 10, lease)
+            .await
+            .expect("claim before fence")
+            .items;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].community, community);
+        enqueue(community).await.expect("enqueue second item");
+        enqueue(bystander).await.expect("enqueue bystander");
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(matches!(
+            enqueue(community).await,
+            Err(crate::DbError::AccessDenied(_))
+        ));
+        assert_eq!(queued(community).await, 2);
+        assert_eq!(
+            outbox::finish(&db.pool, &claimed[0], Finish::Done { keep: false })
+                .await
+                .expect("finish after fence"),
+            Finished::Lost
+        );
+        let claim = outbox::claim_due(&db.pool, &["test.fence"], 10, lease)
+            .await
+            .expect("claim after fence");
+        assert_eq!(claim.items.len(), 1);
+        assert_eq!(
+            claim.items[0].community, bystander,
+            "claims pass over a fenced community"
+        );
+        assert_eq!(
+            outbox::prune(&db.pool, "test.fence", Duration::ZERO, Duration::ZERO, 10)
+                .await
+                .expect("prune"),
+            0
+        );
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("outbox"), Some(&2));
+        assert_eq!(queued(community).await, 0);
+        assert_eq!(queued(bystander).await, 1);
     }
 
     /// Approve, claim, fence, drain and remove bindings, leaving the request
