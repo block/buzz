@@ -617,7 +617,10 @@ async fn reader_spills_are_counted_by_cause() {
 /// assertion fails). Dropping its `retire_on_release` call leaves
 /// `buzz_db_pool_lifetime_retired_total{pool_role="reader"}` at zero. A
 /// retiring release closes before `reader_release_check` runs, so it never
-/// counts a `buzz_db_reader_release_closed_total` close.
+/// counts a `buzz_db_reader_release_closed_total` close. Every session here
+/// is healthy, so that assertion alone cannot tell whether retirement runs
+/// before the release check; see
+/// `retiring_reader_release_skips_the_release_check`.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres"]
 async fn reader_trickle_cycles_idle_cohort_through_jittered_retirement() {
@@ -710,6 +713,158 @@ async fn reader_trickle_cycles_idle_cohort_through_jittered_retirement() {
         counter("buzz_db_reader_release_closed_total", None),
         0,
         "a retiring release must close before the release check runs"
+    );
+
+    read_pool.close().await;
+}
+
+/// Reader-pool counters keyed by `(name, reason)`, summed over every drained
+/// snapshot taken so far.
+fn accumulate_counters(
+    snapshotter: &Snapshotter,
+    totals: &mut std::collections::HashMap<(String, String), u64>,
+) {
+    for ((name, _, reason), n) in drain_counters(snapshotter) {
+        *totals.entry((name, reason)).or_default() += n;
+    }
+}
+
+/// Acquire a reader connection, retrying the production 150ms budget, which
+/// a cold dial on a loaded test host can miss.
+async fn acquire_reader(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(conn) = pool.acquire().await {
+            return conn;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "could not acquire a reader connection"
+        );
+    }
+}
+
+/// A reader connection past its retirement point closes before the release
+/// check runs. Each connection here is released inside an open transaction,
+/// which the check would close as `open_transaction`; a retiring release
+/// must instead close it as a lifetime retirement without running the check.
+/// The control pool, with jitter off, shows the check does catch such a
+/// session.
+///
+/// Mutation oracles: running the check before the retirement decision
+/// counts every connection as `open_transaction` and none as retired;
+/// running both counts each retiring connection twice.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn retiring_reader_release_skips_the_release_check() {
+    const COHORT: u32 = 8;
+    const RETIRED: &str = "buzz_db_pool_lifetime_retired_total";
+    const CLOSED: &str = "buzz_db_reader_release_closed_total";
+    let scratch =
+        ScratchDb::create(&crate::test_support::database_url(), "reader_retire_order").await;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut totals = std::collections::HashMap::new();
+    let settle = |totals: &std::collections::HashMap<(String, String), u64>, want: u64| {
+        let retired = totals
+            .get(&(RETIRED.to_owned(), String::new()))
+            .copied()
+            .unwrap_or(0);
+        let open = totals
+            .get(&(CLOSED.to_owned(), "open_transaction".to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (retired, open, retired + open >= want)
+    };
+
+    // Control: with jitter off nothing retires early, so the release check
+    // sees the open transaction and closes the connection.
+    let control_config = DbConfig {
+        max_lifetime_secs: 300,
+        max_lifetime_jitter_secs: 0,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let control =
+        Db::connect_read_pool(&control_config, scratch.url(), 2).expect("control reader pool");
+    let mut conn = acquire_reader(&control).await;
+    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *conn)
+        .await
+        .expect("begin on the control connection");
+    drop(conn);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        accumulate_counters(&snapshotter, &mut totals);
+        let (retired, open, settled) = settle(&totals, 1);
+        if settled {
+            assert_eq!(
+                (retired, open),
+                (0, 1),
+                "the release check must close a session left in a transaction"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control release never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    control.close().await;
+    totals.clear();
+
+    // Jitter equal to the lifetime puts retirement points anywhere in
+    // [0, 10s). Released at an age of about 8s, each connection is past its
+    // point with probability 0.8 (all eight miss with probability 0.2^8),
+    // and still under the 10s ceiling sqlx enforces before the hook runs.
+    let config = DbConfig {
+        max_lifetime_secs: 10,
+        max_lifetime_jitter_secs: 10,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), COHORT).expect("production reader pool");
+    let mut held = Vec::new();
+    for _ in 0..COHORT {
+        held.push(acquire_reader(&read_pool).await);
+    }
+    let warmed = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for conn in &mut held {
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut **conn)
+            .await
+            .expect("begin on a cohort connection");
+    }
+    assert!(
+        warmed.elapsed() < Duration::from_millis(9_500),
+        "the host stalled past the lifetime ceiling; ages are no longer under 10s"
+    );
+    drop(held);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (retired, open) = loop {
+        accumulate_counters(&snapshotter, &mut totals);
+        let (retired, open, settled) = settle(&totals, u64::from(COHORT));
+        if settled {
+            break (retired, open);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cohort releases never finished: retired={retired} open_transaction={open}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(retired >= 1, "no connection retired; got {totals:?}");
+    assert_eq!(
+        retired + open,
+        u64::from(COHORT),
+        "each release must either retire or run the check, never both; got {totals:?}"
     );
 
     read_pool.close().await;

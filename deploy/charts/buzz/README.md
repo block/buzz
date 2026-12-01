@@ -419,9 +419,10 @@ reader family remains absent when no read replica is configured; use
 Writer, reader, and audit connections retire before `max_lifetime`
 (`BUZZ_DB_MAX_LIFETIME_SECS`, default 300s) at a random point in the
 preceding jitter window (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`, default 60s), the
-first time they are released past that point. Connections opened together in
-a burst therefore close, and are re-dialed, across the window rather than in
-one cliff. Each such close increments one counter:
+first time they are released past that point. While traffic keeps releasing
+them, connections opened together in a burst therefore close across the
+window rather than in one cliff at `max_lifetime`. Each such close increments
+one counter:
 
 | Metric | Type | Labels |
 |--------|------|--------|
@@ -433,9 +434,15 @@ per pod per second. A connection above the pool's floor
 replaced only when a later checkout finds no idle connection, so that dial
 happens on the request path, spread across the window. Below the floor, sqlx
 dials the replacement in the background. Connections that are never released
-(an idle pool with no traffic) are closed by sqlx's reaper instead, which is
-not counted here. Set the jitter to `0` to restore a fixed lifetime; only the
-relay reads that variable.
+(an idle pool with no traffic) are closed by sqlx's reaper instead, all in one
+pass, which is not counted here. Set the jitter to `0` to restore a fixed
+lifetime; only the relay reads that variable.
+
+Jitter spreads retirement; it does not keep capacity warm. After a lull long
+enough for the surplus above the floor to retire, the next burst dials that
+surplus again on the request path, with or without jitter. To keep a burst's
+connections warm through lulls, raise the floor (`BUZZ_DB_READ_POOL_MIN` for
+the reader), within the replica's `max_connections` budget described below.
 
 Pool sizing and the aggregate connection budget across all four roles remain
 deployment configuration concerns. The relay does not enforce a combined
