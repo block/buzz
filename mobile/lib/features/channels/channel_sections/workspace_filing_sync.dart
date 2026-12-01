@@ -4,7 +4,8 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   void setFilingSupport(bool supported) {
     supportsFiling = supported;
     _onChanged();
-    _resumeFilings();
+    // Capability discovery may rebuild this manager in the same event turn.
+    Timer.run(_resumeFilings);
   }
 
   Set<String> get pendingFilings => _pending.keys.toSet();
@@ -55,7 +56,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     return update;
   }
 
-  void _resumeFilings({String? freshToken}) {
+  void _resumeFilings() {
     if (_disposed || !_remoteEnabled || _workspace == null || !supportsFiling) {
       return;
     }
@@ -71,12 +72,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       final token = entry.value['token'] as String;
       if (!_backgroundFilings.add(token)) continue;
       unawaited(
-        _submitPending(
-              entry.key,
-              entry.value['target'] as String?,
-              token,
-              recovering: token != freshToken,
-            )
+        _submitPending(entry.key, entry.value['target'] as String?, token)
             .catchError((Object error) {
               debugPrint('[Workspace] $error');
             })
@@ -91,7 +87,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   Future<void> enqueueFiling(String id, String target) async {
     final token = _uuid.v4();
     await _rememberFiling(id, target, null, token);
-    _resumeFilings(freshToken: token);
+    _resumeFilings();
   }
 
   Future<void> _rememberFiling(
@@ -119,12 +115,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     await _submitPending(id, target, token);
   }
 
-  Future<void> _submitPending(
-    String id,
-    String? target,
-    String token, {
-    bool recovering = false,
-  }) {
+  Future<void> _submitPending(String id, String? target, String token) {
     final next = _filing.then((_) async {
       await _journal;
       bool active() {
@@ -138,7 +129,7 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       if (!active()) return;
       if ((_pending[id]['retryAt'] as int? ?? 0) > currentUnixSeconds()) return;
       try {
-        await _saveFiling(id, target, active, recovering: recovering);
+        await _saveFiling(id, target, active);
       } catch (error) {
         if (!active()) rethrow;
         final failures = (_pending[id]['failures'] as int? ?? 0) + 1;
@@ -172,9 +163,8 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   Future<void> _saveFiling(
     String id,
     String? target,
-    bool Function() active, {
-    required bool recovering,
-  }) async {
+    bool Function() active,
+  ) async {
     final session = _relaySession!;
     final community = Uri.parse(relayUrl).origin;
     Future<NostrEvent?> head(String coordinate) async {
@@ -202,8 +192,8 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
     final intent = _pending[id] as Map;
     if (!intent.containsKey('previous')) throw WorkspaceFilingConflict();
     final previous = intent['previous'] as String?;
-    var uncertainRevision = intent['revision'] as String?;
-    var conflict = recovering || uncertainRevision != null;
+    final uncertainRevision = intent['revision'] as String?;
+    var conflict = uncertainRevision != null;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (conflict) {
         conflict = false;
@@ -290,11 +280,12 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
       } on SignedEventUnacknowledged {
         rethrow;
       } on RelayEventRejectedException catch (error) {
-        uncertainRevision = null;
-        await _updatePending(
-          (moves) => moves[id].remove('revision'),
-          current: active,
-        );
+        if (uncertainRevision == null) {
+          await _updatePending(
+            (moves) => moves[id].remove('revision'),
+            current: active,
+          );
+        }
         if (error.message.endsWith('conflict: workspace dependency changed')) {
           continue;
         }
@@ -304,11 +295,12 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
         }
         rethrow;
       } catch (error) {
-        await _updatePending(
-          (moves) => moves[id].remove('revision'),
-          current: active,
-        );
-        uncertainRevision = null;
+        if (uncertainRevision == null) {
+          await _updatePending(
+            (moves) => moves[id].remove('revision'),
+            current: active,
+          );
+        }
         if (error is StateError && active() && !legacyCurrent()) continue;
         rethrow;
       }

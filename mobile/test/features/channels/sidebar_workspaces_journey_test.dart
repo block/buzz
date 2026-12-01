@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_sections/channel_sections_manager.dart';
 import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_activity.dart';
 import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
@@ -580,6 +582,7 @@ void main() {
         relay.published.last.createdAt + 1,
       ),
     );
+    final resumedReads = relay.writerQueries.length;
     final sends = relay.published.length;
     relay.supportsWorkspaceFiling = true;
     await relay.session.fetchReadStateSnapshot();
@@ -587,6 +590,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(container.read(channelSectionsProvider).supportsFiling, true);
     expect(relay.published, hasLength(sends + 1));
+    expect(relay.writerQueries, hasLength(resumedReads));
     expect(
       (relay.decrypt(relay.published.last)
           as Map)['assignments']['solo-scratch'],
@@ -612,6 +616,32 @@ void main() {
     expect(relay.writerQueries, hasLength(freshReads));
     final sent = relay.published.last;
     expect(sent.id, isNot(beforeMove.id));
+    relay.stored.removeWhere((e) => e.id == sent.id);
+    final recoveryRead = relay.holdWriterResponse = Completer<void>();
+    await relay.session.fetchReadStateSnapshot();
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    expect(relay.writerQueries.length, freshReads + 1);
+    relay.workspaceWriteBeforeNextMove = sent;
+    relay.writerFailures = 1;
+    recoveryRead.complete();
+    await tester.pumpAndSettle();
+    expect(relay.writerQueries.length, freshReads + 2);
+    expect(
+      container.read(channelSectionsProvider).pendingFilings,
+      contains('lost-ack'),
+    );
+    // Resume the persisted retry after its backoff, with desktop now ahead.
+    final journalKey = prefs.getKeys().singleWhere(
+      (key) => key.startsWith('workspace-filings:'),
+    );
+    final crypto = ChannelSectionsCrypto(relay.keys.nsec, relay.pubkey);
+    final journal =
+        jsonDecode(crypto.decrypt(prefs.getString(journalKey)!)) as Map;
+    expect(journal['lost-ack']['revision'], beforeMove.id);
+    expect(journal['lost-ack']['retryAt'], isPositive);
+    journal['lost-ack']['retryAt'] = 0;
+    await prefs.setString(journalKey, crypto.encrypt(jsonEncode(journal)));
     relay.stored.removeWhere((e) => e.getTagValue('d') == 'channel-workspaces');
     relay.stored.add(
       relay.event(
