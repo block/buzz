@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn log_subscriber_writes_deletion_warnings_as_json() {
         let emit = |rust_log: Option<&str>| -> Vec<serde_json::Value> {
-            let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let logs = CapturedLogs::default();
             tracing::subscriber::with_default(log_subscriber(rust_log, logs.clone()), || {
                 tracing::warn!(
                     target: "buzz_db::store::deletion",
@@ -999,10 +999,7 @@ mod tests {
                 tracing::info!(target: "buzz_db::store::deletion", "below the default level");
                 tracing::warn!(target: "sqlx::query", "another crate's warning");
             });
-            let text = String::from_utf8(logs.lock().expect("log buffer").clone()).expect("UTF-8");
-            text.lines()
-                .map(|line| serde_json::from_str(line).expect("JSON log line"))
-                .collect()
+            logs.records()
         };
 
         let logged = emit(None);
@@ -1013,6 +1010,39 @@ mod tests {
         assert_eq!(logged[0]["fields"]["blocked_reason"], "catalog drift");
         assert!(emit(Some("off")).is_empty());
         assert_eq!(emit(Some("info")).len(), 3);
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Each captured line, parsed as a JSON log record.
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     /// A committed removal whose disconnect was not published exits nonzero

@@ -10451,7 +10451,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("drop a listed table");
 
-        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let logs = CapturedLogs::default();
         let subscriber = tracing_subscriber::fmt()
             .json()
             .with_writer(logs.clone())
@@ -10461,9 +10461,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         // Only this module's records: sqlx may warn about a slow statement
         // on a loaded runner.
         let warnings = || -> Vec<serde_json::Value> {
-            String::from_utf8_lossy(&logs.lock().expect("log buffer"))
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log line"))
+            logs.records()
+                .into_iter()
                 .filter(|record| record["target"] == "buzz_db::store::deletion")
                 .collect()
         };
@@ -10507,6 +10506,39 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(fields["community_id"], request.community_id.to_string());
         assert_eq!(fields["stage"], "approved");
         assert_eq!(fields["blocked_reason"], reason.as_str());
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Each captured line, parsed as a JSON log record.
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     /// Scratch desired-state database and a store on it.
