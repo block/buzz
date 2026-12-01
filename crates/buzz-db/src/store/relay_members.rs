@@ -452,6 +452,58 @@ pub async fn update_relay_member_role(
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
+/// The advisory lock key of `community`'s kind:13534 membership list, which
+/// `relay_pubkey` signs. Every roster change holds it while it commits.
+pub fn membership_list_lock_key(community: CommunityId, relay_pubkey: &[u8]) -> i64 {
+    replaceable::event_replacement_lock_key(
+        community,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        relay_pubkey,
+        None,
+    )
+}
+
+async fn lock_membership_list(tx: &mut crate::AdmittedTx, relay_pubkey: &[u8]) -> Result<()> {
+    let key = membership_list_lock_key(tx.community(), relay_pubkey);
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key)
+            .execute(tx.conn()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `actor`'s community role and grants, read on `tx` under the membership
+/// list lock: a grant change, demotion or removal either commits first and is
+/// seen here, or waits until `tx` commits. Like every roster writer's, the
+/// list lock must be the last lock `tx` takes, so call this after the
+/// transaction's other writes.
+pub(crate) async fn community_authority_at_commit(
+    tx: &mut crate::AdmittedTx,
+    relay_pubkey: &[u8],
+    actor: &[u8],
+) -> Result<buzz_core::community::CommunityAuthority> {
+    lock_membership_list(tx, relay_pubkey).await?;
+    let row = sqlx::query(
+        "SELECT role, grants FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(hex::encode(actor))
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(match row {
+        Some(row) => {
+            let role: String = row.try_get("role")?;
+            let grants: Vec<String> = row.try_get("grants")?;
+            buzz_core::community::CommunityAuthority::new(Some(&role), &grants)
+        }
+        None => buzz_core::community::CommunityAuthority::default(),
+    })
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {
@@ -1198,20 +1250,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     let community_id = tx.community();
     let kind_i32 = buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32;
     let pubkey_bytes = relay_keypair.public_key().to_bytes();
-    let lock_key = replaceable::event_replacement_lock_key(
-        community_id,
-        kind_i32,
-        pubkey_bytes.as_slice(),
-        None,
-    );
-    observability::observe_event_lock(
-        observability::LockType::Membership,
-        kind_i32,
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(tx.conn()),
-    )
-    .await?;
+    lock_membership_list(tx, pubkey_bytes.as_slice()).await?;
 
     let rows = sqlx::query(
         "SELECT pubkey, role, grants FROM relay_members \

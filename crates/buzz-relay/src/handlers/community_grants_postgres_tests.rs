@@ -1,4 +1,5 @@
-//! Postgres-backed tests for community grants (kind:9034).
+//! Postgres-backed tests for community grants (kind:9034) and the community
+//! authority the relay decides under the roster row lock.
 
 use std::sync::Arc;
 
@@ -6,8 +7,10 @@ use buzz_core::community::CommunityGrant;
 use buzz_core::TenantContext;
 use buzz_db::event::EventQuery;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+use uuid::Uuid;
 
-use crate::handlers::group_state_postgres_tests::{community, state};
+use crate::handlers::group_state_postgres_tests::{community, edit_channel, http_auth, state};
+use crate::handlers::ingest::ingest_event;
 use crate::handlers::relay_admin::handle_relay_admin_event;
 use crate::state::AppState;
 
@@ -72,6 +75,36 @@ pub(crate) async fn grants(state: &AppState, tenant: &TenantContext, keys: &Keys
         .expect("read member")
         .map(|m| m.grants)
         .unwrap_or_default()
+}
+
+/// Ingests a kind:9007 for a new channel with `extra` tags. Returns the
+/// channel id, or the relay's refusal.
+pub(crate) async fn try_create(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    channel_id: Uuid,
+    extra: &[&[&str]],
+) -> Result<Uuid, String> {
+    let mut tags = vec![
+        strs(&["h", &channel_id.to_string()]),
+        strs(&["name", &format!("c-{}", channel_id.simple())]),
+    ];
+    tags.extend(extra.iter().map(|t| strs(t)));
+    match ingest_event(state, tenant, sign(keys, 9007, tags), http_auth(keys)).await {
+        Ok(result) if result.accepted => Ok(channel_id),
+        Ok(result) => Err(result.message),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+pub(crate) async fn create(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    extra: &[&[&str]],
+) -> Result<Uuid, String> {
+    try_create(state, tenant, keys, Uuid::new_v4(), extra).await
 }
 
 /// Owners and admins appoint maintainers; an admin cannot touch another
@@ -217,4 +250,133 @@ async fn a_demoted_admin_cannot_change_grants() {
     demote.commit().await.expect("commit");
     assert!(revoke.await.expect("revoke task").is_err());
     assert_eq!(grants(&state, &tenant, &member).await, vec!["maintainer"]);
+}
+
+/// Holds the community's membership-list lock on `tx`, as every roster
+/// writer does while it commits.
+async fn lock_membership_list(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    state: &AppState,
+    tenant: &TenantContext,
+) {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::relay_members::membership_list_lock_key(
+            tenant.community(),
+            state.relay_keypair.public_key().as_bytes(),
+        ))
+        .execute(&mut **tx)
+        .await
+        .expect("membership-list lock");
+}
+
+/// `auto_join` authority is decided again at commit: an admin's edit racing
+/// their demotion waits for it and is then refused.
+/// Mutation: drop the authority recheck from `apply_channel_metadata_event`
+/// → the edit commits after the demotion → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_auto_join_edit_racing_a_demotion_is_refused() {
+    let state = state().await;
+    let tenant = community(&state, "auto-join-demote").await;
+    let (owner, admin) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &admin, "admin").await;
+    let channel_id = create(&state, &tenant, &owner, &[]).await.expect("open");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut demote = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE relay_members SET role = 'member' WHERE community_id = $1 AND pubkey = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(admin.public_key().to_hex())
+        .execute(&mut *demote)
+        .await
+        .expect("demote");
+    lock_membership_list(&mut demote, &state, &tenant).await;
+
+    let edit = tokio::spawn({
+        let (state, tenant, admin) = (state.clone(), tenant.clone(), admin.clone());
+        async move {
+            edit_channel(
+                &state,
+                &tenant,
+                &admin,
+                channel_id,
+                &[&["auto_join", "true"]],
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!edit.is_finished(), "the edit waits for the demotion");
+    demote.commit().await.expect("commit");
+    assert!(edit.await.expect("edit task").is_err());
+    assert!(
+        !state
+            .db
+            .get_channel_for_event_write(tenant.community(), channel_id)
+            .await
+            .expect("channel")
+            .auto_join
+    );
+}
+
+/// The recheck takes the membership-list lock last, as roster writers do, so
+/// an owner's `auto_join` and `unlisted` edit (which also touches the
+/// community row) and a writer holding the community row, then the owner
+/// rows, then the list lock both complete.
+/// Mutation: take the authority recheck before the channel writes, with the
+/// owner's roster row locked → deadlock → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_auto_join_edit_and_an_ownership_change_do_not_deadlock() {
+    let state = state().await;
+    let tenant = community(&state, "auto-join-owner-lock").await;
+    let owner = Keys::generate();
+    seed(&state, &tenant, &owner, "owner").await;
+    let channel_id = create(&state, &tenant, &owner, &[]).await.expect("open");
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("pool");
+    let mut transfer = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(tenant.community().as_uuid())
+        .execute(&mut *transfer)
+        .await
+        .expect("lock community");
+
+    let edit = tokio::spawn({
+        let (state, tenant, owner) = (state.clone(), tenant.clone(), owner.clone());
+        async move {
+            edit_channel(
+                &state,
+                &tenant,
+                &owner,
+                channel_id,
+                &[&["auto_join", "true"], &["unlisted", "true"]],
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    sqlx::query(
+        "SELECT 1 FROM relay_members WHERE community_id = $1 AND role = 'owner' FOR UPDATE",
+    )
+    .bind(tenant.community().as_uuid())
+    .execute(&mut *transfer)
+    .await
+    .expect("lock owners");
+    lock_membership_list(&mut transfer, &state, &tenant).await;
+    transfer.commit().await.expect("commit");
+    edit.await.expect("edit task").expect("edit");
+    assert!(
+        state
+            .db
+            .get_channel_for_event_write(tenant.community(), channel_id)
+            .await
+            .expect("channel")
+            .auto_join
+    );
 }

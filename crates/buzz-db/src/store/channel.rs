@@ -1737,6 +1737,11 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// The relay's pubkey, set for a user-signed edit: settings that take
+    /// community authority, such as `auto_join`, are then decided again at
+    /// commit from the actor's role and grants, read under this relay's
+    /// membership-list lock.
+    pub community_authority_relay: Option<nostr::PublicKey>,
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -1867,7 +1872,9 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        community_authority_relay,
     } = edit;
+    let needs_steward = columns.auto_join.is_some();
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
         update_channel_on(&mut locked, columns, &actor).await?;
@@ -1888,6 +1895,24 @@ pub(crate) async fn apply_channel_metadata_event(
                 .await?;
         if message_inserted {
             crate::insert_mentions_in_transaction(locked.tx(), message, Some(channel_id)).await?;
+        }
+    }
+    // Decided last, after the channel TTL and row locks and any `communities`
+    // update above: the membership-list lock is the final lock every roster
+    // writer takes (a grant change locks roster rows, then the list; an
+    // ownership transfer the community row, then owner rows, then the list),
+    // so taking it here, last, cannot close a cycle with any of them.
+    if let Some(relay) = community_authority_relay.filter(|_| needs_steward) {
+        let authority = crate::relay_members::community_authority_at_commit(
+            locked.tx(),
+            relay.as_bytes(),
+            event.pubkey.as_bytes(),
+        )
+        .await?;
+        if !authority.is_steward() {
+            return Err(DbError::AccessDenied(
+                "actor not authorized: community authority changed".to_string(),
+            ));
         }
     }
     tx.commit().await?;
