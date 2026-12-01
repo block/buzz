@@ -79,6 +79,12 @@ struct MemoryState {
 }
 
 impl MemoryState {
+    fn source_agent(&self, integration_id: Uuid) -> Option<nostr::PublicKey> {
+        self.bindings
+            .iter()
+            .find_map(|(agent, id)| (*id == integration_id).then_some(*agent))
+    }
+
     fn live_count(&self, integration_id: Uuid) -> usize {
         self.subscriptions
             .values()
@@ -328,10 +334,7 @@ impl Store for MemoryStore {
             let Some(integration) = s.integrations.get(&key.0).cloned() else {
                 continue;
             };
-            let source_agent = s
-                .bindings
-                .iter()
-                .find_map(|(agent, id)| (*id == key.0).then_some(*agent));
+            let source_agent = s.source_agent(key.0);
             let Some(row) = s.deliveries.get_mut(&key) else {
                 continue;
             };
@@ -548,6 +551,7 @@ impl SubscriptionStore for MemoryStore {
                     .clone()
                     .map(|root| (*action, root))
             });
+            let source_agent = s.source_agent(key.integration_id);
             let Some(row) = s.messages.get_mut(&key) else {
                 continue;
             };
@@ -555,7 +559,7 @@ impl SubscriptionStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
-                required_author: row.required_author,
+                required_author: row.required_author.or(source_agent),
                 target,
                 community_host: host,
                 channel_id: row.channel_id,

@@ -258,7 +258,7 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
-    /// A caller-selected destination on an owner registration must publish as its bound agent.
+    /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
     /// Action and accepted root event for a follow-up in this group.
     pub target: Option<(super::GroupKeyAction, String)>,
