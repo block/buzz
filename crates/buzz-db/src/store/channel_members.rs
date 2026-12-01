@@ -443,6 +443,19 @@ impl LockedMemberSnapshot {
         self.channel_id
     }
 
+    /// Check that the captured channel is still undeleted on this guard's
+    /// connection. The held membership lock serializes this with channel deletion.
+    /// Callers may require this without changing legacy identity-capture semantics.
+    pub async fn has_live_channel(&mut self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL)",
+        )
+        .bind(self.tx.community().as_uuid())
+        .bind(self.channel_id)
+        .fetch_one(self.tx.conn())
+        .await?)
+    }
+
     /// Return the newest relay-authored member snapshot timestamp for the
     /// locked coordinate, using this guard's existing connection.
     pub async fn latest_member_event_timestamp(&mut self) -> Result<Option<u64>> {

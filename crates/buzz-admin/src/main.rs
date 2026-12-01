@@ -19,6 +19,7 @@
 //! past every earlier list's. Concurrent CLI processes therefore serialize in
 //! the database; the CLI only pushes the committed list to Redis.
 
+mod channel_discovery;
 mod communities;
 mod deletions;
 mod nip_fi;
@@ -137,23 +138,10 @@ enum Command {
         #[command(subcommand)]
         command: user_deletions::UserDeletionsCommand,
     },
-    /// Emit missing kind:39000/39001/39002 channel discovery events, or
-    /// republish only a targeted channel's kind:39002 roster.
-    ///
-    /// Without `--channel`, only channels missing discovery metadata are
-    /// reconciled. With `--channel`, only that channel's member snapshot is
-    /// replaced; canonical metadata and admin events remain untouched.
-    ReconcileChannels {
-        /// Optional channel UUID to force-republish.
-        #[arg(long)]
-        channel: Option<String>,
-
-        /// Relay private key (hex) for signing events. Falls back to
-        /// BUZZ_RELAY_PRIVATE_KEY env var. If neither is set, generates
-        /// an ephemeral key (events will be unverifiable after restart).
-        #[arg(long)]
-        relay_key: Option<String>,
-    },
+    /// Reconcile channel discovery; opt into --check or --repair-missing for
+    /// bounded historical completeness checks or missing-only repair.
+    /// Without either option, preserve the legacy backfill/roster-republish behavior.
+    ReconcileChannels(channel_discovery::Args),
 }
 
 #[derive(Subcommand)]
@@ -221,10 +209,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
-        Command::ReconcileChannels { channel, relay_key } => {
-            reconcile_channels(channel, relay_key).await?;
-            Ok(0)
-        }
+        Command::ReconcileChannels(args) => channel_discovery::run(args).await,
     }
 }
 
