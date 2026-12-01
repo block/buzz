@@ -10,7 +10,8 @@ SET LOCAL statement_timeout = '30s';
 -- channel timeline or thread it is in. NULL: follows the read position.
 ALTER TABLE event_mentions ADD COLUMN read_at TIMESTAMPTZ;
 
--- When the person made their first read-state change other than carrying
--- NIP-RS unread state over. From then on a carryover changes nothing, so a
--- late retry cannot undo what they did. NULL: the carryover is still open.
+-- When the person first marked or flagged unread (any intent but carrying
+-- NIP-RS unread state over or setting a mute). From then on a carryover
+-- changes nothing, so a late retry cannot undo what they did. NULL: the
+-- carryover is still open.
 ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ;

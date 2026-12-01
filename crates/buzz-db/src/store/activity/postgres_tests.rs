@@ -2306,3 +2306,50 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
     // The thread's flag from the carryover stands until the thread is read.
     assert!(f.row(&root.id.to_hex()).await.unread);
 }
+
+/// Moving mutes over is the client's other one-time startup step, and nothing
+/// orders it before or after the carryover: a `set_state` first leaves the
+/// carryover open, and a carried flag on a muted scope shows once unmuted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_unread_survives_moving_mutes_first() {
+    let f = fixture().await;
+    f.post(&f.other, "old here", 10).await;
+    let muted = f.channel().await;
+    let muted_msg = f.event(&f.other, 9, "old in the muted one", 20, vec![]);
+    f.store(&muted_msg, muted, None).await;
+    // The account starts now: both conversations are read by the floor.
+    f.list().await;
+    assert!(!f.conversation().await.unread);
+    let in_muted = ReadTarget {
+        channel_id: muted,
+        root_id: None,
+    };
+
+    // The client moves the mute over before it carries anything.
+    let state = |target, state| ReadIntent::SetState { target, state };
+    assert_eq!(
+        f.intent(state(in_muted.clone(), ReadState::Muted)).await,
+        IntentOutcome::Applied
+    );
+    let carry = |target: ReadTarget| ReadIntent::CarryUnread { target };
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        f.intent(carry(in_muted.clone())).await,
+        IntentOutcome::Applied
+    );
+    // The carryover still ran: the conversation is unread, and the muted one
+    // shows nothing while muted.
+    assert!(f.conversation().await.unread);
+    let row = f.row(&muted.to_string()).await;
+    assert_eq!((row.unread, row.state), (false, "muted"));
+    // Unmuted, its carried flag shows.
+    assert_eq!(
+        f.intent(state(in_muted, ReadState::Default)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.row(&muted.to_string()).await.unread);
+}

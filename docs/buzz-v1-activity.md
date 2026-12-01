@@ -296,8 +296,8 @@ The two keep independent read positions.
   stay read (the floor below); only the flag shows.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
-  the person's first other intent is applied. After that it is applied and
-  changes nothing.
+  the person's first mark or unread is applied. After that it is applied and
+  changes nothing. A `set_state` does not end it.
 - **`set_state`** sets `default` or `muted`.
 
 Posting a message moves your own read position to it, in the thread and, for a
@@ -345,8 +345,10 @@ The client carries that unread state over once, with `carry_unread`:
 2. Each flags its scope unread on the relay. The row stays unread until the
    person reads it with `mark_through`, on any device. A flag also keeps a
    thread on the list after the 30-day window.
-3. The person's first other applied intent (a mark, an unread, a state
-   change) closes the carryover for the account. From then on `carry_unread`
+3. The person's first applied mark or unread (any intent but `carry_unread`
+   and `set_state`) closes the carryover for the account. A `set_state` leaves
+   it open, so moving mutes over first is safe: a carried flag on a muted
+   scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
    device that upgrades later, cannot undo what the person did since. A client
    that is still carrying over holds the person's own intents until it is

@@ -316,7 +316,7 @@ async fn anchor(
 }
 
 /// Whether the person may still carry NIP-RS unread state over: they have
-/// made no read-state change here other than a carryover.
+/// made no read-state change here other than a carryover or a mute setting.
 async fn carry_open(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT carry_closed_at IS NULL FROM personal_read_accounts
@@ -328,7 +328,7 @@ async fn carry_open(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) 
     .await?)
 }
 
-/// Close the carryover on the person's first other read-state change.
+/// Close the carryover on the person's first mark or unread.
 async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<()> {
     sqlx::query(
         "UPDATE personal_read_accounts SET carry_closed_at=now()
@@ -349,7 +349,15 @@ pub(super) async fn apply(
     intent: &ReadIntent,
 ) -> Result<IntentOutcome> {
     let outcome = apply_one(tx, community, actor, seq, intent).await?;
-    if outcome == IntentOutcome::Applied && !matches!(intent, ReadIntent::CarryUnread { .. }) {
+    // A state change leaves it open: moving mutes over is the client's other
+    // one-time startup step, and a later carry cannot undo a mute (a muted
+    // scope never shows unread).
+    if outcome == IntentOutcome::Applied
+        && !matches!(
+            intent,
+            ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
+        )
+    {
         close_carry(tx, community, actor).await?;
     }
     Ok(outcome)
