@@ -25,6 +25,7 @@ import '../../shared/community/community_provider.dart';
 import '../../shared/me/default_agent.dart';
 import '../../shared/hosted/hosted_flow.dart';
 import '../../shared/hosted/hosted_flow_provider.dart';
+import '../../shared/hosted/organization_sign_in.dart';
 import '../../shared/identity_archives/identity_archives.dart';
 import '../../shared/identity_names/identity_names_provider.dart';
 import '../../shared/mentions/agent_identity_provider.dart';
@@ -359,17 +360,36 @@ class AgentsPage extends HookConsumerWidget {
     useListenable(controller.account.subjectChanges);
     final flow = ref.watch(hostedFlowProvider);
     useListenable(flow);
-    final signingIn =
-        flow.reconnecting &&
-        (flow.stage == HostedFlowStage.signIn ||
-            flow.stage == HostedFlowStage.working);
+    // An internal build's agents use its organization sign-in instead.
+    final organization = ref.watch(organizationSignInProvider);
+    useListenable(organization);
+    final signingIn = organization != null
+        ? organization.status == OrganizationSessionStatus.signingIn
+        : flow.reconnecting &&
+              (flow.stage == HostedFlowStage.signIn ||
+                  flow.stage == HostedFlowStage.working);
+    Future<void> signIn() =>
+        organization != null ? organization.signIn() : flow.reconnectAccount();
     // Account sign-in belongs to the shared hosted flow; reload once it lands.
     useEffect(() {
-      if (flow.reconnecting && flow.stage == HostedFlowStage.complete) {
+      if (organization == null &&
+          flow.reconnecting &&
+          flow.stage == HostedFlowStage.complete) {
         unawaited(controller.run(controller.refresh));
       }
       return null;
     }, [flow.stage]);
+    // Likewise once the organization sign-in started here completes.
+    final organizationStatus = useRef(organization?.status);
+    useEffect(() {
+      final previous = organizationStatus.value;
+      organizationStatus.value = organization?.status;
+      if (previous == OrganizationSessionStatus.signingIn &&
+          organization?.status == OrganizationSessionStatus.signedIn) {
+        unawaited(controller.run(controller.refresh));
+      }
+      return null;
+    }, [organization?.status]);
     final community = ref.watch(activeCommunityProvider).asData?.value;
     final bestie = ref.watch(defaultAgentProvider).asData?.value;
     final ownedDirectory = ref.watch(ownedAgentDirectoryProvider);
@@ -487,7 +507,7 @@ class AgentsPage extends HookConsumerWidget {
         ? null
         : () async {
             if (controller.account.account == null) {
-              await flow.reconnectAccount();
+              await signIn();
               return;
             }
             await openCreate();
@@ -547,7 +567,7 @@ class AgentsPage extends HookConsumerWidget {
           if (draftStep.value == _DraftStep.wait) {
             draftStep.value = _DraftStep.signInRequested;
             unawaited(
-              flow.reconnectAccount().catchError((Object error) {
+              signIn().catchError((Object error) {
                 debugPrint('agents: link sign-in failed: $error');
                 if (context.mounted) {
                   drop('Couldn’t start Builderlab sign-in. Reopen the link.');
@@ -695,7 +715,9 @@ class AgentsPage extends HookConsumerWidget {
                     actionLabel: signingIn ? 'Cancel' : 'Sign in',
                     destructiveAction: signingIn,
                     onSignIn: () => unawaited(
-                      signingIn ? flow.leave() : flow.reconnectAccount(),
+                      signingIn
+                          ? (organization?.cancel() ?? flow.leave())
+                          : signIn(),
                     ),
                   ),
                 ),

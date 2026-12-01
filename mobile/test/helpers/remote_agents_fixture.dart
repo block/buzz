@@ -18,7 +18,8 @@ const fakeSubject = 'remote-owner';
 
 /// Fakes only the Builderlab network boundary.
 class FakeRegistry extends BuilderlabAccountClient {
-  FakeRegistry({this.bound, bool signedIn = true}) : _signedIn = signedIn {
+  FakeRegistry({this.bound, bool signedIn = true, super.accountOrigin})
+    : _signedIn = signedIn {
     _changes.value = signedIn ? fakeSubject : null;
   }
   String? bound;

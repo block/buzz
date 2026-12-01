@@ -150,6 +150,7 @@ jobs:
           --dart-define=BUZZ_BUILDERLAB_URL=https://id.example.org
           --dart-define=BUZZ_BUILDERLAB_RELAYS=buzz.example.org
           test/features/onboarding/internal_build_entry_test.dart
+          test/shared/agents/internal_remote_agents_test.dart
       - name: Test public build
         if: matrix.lane == 'checks'
         run: >-

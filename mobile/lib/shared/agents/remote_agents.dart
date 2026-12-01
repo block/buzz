@@ -21,6 +21,7 @@ import '../hosted/builderlab_account.dart';
 import '../hosted/device_identity_source.dart';
 import '../hosted/hosted_environment.dart';
 import '../hosted/hosted_relay_auth.dart';
+import '../hosted/organization_environment.dart';
 import '../relay/nostr_filters.dart';
 import '../relay/nostr_models.dart';
 import '../relay/relay_provider.dart';
@@ -28,10 +29,15 @@ import '../relay/relay_session.dart';
 import '../relay/signed_event_relay.dart';
 import '../storage/secure_storage.dart';
 
+/// The Builderlab that runs this build's remote agents: the organization's in
+/// an internal build, the public one otherwise.
+Uri get _remoteAgentOrigin =>
+    OrganizationEnvironment.origin ?? HostedEnvironment.origin;
+
 /// Last authoritative runtime availability, scoped to the Buzz owner rather
 /// than the Builderlab login so signing out cannot revive a deleted runtime.
 String _availabilityKey(String owner) =>
-    'remote-agent-availability:${HostedEnvironment.origin.host}:$owner';
+    'remote-agent-availability:${_remoteAgentOrigin.host}:$owner';
 
 final savedRemoteAvailabilityProvider = FutureProvider<Set<String>?>((
   ref,
@@ -49,10 +55,27 @@ final savedRemoteAvailabilityProvider = FutureProvider<Set<String>?>((
 /// Remote agents run on Builderlab, so they exist only in builds with
 /// Builderlab enabled and only in hosted communities this build supports.
 bool supportsRemoteAgents(Community? community) =>
-    HostedEnvironment.enabled &&
+    (HostedEnvironment.enabled || OrganizationEnvironment.enabled) &&
     community != null &&
     community.pubkey != null &&
-    HostedEnvironment.supportsRelay(Uri.parse(community.relayUrl));
+    _remoteAgentRelay(community.relayUrl);
+
+/// Hosted communities, or an internal build's organization community, whose
+/// agents run on this build's Builderlab.
+bool _remoteAgentRelay(String relayUrl) {
+  final relay = Uri.parse(relayUrl);
+  return OrganizationEnvironment.enabled
+      ? OrganizationEnvironment.protects(relay)
+      : HostedEnvironment.supportsRelay(relay);
+}
+
+/// The Builderlab session that manages remote agents: the organization's
+/// sign-in in an internal build, the hosted account otherwise.
+final remoteAgentAccountProvider = Provider<BuilderlabAccountClient>(
+  (ref) =>
+      ref.watch(organizationAccountProvider) ??
+      ref.watch(builderlabAccountProvider),
+);
 
 /// Whether a signed-out Builderlab account hides where this community's agents
 /// run: remote agents are unlistable until the user signs in, so an agent that
@@ -83,8 +106,9 @@ final builderlabRestoreProvider = FutureProvider<void>((ref) async {
 
 /// Whether a Builderlab account is signed in, updating on sign-in and out.
 final builderlabSignedInProvider = Provider<bool>((ref) {
+  // An internal build's organization sign-in restores its own session.
   if (HostedEnvironment.enabled) ref.watch(builderlabRestoreProvider);
-  final subject = ref.watch(builderlabAccountProvider).subjectChanges;
+  final subject = ref.watch(remoteAgentAccountProvider).subjectChanges;
   void changed() => ref.invalidateSelf();
   subject.addListener(changed);
   ref.onDispose(() => subject.removeListener(changed));
@@ -102,7 +126,7 @@ final remoteAgentsEnabledProvider = Provider<bool>(
 
 final remoteAgentControllerProvider = Provider<RemoteAgentController>((ref) {
   final controller = RemoteAgentController(
-    account: ref.watch(builderlabAccountProvider),
+    account: ref.watch(remoteAgentAccountProvider),
     keys: AccountIdentityStore(),
     onCreated: (community, pubkey) async {
       final sync = ref.read(meSyncProvider);
@@ -270,7 +294,7 @@ class RemoteAgentController extends ChangeNotifier {
     final subject = account.account?.subject;
     return subject == null
         ? null
-        : 'remote-agents:${HostedEnvironment.origin.host}:$subject';
+        : 'remote-agents:${account.accountOrigin.host}:$subject';
   }
 
   String get _storageScope => _currentScope ?? (throw AccountFailure.signedOut);
@@ -520,7 +544,7 @@ class RemoteAgentController extends ChangeNotifier {
     }
 
     check();
-    if (!HostedEnvironment.supportsRelay(Uri.parse(community.relayUrl))) {
+    if (!_remoteAgentRelay(community.relayUrl)) {
       throw StateError('This community does not support remote agents.');
     }
     await ensureBinding();
@@ -611,7 +635,7 @@ class RemoteAgentController extends ChangeNotifier {
     String? modelId,
     String? reasoningEffort,
   }) => run(() async {
-    if (!HostedEnvironment.supportsRelay(Uri.parse(community.relayUrl))) {
+    if (!_remoteAgentRelay(community.relayUrl)) {
       throw StateError('This community does not support remote agents.');
     }
     await ensureBinding();
@@ -844,7 +868,7 @@ class RemoteAgentController extends ChangeNotifier {
       }
     }
 
-    if (!HostedEnvironment.supportsRelay(Uri.parse(community.relayUrl))) {
+    if (!_remoteAgentRelay(community.relayUrl)) {
       throw StateError('This community does not support remote agents.');
     }
     check();
