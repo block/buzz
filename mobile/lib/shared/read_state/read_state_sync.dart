@@ -72,6 +72,9 @@ extension _ReadStateSync on ReadStateManager {
       _onChanged();
       return true;
     } catch (error) {
+      // The retry reads in full too, so a delta that succeeds where this
+      // failed cannot reset its backoff.
+      if (after == null) _readCursor = null;
       if (_settleSnapshot(read, succeeded: false)) {
         syncError = error;
         _snapshotError = error;

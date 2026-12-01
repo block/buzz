@@ -738,7 +738,9 @@ class ReadStateManager {
           fetched = await _relaySession.fetchReadStateSnapshot();
         } catch (error) {
           // Retry on the same backoff as a failed sync; the retry re-syncs
-          // and publishes the journaled marks.
+          // and publishes the journaled marks. It reads in full, so a delta
+          // that succeeds where this failed cannot reset that backoff.
+          _readCursor = null;
           if (_settleSnapshot(read, succeeded: false)) _snapshotError = error;
           _scheduleSnapshotRetry();
           rethrow;

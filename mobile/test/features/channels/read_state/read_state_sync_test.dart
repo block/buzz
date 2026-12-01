@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:buzz/features/activity/feed_item.dart';
 import 'package:buzz/features/activity/inbox_item.dart';
 import 'package:buzz/features/activity/inbox_read_state.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -168,6 +169,35 @@ void main() {
     clock -= 60;
     await reconnect(resumed);
     expect(relay.reads.last, isFalse);
+  });
+
+  test('complete reads that keep failing back off though deltas succeed', () {
+    fakeAsync((async) {
+      final phone = ReadStateManager(
+        pubkey: keys.public,
+        relayUrl: 'https://phone.example',
+        prefs: prefs,
+        crypto: crypto,
+        relaySession: relay,
+        signedEventRelay: SignedEventRelay(session: relay, nsec: keys.nsec),
+        remoteEnabled: true,
+        onChanged: () {},
+        now: () => clock,
+      );
+      phone.initialize();
+      async.flushMicrotasks();
+      expect(relay.reads, [false]);
+
+      // Publication's complete read fails; its retry must not take a delta,
+      // whose success would restart the backoff.
+      relay.failComplete = true;
+      phone.markContextRead(channel, clock - 10);
+      async.elapse(const Duration(minutes: 10));
+      expect(relay.reads.skip(1), everyElement(isFalse));
+      expect(relay.reads.length, lessThan(10));
+      expect(phone.syncError, isNotNull);
+      phone.dispose(flushPending: false);
+    });
   });
 
   test('whole-channel mark unread round-trips between devices', () async {
@@ -2202,6 +2232,10 @@ class _MemoryRelay extends RelaySessionNotifier {
   /// Whether each read was a delta, in order.
   final reads = <bool>[];
 
+  /// Fails every complete read, as a link too slow for the whole snapshot
+  /// does, while deltas still succeed.
+  bool failComplete = false;
+
   /// The event ids retained when each cursor was issued. A delta from a
   /// cursor carries what has been stored since, as the relay's receive-time
   /// cursor does.
@@ -2218,6 +2252,7 @@ class _MemoryRelay extends RelaySessionNotifier {
     if (held != null) await held;
     final seen = after == null ? null : _cursors[after.value];
     reads.add(seen != null);
+    if (failComplete && seen == null) throw TimeoutException('slow link');
     _cursors.add({for (final event in retained.values) event.id});
     return (
       events: [
