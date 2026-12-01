@@ -31,12 +31,19 @@ extension on RelaySessionNotifier {
 
     // Only the `/query` POST is a [RelayCall.query]; the discovery GET is not.
     Future<http.Response> send(
-      http.Request request,
+      http.Request Function() buildRequest,
       int maxBytes, {
       bool query = false,
     }) async {
+      // Honor a relay pause, as every socket send does: a backoff retry or
+      // resume inside it would spend the quota user actions need. The
+      // request is built after the wait so its NIP-98 signature is fresh.
+      if (_rateLimitGate.isActive) {
+        await _rateLimitGate.wait();
+        checkContext();
+      }
       final response = await _httpQueryClient.sendBounded(
-        request,
+        buildRequest(),
         maxBytes: maxBytes,
         timeout: timeout,
         call: query ? RelayCall.query : null,
@@ -64,13 +71,16 @@ extension on RelaySessionNotifier {
     }
 
     final origin = Uri.parse(config.baseUrl);
-    final discovery = http.Request('GET', origin.resolve('/'))
-      ..headers['Accept'] = 'application/nostr+json';
     // The relay's CDN gzips both responses. The inflated size is capped too:
     // where the query transport leaves gzip bodies compressed (see
     // RelayHttpQueryClient), the transport cap only sees the compressed
     // bytes.
-    final discovered = await send(discovery, 64 * 1024);
+    final discovered = await send(
+      () =>
+          http.Request('GET', origin.resolve('/'))
+            ..headers['Accept'] = 'application/nostr+json',
+      64 * 1024,
+    );
     final info = jsonDecode(
       relayResponseText(
         discovered.bodyBytes,
@@ -103,18 +113,21 @@ extension on RelaySessionNotifier {
         ]),
       );
       checkContext();
-      final request = http.Request('POST', url)
-        ..bodyBytes = body
-        ..headers.addAll({
-          'Content-Type': 'application/json',
-          'Authorization': buildNip98AuthHeader(
-            method: 'POST',
-            url: url.toString(),
-            bodyBytes: body,
-            nsec: nsec,
-          ),
-        });
-      return send(request, readStateSnapshotMaxEnvelopeBytes, query: true);
+      return send(
+        () => http.Request('POST', url)
+          ..bodyBytes = body
+          ..headers.addAll({
+            'Content-Type': 'application/json',
+            'Authorization': buildNip98AuthHeader(
+              method: 'POST',
+              url: url.toString(),
+              bodyBytes: body,
+              nsec: nsec,
+            ),
+          }),
+        readStateSnapshotMaxEnvelopeBytes,
+        query: true,
+      );
     }
 
     http.Response response;
