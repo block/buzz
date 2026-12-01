@@ -981,12 +981,9 @@ void main() {
                       BorderRadius.circular(24),
             ),
           );
-          final surface = find
-              .descendant(
-                of: find.byKey(const ValueKey('ios-composer-controls')),
-                matching: find.byType(IosGlassNavigationButton),
-              )
-              .last;
+          final surface = find.byKey(
+            const ValueKey('composer-ios-concentric-surface'),
+          );
           expect(
             tester.getTopRight(pill).dx,
             closeTo(tester.getTopRight(surface).dx, .01),
