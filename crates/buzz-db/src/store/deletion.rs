@@ -11413,6 +11413,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         for step in ["inventory", "claim", "purge", "verify"] {
             assert!(steps.contains(&step), "{step} not in {steps:?}");
         }
+        // The purge runs many batches but checks and warns once per attempt.
+        assert_eq!(
+            steps.iter().filter(|step| **step == "purge").count(),
+            1,
+            "{steps:?}"
+        );
         for fields in &skips {
             assert_eq!(fields["community_id"], request.community_id.to_string());
             assert!(
@@ -11440,6 +11446,46 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             inventories.contains(&&serde_json::Value::String(request.id.to_string())),
             "{inventories:?}"
         );
+    }
+
+    /// A purge batch checks the catalog against the attempt's first check.
+    /// An unlisted table a migration adds mid-purge fails the attempt; the
+    /// next attempt skips it and finishes.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_batch_fails_when_an_unlisted_table_appears_mid_purge() {
+        let (db, store, _scratch) = scratch_store("deletion_mid_purge").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let generation = require_fence_generation(&token).expect("fence generation");
+        store
+            .begin_purge_batch(&token, generation, &[])
+            .await
+            .expect("batch before the migration")
+            .rollback()
+            .await
+            .expect("rollback");
+
+        sqlx::query("CREATE TABLE unlisted_tenant_rows (community_id UUID NOT NULL)")
+            .execute(&db.pool)
+            .await
+            .expect("create unlisted table");
+        let Err(error) = store.begin_purge_batch(&token, generation, &[]).await else {
+            panic!("a new unlisted table fails the batch");
+        };
+        let error = error.to_string();
+        assert!(error.contains("unknown=unlisted_tenant_rows"), "{error}");
+        store
+            .begin_purge_batch(&token, generation, &["unlisted_tenant_rows".to_owned()])
+            .await
+            .expect("a table the attempt already skips")
+            .rollback()
+            .await
+            .expect("rollback");
+        store
+            .purge_postgres(&token)
+            .await
+            .expect("the next attempt skips the table and finishes");
     }
 
     /// Log output captured from a test subscriber.
