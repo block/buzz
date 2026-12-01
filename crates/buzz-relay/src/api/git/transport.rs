@@ -82,8 +82,6 @@ pub struct GitAuth {
     pub pubkey: nostr::PublicKey,
     /// Server-resolved tenant bound from the request Host before auth checks.
     pub tenant: TenantContext,
-    /// The Git grant the request carries, verified for `pubkey`.
-    pub grant: Option<buzz_core::governance::GitGrant>,
 }
 
 impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
@@ -243,31 +241,21 @@ impl GitAuth {
                 legacy
             }
         };
-        // One owner, and one grant, per request; see `git_owner`.
-        let (owner, grant) = crate::api::relay_members::git_owner(
-            &pubkey,
-            auth_tag,
-            Some(signed_auth_created_at),
-            token_owner,
-        )
-        .map_err(|refusal| {
-            warn!(pubkey = %pubkey.to_hex(), refusal, "git: auth tag refused");
-            let reason = match refusal {
-                crate::api::relay_members::OWNER_MISMATCH => {
-                    crate::access::AuthReason::OwnerMismatch
-                }
-                _ => crate::access::AuthReason::Restricted,
-            };
-            slot.finish(AuthResult::Denied(reason));
-            denied((StatusCode::FORBIDDEN, refusal).into_response())
-        })?;
+        let owner = token_owner.or_else(|| {
+            crate::api::relay_members::extract_nip_oa_owner(
+                pubkey.as_bytes(),
+                auth_tag,
+                Some(signed_auth_created_at),
+            )
+        });
         #[cfg(test)]
         crate::nip_fi_test_hooks::before_git_membership(tenant.community()).await;
-        match crate::api::relay_members::check_git_membership(
+        match crate::api::relay_members::check_relay_membership(
             state,
             tenant.community(),
             pubkey.as_bytes(),
-            owner,
+            auth_tag,
+            Some(signed_auth_created_at),
             token_owner,
         )
         .await
@@ -358,11 +346,7 @@ impl GitAuth {
         }
 
         slot.finish(AuthResult::Success);
-        Ok(GitAuth {
-            pubkey,
-            tenant,
-            grant,
-        })
+        Ok(GitAuth { pubkey, tenant })
     }
 }
 
@@ -795,7 +779,6 @@ pub(super) async fn authorize_git_read(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     caller: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     owner_hex: &str,
     repo_name: &str,
     open: bool,
@@ -883,7 +866,6 @@ pub(super) async fn authorize_git_read(
         channel_id,
         &repo,
         &caller.to_bytes(),
-        grant,
         open,
     )
     .await
@@ -913,7 +895,6 @@ pub(super) async fn read_picked<T, F>(
     community: buzz_core::CommunityId,
     repo: &buzz_core::governance::RepoCoordinate,
     caller: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     open: bool,
     door: super::reads::Door,
     mut pick: impl FnMut() -> F,
@@ -931,7 +912,6 @@ where
             community,
             repo,
             &caller.to_bytes(),
-            grant,
             open,
             door,
             Some(&digest),
@@ -1166,7 +1146,6 @@ pub async fn info_refs(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
-        auth.grant.as_ref(),
         &params.owner,
         repo_name,
         !state.config.require_relay_membership,
@@ -1182,7 +1161,6 @@ pub async fn info_refs(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        auth.grant.as_ref(),
         !state.config.require_relay_membership,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(&state, &auth.tenant, &repo),
@@ -1424,7 +1402,6 @@ pub async fn upload_pack(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
-        auth.grant.as_ref(),
         &params.owner,
         repo_name,
         !state.config.require_relay_membership,
@@ -1440,7 +1417,6 @@ pub async fn upload_pack(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        auth.grant.as_ref(),
         !state.config.require_relay_membership,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
@@ -1576,10 +1552,6 @@ pub async fn receive_pack(
             auth.tenant.community().as_uuid().to_string(),
         ),
         ("BUZZ_PUSHER_PUBKEY", pusher_hex.clone()),
-        (
-            "BUZZ_PUSH_GRANT",
-            grant_level(auth.grant.as_ref(), &coordinate).into(),
-        ),
     ];
     hook_env.extend(receive_pack_git_config(hooks_dir));
 
@@ -1603,24 +1575,10 @@ pub async fn receive_pack(
         repo: params.repo.clone(),
         repo_id: repo_name.to_string(),
         pusher: auth.pubkey,
-        grant: auth.grant,
         tenant: auth.tenant,
         repo_handle: repo,
     };
     Ok(finalize_push(&state, ctx).await)
-}
-
-/// The hook receives the grant's repo-scoped level; final land rechecks its
-/// owner and liveness. A member's own role remains independent of this value.
-fn grant_level(
-    grant: Option<&buzz_core::governance::GitGrant>,
-    repo: &buzz_core::governance::RepoCoordinate,
-) -> &'static str {
-    grant
-        .filter(|g| g.allows(repo, buzz_core::governance::GrantAction::Read))
-        .map_or("none", |g| {
-            super::authority::grant_role(g.level.clone()).as_str()
-        })
 }
 
 /// Per-process git configuration for the hydrated receive-pack workspace.
@@ -2175,8 +2133,6 @@ pub(crate) struct PushContext {
     /// `d` exactly.
     pub repo_id: String,
     pub pusher: nostr::PublicKey,
-    /// The Git grant the push carries; the land judges it.
-    pub grant: Option<buzz_core::governance::GitGrant>,
     /// Server-resolved tenant that selected the pointer namespace and owns
     /// any derived kind:30618 event from this push.
     pub tenant: TenantContext,
@@ -2431,7 +2387,6 @@ async fn finalize_push_inner(
             kind: "push",
             repo: &repo,
             actor: &pusher,
-            grant: ctx.grant.as_ref(),
             seen: ctx.parent_state.parent_digest.as_deref(),
             new: prepared.digest(),
             updates: &updates,

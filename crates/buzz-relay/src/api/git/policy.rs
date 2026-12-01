@@ -51,20 +51,6 @@ use buzz_db::EventQuery;
 
 use crate::state::AppState;
 
-/// The hook wire format permits only the three delegation levels.
-fn deserialize_grant_role<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<buzz_core::channel::MemberRole>, D::Error> {
-    use buzz_core::channel::MemberRole;
-    match Option::<String>::deserialize(deserializer)?.as_deref() {
-        None => Ok(None),
-        Some("guest") => Ok(Some(MemberRole::Guest)),
-        Some("member") => Ok(Some(MemberRole::Member)),
-        Some("admin") => Ok(Some(MemberRole::Admin)),
-        _ => Err(serde::de::Error::custom("invalid grant role")),
-    }
-}
-
 /// Maximum age of a hook callback (seconds). Push is synchronous so 30s is generous.
 const MAX_CALLBACK_AGE_SECS: u64 = 30;
 
@@ -80,10 +66,6 @@ pub struct HookCallbackRequest {
     pub community_id: String,
     /// Hex-encoded pusher pubkey.
     pub pusher_pubkey: String,
-    /// Repo-scoped grant level, authenticated by the hook HMAC.
-    /// The land revalidates liveness and the owner.
-    #[serde(default, deserialize_with = "deserialize_grant_role")]
-    pub grant: Option<buzz_core::channel::MemberRole>,
     /// Ref updates from git stdin (old_oid, new_oid, ref_name, is_ancestor).
     pub ref_updates: Vec<HookRefUpdate>,
     /// Unix timestamp when the hook was invoked.
@@ -158,8 +140,6 @@ fn compute_hmac(secret: &[u8], req: &HookCallbackRequest) -> Vec<u8> {
     mac.update(req.community_id.as_bytes()); // Fixed UUID string from server-resolved tenant.
     mac.update(b"|");
     mac.update(req.pusher_pubkey.as_bytes()); // Fixed 64 chars, no ambiguity.
-    mac.update(b"|");
-    mac.update(req.grant.map_or("none", |r| r.as_str()).as_bytes());
     mac.update(b"|");
     // Deterministic ref update representation: sorted by ref_name.
     // Each ref is length-prefixed to prevent concatenation ambiguity.
@@ -404,14 +384,15 @@ pub async fn hook_policy_check(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => return (StatusCode::FORBIDDEN, "invalid pusher pubkey").into_response(),
     };
-    // The hook authenticates the repo-scoped delegation level. The land
-    // revalidates its liveness and owner before publishing anything.
+    // Resolve effective channel role, including any active relay-side grant.
+    let coord = crate::api::git::land::coordinate(&req.repo_owner, &req.repo_id);
     let git_role = match crate::api::git::authority::channel_role(
         &state.db,
         community,
         channel_id,
+        &coord,
         &pusher_bytes,
-        req.grant,
+        !state.config.require_relay_membership,
     )
     .await
     {
@@ -531,7 +512,6 @@ pub fn generate_hook_hmac(
     repo_owner: &str,
     community_id: &str,
     pusher_pubkey: &str,
-    grant: Option<buzz_core::channel::MemberRole>,
     ref_updates: &[HookRefUpdate],
     timestamp: u64,
 ) -> String {
@@ -540,7 +520,6 @@ pub fn generate_hook_hmac(
         repo_owner: repo_owner.to_string(),
         community_id: community_id.to_string(),
         pusher_pubkey: pusher_pubkey.to_string(),
-        grant,
         ref_updates: ref_updates.to_vec(),
         timestamp,
         signature: String::new(), // Not used in computation.

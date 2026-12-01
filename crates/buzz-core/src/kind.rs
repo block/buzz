@@ -409,6 +409,8 @@ pub const KIND_SOLO_MEMBER_ROLE: u32 = 9050;
 pub const KIND_GOVERNANCE_COMMAND: u32 = 9060;
 /// Signed Git review or check evidence, retained privately by the relay.
 pub const KIND_GIT_EVIDENCE: u32 = 9061;
+/// Signed Git repository grant or revocation command; never ordinary content.
+pub const KIND_GIT_GRANT: u32 = 9062;
 /// Relay-signed accepted governance document.
 pub const KIND_GOVERNANCE_STATE: u32 = 39010;
 
@@ -732,6 +734,7 @@ pub const KIND_PROJECT: u32 = 30621;
 pub const ALL_KINDS: &[u32] = &[
     KIND_GOVERNANCE_COMMAND,
     KIND_GIT_EVIDENCE,
+    KIND_GIT_GRANT,
     KIND_GOVERNANCE_STATE,
     KIND_PROFILE,
     KIND_TEXT_NOTE,

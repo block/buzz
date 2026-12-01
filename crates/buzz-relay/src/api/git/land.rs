@@ -80,8 +80,6 @@ pub(super) struct Change<'a> {
     pub repo: &'a RepoCoordinate,
     /// The key the change is credited to.
     pub actor: &'a [u8],
-    /// The Git grant the actor presented, for an agent.
-    pub grant: Option<&'a buzz_core::governance::GitGrant>,
     /// The committed manifest the change was built on.
     pub seen: Option<&'a str>,
     /// The manifest it installs.
@@ -297,32 +295,23 @@ async fn judge(
     let facts = git_land::key_facts(tx, channel, change.actor)
         .await
         .map_err(unavailable)?;
-    let grant = match &facts.owner {
+    let active_grant = match &facts.owner {
         Some((owner, _)) => {
-            buzz_db::governance::live_grant_level(tx, change.grant, change.repo, owner)
+            buzz_db::git_grants::active_grant_for_repo(tx, change.repo, change.actor, owner)
                 .await
                 .map_err(unavailable)?
-                .map(super::authority::grant_role)
         }
         None => None,
     };
+    let grant = active_grant
+        .as_ref()
+        .map(|g| super::authority::grant_role(g.level.clone()));
     let open = !state.config.require_relay_membership;
     let role = admitted_role(&facts, open, grant);
     // No clock fence is needed when delegation adds no authority at all.
     let needs_grant = role != admitted_role(&facts, open, None);
     let valid_until = if needs_grant {
-        change
-            .grant
-            .and_then(|g| g.before)
-            .map(|at| {
-                i64::try_from(at)
-                    .ok()
-                    .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
-                    .ok_or_else(|| {
-                        unavailable(buzz_db::DbError::InvalidData("invalid grant expiry".into()))
-                    })
-            })
-            .transpose()?
+        active_grant.map(|g| g.expires_at)
     } else {
         None
     };

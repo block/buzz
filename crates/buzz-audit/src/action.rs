@@ -8,6 +8,8 @@ use std::str::FromStr;
 pub enum AuditAction {
     /// An authorized governance command replaced a document.
     GovernanceChanged,
+    /// A human member granted or revoked delegated Git access for an agent.
+    GitGrantChanged,
     /// A signed approval, withdrawal or check statement.
     GitEvidence,
     /// A Git change landed: the receipt of the decision that let it.
@@ -46,6 +48,7 @@ impl AuditAction {
         match self {
             Self::GitEvidence => "git_evidence",
             Self::GovernanceChanged => "governance_changed",
+            Self::GitGrantChanged => "git_grant_changed",
             Self::GitLanded => "git_landed",
             Self::GitRefused => "git_refused",
             Self::GitRead => "git_read",
@@ -66,6 +69,7 @@ impl AuditAction {
     const ALL: &'static [Self] = &[
         Self::GitEvidence,
         Self::GovernanceChanged,
+        Self::GitGrantChanged,
         Self::GitLanded,
         Self::GitRefused,
         Self::GitRead,

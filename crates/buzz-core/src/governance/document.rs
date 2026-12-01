@@ -14,6 +14,14 @@ pub struct Document {
     pub body: Body,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_grant_level() -> GrantAction {
+    GrantAction::Push
+}
+
 /// Typed governance state; no permissive extension bag.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -24,8 +32,14 @@ pub enum Body {
         rules: Vec<Rule>,
         /// Protected label schema and defaults for new repos.
         labels: BTreeMap<String, LabelDefinition>,
-        /// Longest window, in seconds, an agent's Git grant may sign.
+        /// Longest window, in seconds, a relay-side Git grant may last.
         max_grant_seconds: u64,
+        /// Whether members may delegate repo access to agents via relay-side grants.
+        #[serde(default = "default_true")]
+        allow_member_grants: bool,
+        /// Maximum level a member grant may confer (defaults to `push`; `manage` requires opt-in).
+        #[serde(default = "default_max_grant_level")]
+        max_grant_level: GrantAction,
     },
     /// Trusted check names and allowed producer keys.
     Trusted {
@@ -41,6 +55,12 @@ pub enum Body {
     Rules {
         /// All matching rules must pass.
         rules: Vec<Rule>,
+        /// Repo-level opt-out for member-delegated agent grants (stricter of floor and repo wins).
+        #[serde(default = "default_true")]
+        allow_member_grants: bool,
+        /// Repo-level cap on delegated grant level (stricter of floor and repo wins).
+        #[serde(default = "default_max_grant_level")]
+        max_grant_level: GrantAction,
     },
     /// Repository's accepted channel binding.
     Bind {
@@ -137,6 +157,7 @@ impl Document {
                     rules,
                     labels,
                     max_grant_seconds,
+                    ..
                 },
                 DocumentId::Floor,
             ) => {
@@ -182,7 +203,7 @@ impl Document {
                     }
                 }
             }
-            (Body::Rules { rules }, DocumentId::Rules(_)) => validate_rules(rules, false)?,
+            (Body::Rules { rules, .. }, DocumentId::Rules(_)) => validate_rules(rules, false)?,
             (Body::Labels { values }, DocumentId::Labels(_)) => {
                 if values.len() > 128 {
                     return Err("too many labels".into());

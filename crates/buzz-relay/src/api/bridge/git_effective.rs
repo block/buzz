@@ -20,7 +20,6 @@ pub(super) async fn query(
     state: &AppState,
     tenant: &TenantContext,
     actor: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     filters: &[Value],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let invalid = || {
@@ -39,8 +38,8 @@ pub(super) async fn query(
     if filters != [json!({"git_effective":1,"repo":repo.to_string()})] {
         return Err(invalid());
     }
-    let effective = super::governance::read_state(state, tenant, &repo, actor, grant, async |tx| {
-        resolve(state, tx, actor, grant, &repo)
+    let effective = super::governance::read_state(state, tenant, &repo, actor, async |tx| {
+        resolve(state, tx, actor, &repo)
             .await
             .map_err(|error| match error {
                 DbError::AccessDenied(_) => {
@@ -65,14 +64,12 @@ async fn resolve(
     state: &AppState,
     tx: &mut buzz_db::AdmittedTx,
     actor: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     repo: &RepoCoordinate,
 ) -> buzz_db::Result<Value> {
     buzz_db::governance::authorize_read(
         tx,
         &DocumentId::Rules(repo.clone()),
         actor.as_bytes(),
-        grant,
         !state.config.require_relay_membership,
     )
     .await?;

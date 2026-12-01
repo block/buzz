@@ -97,7 +97,7 @@ pub(crate) async fn read_policy(
         },
     };
     let rules = match head(tx, &DocumentId::Rules(repo.clone())).await? {
-        Some((Body::Rules { rules }, id)) => Sourced {
+        Some((Body::Rules { rules, .. }, id)) => Sourced {
             value: rules,
             head: Some(id),
         },

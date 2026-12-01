@@ -16,26 +16,21 @@ fn db_error(error: buzz_db::DbError) -> IngestError {
     }
 }
 
-/// The Git grant an event carries, as a Git door proves one: a tag that
-/// verifies as neither kind supplies no grant and no owner, and the signer's
-/// own membership still decides.
-async fn grant(
+/// Record a verified plain NIP-OA owner before repository authorization so an
+/// agent cannot appear unowned even if its command or evidence is later refused.
+async fn link_nip_oa_owner(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
-) -> Result<Option<buzz_core::governance::GitGrant>, IngestError> {
-    use crate::api::relay_members::{link_agent_owner, OwnerLink, OWNER_MISMATCH};
-    let (owner, grant) = crate::api::relay_members::git_owner(
-        &event.pubkey,
+) -> Result<(), IngestError> {
+    use crate::api::relay_members::{
+        extract_nip_oa_owner, link_agent_owner, OwnerLink, OWNER_MISMATCH,
+    };
+    let owner = extract_nip_oa_owner(
+        event.pubkey.as_bytes(),
         super::auth::extract_auth_tag_json(event).as_deref(),
         Some(event.created_at.as_secs()),
-        None,
-    )
-    .map_err(|refusal| IngestError::AuthFailed(refusal.into()))?;
-    // Callers validate the signed community first. As at the Git door, a
-    // verified first owner is recorded before repository authorization and
-    // remains recorded even if that command or evidence is later refused.
-    // Otherwise a refused agent approval could leave the key looking human.
+    );
     if let Some(owner) = owner {
         match link_agent_owner(state, tenant, &event.pubkey, &owner).await {
             OwnerLink::Linked => {}
@@ -47,7 +42,7 @@ async fn grant(
             }
         }
     }
-    Ok(grant)
+    Ok(())
 }
 
 pub(super) async fn apply(
@@ -61,7 +56,7 @@ pub(super) async fn apply(
             "restricted: command community mismatch".into(),
         ));
     }
-    let grant = grant(tenant, state, event).await?;
+    link_nip_oa_owner(tenant, state, event).await?;
     let mut tx = state
         .db
         .begin_event_write_transaction(tenant.community())
@@ -75,7 +70,6 @@ pub(super) async fn apply(
         .prepare_governance_command(
             &mut tx,
             event,
-            grant.as_ref(),
             &state.relay_keypair,
             !state.config.require_relay_membership,
         )
@@ -100,6 +94,94 @@ pub(super) async fn apply(
     Ok(())
 }
 
+/// Apply a signed `KIND_GIT_GRANT` command (create or revoke relay-side repo grant).
+pub(super) async fn grant_command(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Result<(), IngestError> {
+    let command =
+        buzz_core::governance::GrantCommand::parse(event).map_err(IngestError::Rejected)?;
+    if command.community != *tenant.community().as_uuid() {
+        return Err(IngestError::AuthFailed(
+            "restricted: grant community mismatch".into(),
+        ));
+    }
+    link_nip_oa_owner(tenant, state, event).await?;
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(tenant.community())
+        .await
+        .map_err(db_error)?;
+    let outcome = buzz_db::git_grants::prepare_command(
+        &mut tx,
+        event,
+        !state.config.require_relay_membership,
+    )
+    .await
+    .map_err(db_error)?;
+    match outcome {
+        buzz_db::git_grants::GrantOutcome::Granted { replay: true, .. } => {
+            tx.rollback().await.map_err(db_error)?;
+            return Ok(());
+        }
+        buzz_db::git_grants::GrantOutcome::Granted {
+            id,
+            repo,
+            agent,
+            level,
+            expires_at,
+            replay: false,
+        } => {
+            AuditService::log_in_transaction(
+                &mut tx,
+                NewAuditEntry {
+                    community_id: tenant.community(),
+                    action: AuditAction::GitGrantChanged,
+                    actor_pubkey: Some(event.pubkey.to_bytes().to_vec()),
+                    object_id: Some(repo.to_string()),
+                    detail: serde_json::json!({
+                        "op": "grant",
+                        "grant_id": id,
+                        "agent": agent,
+                        "level": level,
+                        "expires_at": expires_at,
+                        "event_id": event.id.to_hex(),
+                    }),
+                },
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "grant audit failed");
+                IngestError::Internal("error: governance unavailable".into())
+            })?;
+        }
+        buzz_db::git_grants::GrantOutcome::Revoked { repo, revoked_ids } => {
+            AuditService::log_in_transaction(
+                &mut tx,
+                NewAuditEntry {
+                    community_id: tenant.community(),
+                    action: AuditAction::GitGrantChanged,
+                    actor_pubkey: Some(event.pubkey.to_bytes().to_vec()),
+                    object_id: Some(repo.to_string()),
+                    detail: serde_json::json!({
+                        "op": "revoke",
+                        "revoked_ids": revoked_ids,
+                        "event_id": event.id.to_hex(),
+                    }),
+                },
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "revoke audit failed");
+                IngestError::Internal("error: governance unavailable".into())
+            })?;
+        }
+    }
+    tx.commit().await.map_err(db_error)?;
+    Ok(())
+}
+
 /// Evidence is private audit data, never an ordinary stored/fanned-out event.
 pub(super) async fn evidence(
     tenant: &TenantContext,
@@ -112,20 +194,16 @@ pub(super) async fn evidence(
             "restricted: evidence community mismatch".into(),
         ));
     }
-    let grant = grant(tenant, state, event).await?;
+    link_nip_oa_owner(tenant, state, event).await?;
     let mut tx = state
         .db
         .begin_event_write_transaction(tenant.community())
         .await
         .map_err(db_error)?;
-    let (evidence, replay) = buzz_db::git_evidence::prepare(
-        &mut tx,
-        event,
-        grant.as_ref(),
-        !state.config.require_relay_membership,
-    )
-    .await
-    .map_err(db_error)?;
+    let (evidence, replay) =
+        buzz_db::git_evidence::prepare(&mut tx, event, !state.config.require_relay_membership)
+            .await
+            .map_err(db_error)?;
     if replay {
         tx.rollback().await.map_err(db_error)?;
         return Ok(());

@@ -597,7 +597,9 @@ fn map_push_accept_error(error: super::push_lease::AcceptError) -> IngestError {
 /// Returns `Err` for unknown kinds — the relay rejects them.
 fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static str> {
     match kind {
-        buzz_core::kind::KIND_GOVERNANCE_COMMAND | buzz_core::kind::KIND_GIT_EVIDENCE => Ok(Scope::ReposWrite),
+        buzz_core::kind::KIND_GOVERNANCE_COMMAND
+        | buzz_core::kind::KIND_GIT_EVIDENCE
+        | buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
         KIND_PROFILE => Ok(Scope::UsersWrite),
         KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
@@ -861,6 +863,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             // handlers/moderation_commands.rs routing docs).
             | buzz_core::kind::KIND_GOVERNANCE_COMMAND
             | buzz_core::kind::KIND_GIT_EVIDENCE
+            | buzz_core::kind::KIND_GIT_GRANT
             | KIND_MODERATION_BAN
             | KIND_MODERATION_UNBAN
             | KIND_MODERATION_TIMEOUT
@@ -2794,7 +2797,9 @@ async fn ingest_event_inner(
 
     if matches!(
         kind_u32,
-        buzz_core::kind::KIND_GOVERNANCE_COMMAND | buzz_core::kind::KIND_GIT_EVIDENCE
+        buzz_core::kind::KIND_GOVERNANCE_COMMAND
+            | buzz_core::kind::KIND_GIT_EVIDENCE
+            | buzz_core::kind::KIND_GIT_GRANT
     ) {
         if auth.channel_ids().is_some() {
             return Err(IngestError::AuthFailed(
@@ -2803,6 +2808,8 @@ async fn ingest_event_inner(
         }
         if kind_u32 == buzz_core::kind::KIND_GIT_EVIDENCE {
             super::governance::evidence(tenant, state, &event).await?;
+        } else if kind_u32 == buzz_core::kind::KIND_GIT_GRANT {
+            super::governance::grant_command(tenant, state, &event).await?;
         } else {
             super::governance::apply(tenant, state, &event).await?;
         }

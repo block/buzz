@@ -412,6 +412,33 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
+    // Enforce single-hop ownership: an owned agent cannot own another agent,
+    // and an existing owner cannot become an agent under another owner.
+    let owner_is_agent: bool = sqlx::query_scalar(
+        "SELECT agent_owner_pubkey IS NOT NULL FROM users WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(owner_pubkey)
+    .fetch_optional(tx.conn())
+    .await?
+    .unwrap_or(false);
+    if owner_is_agent {
+        return Err(crate::error::DbError::AccessDenied(
+            "owned agent cannot be recorded as an owner".into(),
+        ));
+    }
+    let agent_already_owns: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE community_id = $1 AND agent_owner_pubkey = $2)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(agent_pubkey)
+    .fetch_one(tx.conn())
+    .await?;
+    if agent_already_owns {
+        return Err(crate::error::DbError::AccessDenied(
+            "existing owner cannot be recorded as an owned agent".into(),
+        ));
+    }
     // First mint wins: the locked read above saw no owner, and the lock keeps
     // it that way until this transaction ends.
     sqlx::query(
