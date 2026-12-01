@@ -451,23 +451,31 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
     )
     .await;
     home.appoint_moderator(&state, &moderator).await;
-    // The target is a pinned reply, so a removal that committed would change
-    // its thread counters and the channel's pin list as well.
+    // The target is a pinned reply to a reply, so a removal that committed
+    // would change its parent's reply count, its root's descendant count and
+    // the channel's pin list as well.
     let root = home
         .post(&state, &member)
         .await
         .expect("member posts a root");
-    let message = EventBuilder::new(Kind::Custom(9), "a reply")
-        .tags([
-            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
-            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
-            Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap(),
-        ])
-        .sign_with_keys(&member)
-        .expect("sign reply");
+    let reply_to = |parent: &Event, content: &str| {
+        EventBuilder::new(Kind::Custom(9), content)
+            .tags([
+                Tag::parse(["h", &home.channel.to_string()]).unwrap(),
+                Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+                Tag::parse(["e", &parent.id.to_hex(), "", "reply"]).unwrap(),
+            ])
+            .sign_with_keys(&member)
+            .expect("sign reply")
+    };
+    let parent = reply_to(&root, "a reply");
+    home.send(&state, &member, parent.clone())
+        .await
+        .expect("member replies to the root");
+    let message = reply_to(&parent, "a nested reply");
     home.send(&state, &member, message.clone())
         .await
-        .expect("member replies");
+        .expect("member replies to the reply");
     let pin = EventBuilder::new(Kind::Custom(40010), "")
         .tags([
             Tag::parse(["h", &home.channel.to_string()]).unwrap(),
@@ -478,17 +486,21 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
         .expect("sign pin");
     home.send(&state, &owner, pin)
         .await
-        .expect("owner pins the reply");
+        .expect("owner pins the nested reply");
     let snapshot = || async {
-        let counters: (i32, i32) = sqlx::query_as(
-            "SELECT reply_count, descendant_count FROM thread_metadata \
-             WHERE community_id = $1 AND event_id = $2",
-        )
-        .bind(home.tenant.community().as_uuid())
-        .bind(root.id.as_bytes().as_slice())
-        .fetch_one(state.db.pool())
-        .await
-        .expect("read the root's counters");
+        let mut counters = Vec::new();
+        for id in [root.id, parent.id] {
+            let row: (i32, i32) = sqlx::query_as(
+                "SELECT reply_count, descendant_count FROM thread_metadata \
+                 WHERE community_id = $1 AND event_id = $2",
+            )
+            .bind(home.tenant.community().as_uuid())
+            .bind(id.as_bytes().as_slice())
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read thread counters");
+            counters.push(row);
+        }
         let pins: (Vec<u8>, serde_json::Value) = sqlx::query_as(
             "SELECT id, tags FROM events WHERE community_id = $1 AND kind = $2 \
              AND channel_id = $3 AND deleted_at IS NULL",
@@ -509,10 +521,14 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
         (counters, pins, removals)
     };
     let before = snapshot().await;
-    assert_eq!(before.0, (1, 1), "the root counts its one reply");
+    assert_eq!(
+        before.0,
+        [(1, 2), (1, 0)],
+        "the root counts one reply and two descendants; the parent counts one reply"
+    );
     assert!(
         before.1 .1.to_string().contains(&message.id.to_hex()),
-        "the reply is pinned"
+        "the nested reply is pinned"
     );
 
     let mut revoke = state.db.pool().begin().await.expect("begin revoke");
@@ -581,11 +597,11 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
             .fetch_one(state.db.pool())
             .await
             .expect("read target");
-    assert!(deleted.is_none(), "the reply stays");
+    assert!(deleted.is_none(), "the nested reply stays");
     assert_eq!(
         snapshot().await,
         before,
-        "the thread counters, the pin list head and the stored removals are unchanged"
+        "the parent's and root's counters, the pin list head and the stored removals are unchanged"
     );
     assert!(home.audit(&state).await.is_empty());
 }
