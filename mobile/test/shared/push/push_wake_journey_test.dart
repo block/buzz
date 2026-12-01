@@ -245,36 +245,7 @@ void main() {
     expect(result.incomplete, isFalse);
   });
 
-  test(
-    'a relay key that reads just after the fetch still titles a mention',
-    () async {
-      final relay = fixture.addCommunity();
-      final channel = relay.channel();
-      final mention = relay.message(
-        channel,
-        relay.person('Friend'),
-        'hi',
-        mention: relay.me,
-      );
-
-      final result = await fixture.wake(
-        relayMetadataKey: (_) async {
-          // A cold Keystore read losing to a fast fetch.
-          while (relay.queries.isEmpty) {
-            await Future<void>.delayed(Duration.zero);
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 30));
-          return relay.relayKey.public;
-        },
-      );
-
-      final notification = result.notifications.single;
-      expect(notification.eventId, mention.id);
-      expect(notification.conversationTitle, '#${channel.name}');
-    },
-  );
-
-  test('the names step waits only briefly for the relay key', () async {
+  test('the names step does not wait for the relay key', () async {
     final relay = fixture.addCommunity();
     final friend = relay.person('Friend');
     final mention = relay.message(
@@ -302,6 +273,38 @@ void main() {
     expect(byId[mention.id]!.conversationTitle, isNull);
     expect(result.incomplete, isFalse);
   });
+
+  test(
+    'a pending relay key leaves a short names budget to the profiles',
+    () async {
+      final relay = fixture.addCommunity();
+      final friend = relay.person('Friend');
+      final mention = relay.message(
+        relay.channel(),
+        friend,
+        'hi',
+        mention: relay.me,
+      );
+      final dm = relay.message(relay.dmChannel(), friend, 'hello');
+
+      final result = await fixture.wake(
+        relayMetadataKey: (_) => Completer<String?>().future,
+        timeouts: const PushWakeTimeouts(metadata: Duration(milliseconds: 100)),
+      );
+
+      final profileQueries = relay.queries.where(
+        (filters) => filters.any(
+          (filter) => (filter['kinds'] as List).contains(EventKind.profile),
+        ),
+      );
+      expect(profileQueries, hasLength(1));
+      final byId = {for (final n in result.notifications) n.eventId: n};
+      expect(byId.keys, unorderedEquals([mention.id, dm.id]));
+      expect(byId[mention.id]!.title, 'Friend');
+      expect(byId[dm.id]!.title, 'Friend');
+      expect(result.incomplete, isFalse);
+    },
+  );
 
   test('shown messages stay shown, and a missed wake is recovered', () async {
     final relay = fixture.addCommunity();
