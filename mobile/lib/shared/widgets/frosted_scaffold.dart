@@ -238,7 +238,6 @@ class FrostedScaffold extends HookWidget {
               padding: fullWidthHeader ? EdgeInsets.zero : contentInsets,
               child: Stack(
                 children: _stackChildren(
-                  context,
                   observedBody,
                   pinnedController,
                   pinnedStorage,
@@ -251,15 +250,27 @@ class FrostedScaffold extends HookWidget {
         ),
       ),
     );
-    if (!useUtilitySurfaceTheme) return scaffold;
-    return Theme(
-      data: utilitySurfaceThemeData(Theme.of(context)),
-      child: scaffold,
-    );
+    final page = defaultTargetPlatform == TargetPlatform.iOS
+        ? Builder(
+            builder: (context) {
+              // Read the route's insets before Scaffold consumes them for its body.
+              final size = MediaQuery.sizeOf(context);
+              final keyboard =
+                  yieldHeaderToLandscapeKeyboard && size.width > size.height
+                  ? MediaQuery.viewInsetsOf(context).bottom
+                  : 0.0;
+              return _HeaderVisibility(
+                hidden: keyboard > 0 && size.height - keyboard < 260,
+                child: scaffold,
+              );
+            },
+          )
+        : scaffold;
+    if (!useUtilitySurfaceTheme) return page;
+    return Theme(data: utilitySurfaceThemeData(Theme.of(context)), child: page);
   }
 
   List<Widget> _stackChildren(
-    BuildContext context,
     Widget observedBody,
     ScrollController pinnedController,
     PageStorageBucket pinnedStorage,
@@ -318,9 +329,15 @@ class FrostedScaffold extends HookWidget {
       if (yieldHeaderToLandscapeKeyboard &&
           defaultTargetPlatform == TargetPlatform.iOS)
         Positioned.fill(
-          child: MediaQuery.fromView(
-            view: View.of(context),
-            child: _LandscapeKeyboardOverlay(child: Stack(children: overlays)),
+          child: Builder(
+            builder: (context) {
+              final visibility = context
+                  .dependOnInheritedWidgetOfExactType<_HeaderVisibility>()!;
+              return Offstage(
+                offstage: visibility.hidden,
+                child: Stack(children: overlays),
+              );
+            },
           ),
         )
       else
@@ -329,18 +346,14 @@ class FrostedScaffold extends HookWidget {
   }
 }
 
-class _LandscapeKeyboardOverlay extends StatelessWidget {
-  const _LandscapeKeyboardOverlay({required this.child});
+class _HeaderVisibility extends InheritedWidget {
+  const _HeaderVisibility({required this.hidden, required super.child});
 
-  final Widget child;
+  final bool hidden;
 
   @override
-  Widget build(BuildContext context) {
-    final hidden =
-        MediaQuery.orientationOf(context) == Orientation.landscape &&
-        MediaQuery.viewInsetsOf(context).bottom > 0;
-    return Offstage(offstage: hidden, child: child);
-  }
+  bool updateShouldNotify(_HeaderVisibility oldWidget) =>
+      oldWidget.hidden != hidden;
 }
 
 class _PinnedGradientBackground extends StatelessWidget {
