@@ -18,6 +18,7 @@ CREATE TABLE webhook_gateway_messages (
     group_key_action TEXT,
     caller_due_at TIMESTAMPTZ,
     source_agent TEXT,
+    message_data TEXT CHECK (message_data IS NULL OR octet_length(message_data) <= 16384),
     CONSTRAINT webhook_direct_pending CHECK (caller_due_at IS NULL OR state = 'queued'),
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );

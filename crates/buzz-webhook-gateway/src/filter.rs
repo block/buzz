@@ -107,6 +107,13 @@ pub struct MessageExpr {
     expression: IdedExpr,
 }
 
+/// A checked message data expression: a CEL expression that returns a value
+/// that converts to JSON.
+#[derive(Debug, Clone)]
+pub struct MessageDataExpr {
+    expression: IdedExpr,
+}
+
 #[derive(Debug)]
 pub(crate) struct Transform {
     _expression: IdedExpr,
@@ -132,6 +139,13 @@ impl MessageExpr {
     }
 }
 
+impl MessageDataExpr {
+    /// The parsed expression.
+    pub fn expression(&self) -> &IdedExpr {
+        &self.expression
+    }
+}
+
 /// Check `source` as a filter.
 pub fn compile_filter(source: &str) -> Result<Filter, CompileError> {
     compile(source, Returns::Bool).map(|expression| Filter { expression })
@@ -140,6 +154,11 @@ pub fn compile_filter(source: &str) -> Result<Filter, CompileError> {
 /// Check `source` as a message expression.
 pub fn compile_message_expr(source: &str) -> Result<MessageExpr, CompileError> {
     compile(source, Returns::String).map(|expression| MessageExpr { expression })
+}
+
+/// Check `source` as a message data expression.
+pub fn compile_message_data_expr(source: &str) -> Result<MessageDataExpr, CompileError> {
+    compile(source, Returns::Any).map(|expression| MessageDataExpr { expression })
 }
 
 /// Check `source` as an expression returning `returns`, without keeping it.
