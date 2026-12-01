@@ -122,7 +122,7 @@ async fn fixture(endpoint: &str, mode: super::media_access::MediaReadMode) -> Ar
             .await
             .unwrap(),
     );
-    let audit = buzz_audit::AuditService::new(pool.clone());
+    let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
     let auth = buzz_auth::AuthService::new(config.auth.clone());
     let search = buzz_search::SearchService::new(pool);
     let workflow = Arc::new(buzz_workflow::WorkflowEngine::new(

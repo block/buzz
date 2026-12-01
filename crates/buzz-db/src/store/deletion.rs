@@ -3304,7 +3304,7 @@ impl DeletionStore {
 
     /// Take the shared community deletion lock inside an existing transaction.
     ///
-    /// See [`guard_community_write`].
+    /// See `guard_community_write`.
     pub async fn guard_transaction(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -3837,9 +3837,8 @@ async fn transition_community(
 /// be `active` and not tombstoned. Refusal is [`DbError::AccessDenied`];
 /// a lock timeout surfaces as the underlying `55P03` database error. The
 /// lock is transaction-scoped, so commit, rollback, or a dropped transaction
-/// releases it. Crates outside `buzz-db` that own their own transactions
-/// (the audit chain) admit through this function.
-pub async fn guard_community_write(
+/// releases it.
+pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {

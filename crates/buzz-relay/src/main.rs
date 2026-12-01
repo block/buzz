@@ -36,19 +36,6 @@ fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
     })
 }
 
-async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let audit_config = DbConfig {
-        read_database_url: None,
-        max_connections: 5,
-        min_connections: 1,
-        writer_pool_role: buzz_db::DbPoolRole::Audit,
-        ..config.clone()
-    };
-    Db::connect_writer_pool(&audit_config)
-        .await
-        .map_err(Into::into)
-}
-
 /// Publish the search outbox's depth and index lag every
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
 /// point in the first interval so a fleet restart does not sample in step.
@@ -610,15 +597,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    let (audit, audit_metrics_pool) = if config.audit_enabled {
+    let (audit, audit_metrics_log) = if config.audit_enabled {
         let step = StepTimer::start(StartupStep::AuditConnect);
-        let audit_pool = connect_audit_pool(&db_config)
+        let audit_log = buzz_db::AuditLog::connect(&db_config)
             .await
             .map_err(|e| anyhow::anyhow!("Audit DB connection failed: {e}"))?;
         step.finish();
         info!("Audit service ready");
-        let metrics_pool = audit_pool.clone();
-        (Some(AuditService::new(audit_pool)), Some(metrics_pool))
+        let metrics_log = audit_log.clone();
+        (Some(AuditService::new(audit_log)), Some(metrics_log))
     } else {
         info!("Audit logging disabled by BUZZ_AUDIT_ENABLED");
         (None, None)
@@ -1515,9 +1502,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 relay_metrics::record_db_pool_metrics(relay_metrics::DbPoolMetricsInput {
                     writer: db_stats,
                     reader: read_stats,
-                    audit: audit_metrics_pool
+                    audit: audit_metrics_log
                         .as_ref()
-                        .map(buzz_db::DbPoolStats::from_pool),
+                        .map(buzz_db::AuditLog::pool_stats),
                     search: buzz_db::DbPoolStats::from_pool(&search_metrics_pool),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
@@ -2562,12 +2549,11 @@ mod tests {
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     use super::{
-        buzz_auto_migrate_enabled, connect_audit_pool, connect_search_pool,
-        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
-        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        buzz_auto_migrate_enabled, connect_search_pool, counted_partition_audit, idle_timeout_secs,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
+        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
@@ -2617,81 +2603,6 @@ mod tests {
             .expect("loop must not wait for the next interval")
             .expect("loop task");
         assert!(tick_count.load(std::sync::atomic::Ordering::Relaxed) <= 1);
-    }
-
-    async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-        let pool = connect_audit_pool(&DbConfig {
-            database_url,
-            max_connections: 2,
-            min_connections: 0,
-            lock_timeout_ms: 500,
-            idle_txn_timeout_ms: 60_000,
-            statement_timeout_ms: 0,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect audit writer pool");
-
-        let (lock, idle, statement): (String, String, String) = sqlx::query_as(
-            "SELECT current_setting('lock_timeout'), \
-                    current_setting('idle_in_transaction_session_timeout'), \
-                    current_setting('statement_timeout')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read effective audit writer GUCs");
-        assert_eq!(lock, "500ms");
-        assert_eq!(idle, "1min");
-        assert_eq!(
-            statement, "5min",
-            "a disabled statement timeout installs the maximum"
-        );
-        let push: String = sqlx::query_scalar("SELECT current_setting('buzz.push_enabled')")
-            .fetch_one(&pool)
-            .await
-            .expect("audit pool push setting");
-        assert_eq!(push, "off");
-
-        let lock_key = i64::from_be_bytes(
-            Uuid::new_v4().as_bytes()[..8]
-                .try_into()
-                .expect("eight UUID bytes"),
-        );
-        let mut holder = pool.acquire().await.expect("audit lock holder");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold audit advisory lock");
-
-        let started = std::time::Instant::now();
-        let mut waiter = pool.acquire().await.expect("audit lock waiter");
-        let error = sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *waiter)
-            .await
-            .expect_err("audit advisory-lock waiter must time out");
-        let code = match &error {
-            sqlx::Error::Database(db_error) => db_error.code().map(|code| code.to_string()),
-            other => panic!("expected database error, got {other:?}"),
-        };
-        assert_eq!(code.as_deref(), Some("55P03"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("release audit advisory lock");
-    }
-
-    mod postgres_tests {
-        #[tokio::test]
-        #[ignore = "requires Postgres"]
-        async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-            super::audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits().await;
-        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -10,13 +10,15 @@ use thiserror::Error;
 /// community A's chain therefore cannot reveal a fact about community B.
 #[derive(Debug, Error)]
 pub enum AuditError {
-    /// A database operation failed.
-    #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
+    /// A database operation failed. A lock or statement timeout means the
+    /// append rolled back and nothing was written.
+    #[error(transparent)]
+    Database(buzz_db::DbError),
 
-    /// Community write admission failed before the audit chain was locked.
+    /// The community refused the write ([`buzz_db::DbError::AccessDenied`]):
+    /// it is quiescing or fenced for deletion.
     #[error("audit write admission failed")]
-    Admission(#[from] buzz_db::DbError),
+    Admission(buzz_db::DbError),
 
     /// The `prev_hash` of an entry does not match the hash of the preceding
     /// entry in the same community's chain.
@@ -66,9 +68,17 @@ impl buzz_db::error::DatastoreSpanError for AuditError {
 
     fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
         match self {
-            Self::Database(e) => Some(e),
-            Self::Admission(e) => e.span_sqlx_error(),
+            Self::Database(e) | Self::Admission(e) => e.span_sqlx_error(),
             _ => None,
+        }
+    }
+}
+
+impl From<buzz_db::DbError> for AuditError {
+    fn from(error: buzz_db::DbError) -> Self {
+        match error {
+            buzz_db::DbError::AccessDenied(_) => Self::Admission(error),
+            other => Self::Database(other),
         }
     }
 }
@@ -76,6 +86,24 @@ impl buzz_db::error::DatastoreSpanError for AuditError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an admission refusal is `Admission`; the relay treats it as
+    /// terminal. Every other storage failure is `Database`, where the relay
+    /// looks for the timeouts it retries.
+    #[test]
+    fn db_errors_split_into_admission_and_database() {
+        let admission = AuditError::from(buzz_db::DbError::AccessDenied("fenced".into()));
+        assert!(matches!(
+            admission,
+            AuditError::Admission(buzz_db::DbError::AccessDenied(_))
+        ));
+
+        let database = AuditError::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        assert!(matches!(
+            database,
+            AuditError::Database(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))
+        ));
+    }
 
     /// The sanitization obligation for the conformance `audit_log` row: an error
     /// raised while verifying or appending to one community's chain must not let

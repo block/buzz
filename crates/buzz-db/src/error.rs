@@ -152,6 +152,15 @@ impl DbError {
         )
     }
 
+    /// Whether a lock wait hit `lock_timeout` (SQLSTATE 55P03). Postgres
+    /// rolls back the statement, and the whole transaction if it was in one.
+    pub fn is_lock_timeout(&self) -> bool {
+        matches!(
+            self,
+            DbError::Sqlx(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03")
+        )
+    }
+
     /// Whether the failure is about reaching the database at all (pool
     /// acquire timeout, closed pool, or socket I/O) rather than about the
     /// statement or its tenant. Every later query on the pool is expected to
