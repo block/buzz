@@ -295,10 +295,12 @@ holding a write-blocking lock. Scans that do not block writes, such as
 **Enforcement.** `migrations_after_last_data_write_write_no_rows` in
 `crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
 after `0055` contains `UPDATE … SET` (including `ON CONFLICT DO UPDATE`),
-`DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows come from
-anything but `VALUES` or `DEFAULT VALUES`, `CREATE TABLE … AS`, or
-`CREATE MATERIALIZED VIEW`. It names the file and line, and reads SQL the way
-the Rule 1 check does. Constant seed rows (`INSERT … VALUES`) pass. Community
+`DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not a
+`VALUES` list of constants or `DEFAULT VALUES`, `CREATE TABLE … AS`, a
+top-level `SELECT … INTO`, or `CREATE MATERIALIZED VIEW`. It names the file
+and line, and reads SQL the way the Rule 1 check does. Constant seed rows
+(`INSERT … VALUES`) and PL/pgSQL `SELECT … INTO` a variable in a `DO` block
+pass. Community
 deletion relies on this rule: it skips a tenant table its release does not
 list, because only application code can fill a new table.
 

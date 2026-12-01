@@ -887,7 +887,9 @@ mod postgres_tests {
     /// them. `--` and nested `/* */` comments are whitespace. Quoted
     /// identifiers and string literals are data, except a literal passed to
     /// `EXECUTE` or `format(`, which is SQL. Dollar-quoted bodies, such as a
-    /// `DO` block, are SQL.
+    /// `DO` block, are SQL. Each `;` is a word too, and the words of a nested
+    /// body sit between [`BODY_START`] and [`BODY_END`], so a check can find
+    /// where a statement ends and tell top-level SQL from a `DO` block.
     fn sql_words(sql: &str, first_line: usize) -> Vec<(usize, String)> {
         let chars: Vec<char> = sql.chars().collect();
         let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -959,7 +961,9 @@ mod postgres_tests {
                         .last()
                         .is_some_and(|(_, word)| word == "EXECUTE" || word == "FORMAT");
                 if runs_as_sql {
+                    words.push((start_line, BODY_START.to_owned()));
                     words.extend(sql_words(&body, start_line));
+                    words.push((line, BODY_END.to_owned()));
                 }
             } else if c == '$' {
                 // A `$tag$ ... $tag$` body is read as SQL on its own, so a
@@ -975,8 +979,10 @@ mod postgres_tests {
                         .find(|&j| chars[j..].starts_with(delimiter))
                         .unwrap_or(chars.len());
                     let body: String = chars[body_start..body_end].iter().collect();
+                    words.push((line, BODY_START.to_owned()));
                     words.extend(sql_words(&body, line));
                     line += body.matches('\n').count();
+                    words.push((line, BODY_END.to_owned()));
                     i = (body_end + delimiter.len()).min(chars.len());
                 } else {
                     i += 1;
@@ -989,11 +995,20 @@ mod postgres_tests {
                 let word: String = chars[start..i].iter().collect();
                 words.push((line, word.to_ascii_uppercase()));
             } else {
+                if c == ';' {
+                    words.push((line, ";".to_owned()));
+                }
                 i += 1;
             }
         }
         words
     }
+
+    /// The [`sql_words`] marker before the words of a dollar-quoted body or
+    /// an `EXECUTE` string.
+    const BODY_START: &str = "$(";
+    /// The [`sql_words`] marker after them.
+    const BODY_END: &str = "$)";
 
     /// Each `(line, construct)` in `sql` that creates a trigger, function,
     /// procedure, rule or foreign key.
@@ -1029,38 +1044,67 @@ mod postgres_tests {
 
     /// Each `(line, statement)` in `sql` that writes rows, which
     /// docs/database.md Rule 3 forbids in a migration: `UPDATE … SET`,
-    /// `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows do not
-    /// come from a `VALUES` list or `DEFAULT VALUES`, and `CREATE TABLE … AS`
-    /// or `CREATE MATERIALIZED VIEW`, which fill a table from existing rows.
-    /// Constant seed rows (`INSERT … VALUES`) are schema and pass. Privileges
-    /// (`GRANT UPDATE ON`), row locks (`FOR UPDATE`) and referential actions
-    /// (`ON DELETE`) are not writes.
+    /// `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not
+    /// a `VALUES` list of constants or `DEFAULT VALUES`, and `CREATE TABLE …
+    /// AS`, top-level `SELECT … INTO` or `CREATE MATERIALIZED VIEW`, which
+    /// fill a table from existing rows. Constant seed rows (`INSERT … VALUES`)
+    /// are schema and pass. Privileges (`GRANT UPDATE ON`), row locks (`FOR
+    /// UPDATE`), referential actions (`ON DELETE`) and PL/pgSQL `SELECT …
+    /// INTO` a variable inside a `DO` block are not writes.
     fn migration_data_writes(sql: &str) -> Vec<(usize, String)> {
         let tokens = sql_words(sql, 1);
         let word = |i: usize| tokens.get(i).map_or("", |(_, t)| t.as_str());
+        // The words from `start` to the end of their statement or body.
+        let statement = |start: usize| {
+            (start..tokens.len())
+                .map(word)
+                .take_while(|t| !matches!(*t, ";" | BODY_END))
+        };
+        let mut depth = 0usize;
         let mut found = Vec::new();
         for (i, (line, token)) in tokens.iter().enumerate() {
+            match token.as_str() {
+                BODY_START => depth += 1,
+                BODY_END => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             let prev = i.checked_sub(1).map_or("", word);
             let next = word(i + 1);
             let write = match token.as_str() {
                 "UPDATE" if !matches!(prev, "ON" | "FOR" | "KEY") => (i + 1..i + 7)
                     .map(word)
-                    .take_while(|t| !matches!(*t, "" | "ON" | "TO" | "FROM" | "WHERE"))
+                    .take_while(|t| !matches!(*t, "" | ";" | "ON" | "TO" | "FROM" | "WHERE"))
                     .any(|t| t == "SET")
                     .then(|| "UPDATE".to_owned()),
                 "DELETE" if next == "FROM" => Some("DELETE FROM".to_owned()),
                 "MERGE" if next == "INTO" => Some("MERGE INTO".to_owned()),
                 "TRUNCATE" if prev != "ON" && next != "ON" => Some("TRUNCATE".to_owned()),
-                "INSERT" if next == "INTO" => (i + 2..tokens.len())
-                    .map(word)
-                    .find(|t| {
+                "INSERT" if next == "INTO" => {
+                    let source = statement(i + 2).find(|t| {
                         matches!(
                             *t,
                             "VALUES" | "DEFAULT" | "SELECT" | "WITH" | "TABLE" | "EXECUTE"
                         )
-                    })
-                    .filter(|source| !matches!(*source, "VALUES" | "DEFAULT"))
-                    .map(|source| format!("INSERT INTO … {source}")),
+                    });
+                    match source {
+                        Some("VALUES") if statement(i + 2).any(|t| t == "SELECT") => {
+                            Some("INSERT INTO … VALUES (SELECT …)".to_owned())
+                        }
+                        Some("VALUES" | "DEFAULT") => None,
+                        Some(source) => Some(format!("INSERT INTO … {source}")),
+                        None => Some("INSERT INTO".to_owned()),
+                    }
+                }
+                // `INTO` after `INSERT` or `MERGE` is that statement's target,
+                // as in `WITH c AS (SELECT …) INSERT INTO t …`.
+                "SELECT"
+                    if depth == 0
+                        && statement(i).collect::<Vec<_>>().windows(2).any(|pair| {
+                            pair[1] == "INTO" && !matches!(pair[0], "INSERT" | "MERGE")
+                        }) =>
+                {
+                    Some("SELECT … INTO".to_owned())
+                }
                 "CREATE" => {
                     let mut j = i + 1;
                     while matches!(
@@ -2585,7 +2629,12 @@ mod postgres_tests {
                    CREATE TABLE widget_log (community_id UUID NOT NULL, note text DEFAULT 'DELETE FROM widgets');\n\
                    CREATE OR REPLACE VIEW widget_names AS SELECT 1;\n\
                    COMMENT ON TABLE widgets IS 'Never UPDATE widgets SET owner here';\n\
-                   DO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'backfill first'; END IF; END $$;\n";
+                   DO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'backfill first'; END IF; END $$;\n\
+                   INSERT INTO seeds (id) VALUES ((SELECT max(id) FROM widgets));\n\
+                   SELECT * INTO widget_backup FROM widgets;\n\
+                   DO $$ DECLARE n int; BEGIN SELECT count(*) INTO n FROM widgets; END $$;\n\
+                   DO $$ DECLARE populated boolean; BEGIN EXECUTE format('SELECT EXISTS(SELECT 1 FROM %I)', 'widgets') INTO populated; END $$;\n\
+                   WITH ids AS (SELECT 1) INSERT INTO seeds SELECT * FROM ids;\n";
         let found = migration_data_writes(sql);
         let found: Vec<_> = found.iter().map(|(line, w)| (*line, w.as_str())).collect();
         assert_eq!(
@@ -2603,6 +2652,9 @@ mod postgres_tests {
                 (14, "CREATE TABLE … AS"),
                 (15, "CREATE MATERIALIZED VIEW"),
                 (16, "UPDATE"),
+                (26, "INSERT INTO … VALUES (SELECT …)"),
+                (27, "SELECT … INTO"),
+                (30, "INSERT INTO … SELECT"),
             ]
         );
     }

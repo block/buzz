@@ -1372,9 +1372,29 @@ impl DeletionStore {
     /// Tables no deletion list names are left out of the manifest, so an
     /// approval binds only tables this binary purges.
     pub async fn inventory_schema(&self, community: CommunityId) -> Result<SchemaManifest> {
+        self.inventory_schema_for(community, None).await
+    }
+
+    /// [`Self::inventory_schema`] for a known deletion request, so a skip
+    /// warning names the request as well as the community.
+    pub async fn inventory_request_schema(
+        &self,
+        request: &DeletionRequest,
+    ) -> Result<SchemaManifest> {
+        self.inventory_schema_for(request.community_id, Some(request.id))
+            .await
+    }
+
+    async fn inventory_schema_for(
+        &self,
+        community: CommunityId,
+        request: Option<Uuid>,
+    ) -> Result<SchemaManifest> {
         let live_tables = {
             let mut conn = self.pool.acquire().await?;
-            deletion_catalog_on(&mut conn, "inventory", None, community).await?.known
+            deletion_catalog_on(&mut conn, "inventory", request, community)
+                .await?
+                .known
         };
         let mut row_counts = BTreeMap::new();
         for table in &live_tables {
@@ -11368,6 +11388,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("count unlisted rows");
         assert_eq!(remaining, 1, "the bystander row is untouched");
+        store
+            .inventory_request_schema(&request)
+            .await
+            .expect("inventory for the request");
 
         // Each skip names the step, the community and, once a request
         // exists, the request, so an operator can later find the deletions
@@ -11397,12 +11421,25 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                     .is_some_and(|tables| tables.contains("unlisted_tenant_rows")),
                 "{fields}"
             );
-            if fields["step"] == "inventory" {
-                assert_eq!(fields["request_id"], serde_json::Value::Null, "{fields}");
-            } else {
+            if fields["step"] != "inventory" {
                 assert_eq!(fields["request_id"], request.id.to_string(), "{fields}");
             }
         }
+        // A community-only inventory has no request to name; the
+        // executor's inventory for a request does.
+        let inventories: Vec<&serde_json::Value> = skips
+            .iter()
+            .filter(|fields| fields["step"] == "inventory")
+            .map(|fields| &fields["request_id"])
+            .collect();
+        assert!(
+            inventories.contains(&&serde_json::Value::Null),
+            "{inventories:?}"
+        );
+        assert!(
+            inventories.contains(&&serde_json::Value::String(request.id.to_string())),
+            "{inventories:?}"
+        );
     }
 
     /// Log output captured from a test subscriber.

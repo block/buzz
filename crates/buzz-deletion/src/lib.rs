@@ -753,7 +753,7 @@ async fn build_inventory(
     request: &DeletionRequest,
     heartbeat_lost: Option<&CancellationToken>,
 ) -> Result<FrozenInventory> {
-    let schema = store.inventory_schema(request.community_id).await?;
+    let schema = store.inventory_request_schema(request).await?;
     let storage = enumerate_tenant_prefixes(store, media, request, heartbeat_lost, None).await?;
     Ok(FrozenInventory { schema, storage })
 }
