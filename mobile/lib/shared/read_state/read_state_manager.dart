@@ -224,6 +224,9 @@ class ReadStateManager {
   // the reservation (generation) of the edit. Their entries are in
   // [_ownFollows], which is the accepted heads plus these edits.
   final Map<String, int> _followEdits = {};
+  // Follow and unfollow taps per key, accepted or not, so a tap waiting on a
+  // capacity refresh can tell a newer one came.
+  final Map<String, int> _followTaps = {};
   // The edit generations each retained follow packet in [_pending] captured.
   final Map<String, Map<String, int>> _followCaptured = {};
   // The highest timestamp reserved here; every edit and packet takes a
@@ -235,6 +238,8 @@ class ReadStateManager {
   // Whether a delta was folded into [_capacitySnapshot] since its complete
   // read, so a coordinate deleted since may still count against it.
   bool _capacityIncludesDelta = false;
+  // Counts complete reads installed as the capacity basis.
+  int _completeBases = 0;
 
   Timer? _debounceTimer;
   Timer? _snapshotRetryTimer;
@@ -250,6 +255,8 @@ class ReadStateManager {
   // install a subscription and leak one. A request before a pass starts its
   // read joins that read; a request after runs one more pass.
   Future<void>? _syncing;
+  // Whether a [_requestSync] asked for a complete read.
+  bool _completeSnapshotWanted = false;
   bool _snapshotWanted = false;
 
   bool _disposed = false;
@@ -426,8 +433,9 @@ class ReadStateManager {
 
   /// Asks the sync loop for a snapshot read. Completes when the loop has
   /// nothing left to do.
-  Future<void> _requestSync() {
+  Future<void> _requestSync({bool complete = false}) {
     _snapshotWanted = true;
+    _completeSnapshotWanted |= complete;
     final syncing = _syncing;
     if (syncing != null) return syncing;
     // Set before the loop starts: a subscription can report ready from
@@ -446,9 +454,11 @@ class ReadStateManager {
           if (_disposed) return;
         }
         _snapshotWanted = false;
+        final complete = _completeSnapshotWanted;
+        _completeSnapshotWanted = false;
         // A failed read is retried by its backoff timer alone, or by a
         // later ready, resume, reconnect or Retry.
-        await _fetchAndMerge();
+        await _fetchAndMerge(complete: complete);
       }
     } catch (e) {
       debugPrint('[ReadStateManager] sync failed: $e');
@@ -765,6 +775,7 @@ class ReadStateManager {
         if (newest) {
           _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
           _capacityIncludesDelta = false;
+          _completeBases++;
           _readCursor = fetched.cursor;
           _completeReadAt = _now();
         }

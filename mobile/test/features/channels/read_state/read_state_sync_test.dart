@@ -561,6 +561,80 @@ void main() {
     expect(relay.followEvents(), hasLength(1));
   });
 
+  group('a follow refused on a basis with a delta', () {
+    Future<ReadStateManager> nearlyFull() async {
+      for (var i = 0; i < readStateSnapshotMaxEvents; i++) {
+        relay.retained['other-$i'] = NostrEvent(
+          id: 'other-$i',
+          pubkey: keys.public,
+          createdAt: clock - 1000,
+          kind: EventKind.readState,
+          tags: [
+            ['d', 'other-$i'],
+          ],
+          content: '',
+          sig: 'sig',
+        );
+      }
+      final phone = await device('phone');
+      await reconnect(phone);
+      expect(relay.reads.last, isTrue);
+      // A slot frees up, which only a complete read shows.
+      relay.retained.remove('other-0');
+      return phone;
+    }
+
+    test('is accepted when a delta lands during its complete read', () async {
+      final phone = await nearlyFull();
+      final release = Completer<void>();
+      relay.holdComplete = release.future;
+      final followed = phone.setThreadFollow(channel, 'a' * 64, true);
+      await pumpEventQueue();
+      // A live subscription reports ready while the complete read waits.
+      relay.ready();
+      await pumpEventQueue();
+      relay.holdComplete = null;
+      release.complete();
+      expect(await followed, isTrue);
+      await phone.flush();
+      expect(relay.followEvents(), hasLength(1));
+    });
+
+    test('leaves a newer tap on the thread in place', () async {
+      final phone = await nearlyFull();
+      final release = Completer<void>();
+      relay.holdComplete = release.future;
+      final followed = phone.setThreadFollow(channel, 'a' * 64, true);
+      await pumpEventQueue();
+      final unfollowed = phone.setThreadFollow(channel, 'a' * 64, false);
+      await pumpEventQueue();
+      relay.holdComplete = null;
+      release.complete();
+      expect(await followed, isFalse);
+      expect(await unfollowed, isTrue);
+      expect(
+        phone.threadFollows[threadFollowKey(channel, 'a' * 64)]?.follow,
+        isFalse,
+      );
+    });
+  });
+
+  test('a failed read the relay served in full drops the cursor', () async {
+    final phone = await device('phone');
+    await reconnect(phone);
+    expect(relay.reads.last, isTrue);
+    relay
+      ..ignoreCursor = true
+      ..failComplete = true;
+    await reconnect(phone);
+    expect(phone.syncError, isNotNull);
+    relay
+      ..ignoreCursor = false
+      ..failComplete = false;
+    await reconnect(phone);
+    expect(relay.reads.last, isFalse);
+  });
+
   test('a follow is refused after a delta re-sync shows the snapshot '
       'filled', () async {
     final phone = await device('phone');
@@ -2232,6 +2306,13 @@ class _MemoryRelay extends RelaySessionNotifier {
   /// Whether each read was a delta, in order.
   final reads = <bool>[];
 
+  /// Holds complete reads only, so a delta can finish while one waits.
+  Future<void>? holdComplete;
+
+  /// Reads in full whatever cursor is sent, as a relay that offers no delta
+  /// or refuses one does.
+  bool ignoreCursor = false;
+
   /// Fails every complete read, as a link too slow for the whole snapshot
   /// does, while deltas still succeed.
   bool failComplete = false;
@@ -2250,6 +2331,9 @@ class _MemoryRelay extends RelaySessionNotifier {
     fetches++;
     final held = hold;
     if (held != null) await held;
+    if (ignoreCursor) after = null;
+    final heldComplete = holdComplete;
+    if (after == null && heldComplete != null) await heldComplete;
     final seen = after == null ? null : _cursors[after.value];
     reads.add(seen != null);
     if (failComplete && seen == null) throw TimeoutException('slow link');

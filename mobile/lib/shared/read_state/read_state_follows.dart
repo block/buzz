@@ -58,6 +58,9 @@ extension ReadStateFollows on ReadStateManager {
   }) async {
     final key = threadFollowKey(channelId, rootId);
     if (_disposed || !isValidThreadFollowKey(key)) return false;
+    final tap = refreshed
+        ? _followTaps[key]
+        : _followTaps[key] = (_followTaps[key] ?? 0) + 1;
     if (!threadFollowsReady) {
       syncError = StateError(threadFollowsNotReadyMessage);
       _onChanged();
@@ -105,9 +108,15 @@ extension ReadStateFollows on ReadStateManager {
         ..addAll(previousSlots);
       _followPlacement = previousPlacement;
       // A basis with deltas folded in may still count a deleted coordinate,
-      // so refuse only after one complete read agrees.
+      // so refuse only after one complete read agrees. The read joins the
+      // sync loop, so a delta that lands meanwhile cannot outrank it, and
+      // the recheck runs only once a complete basis is installed.
       if (_capacityIncludesDelta && !refreshed) {
-        if (!await _fetchAndMerge(complete: true)) return false;
+        final bases = _completeBases;
+        await _requestSync(complete: true);
+        if (_disposed || _completeBases == bases) return false;
+        // A newer tap on this key during the read owns it now.
+        if (_followTaps[key] != tap) return false;
         return _setThreadFollow(channelId, rootId, follow, refreshed: true);
       }
       syncError = StateError(threadFollowsFullMessage);

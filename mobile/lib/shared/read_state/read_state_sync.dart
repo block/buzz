@@ -45,6 +45,7 @@ extension _ReadStateSync on ReadStateManager {
         } else {
           _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
           _capacityIncludesDelta = false;
+          _completeBases++;
           _completeReadAt = _now();
         }
         _readCursor = fetched.cursor;
@@ -72,9 +73,11 @@ extension _ReadStateSync on ReadStateManager {
       _onChanged();
       return true;
     } catch (error) {
-      // The retry reads in full too, so a delta that succeeds where this
-      // failed cannot reset its backoff.
-      if (after == null) _readCursor = null;
+      // The retry reads in full, so a delta that succeeds where this failed
+      // cannot reset its backoff. The transport may have read in full
+      // without a cursor having been asked for (no delta offered, or a 400
+      // fallback), so every failure drops the cursor.
+      _readCursor = null;
       if (_settleSnapshot(read, succeeded: false)) {
         syncError = error;
         _snapshotError = error;
