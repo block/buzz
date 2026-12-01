@@ -169,6 +169,7 @@ class _MeChatDraft extends HookConsumerWidget {
     return PopScope(
       canPop: !busy.value && !composerBusy.value && !workspace.busy,
       child: FrostedScaffold(
+        yieldHeaderToLandscapeKeyboard: true,
         appBar: FrostedAppBar(
           leading: BackButton(
             onPressed: () => Navigator.of(context).maybePop(),

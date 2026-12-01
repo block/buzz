@@ -1,6 +1,5 @@
 import 'message_author_visibility.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
-
 import 'message_swipe_reply.dart';
 import '../../shared/widgets/ios_scroll_to_top.dart';
 import 'message_footer_layout.dart';
@@ -997,6 +996,7 @@ class ThreadDetailPage extends HookConsumerWidget {
     final channelNamesMap = ref.watch(channelIdsByNameProvider);
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       foreground: threadViewportVisible
           ? Stack(
               children: [

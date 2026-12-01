@@ -740,20 +740,6 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       relaySummaries: timeline.summaries,
     );
 
-    // The native header receives every touch inside its platform view.
-    // Yield that space when the landscape keyboard crowds the composer.
-    final viewport = MediaQuery.sizeOf(context);
-    final keyboardHeight = MediaQuery.viewInsetsOf(context).bottom;
-    final headerCoversComposer =
-        defaultTargetPlatform == TargetPlatform.iOS &&
-        showsComposer &&
-        viewport.width > viewport.height &&
-        keyboardHeight > 0 &&
-        viewport.height - keyboardHeight - composerDockHeight.value <
-            _conversationHeaderHeight(
-              context,
-              titleContentHeight: appBarTitleContentHeight,
-            );
     Future<void> submit(
       String content,
       List<String> mentionPubkeys, {
@@ -832,11 +818,10 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       onSend: submit,
     );
     return FrostedScaffold(
-      showAppBar: !headerCoversComposer,
+      yieldHeaderToLandscapeKeyboard: showsComposer || resolvedChannel.isForum,
       extendHeaderUnderRail: true,
       foreground:
-          !headerCoversComposer &&
-              !resolvedChannel.isForum &&
+          !resolvedChannel.isForum &&
               timelineEntries.isNotEmpty &&
               !showInitialConnectionSkeleton &&
               !messagesState.isLoading

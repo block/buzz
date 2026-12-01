@@ -18,7 +18,10 @@ import 'frosted_scroll_under_scope.dart';
 class FrostedScaffold extends HookWidget {
   /// The frosted app bar displayed at the top of the screen.
   final FrostedAppBar appBar;
-  final bool showAppBar;
+
+  /// Keeps header overlays mounted but out of the way while editing on a
+  /// landscape iPhone.
+  final bool yieldHeaderToLandscapeKeyboard;
 
   /// The primary content of the scaffold. Must handle its own top spacing
   /// using [frostedAppBarHeight] — the scaffold does NOT add automatic padding.
@@ -57,7 +60,7 @@ class FrostedScaffold extends HookWidget {
   const FrostedScaffold({
     super.key,
     required this.appBar,
-    this.showAppBar = true,
+    this.yieldHeaderToLandscapeKeyboard = false,
     required this.body,
     this.foreground,
     this.floatingActionButton,
@@ -235,6 +238,7 @@ class FrostedScaffold extends HookWidget {
               padding: fullWidthHeader ? EdgeInsets.zero : contentInsets,
               child: Stack(
                 children: _stackChildren(
+                  context,
                   observedBody,
                   pinnedController,
                   pinnedStorage,
@@ -255,6 +259,7 @@ class FrostedScaffold extends HookWidget {
   }
 
   List<Widget> _stackChildren(
+    BuildContext context,
     Widget observedBody,
     ScrollController pinnedController,
     PageStorageBucket pinnedStorage,
@@ -297,10 +302,8 @@ class FrostedScaffold extends HookWidget {
     // only samples pixels that were already painted behind it. This is the
     // same composition as channel navigation, so top-level headers blur their
     // content rather than only the fixed gradient.
-    return [
-      ...backdrop,
-      Padding(padding: bodyInsets, child: bodyMotion),
-      if (showAppBar) appBar,
+    final overlays = <Widget>[
+      appBar,
       if (foreground != null)
         Positioned.fill(
           child: Padding(
@@ -309,6 +312,34 @@ class FrostedScaffold extends HookWidget {
           ),
         ),
     ];
+    return [
+      ...backdrop,
+      Padding(padding: bodyInsets, child: bodyMotion),
+      if (yieldHeaderToLandscapeKeyboard &&
+          defaultTargetPlatform == TargetPlatform.iOS)
+        Positioned.fill(
+          child: MediaQuery.fromView(
+            view: View.of(context),
+            child: _LandscapeKeyboardOverlay(child: Stack(children: overlays)),
+          ),
+        )
+      else
+        ...overlays,
+    ];
+  }
+}
+
+class _LandscapeKeyboardOverlay extends StatelessWidget {
+  const _LandscapeKeyboardOverlay({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final hidden =
+        MediaQuery.orientationOf(context) == Orientation.landscape &&
+        MediaQuery.viewInsetsOf(context).bottom > 0;
+    return Offstage(offstage: hidden, child: child);
   }
 }
 
