@@ -1755,6 +1755,7 @@ mod postgres_tests {
             "media_publications",
             "search_outbox",
             "search_backfill",
+            "operator_listener_threads",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
