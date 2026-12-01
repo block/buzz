@@ -3930,8 +3930,9 @@ async fn validate_catalog_on(conn: &mut PgConnection) -> Result<()> {
 /// block deletion: schema changes ship before the code that writes them, so
 /// such a table has no rows yet. Coverage is enforced before merge instead:
 /// [`DeletionStore::validate_catalog`] stays exact, and
-/// `catalog_lists_every_migrated_tenant_table` runs it in CI against the fully
-/// migrated schema.
+/// `deletion_catalog_lists_every_tenant_table` and
+/// `migration_schema_deletion_catalog_lists_every_tenant_table` run it in CI
+/// against the desired-state and migrated schemas.
 ///
 /// Destructive transactions call this on their own transaction after taking
 /// the shared schema/destruction lock, so the validated surface cannot change

@@ -142,10 +142,21 @@ All in the PR that adds the table:
       [crates/buzz-db/TESTING.md](../crates/buzz-db/TESTING.md)). Most tests
       use desired state, which builds the catalog differently.
 
-Apply the migration before or with the release that lists the table. A relay
-or deletion executor running an older release skips the table, so do not ship
-writers of the table before deletion knows it. To keep a rollback target able
-to delete the table's rows, first ship a release that lists it in
+Roll out in this order. A deletion executor that runs an older release skips
+the table and leaves its rows, and a release before skip support blocks every
+request until it is upgraded.
+
+1. Apply the migration before or with the release that lists the table.
+2. Before any writer of the table ships, run a release that lists the table on
+   every deletion executor that can run, including a drain job pinned to its
+   own image. Or suspend the executors and wait until no run is in flight.
+3. Then ship the writers.
+4. Check it: write one row with the new writer, complete a deletion of that
+   community with the upgraded executor, and confirm the row is gone.
+
+The same rule applies on rollback while the table has rows: every executor
+that can run must list the table. To keep a rollback target able to delete
+the rows, first ship a release that lists the table in
 `PENDING_SCOPED_TABLES`; that release purges the table when it exists.
 
 An approved deletion binds the structural catalog frozen in its inventory. The
@@ -154,8 +165,9 @@ all live (except `RETIRING_SCOPED_TABLES`, below). A table that joins the
 catalog after approval is accepted when the executor's binary purges and
 verifies it (`EXPECTED_SCOPED_TABLES` or `PENDING_SCOPED_TABLES`), so an
 approval made before a migration, or by a release that did not list the
-table, still executes and purges the new table's rows. Any other added table
-is drift. The frozen manifest and digest are never rewritten.
+table, still executes and purges the new table's rows. A table no list names
+is not in the live catalog, so it is skipped, not drift. The frozen manifest
+and digest are never rewritten.
 
 #### Retiring a tenant-owned table
 
@@ -395,7 +407,7 @@ before the contract have already committed, so an old pod that restarts hits
 | Add `CHECK`, `UNIQUE`, or a narrower index | Old writes violate it, or an old `ON CONFLICT` target no longer matches an index | Deploy writers that satisfy it, backfill, then add it. Add a `CHECK` as `NOT VALID`, then `VALIDATE CONSTRAINT` in a later step. Keep every index an old `ON CONFLICT` names until no deployed code uses it |
 | Add an enum value that new code writes | Old code fails to decode the unknown variant | Deploy readers that accept the value, then deploy writers that produce it |
 | Drop a column, table, index, trigger, function, or FK | Old code reads it or relies on its side effect | Contract step only, after the release that stops relying on it is fully deployed |
-| Add a table with a `community_id` column | Nothing breaks: the old relay and deletion executor skip a table their deletion lists do not name. They also do not delete its rows, so no release may write the table before the deletion lists name it | Add the table to `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` in the PR that adds the migration (CI fails otherwise). To keep a rollback target able to delete its rows, first ship a release that lists it in `PENDING_SCOPED_TABLES`. For a tenant-owned table, only after the desired-state change in Rule 1 |
+| Add a table with a `community_id` column | With a release that skips unlisted tables, nothing breaks: the old relay and deletion executor skip the table and do not delete its rows, so follow the rollout order above before any writer ships. An older release that checks the catalog exactly blocks every deletion request until it is upgraded | Add the table to `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` in the PR that adds the migration (CI fails otherwise). To keep a rollback target able to delete its rows, first ship a release that lists it in `PENDING_SCOPED_TABLES`. For a tenant-owned table, only after the desired-state change in Rule 1 |
 | `SELECT *` or `RETURNING *` decoded by position | Column order differs between desired-state and migrated databases and changes when columns are added | Select named columns |
 
 #### Adding `NOT NULL` to a populated table
