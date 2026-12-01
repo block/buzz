@@ -84,7 +84,9 @@ Future<ShownMessageStore> openShownMessageStore() async {
 /// Stores written before the `w` subdirectory keep their watermarks beside
 /// the claim markers. [newestShown] reads both, and a won claim takes the
 /// newest it read as a floor, so those still count until newer ones replace
-/// them. A claim with no [newestShown] before it lists both too.
+/// them. A claim with no [newestShown] before it lists both too. Those
+/// stores wrote no accounting marker, so a lost claim for a message with one
+/// of their watermarks writes nothing.
 ///
 /// No lost claim lists the directory, and an uncapped one at or below the
 /// newest watermark this store last read for the community touches nothing
@@ -131,6 +133,12 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// there was no watermark, from its first [newestShown] on: only then has
   /// this store read any watermark kept beside the claim markers.
   final _floor = <String, int?>{};
+
+  /// The messages with a watermark beside the claim markers, from an older
+  /// store, when [newestShown] last read each community. That store wrote no
+  /// accounting marker for a capped watermark, so a lost claim for one of
+  /// these writes nothing: its watermark is already there.
+  final _beside = <String, Set<String>>{};
 
   static const _maxMarkerSeconds = 999999999999;
 
@@ -215,18 +223,26 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   }
 
   /// The watermarks of [directory], and with [everything] also the markers
-  /// beside them, where older stores kept their watermarks too.
+  /// beside them, where older stores kept their watermarks too. Those are
+  /// listed first: a concurrent wake may delete one after writing a newer
+  /// watermark into the subdirectory, which this listing then still sees.
   Future<List<({String kind, int seconds, File file})>> _listed(
     Directory directory, {
     required bool everything,
-  }) async => [
-    ...await _markers(_watermarks(directory)),
-    if (everything) ...await _markers(directory),
-  ];
+  }) async {
+    final beside = everything ? await _markers(directory) : const [];
+    return [...await _markers(_watermarks(directory)), ...beside];
+  }
 
   @override
   Future<DateTime?> newestShown(String community) async {
-    final all = await _listed(_directory(community), everything: true);
+    final directory = _directory(community);
+    final all = await _listed(directory, everything: true);
+    _beside[community] = {
+      for (final marker in all)
+        if (marker.kind == 'w' && marker.file.parent.path == directory.path)
+          marker.file.uri.pathSegments.last.substring(15),
+    };
     final newest = _newest(all);
     _floor[community] = newest;
     _pruneBudget[community] = maxPrunedPerWake;
@@ -269,6 +285,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       // At or below the newest watermark, the first claim's watermark could
       // not raise it, so it doesn't matter whether there is one.
       if (!capped && floor != null && created <= floor) return false;
+      if (_beside[community]?.contains(eventId) ?? false) return false;
       try {
         if (capped) {
           await accounted.create(exclusive: true);

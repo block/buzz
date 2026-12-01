@@ -196,6 +196,30 @@ void main() {
       });
     }
 
+    for (final replay in const [Duration(minutes: 6), Duration(minutes: 13)]) {
+      test('${replay.inMinutes} minutes after a store written before '
+          'watermarks had their own directory claimed it writes nothing and '
+          'does not move the watermark', () async {
+        final community = Directory(
+          '${directory.path}/${sha256.convert('community'.codeUnits)}',
+        )..createSync();
+        File('${community.path}/c-${_name(ahead, 1)}').createSync();
+        File('${community.path}/w-${_name(now, 1)}').createSync();
+        Set<String> files() => {
+          for (final entry in directory.listSync(recursive: true))
+            if (entry is File) entry.path,
+        };
+        final before = files();
+        final wake = at(replay);
+        expect(await wake.newestShown('community'), now);
+        expect(await wake.claim('community', _id(1), ahead), isFalse);
+        expect(files(), before);
+        final next = at(replay);
+        expect(await next.newestShown('community'), now);
+        expect(await next.claim('community', _id(2), unseen), isTrue);
+      });
+    }
+
     test(
       'after the app recorded it does not move the watermark again',
       () async {
