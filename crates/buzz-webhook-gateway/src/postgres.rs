@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 10] = [
+const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -25,7 +25,6 @@ const GATEWAY_TABLES: [&str; 10] = [
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
     "webhook_gateway_agent_bindings",
-    "webhook_gateway_signed_messages",
 ];
 
 pub struct PostgresStore {
@@ -106,19 +105,14 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        let messages: i64 = sqlx::query_scalar(
-            "WITH expired AS (
-                 DELETE FROM webhook_gateway_messages WHERE state <> 'queued' AND completed_at < $1
-                 RETURNING integration_id, delivery_id, subscription_id
-             ), cleaned AS (
-                 DELETE FROM webhook_gateway_signed_messages s USING expired e
-                 WHERE (s.integration_id,s.delivery_id,s.subscription_id) =
-                       (e.integration_id,e.delivery_id,e.subscription_id)
-             ) SELECT count(*) FROM expired",
+        let messages = sqlx::query(
+            "DELETE FROM webhook_gateway_messages
+             WHERE state <> 'queued' AND completed_at < $1",
         )
         .bind(cutoff)
-        .fetch_one(&self.pool)
-        .await?;
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         let tombstones = sqlx::query(
             "DELETE FROM webhook_gateway_subscriptions
              WHERE deleted_at IS NOT NULL AND deleted_at < $1",
@@ -151,7 +145,7 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        Ok(proofs + deliveries + messages as u64 + tombstones + operations + secrets + groups)
+        Ok(proofs + deliveries + messages + tombstones + operations + secrets + groups)
     }
 }
 
