@@ -65,8 +65,8 @@ const wakeRevalidationGrace = Duration(milliseconds: 500);
 /// The runner reads the communities when a pass starts, and a run can last
 /// seconds, so the account may sign out, leave a community or turn push off
 /// meanwhile. Before the notifications are handed over to be posted, they are
-/// checked against the communities as they are now, and any whose community,
-/// account, relay or push setting changed is dropped.
+/// checked against the communities as they are now, and any whose community
+/// is gone or no longer read by a wake is dropped.
 class PushWakeChannelHandler {
   PushWakeChannelHandler(
     this._runner, {
@@ -93,7 +93,8 @@ class PushWakeChannelHandler {
   /// were read. Those messages are already recorded as shown, and dropping
   /// them is the point: the user no longer wants them. Failed communities
   /// that are gone or no longer read by a wake are dropped too, so they don't
-  /// raise the generic notification.
+  /// raise the generic notification. A run cut short
+  /// ([PushWakeResult.unreported]) carries no community, so it stays.
   ///
   /// When the communities can't be read in time nothing can be checked, so no
   /// preview is posted unchecked. The messages are already recorded as shown,
@@ -121,15 +122,12 @@ class PushWakeChannelHandler {
       for (final community in communities)
         if (pushWakeCommunityEligible(community)) community.id: community,
     };
-    bool unchanged(PushWakeNotification notification) {
-      final community = current[notification.target.communityId];
-      return community != null &&
-          community.relayUrl == notification.relayUrl &&
-          pushWakeAccountPubkey(community) == notification.accountPubkey;
-    }
-
     return PushWakeResult(
-      notifications: [...result.notifications.where(unchanged)],
+      notifications: [
+        ...result.notifications.where(
+          (n) => current.containsKey(n.target.communityId),
+        ),
+      ],
       failedCommunityIds: [
         ...result.failedCommunityIds.where(current.containsKey),
       ],

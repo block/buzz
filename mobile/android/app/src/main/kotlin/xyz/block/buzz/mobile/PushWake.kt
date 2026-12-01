@@ -47,7 +47,7 @@ internal object PushWake {
      * instead of letting the watchdog end it after messages were recorded as
      * shown but before they were posted.
      */
-    const val RESULT_RESERVE_MS = 1_000L
+    const val RESULT_RESERVE_MS = 1_500L
     private const val ENTRYPOINT = "androidPushWakeMain"
     private const val CHANNEL = "buzz/push_wake"
 

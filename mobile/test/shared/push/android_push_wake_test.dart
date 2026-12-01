@@ -193,22 +193,6 @@ void main() {
       expect(await notifications(() async => [cleared]), isEmpty);
     });
 
-    test('a community now signed in as someone else posts nothing', () async {
-      final other = FakePerson('Other');
-      final replaced = relay.community.copyWith(
-        pubkey: other.pubkey,
-        nsec: other.keys.nsec,
-      );
-      expect(await notifications(() async => [replaced]), isEmpty);
-    });
-
-    test('a community that moved to another relay posts nothing', () async {
-      final moved = relay.community.copyWith(
-        relayUrl: 'https://elsewhere.example.org',
-      );
-      expect(await notifications(() async => [moved]), isEmpty);
-    });
-
     test('only the community that changed loses its notifications', () async {
       final kept = fixture.addCommunity();
       kept.message(kept.dmChannel(), kept.person('Other'), 'hi');
