@@ -105,8 +105,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
   most 2,000 of the person's mentions.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only the 512 most recently engaged threads for a stale
-  one. An older thread's stale row is put right by its next write, or by a
-  read that names it.
+  one. For a person on more than 512 threads, an older thread whose row is
+  stale (its write was lost, the row exists) stays stale until its next
+  write, or a read that names it. A thread on the list only because it is
+  muted or flagged unread has no engagement time and is checked last. This is
+  the same loss as the lost-write limits above.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
@@ -148,7 +151,9 @@ next reads the feed.
    replied to in or were tagged in. It works in windows of at most one hour
    and 5,000 messages that each commit, respects community deletion, never
    moves a read position or an engagement time backward, and ends with a
-   validation query that returns `0|0`. Stop and rerun it freely.
+   validation query that returns `0|0`. Stop and rerun it freely until
+   clients use the API, and never after: a rerun would undo a person's move
+   of their read position back in a thread they replied in.
 2. `buzz-admin warm-activity`, once per community. It builds every
    conversation's row and the row of every thread with a reply in the last 30
    days, in the batches a read uses, and rebuilds only rows that are missing or
@@ -189,8 +194,16 @@ take pending approvals back through operator review before rollout, and do not
 rewrite them.
 
 Roll out disabled-by-default to controlled accounts after agent and human live
-acceptance. Disabling the API unmounts it and leaves the tables in place, and the shared
-rows are still kept up to date. v1 clients lose access to read state and keep their unsent intents until it
+acceptance. Disabling the API unmounts it and leaves the tables in place. It
+also stops the background writer (On a message, above), so the shared rows
+and people's own rows fall behind while it is off; mention rows are still
+written. A read repairs a missed message only within the 15-minute window
+above, so before re-enabling after more than 15 minutes run
+`buzz-admin warm-activity` for each community to bring the shared rows up to
+date. Nothing rebuilds people's own rows for messages sent while it was off:
+authors may see those messages as unread, and threads they pulled people into
+are missing from those people's lists until their next reply (Limits). v1
+clients lose access to read state and keep their unsent intents until it
 returns. Neither setting changes NIP-RS state or how NIP-RS requests are
 processed. While enabled, v1 requests count against the signer's existing
 API-call quota and share the existing writer database pool with other relay
