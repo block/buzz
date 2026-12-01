@@ -182,7 +182,7 @@ class VoiceNoteComposerRecorder extends HookConsumerWidget {
                 curve: Curves.easeOutCubic,
                 builder: (context, turns, child) =>
                     Transform.rotate(angle: turns * 2 * math.pi, child: child),
-                child: const Icon(BuzzIcons.plus, size: 22),
+                child: const Icon(BuzzIcons.plus, size: 24),
               ),
             ),
           )

@@ -130,7 +130,7 @@ class _IosEmptyComposerActions extends StatelessWidget {
               padding: EdgeInsets.zero,
               icon: Icon(
                 action.$2,
-                size: defaultTargetPlatform == TargetPlatform.android ? 22 : 20,
+                size: defaultTargetPlatform == TargetPlatform.android ? 24 : 20,
               ),
               onPressed: enabled ? action.$3 : null,
             ),

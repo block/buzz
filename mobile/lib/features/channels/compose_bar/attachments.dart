@@ -560,7 +560,7 @@ class _AttachmentTrigger extends StatelessWidget {
             _AttachmentSurface.menu => BuzzIcons.x,
             _AttachmentSurface.photos ||
             _AttachmentSurface.camera => BuzzIcons.chevronLeft,
-          }, size: 22),
+          }, size: 24),
           onPressed: enabled
               ? () => _runComposerAction(() => onTap(context))
               : null,

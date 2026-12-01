@@ -38,7 +38,7 @@ class _SendButton extends StatelessWidget {
               )
             : Icon(
                 BuzzIcons.arrowUp,
-                size: 18,
+                size: defaultTargetPlatform == TargetPlatform.android ? 24 : 18,
                 color: context.colors.onPrimary,
               ),
       ),
