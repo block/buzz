@@ -56,9 +56,11 @@ establish individual ownership.
 ```
 
 A successful PUT returns the saved settings, revision, `has_secret`, and
-`delivery_url`. GitHub and PagerDuty registrations require a secret on creation.
-On an edit, omit it to keep the current secret or supply a replacement to rotate
-immediately. For each edit use a new operation ID and a higher revision. To retry
+`delivery_url`. GitHub registrations require a secret on creation. PagerDuty
+generates its secret after you add the webhook URL, so create the registration
+without one and send the secret in the next revision. On an edit, omit it to
+keep the current secret or supply a replacement to rotate immediately. For each
+edit use a new operation ID and a higher revision. To retry
 the same operation, keep the body and integration UUID and issue a new proof
 (use a unique nonce tag for same-second retries). The gateway rejects a reused
 proof with 401, a different signer with 403, and a conflicting registration or
