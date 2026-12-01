@@ -26,6 +26,25 @@ pub(crate) async fn revoke_banned_issuer_invites(
     Ok(())
 }
 
+/// Durably revoke the invites of members who just lost the owner or admin role,
+/// so re-promotion does not revive them. The caller holds the admission lock
+/// and calls this after the role change or removal, in the same transaction.
+pub(crate) async fn revoke_former_admin_invites(
+    tx: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkeys: &[String],
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE relay_invites SET revoked_at = clock_timestamp() \
+         WHERE community_id = $1 AND revoked_at IS NULL AND created_by = ANY($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkeys)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// Durably revoke an agent's invites when its newly verified owner is actively banned.
 /// Timeouts block admission temporarily but never durably revoke invites.
 pub(crate) async fn revoke_restricted_agent_invites(

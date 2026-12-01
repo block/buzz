@@ -105,7 +105,7 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
                 .await
                 .unwrap();
         }
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &issuer,
@@ -195,9 +195,15 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
 async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker() {
     for timeout in [false, true] {
         let (pool, community, issuer, _) = fixture().await;
-        let invite = mint_relay_invite(&pool, community, &issuer, InviteExpiry::After(3600), None)
-            .await
-            .unwrap();
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .unwrap();
         for key in [[1; 32], [4; 32]] {
             crate::user::ensure_user(&pool, community, &key)
                 .await
@@ -206,7 +212,7 @@ async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker(
         crate::user::set_agent_owner(&pool, community, &[4; 32], &[1; 32])
             .await
             .unwrap();
-        let agent_invite = mint_relay_invite(
+        let agent_invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &hex::encode([4; 32]),

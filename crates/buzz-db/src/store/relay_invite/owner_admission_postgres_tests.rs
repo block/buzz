@@ -8,7 +8,7 @@ async fn failed_policy_evidence_rolls_back_verified_owner_and_membership() {
     let community = postgres_tests::make_test_community(&pool).await;
     let claimant = postgres_tests::test_pubkey();
     let owner = postgres_tests::test_pubkey();
-    let invite = mint_relay_invite(
+    let invite = crate::test_support::mint_issued_invite(
         &pool,
         community,
         &postgres_tests::test_pubkey(),
@@ -63,7 +63,7 @@ async fn successful_claim_reports_only_committed_user_creation() {
     let community = postgres_tests::make_test_community(&pool).await;
     let claimant = postgres_tests::test_pubkey();
     let owner = postgres_tests::test_pubkey();
-    let invite = mint_relay_invite(
+    let invite = crate::test_support::mint_issued_invite(
         &pool,
         community,
         &postgres_tests::test_pubkey(),
@@ -140,7 +140,7 @@ async fn issuer_timeout_denies_temporarily_without_revoking_invite() {
     let community = postgres_tests::make_test_community(&pool).await;
     let issuer = postgres_tests::test_pubkey();
     let claimant = postgres_tests::test_pubkey();
-    let invite = mint_relay_invite(
+    let invite = crate::test_support::mint_issued_invite(
         &pool,
         community,
         &issuer,

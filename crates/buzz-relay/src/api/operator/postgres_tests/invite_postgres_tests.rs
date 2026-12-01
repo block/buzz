@@ -131,6 +131,7 @@ mod postgres_tests {
         let json = read_json(response).await;
         assert_eq!(json["max_uses"], 5);
         assert_eq!(json["uses_remaining"], 5);
+        let admin_code = json["code"].as_str().expect("code").to_owned();
 
         // Membership is required here, so a permanent link needs confirming.
         assert_eq!(
@@ -177,6 +178,24 @@ mod postgres_tests {
         assert_eq!(
             claim(&state, &host, &Keys::generate(), &code).await,
             StatusCode::OK
+        );
+        // The admin's link stops working once they are demoted, and stays revoked.
+        for role in ["member", "admin"] {
+            state
+                .db
+                .update_relay_member_role(
+                    community,
+                    &admin.public_key().to_hex(),
+                    role,
+                    &state.relay_keypair,
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("change admin role");
+        }
+        assert_eq!(
+            claim(&state, &host, &Keys::generate(), &admin_code).await,
+            StatusCode::FORBIDDEN
         );
 
         // A restricted admin keeps the role but can no longer mint.

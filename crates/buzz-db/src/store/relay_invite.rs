@@ -91,7 +91,9 @@ pub use manage::{
     list_relay_invites, revoke_relay_invite, InviteSelector, InviteStatus, InviteSummary,
     RevokedInvite, MAX_INVITE_LIST_LIMIT,
 };
-pub(crate) use revocation::{revoke_banned_issuer_invites, revoke_restricted_agent_invites};
+pub(crate) use revocation::{
+    revoke_banned_issuer_invites, revoke_former_admin_invites, revoke_restricted_agent_invites,
+};
 
 /// Outcome of a v2 invite claim. Expected invalid/expired/exhausted states are
 /// typed variants so the relay layer can map them to distinct HTTP responses
@@ -436,10 +438,10 @@ fn log_claim_outcome(
 /// the invite table on a busy deployment.
 const RETENTION_SWEEP_BATCH_SIZE: i64 = 1_000;
 
-/// Delete one bounded batch of invite rows expired before `cutoff`.
+/// Delete one bounded batch of invite rows expired or revoked before `cutoff`.
 ///
-/// The relay calls this from its leader-only periodic tick. Ordering by the
-/// expiry index makes old rows drain first without turning cleanup into an
+/// The relay calls this from its leader-only periodic tick. Each arm reads its
+/// own index in order, so old rows drain first without turning cleanup into an
 /// unbounded transaction.
 pub async fn reap_expired_relay_invites(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64> {
     let mut connection = crate::observability::acquire_writer(
@@ -451,11 +453,22 @@ pub async fn reap_expired_relay_invites(pool: &PgPool, cutoff: DateTime<Utc>) ->
     // read only narrows candidates; admission below is the write authority.
     // Exclude fenced tenants so they cannot fill the LIMIT page.
     let candidates = sqlx::query(
-        "SELECT invite.community_id, invite.id FROM relay_invites invite \
-         JOIN communities community ON community.id = invite.community_id \
-         WHERE invite.expires_at < $1 AND community.deletion_state = 'active' \
-           AND community.deleted_at IS NULL \
-         ORDER BY invite.expires_at LIMIT $2",
+        "SELECT community_id, id FROM (\
+           (SELECT invite.community_id, invite.id, invite.expires_at AS eligible_at \
+            FROM relay_invites invite \
+            JOIN communities community ON community.id = invite.community_id \
+            WHERE invite.expires_at < $1 AND community.deletion_state = 'active' \
+              AND community.deleted_at IS NULL \
+            ORDER BY invite.expires_at LIMIT $2) \
+           UNION ALL \
+           (SELECT invite.community_id, invite.id, invite.revoked_at AS eligible_at \
+            FROM relay_invites invite \
+            JOIN communities community ON community.id = invite.community_id \
+            WHERE invite.revoked_at < $1 AND community.deletion_state = 'active' \
+              AND community.deleted_at IS NULL \
+            ORDER BY invite.revoked_at LIMIT $2)\
+         ) candidate \
+         GROUP BY community_id, id ORDER BY MIN(eligible_at), community_id, id LIMIT $2",
     )
     .bind(cutoff)
     .bind(RETENTION_SWEEP_BATCH_SIZE)
@@ -482,7 +495,8 @@ pub async fn reap_expired_relay_invites(pool: &PgPool, cutoff: DateTime<Utc>) ->
         "relay_invite_reap",
         |id, mut tx| async move {
             let result = sqlx::query(
-                "DELETE FROM relay_invites WHERE community_id = $1 AND id = ANY($2) AND expires_at < $3",
+                "DELETE FROM relay_invites WHERE community_id = $1 AND id = ANY($2) \
+                 AND (expires_at < $3 OR revoked_at < $3)",
             )
             .bind(id)
             .bind(&ids_by_community[&id])
@@ -662,6 +676,22 @@ pub async fn claim_relay_invite_with_owner(
     let issuer_bytes = hex::decode(&issuer)
         .map_err(|_| crate::DbError::InvalidData("invalid invitation issuer".into()))?;
     if has_revoking_restriction(tx.conn(), community, &issuer_bytes, legacy_admission).await? {
+        persist_claim_revocation(tx.conn(), community, invite_id).await?;
+        tx.commit().await?;
+        log_claim_outcome(
+            community,
+            Some(invite_id),
+            "revoked",
+            max_uses,
+            Some(use_count),
+        );
+        return Ok(MembershipWrite::unchanged(ClaimOutcome::Revoked.into()));
+    }
+    // An issuer who is no longer an owner or admin loses their invites, as a
+    // ban does; the role writers revoke eagerly, this catches older rows.
+    if !crate::relay_members::is_admin(
+        crate::relay_members::lock_member_role(tx.conn(), community, &issuer).await?,
+    ) {
         persist_claim_revocation(tx.conn(), community, invite_id).await?;
         tx.commit().await?;
         log_claim_outcome(
@@ -1050,7 +1080,7 @@ mod postgres_tests {
             .id;
         quiesce(&db, &host, community).await;
 
-        let error = mint_relay_invite(
+        let error = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1077,7 +1107,7 @@ mod postgres_tests {
         let community = make_test_community(&pool).await;
         let first = test_pubkey();
         let second = test_pubkey();
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1154,7 +1184,7 @@ mod postgres_tests {
         let community = make_test_community(&pool).await;
         let first = test_pubkey();
         let second = test_pubkey();
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1209,7 +1239,7 @@ mod postgres_tests {
         let pool = setup_pool().await;
         let community_a = make_test_community(&pool).await;
         let community_b = make_test_community(&pool).await;
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community_a,
             &test_pubkey(),
@@ -1268,7 +1298,7 @@ mod postgres_tests {
     async fn retention_sweep_deletes_only_invites_older_than_cutoff() {
         let pool = setup_pool().await;
         let community = make_test_community(&pool).await;
-        let old = mint_relay_invite(
+        let old = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1277,7 +1307,7 @@ mod postgres_tests {
         )
         .await
         .expect("mint old invite");
-        let recent = mint_relay_invite(
+        let recent = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1334,10 +1364,15 @@ mod postgres_tests {
             .expect("migrate permanent invite database");
         let pool = db.pool.clone();
         let community = make_test_community(&pool).await;
-        let permanent =
-            mint_relay_invite(&pool, community, &test_pubkey(), InviteExpiry::Never, None)
-                .await
-                .expect("mint permanent invite");
+        let permanent = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &test_pubkey(),
+            InviteExpiry::Never,
+            None,
+        )
+        .await
+        .expect("mint permanent invite");
         assert_eq!(permanent.expires_at, None);
 
         for cutoff in [Utc::now(), Utc::now() + chrono::Duration::days(365 * 100)] {
@@ -1426,7 +1461,7 @@ mod postgres_tests {
     async fn unlimited_invites_count_each_new_member() {
         let pool = setup_pool().await;
         let community = make_test_community(&pool).await;
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),
@@ -1466,7 +1501,7 @@ mod postgres_tests {
         let pool = setup_pool().await;
         let community = make_test_community(&pool).await;
         let pubkey = test_pubkey();
-        let invite = mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &test_pubkey(),

@@ -755,7 +755,7 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
     let community = CommunityId::from_uuid(community);
     let issuer = hex::encode([1u8; 32]);
     let mint = |max_uses| {
-        mint_relay_invite(
+        crate::test_support::mint_issued_invite(
             &pool,
             community,
             &issuer,
@@ -798,9 +798,15 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
         ClaimOutcome::Exhausted
     );
 
-    let permanent = mint_relay_invite(&pool, community, &issuer, InviteExpiry::Never, None)
-        .await
-        .unwrap();
+    let permanent = crate::test_support::mint_issued_invite(
+        &pool,
+        community,
+        &issuer,
+        InviteExpiry::Never,
+        None,
+    )
+    .await
+    .unwrap();
     let stored: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT expires_at FROM relay_invites WHERE id = $1")
             .bind(permanent.invite_id)

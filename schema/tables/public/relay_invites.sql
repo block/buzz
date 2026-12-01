@@ -22,3 +22,5 @@ CREATE TABLE relay_invites (
 );
 
 CREATE INDEX relay_invites_expires_at_idx ON relay_invites (expires_at);
+CREATE INDEX relay_invites_revoked_at_idx ON relay_invites (revoked_at)
+    WHERE revoked_at IS NOT NULL;

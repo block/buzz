@@ -184,7 +184,7 @@ async fn relay_invite_writers_require_application_admission() {
     let (db, communities) = fixture().await;
     for community in &communities[1..] {
         assert_fenced(
-            super::relay_invite::mint_relay_invite(
+            crate::test_support::mint_issued_invite(
                 &db.pool,
                 *community,
                 &"e".repeat(64),
@@ -208,7 +208,7 @@ async fn relay_invite_writers_require_application_admission() {
             .expect_err("invite claim must reject before row lock"),
         );
     }
-    super::relay_invite::mint_relay_invite(
+    crate::test_support::mint_issued_invite(
         &db.pool,
         communities[0],
         &"e".repeat(64),
@@ -859,11 +859,12 @@ async fn invite_sweep_admits_active_tenant_and_skips_quiescing_tenant() {
         .await
         .expect("seed invite");
     }
-    assert_eq!(
+    // Other tests' expired or revoked rows share the table, so count per tenant.
+    assert!(
         super::relay_invite::reap_expired_relay_invites(&db.pool, cutoff)
             .await
-            .unwrap(),
-        1
+            .unwrap()
+            >= 1
     );
     for (community, expected) in [(communities[0], 0), (communities[1], 1)] {
         let count: i64 =

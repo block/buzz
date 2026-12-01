@@ -343,6 +343,7 @@ async fn delete_member_with_acceptances(
         .bind(&removed)
         .execute(tx.conn())
         .await?;
+    crate::relay_invite::revoke_former_admin_invites(tx.conn(), community, &removed).await?;
     Ok(true)
 }
 
@@ -362,6 +363,7 @@ pub async fn remove_relay_member(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -407,6 +409,7 @@ pub async fn remove_relay_member_if_role(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -452,6 +455,7 @@ pub async fn update_relay_member_role(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
         "UPDATE relay_members SET role = $1, updated_at = now() \
          WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
@@ -462,6 +466,14 @@ pub async fn update_relay_member_role(
     .execute(tx.conn())
     .await?;
     let updated = result.rows_affected() > 0;
+    if updated && !is_admin(Some(new_role.to_owned())) {
+        crate::relay_invite::revoke_former_admin_invites(
+            tx.conn(),
+            community,
+            &[pubkey.to_owned()],
+        )
+        .await?;
+    }
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
@@ -530,6 +542,7 @@ async fn lock_owner_mutation_admission(
     mode: OwnerMutationMode,
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
+    crate::relay_invite::lock_admission(tx, community).await?;
     // `FOR NO KEY UPDATE` still serializes with archive (`FOR NO KEY UPDATE`),
     // unarchive and deletion admission (`FOR UPDATE`), but not with the
     // `FOR KEY SHARE` that reference checks take. A membership
@@ -959,15 +972,16 @@ pub async fn transfer_ownership(
     .execute(&mut *tx)
     .await?;
 
-    // 6. Demote all other owners to member (not admin).
-    sqlx::query(
+    // 6. Demote all other owners to member (not admin), revoking their invites.
+    let demoted: Vec<String> = sqlx::query_scalar(
         "UPDATE relay_members SET role = 'member', updated_at = now() \
-         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2",
+         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2 RETURNING pubkey",
     )
     .bind(community.as_uuid())
     .bind(&pubkey)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::relay_invite::revoke_former_admin_invites(&mut tx, community, &demoted).await?;
 
     let tx = crate::AdmittedTx::admit(
         tx,
@@ -3291,7 +3305,7 @@ mod postgres_tests {
         let _ = claim_relay_membership(&pool, community, &member, "member", Some(&first), &keys)
             .await
             .expect("add member");
-        let invite = crate::relay_invite::mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &owner,
@@ -3368,7 +3382,7 @@ mod postgres_tests {
         let (community, owner) = owned_community(&pool).await;
         let member = test_pubkey();
         let keys = nostr::Keys::generate();
-        let invite = crate::relay_invite::mint_relay_invite(
+        let invite = crate::test_support::mint_issued_invite(
             &pool,
             community,
             &owner,

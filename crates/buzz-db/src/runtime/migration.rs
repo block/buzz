@@ -1063,6 +1063,9 @@ mod postgres_tests {
             .sql
             .as_str()
             .contains("ALTER TABLE relay_invites ALTER COLUMN expires_at DROP NOT NULL"));
+        assert!(migrations[111].sql.as_str().contains(
+            "CREATE INDEX relay_invites_revoked_at_idx ON relay_invites (revoked_at)\n    WHERE revoked_at IS NOT NULL;"
+        ));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
