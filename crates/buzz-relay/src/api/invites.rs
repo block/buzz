@@ -62,6 +62,7 @@ const CLAIM_RATE_LIMIT: u32 = 10;
 pub(crate) const CLAIM_RATE_CACHE_CAPACITY: u64 = 10_000;
 
 /// Refusal for an invite that never expires on a relay that requires membership.
+/// Buzz matches this exact text to offer the confirmation, so keep it stable.
 pub(crate) const NEVER_EXPIRES_REFUSAL: &str =
     "invites that never expire are not allowed on relays that require membership";
 
@@ -1245,7 +1246,10 @@ mod postgres_tests {
                 .expect("body");
             let json: Value = serde_json::from_slice(&bytes).expect("json");
             if expected == StatusCode::FORBIDDEN {
-                assert_eq!(json["error"], super::NEVER_EXPIRES_REFUSAL);
+                assert_eq!(
+                    json["error"],
+                    "invites that never expire are not allowed on relays that require membership"
+                );
             } else {
                 assert_eq!(json["expires_at"], Value::Null, "{json}");
             }
