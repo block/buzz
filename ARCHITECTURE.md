@@ -473,7 +473,7 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `reaction.rs` | Reaction storage and retrieval |
 | `thread.rs` | Thread/reply tracking |
 | `user.rs` | User profile storage |
-| `outbox.rs` | Generic transactional outbox: enqueue in an admitted transaction, leased claims, claim-fenced finish, prune |
+| `outbox.rs` | Generic transactional outbox: enqueue in an admitted transaction, scope scans, scope-keyed leased claims, lease-fenced finish, scope-keyed prune |
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
@@ -613,20 +613,32 @@ events (indexing is the `search_tsv` generated column on the `events` insert).
 
 Runs the generic transactional outbox in `buzz-db` (`store/outbox.rs`). A
 writer queues an item in the admitted transaction that makes the change, so
-the change and its follow-up work commit together. A `Worker` for one kind
-claims due items with a lease, runs its `Handler`, and records the outcome:
-done (deleted, or kept as a record that holds its dedup key), retry with
-jittered exponential backoff, or fail. A claim fails items that expired or
-used every attempt. A finish changes an item only while its claim still holds
-it, so a worker whose lease ended changes nothing. Delivery is at least once.
-Each `Policy` sets a kind's batch, lease, poll interval, backoff and record
-retention; the worker prunes old records itself.
+the change and its follow-up work commit together. Every item belongs to one
+scope, a community and channel, and its dedup key is unique within that
+channel and kind.
 
-Every claim, finish and prune runs under community admission, one community
-at a time, so a community whose deletion has started is skipped and its rows
-go with the deletion purge. The crate has no SQL: `Queue` is the storage
-seam, and `buzz_db::Db` implements it. Metrics:
-`buzz_outbox_items_total{kind,outcome}` and `buzz_outbox_age_seconds{kind}`.
+A `Worker` for one kind scans for scopes with due items, the one read across
+scopes, and claims up to one batch from them in turn, each claim keyed by its
+scope. It runs its `Handler` on every item of the batch at once, so the batch
+size is also the handler concurrency, and records each outcome: done
+(deleted, or kept as a record that holds its dedup key), retry with jittered
+exponential backoff, defer (due again later on the same attempt), or fail. A
+claim fails items that expired or used every attempt. The worker abandons
+handlers shortly before the lease ends and retries their items. A finish
+locks the item and changes it only while its claim still holds it and the
+lease has not ended by the database clock at that moment, so a worker whose
+lease ended changes nothing, whether or not another claim took the item.
+Delivery is at least once. Each `Policy` sets a kind's batch, lease, poll
+interval, backoff and record retention, with floors on every interval; the
+worker prunes old records itself, one scope at a time.
+
+Every claim, finish and prune runs under community admission, so a community
+whose deletion has started is refused and its rows go with the deletion
+purge. The scans apply no admission; the worker skips a community whose
+claims come back empty for a poll interval, so its rows cannot hide other
+scopes. The crate has no SQL: `Queue` is the storage seam, and `buzz_db::Db`
+implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
+`buzz_outbox_age_seconds{kind}`.
 
 **Does NOT:** run in the relay yet. The existing per-feature outboxes keep
 their own tables until each moves here in its own change.

@@ -3,34 +3,49 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use buzz_core::CommunityId;
 use buzz_db::outbox::MAX_BATCH;
+use futures_util::future::join_all;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{AbandonReason, DbError, Finished, Handler, Outcome, Policy, Queue};
+use crate::{
+    AbandonReason, ClaimedItem, DbError, Finish, Finished, Handler, Outcome, Policy, Queue,
+};
 
-/// Prune calls one prune pass makes at most, so a large backlog of old
+/// Scope scans one prune pass makes at most, so a large backlog of old
 /// records is removed over several passes instead of blocking the worker.
-const PRUNE_CALLS_PER_PASS: usize = 10;
+const PRUNE_ROUNDS_PER_PASS: usize = 10;
+
+/// Scopes one tick, or one prune round, reads at most.
+const SCOPES_PER_TICK: i64 = 16;
+
+/// Communities a worker skips at once.
+const MAX_SKIPPED: usize = 256;
 
 /// Counts of how the claims of one [`Worker::tick`] ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickReport {
-    /// Items the claim leased.
+    /// Items the claims leased.
     pub claimed: usize,
     /// Items done.
     pub done: usize,
     /// Items set to retry later.
     pub retried: usize,
+    /// Items the handler deferred.
+    pub deferred: usize,
     /// Items released unattempted because the worker is stopping.
     pub released: usize,
     /// Items failed by the handler or because their attempts ran out.
     pub failed: usize,
-    /// Due items the claim failed as expired or exhausted.
+    /// Due items the claims failed as expired or exhausted.
     pub abandoned: usize,
     /// Items whose claim was lost before they finished.
     pub lost: usize,
+    /// Whether more due items may be waiting: the tick took items, and the
+    /// batch ran out or a scope or the scan filled its limit.
+    pub more: bool,
 }
 
 /// Claims and handles the due items of one kind until it is cancelled.
@@ -39,16 +54,20 @@ pub struct Worker<Q, H> {
     handler: H,
     policy: Policy,
     wake: Arc<Notify>,
+    /// Communities whose claims came back empty, skipped until the instant
+    /// beside each, so a fenced community's rows cannot hide other scopes.
+    skipped: Vec<(CommunityId, Instant)>,
 }
 
 impl<Q: Queue, H: Handler> Worker<Q, H> {
-    /// A worker for `policy.kind`.
+    /// A worker for `policy.kind`, running `policy.normalized()`.
     pub fn new(queue: Q, handler: H, policy: Policy) -> Self {
         Self {
             queue,
             handler,
-            policy,
+            policy: policy.normalized(),
             wake: Arc::new(Notify::new()),
+            skipped: Vec::new(),
         }
     }
 
@@ -59,10 +78,10 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         Arc::clone(&self.wake)
     }
 
-    /// Run until `shutdown` is cancelled. A batch in progress when it is
-    /// cancelled releases its unattempted items, and the item being handled
-    /// finishes first.
-    pub async fn run(self, shutdown: CancellationToken) {
+    /// Run until `shutdown` is cancelled. Items of a batch not yet started
+    /// when it is cancelled are released; started ones finish, at the latest
+    /// shortly before their lease ends.
+    pub async fn run(mut self, shutdown: CancellationToken) {
         let mut db_failures: u32 = 0;
         let mut next_prune = Instant::now();
         while !shutdown.is_cancelled() {
@@ -73,13 +92,9 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
             match self.tick(&shutdown).await {
                 Ok(report) => {
                     db_failures = 0;
-                    // A full batch may have more due items behind it.
-                    if report.claimed + report.abandoned
-                        >= usize::try_from(self.batch()).unwrap_or(usize::MAX)
-                    {
-                        continue;
+                    if !report.more {
+                        self.idle(self.policy.poll_interval, &shutdown, true).await;
                     }
-                    self.idle(self.policy.poll_interval, &shutdown, true).await;
                 }
                 Err(error) => {
                     db_failures = db_failures.saturating_add(1);
@@ -92,55 +107,93 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         }
     }
 
-    /// Claim one batch, handle each item and record its outcome. Fails on
-    /// the first database error; items not yet finished then wait out their
-    /// lease and are claimed again.
-    pub async fn tick(&self, shutdown: &CancellationToken) -> Result<TickReport, DbError> {
+    /// Find scopes with due items, claim up to one batch across them in
+    /// turn, run the handler on every claimed item at once, and record each
+    /// outcome.
+    ///
+    /// Handlers run until shortly before the lease ends, measured from just
+    /// before the first claim; a handler still running then is abandoned
+    /// and its item retried. On a database error the items already claimed
+    /// are still run and finished, then the first error is returned; items
+    /// a failed finish left behind wait out their lease and are claimed
+    /// again.
+    pub async fn tick(&mut self, shutdown: &CancellationToken) -> Result<TickReport, DbError> {
         let kind = self.policy.kind;
-        let claim = self
-            .queue
-            .claim(kind, self.batch(), self.policy.lease)
-            .await?;
-        let mut report = TickReport {
-            claimed: claim.items.len(),
-            abandoned: claim.abandoned.len(),
-            ..TickReport::default()
-        };
-        for abandoned in &claim.abandoned {
-            let outcome = match abandoned.reason {
-                AbandonReason::Expired => "expired",
-                AbandonReason::Exhausted => "exhausted",
+        let lease = self.policy.lease;
+        let started = Instant::now();
+        let deadline = started + lease - self.policy.lease_margin();
+        self.skipped.retain(|(_, until)| *until > started);
+        let skip: Vec<CommunityId> = self
+            .skipped
+            .iter()
+            .map(|(community, _)| *community)
+            .collect();
+        let scopes = self.queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await?;
+
+        let mut report = TickReport::default();
+        let mut error = None;
+        let mut items: Vec<ClaimedItem> = Vec::new();
+        let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
+        let share = (self.policy.batch / scope_count.max(1)).max(1);
+        let mut budget = self.policy.batch;
+        let mut filled = scope_count >= SCOPES_PER_TICK;
+        for scope in scopes {
+            if budget == 0 {
+                filled = true;
+                break;
+            }
+            let limit = share.min(budget);
+            let claim = match self.queue.claim(scope, kind, limit, lease).await {
+                Ok(claim) => claim,
+                Err(failure) => {
+                    error = Some(failure);
+                    break;
+                }
             };
-            count(kind, outcome);
+            let taken = claim.items.len() + claim.abandoned.len();
+            let taken_i64 = i64::try_from(taken).unwrap_or(i64::MAX);
+            budget = budget.saturating_sub(taken_i64);
+            filled |= taken_i64 >= limit;
+            if taken == 0 {
+                self.skip(scope.0, started + self.policy.poll_interval);
+            }
+            for abandoned in &claim.abandoned {
+                let outcome = match abandoned.reason {
+                    AbandonReason::Expired => "expired",
+                    AbandonReason::Exhausted => "exhausted",
+                };
+                count(kind, outcome);
+            }
+            report.abandoned += claim.abandoned.len();
+            items.extend(claim.items);
         }
+        report.claimed = items.len();
+        report.more = filled && report.claimed + report.abandoned > 0;
+
         let now = chrono::Utc::now();
-        for item in &claim.items {
+        for item in &items {
             let age = (now - item.created_at).to_std().unwrap_or(Duration::ZERO);
             metrics::histogram!("buzz_outbox_age_seconds", "kind" => kind)
                 .record(age.as_secs_f64());
         }
-        for item in &claim.items {
-            let finish = if shutdown.is_cancelled() {
-                crate::Finish::Release
-            } else {
-                let outcome = match tokio::time::timeout(
-                    self.policy.lease,
-                    self.handler.handle(item),
-                )
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => Outcome::Retry {
-                        error: format!("handler ran past its {:?} lease", self.policy.lease),
-                        after: None,
-                    },
-                };
-                self.policy.finish_for(item, outcome)
+        let results = join_all(
+            items
+                .iter()
+                .map(|item| self.run_item(item, deadline, shutdown)),
+        )
+        .await;
+        for result in results {
+            let (finished, deferred) = match result {
+                Ok(finished) => finished,
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                    continue;
+                }
             };
-            let finished = self.queue.finish(item, finish).await?;
             let (outcome, slot) = match finished {
                 Finished::Done => ("done", &mut report.done),
                 Finished::Retrying => ("retry", &mut report.retried),
+                Finished::Released if deferred => ("deferred", &mut report.deferred),
                 Finished::Released => ("released", &mut report.released),
                 Finished::Failed => ("failed", &mut report.failed),
                 Finished::Exhausted => ("exhausted", &mut report.failed),
@@ -149,11 +202,52 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
             *slot += 1;
             count(kind, outcome);
         }
-        Ok(report)
+        match error {
+            Some(error) => Err(error),
+            None => Ok(report),
+        }
     }
 
-    fn batch(&self) -> i64 {
-        self.policy.batch.clamp(1, MAX_BATCH)
+    /// Run the handler on `item` until `deadline`, unless the worker is
+    /// stopping, and finish the claim. Returns what the finish did and
+    /// whether the handler deferred the item.
+    async fn run_item(
+        &self,
+        item: &ClaimedItem,
+        deadline: Instant,
+        shutdown: &CancellationToken,
+    ) -> Result<(Finished, bool), DbError> {
+        let (finish, deferred) = if shutdown.is_cancelled() {
+            let release = Finish::Release {
+                after: Duration::ZERO,
+            };
+            (release, false)
+        } else {
+            let outcome = tokio::time::timeout_at(deadline, self.handler.handle(item))
+                .await
+                .unwrap_or_else(|_| Outcome::Retry {
+                    error: "handler ran past its lease".to_owned(),
+                    after: None,
+                });
+            let deferred = matches!(outcome, Outcome::Defer { .. });
+            (self.policy.finish_for(item, outcome), deferred)
+        };
+        Ok((self.queue.finish(item, finish).await?, deferred))
+    }
+
+    /// Skip `community` in scans until `until`.
+    fn skip(&mut self, community: CommunityId, until: Instant) {
+        if self
+            .skipped
+            .iter()
+            .any(|(skipped, _)| *skipped == community)
+        {
+            return;
+        }
+        if self.skipped.len() >= MAX_SKIPPED {
+            self.skipped.remove(0);
+        }
+        self.skipped.push((community, until));
     }
 
     /// `poll_interval` doubled per consecutive failure, at most
@@ -162,7 +256,6 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         let doublings = failures.saturating_sub(1).min(31);
         self.policy
             .poll_interval
-            .max(Duration::from_millis(100))
             .saturating_mul(1u32 << doublings)
             .min(self.policy.db_backoff_max)
     }
@@ -183,25 +276,45 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         }
     }
 
-    /// Delete records past their retention, a bounded amount per pass.
+    /// Delete records past their retention, a bounded amount per pass. A
+    /// community whose prune deletes nothing is skipped for the rest of the
+    /// pass.
     async fn prune(&self) {
-        for _ in 0..PRUNE_CALLS_PER_PASS {
-            match self
+        let (kind, done_age, failed_age) = (
+            self.policy.kind,
+            self.policy.done_retention,
+            self.policy.failed_retention,
+        );
+        let mut skip: Vec<CommunityId> = Vec::new();
+        for _ in 0..PRUNE_ROUNDS_PER_PASS {
+            let scopes = match self
                 .queue
-                .prune(
-                    self.policy.kind,
-                    self.policy.done_retention,
-                    self.policy.failed_retention,
-                    MAX_BATCH,
-                )
+                .finished_scopes(kind, done_age, failed_age, &skip, SCOPES_PER_TICK)
                 .await
             {
-                Ok(0) => return,
-                Ok(_) => {}
+                Ok(scopes) if scopes.is_empty() => return,
+                Ok(scopes) => scopes,
                 Err(error) => {
-                    tracing::warn!(kind = self.policy.kind, error = %error,
+                    tracing::warn!(kind, error = %error,
                         "Outbox prune failed; retrying next interval");
                     return;
+                }
+            };
+            for scope in scopes {
+                match self
+                    .queue
+                    .prune(scope, kind, done_age, failed_age, MAX_BATCH)
+                    .await
+                {
+                    Ok(0) if skip.len() < MAX_SKIPPED && !skip.contains(&scope.0) => {
+                        skip.push(scope.0);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(kind, error = %error,
+                            "Outbox prune failed; retrying next interval");
+                        return;
+                    }
                 }
             }
         }

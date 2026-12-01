@@ -18,8 +18,8 @@ CREATE TABLE outbox (
     created_at      TIMESTAMPTZ NOT NULL,
     finished_at     TIMESTAMPTZ,
     PRIMARY KEY (community_id, channel_id, id),
-    UNIQUE (community_id, kind, dedup_key)
+    UNIQUE (community_id, channel_id, kind, dedup_key)
 );
 CREATE INDEX outbox_due ON outbox (kind, next_attempt_at);
-CREATE INDEX outbox_community_due ON outbox (community_id, kind, next_attempt_at);
+CREATE INDEX outbox_scope_due ON outbox (community_id, channel_id, kind, next_attempt_at);
 CREATE INDEX outbox_finished ON outbox (finished_at);

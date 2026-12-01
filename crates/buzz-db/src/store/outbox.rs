@@ -2,20 +2,30 @@
 //!
 //! A writer queues an item with [`enqueue_in_transaction`] in the admitted
 //! transaction that makes the change, so the change and its follow-up work
-//! commit or roll back together. A worker for the item's `kind` claims due
-//! items with [`claim_due`], does the work, and ends each claim with
-//! [`finish`]. [`prune`] removes finished items once they are old enough.
+//! commit or roll back together. A worker for the item's `kind` finds scopes
+//! with due items with [`due_scopes`], leases a scope's due items with
+//! [`claim_due`], does the work, and ends each claim with [`finish`].
+//! [`finished_scopes`] and [`prune`] remove finished items once they are old
+//! enough.
+//!
+//! Every item belongs to one [`Scope`]: a community and one of its channels.
+//! [`claim_due`], [`finish`] and [`prune`] each read and write one scope, so
+//! they stay on the shard that holds it. [`due_scopes`] and
+//! [`finished_scopes`] are the only reads across scopes: plain scans of this
+//! table, with no admission and no other table, that a worker runs on each
+//! shard to find work.
 //!
 //! Delivery is at least once. A claim leases its items: it moves each item's
 //! `next_attempt_at` to the end of the lease and stamps it with a new claim
-//! id. A worker that dies leaves its items due again when the lease ends, and
+//! id. A worker that dies leaves its items due again when the lease ends.
 //! [`finish`] changes an item only while it still carries the claim id the
-//! worker was given, so a worker whose lease was taken over changes nothing.
+//! worker was given and its lease has not ended, so a worker whose lease ran
+//! out changes nothing, whether or not another claim has taken the item.
 //!
-//! Every statement here runs under community admission
-//! (`docs/database.md`): writers pass their [`AdmittedTx`], and the claim,
-//! finish and prune paths admit one community at a time. A community whose
-//! deletion has started is skipped; its rows go with the deletion purge.
+//! Every write runs under community admission (`docs/database.md`): writers
+//! pass their [`AdmittedTx`], and the claim, finish and prune paths admit the
+//! scope's community. A community whose deletion has started is refused; its
+//! rows go with the deletion purge.
 //!
 //! The SQL avoids `RETURNING`, `= ANY`, casts and partial indexes where that
 //! is cheap, so the queue stays portable to other stores.
@@ -42,7 +52,8 @@ pub const MAX_ERROR_LEN: usize = 1024;
 /// Largest payload, in bytes of its JSON text.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// Most items one claim or one community's prune touches.
+/// Most items one claim or one prune touches, most scopes one scan returns,
+/// and most communities a scan may skip.
 pub const MAX_BATCH: i64 = 1000;
 
 /// Longest delay, lease, or age these functions accept. Longer ones are cut
@@ -52,13 +63,12 @@ pub const MAX_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// Channel id stored for an item that belongs to no channel.
 const NO_CHANNEL: Uuid = Uuid::nil();
 
-/// Communities a claim may pass over because their deletion fenced them
-/// between candidate selection and admission, or another worker holds all of
-/// their due items.
-const CLAIM_COMMUNITY_CANDIDATES: usize = 8;
+/// Rows a scope scan reads, oldest first, before it groups them by scope.
+/// This bounds the scan's cost whatever the backlog.
+const SCAN_ROWS: i64 = 10 * MAX_BATCH;
 
-/// Communities one [`prune`] call visits.
-const PRUNE_COMMUNITIES: i64 = 16;
+/// A community and a channel in it, or `None` for community-level work.
+pub type Scope = (CommunityId, Option<Uuid>);
 
 /// An item to queue.
 #[derive(Debug, Clone)]
@@ -67,12 +77,15 @@ pub struct NewOutboxItem<'a> {
     pub channel_id: Option<Uuid>,
     /// Which worker handles the item. 1 to [`MAX_KIND_LEN`] characters.
     pub kind: &'a str,
-    /// When set, at most one item of this community and kind holds the key
-    /// at a time, until [`finish`] deletes the item or [`prune`] removes it.
-    /// 1 to [`MAX_DEDUP_KEY_LEN`] characters.
+    /// When set, at most one item of this channel and kind holds the key at
+    /// a time, until [`finish`] deletes the item or [`prune`] removes it.
+    /// The key is local to the channel, so it stays on the channel's shard;
+    /// a producer that needs one key across the community queues its items
+    /// with no channel. 1 to [`MAX_DEDUP_KEY_LEN`] characters.
     pub dedup_key: Option<&'a str>,
     /// Data the worker needs. Stored as given and never queried. At most
-    /// [`MAX_PAYLOAD_BYTES`] of JSON text.
+    /// [`MAX_PAYLOAD_BYTES`] of JSON text, with no NUL character in any
+    /// string, which Postgres cannot store.
     pub payload: &'a serde_json::Value,
     /// Claims allowed before the item fails as exhausted. At least 1.
     pub max_attempts: i32,
@@ -103,7 +116,7 @@ pub struct ClaimedItem {
     /// When the item was queued, by the database clock.
     pub created_at: DateTime<Utc>,
     /// The lease this claim holds. [`finish`] changes the item only while it
-    /// still carries this id.
+    /// still carries this id and the lease has not ended.
     pub claim_id: Uuid,
 }
 
@@ -137,8 +150,7 @@ pub struct AbandonedItem {
     pub created_at: DateTime<Utc>,
 }
 
-/// The result of one [`claim_due`] call. Every item belongs to one
-/// community.
+/// The result of one [`claim_due`] call, for one scope.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Claim {
     /// Items leased to the caller, oldest due first.
@@ -165,10 +177,13 @@ pub enum Finish {
         /// Why this attempt failed.
         error: String,
     },
-    /// The worker did not attempt the work, for example because it is
-    /// shutting down. The item is due again now and the attempt is not
-    /// counted.
-    Release,
+    /// The worker did not do the work this time, for example because it is
+    /// shutting down or the work is not ready yet. The item is due again
+    /// after `after` and the attempt is not counted.
+    Release {
+        /// Delay before the next claim.
+        after: Duration,
+    },
     /// The work can never succeed. The item stays as a failed record until
     /// [`prune`] removes it.
     Fail {
@@ -182,16 +197,16 @@ pub enum Finish {
 pub enum Finished {
     /// The item is done.
     Done,
-    /// The item is due again later.
+    /// The item is due again later, as a new attempt.
     Retrying,
-    /// The item is due again now.
+    /// The item is due again after the release delay, on the same attempt.
     Released,
     /// The item failed.
     Failed,
     /// The item failed because it was on its last attempt.
     Exhausted,
-    /// Nothing changed: the claim no longer holds the item (its lease ended
-    /// and another claim took it, or it was finished already), or the
+    /// Nothing changed: the lease ended, the claim no longer holds the item
+    /// (another claim took it, or it was finished already), or the
     /// community's deletion has started.
     Lost,
 }
@@ -207,30 +222,55 @@ fn interval(duration: Duration) -> Duration {
     Duration::from_micros(u64::try_from(capped.as_micros()).unwrap_or(u64::MAX))
 }
 
-/// `error` cut to [`MAX_ERROR_LEN`] characters.
+/// `error` with each NUL, which Postgres text cannot hold, replaced by
+/// U+FFFD, cut to [`MAX_ERROR_LEN`] characters.
 fn bounded_error(error: &str) -> String {
-    error.chars().take(MAX_ERROR_LEN).collect()
+    error
+        .chars()
+        .map(|c| {
+            if c == '\0' {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .take(MAX_ERROR_LEN)
+        .collect()
+}
+
+fn validate_text(name: &str, value: &str, max: usize) -> Result<()> {
+    let len = value.chars().count();
+    if len == 0 || len > max {
+        return Err(invalid(format!(
+            "outbox {name} must be 1 to {max} characters"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(invalid(format!("outbox {name} must not contain NUL")));
+    }
+    Ok(())
 }
 
 fn validate_kind(kind: &str) -> Result<()> {
-    let len = kind.chars().count();
-    if len == 0 || len > MAX_KIND_LEN {
-        return Err(invalid(format!(
-            "outbox kind must be 1 to {MAX_KIND_LEN} characters"
-        )));
+    validate_text("kind", kind, MAX_KIND_LEN)
+}
+
+/// Whether any string or object key in `value` holds a NUL.
+fn has_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains('\0'),
+        serde_json::Value::Array(values) => values.iter().any(has_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key.contains('\0') || has_nul(value)),
+        _ => false,
     }
-    Ok(())
 }
 
 fn validate(item: &NewOutboxItem<'_>) -> Result<()> {
     validate_kind(item.kind)?;
     if let Some(key) = item.dedup_key {
-        let len = key.chars().count();
-        if len == 0 || len > MAX_DEDUP_KEY_LEN {
-            return Err(invalid(format!(
-                "outbox dedup key must be 1 to {MAX_DEDUP_KEY_LEN} characters"
-            )));
-        }
+        validate_text("dedup key", key, MAX_DEDUP_KEY_LEN)?;
     }
     if item.max_attempts < 1 {
         return Err(invalid("outbox max_attempts must be at least 1"));
@@ -243,21 +283,51 @@ fn validate(item: &NewOutboxItem<'_>) -> Result<()> {
             "outbox payload is {payload_len} bytes; the limit is {MAX_PAYLOAD_BYTES}"
         )));
     }
+    if has_nul(item.payload) {
+        return Err(invalid("outbox payload must not contain NUL"));
+    }
+    Ok(())
+}
+
+fn validate_skip(skip: &[CommunityId]) -> Result<()> {
+    if i64::try_from(skip.len()).unwrap_or(i64::MAX) > MAX_BATCH {
+        return Err(invalid(format!(
+            "an outbox scan skips at most {MAX_BATCH} communities"
+        )));
+    }
     Ok(())
 }
 
 /// Append ` IN (v1, v2, ...)` for `values`, which must not be empty.
-fn push_in_list(qb: &mut QueryBuilder<Postgres>, values: &[&str]) {
+fn push_in_list<T>(qb: &mut QueryBuilder<Postgres>, values: impl IntoIterator<Item = T>)
+where
+    T: for<'q> sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres>,
+{
     qb.push(" IN (");
     let mut separated = qb.separated(", ");
     for value in values {
-        separated.push_bind(*value);
+        separated.push_bind(value);
     }
     qb.push(")");
 }
 
+/// Append ` WHERE community_id = .. AND channel_id = ..` for `scope`.
+fn push_scope(qb: &mut QueryBuilder<Postgres>, community: CommunityId, channel_id: Option<Uuid>) {
+    qb.push(" WHERE community_id = ");
+    qb.push_bind(community.as_uuid());
+    qb.push(" AND channel_id = ");
+    qb.push_bind(channel_id.unwrap_or(NO_CHANNEL));
+}
+
+fn scope(community: Uuid, channel: Uuid) -> Scope {
+    (
+        CommunityId::from_uuid(community),
+        (channel != NO_CHANNEL).then_some(channel),
+    )
+}
+
 /// Queue `item` in `tx`'s community. Returns `false`, queuing nothing, when
-/// an item of the same kind already holds its dedup key.
+/// an item of the same channel and kind already holds its dedup key.
 ///
 /// The item is due `item.run_after` after the transaction's start, by the
 /// database clock. Its id is a new UUIDv7.
@@ -286,31 +356,116 @@ pub async fn enqueue_in_transaction(tx: &mut AdmittedTx, item: &NewOutboxItem<'_
     Ok(inserted == 1)
 }
 
-/// The community holding the earliest due item of `kinds`, among active
-/// communities not in `skip`.
-async fn due_community(pool: &PgPool, kinds: &[&str], skip: &[Uuid]) -> Result<Option<Uuid>> {
-    let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT o.community_id FROM outbox o \
-         JOIN communities c ON c.id = o.community_id \
-         WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
-           AND o.state = 'pending' AND o.next_attempt_at <= now() AND o.kind",
-    );
-    push_in_list(&mut qb, kinds);
+/// Group the rows `inner` selects by scope, oldest `order_by` first.
+async fn scan_scopes(
+    pool: &PgPool,
+    mut qb: QueryBuilder<Postgres>,
+    order_by: &str,
+    skip: &[CommunityId],
+    limit: i64,
+) -> Result<Vec<Scope>> {
     if !skip.is_empty() {
-        qb.push(" AND o.community_id NOT IN (");
-        let mut separated = qb.separated(", ");
-        for community in skip {
-            separated.push_bind(*community);
-        }
-        qb.push(")");
+        qb.push(" AND community_id NOT");
+        push_in_list(&mut qb, skip.iter().map(|community| community.as_uuid()));
     }
-    qb.push(" ORDER BY o.next_attempt_at LIMIT 1");
-    Ok(qb.build_query_scalar::<Uuid>().fetch_optional(pool).await?)
+    qb.push(format!(" ORDER BY {order_by} LIMIT "));
+    qb.push_bind(SCAN_ROWS);
+    qb.push(format!(
+        ") rows GROUP BY community_id, channel_id \
+         ORDER BY min({order_by}), community_id, channel_id LIMIT "
+    ));
+    qb.push_bind(limit);
+    let rows: Vec<(Uuid, Uuid)> = qb.build_query_as().fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(community, channel)| scope(community, channel))
+        .collect())
+}
+
+/// Up to `limit` scopes with due items of `kinds`, outside the communities
+/// in `skip`, the scope with the oldest due item first.
+///
+/// This is the one read across scopes on the claim path: a plain scan of
+/// this table, which a worker runs on each shard. It applies no admission,
+/// so it may return a scope whose community deletion has fenced; claiming
+/// that scope returns nothing. It reads at most 10 000 due rows, oldest
+/// first, so a caller passes communities whose claims came back empty in
+/// `skip` to see past them.
+pub async fn due_scopes(
+    pool: &PgPool,
+    kinds: &[&str],
+    skip: &[CommunityId],
+    limit: i64,
+) -> Result<Vec<Scope>> {
+    for kind in kinds {
+        validate_kind(kind)?;
+    }
+    validate_skip(skip)?;
+    let limit = limit.clamp(0, MAX_BATCH);
+    if kinds.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT community_id, channel_id FROM ( \
+         SELECT community_id, channel_id, next_attempt_at FROM outbox \
+         WHERE state = 'pending' AND next_attempt_at <= now() AND kind",
+    );
+    push_in_list(&mut qb, kinds.iter().map(|kind| (*kind).to_owned()));
+    scan_scopes(pool, qb, "next_attempt_at", skip, limit).await
+}
+
+/// Append the filter for finished items of `kind` old enough to prune.
+fn push_finished(
+    qb: &mut QueryBuilder<Postgres>,
+    kind: &str,
+    done_age: Duration,
+    failed_age: Duration,
+) {
+    let (done_age, failed_age) = (interval(done_age), interval(failed_age));
+    // The redundant bound on the younger age lets the planner use the
+    // `finished_at` index.
+    qb.push(" AND kind = ");
+    qb.push_bind(kind.to_owned());
+    qb.push(" AND finished_at < now() - ");
+    qb.push_bind(done_age.min(failed_age));
+    qb.push(" AND ((state = 'done' AND finished_at < now() - ");
+    qb.push_bind(done_age);
+    qb.push(") OR (state = 'failed' AND finished_at < now() - ");
+    qb.push_bind(failed_age);
+    qb.push("))");
+}
+
+/// Up to `limit` scopes holding done items of `kind` finished more than
+/// `done_age` ago or failed items finished more than `failed_age` ago,
+/// outside the communities in `skip`, the scope with the oldest such item
+/// first.
+///
+/// This is the one read across scopes on the prune path, a plain scan like
+/// [`due_scopes`] with the same 10 000-row bound.
+pub async fn finished_scopes(
+    pool: &PgPool,
+    kind: &str,
+    done_age: Duration,
+    failed_age: Duration,
+    skip: &[CommunityId],
+    limit: i64,
+) -> Result<Vec<Scope>> {
+    validate_kind(kind)?;
+    validate_skip(skip)?;
+    let limit = limit.clamp(0, MAX_BATCH);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT community_id, channel_id FROM ( \
+         SELECT community_id, channel_id, finished_at FROM outbox WHERE TRUE",
+    );
+    push_finished(&mut qb, kind, done_age, failed_age);
+    scan_scopes(pool, qb, "finished_at", skip, limit).await
 }
 
 /// A due row a claim locked.
 type DueRow = (
-    Uuid,              // channel_id
     Uuid,              // id
     String,            // kind
     serde_json::Value, // payload
@@ -320,14 +475,17 @@ type DueRow = (
     bool,              // expired
 );
 
-/// Lease up to `limit` due items of `kinds` from one active community,
-/// oldest due first, for `lease`. Due items that expired or used every
-/// attempt are failed instead and reported in [`Claim::abandoned`].
+/// Lease up to `limit` due items of `kinds` in one scope, oldest due first,
+/// for `lease`. Due items another claim has locked are passed over. Due
+/// items that expired or used every attempt are failed instead and reported
+/// in [`Claim::abandoned`].
 ///
-/// Returns an empty claim when no active community has due items that
-/// another worker has not locked.
+/// Returns an empty claim when the scope has no due items free to claim, or
+/// when the community's deletion has started.
 pub async fn claim_due(
     pool: &PgPool,
+    community: CommunityId,
+    channel_id: Option<Uuid>,
     kinds: &[&str],
     limit: i64,
     lease: Duration,
@@ -339,48 +497,37 @@ pub async fn claim_due(
     if kinds.is_empty() || limit == 0 {
         return Ok(Claim::default());
     }
-    let lease = interval(lease);
-    let mut refused: Vec<Uuid> = Vec::new();
-    for _ in 0..CLAIM_COMMUNITY_CANDIDATES {
-        let Some(id) = due_community(pool, kinds, &refused).await? else {
-            return Ok(Claim::default());
-        };
-        let community = CommunityId::from_uuid(id);
-        let Some(mut tx) =
-            crate::begin_community_sweep_transaction(pool, community, WriterOperation::Maintenance)
-                .await?
-        else {
-            refused.push(id);
-            continue;
-        };
-        let claim = claim_in_community(&mut tx, kinds, limit, lease).await?;
-        if claim.items.is_empty() && claim.abandoned.is_empty() {
-            // Another worker holds every due item of this community.
-            tx.rollback().await?;
-            refused.push(id);
-            continue;
-        }
+    let Some(mut tx) =
+        crate::begin_community_sweep_transaction(pool, community, WriterOperation::Maintenance)
+            .await?
+    else {
+        return Ok(Claim::default());
+    };
+    let claim = claim_in_scope(&mut tx, channel_id, kinds, limit, interval(lease)).await?;
+    if claim.items.is_empty() && claim.abandoned.is_empty() {
+        tx.rollback().await?;
+    } else {
         tx.commit().await?;
-        return Ok(claim);
     }
-    Ok(Claim::default())
+    Ok(claim)
 }
 
-async fn claim_in_community(
+async fn claim_in_scope(
     tx: &mut AdmittedTx,
+    channel_id: Option<Uuid>,
     kinds: &[&str],
     limit: i64,
     lease: Duration,
 ) -> Result<Claim> {
     let community = tx.community();
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT channel_id, id, kind, payload, attempts, max_attempts, created_at, \
+        "SELECT id, kind, payload, attempts, max_attempts, created_at, \
                 (expires_at IS NOT NULL AND expires_at <= now()) AS expired \
-         FROM outbox WHERE community_id = ",
+         FROM outbox",
     );
-    qb.push_bind(community.as_uuid());
+    push_scope(&mut qb, community, channel_id);
     qb.push(" AND state = 'pending' AND next_attempt_at <= now() AND kind");
-    push_in_list(&mut qb, kinds);
+    push_in_list(&mut qb, kinds.iter().map(|kind| (*kind).to_owned()));
     qb.push(" ORDER BY next_attempt_at LIMIT ");
     qb.push_bind(limit);
     qb.push(" FOR UPDATE SKIP LOCKED");
@@ -388,9 +535,9 @@ async fn claim_in_community(
 
     let claim_id = Uuid::now_v7();
     let mut claim = Claim::default();
-    let mut leased: Vec<(Uuid, Uuid)> = Vec::new();
-    let mut failed: Vec<(Uuid, Uuid, AbandonReason)> = Vec::new();
-    for (channel_id, id, kind, payload, attempts, max_attempts, created_at, expired) in rows {
+    let mut leased: Vec<Uuid> = Vec::new();
+    let mut failed: Vec<(Uuid, AbandonReason)> = Vec::new();
+    for (id, kind, payload, attempts, max_attempts, created_at, expired) in rows {
         let reason = if expired {
             Some(AbandonReason::Expired)
         } else if attempts >= max_attempts {
@@ -399,7 +546,7 @@ async fn claim_in_community(
             None
         };
         if let Some(reason) = reason {
-            failed.push((channel_id, id, reason));
+            failed.push((id, reason));
             claim.abandoned.push(AbandonedItem {
                 kind,
                 reason,
@@ -407,10 +554,10 @@ async fn claim_in_community(
             });
             continue;
         }
-        leased.push((channel_id, id));
+        leased.push(id);
         claim.items.push(ClaimedItem {
             community,
-            channel_id: (channel_id != NO_CHANNEL).then_some(channel_id),
+            channel_id,
             id,
             kind,
             payload,
@@ -422,12 +569,12 @@ async fn claim_in_community(
     }
 
     for reason in [AbandonReason::Expired, AbandonReason::Exhausted] {
-        let keys: Vec<(Uuid, Uuid)> = failed
+        let ids: Vec<Uuid> = failed
             .iter()
-            .filter(|(_, _, r)| *r == reason)
-            .map(|(channel, id, _)| (*channel, *id))
+            .filter(|(_, r)| *r == reason)
+            .map(|(id, _)| *id)
             .collect();
-        if keys.is_empty() {
+        if ids.is_empty() {
             continue;
         }
         let mut qb = QueryBuilder::<Postgres>::new(
@@ -435,9 +582,9 @@ async fn claim_in_community(
              next_attempt_at = NULL, claim_id = NULL, last_error = ",
         );
         qb.push_bind(reason.as_str());
-        qb.push(" WHERE community_id = ");
-        qb.push_bind(community.as_uuid());
-        push_keys(&mut qb, keys);
+        push_scope(&mut qb, community, channel_id);
+        qb.push(" AND id");
+        push_in_list(&mut qb, ids);
         qb.build().execute(tx.conn()).await?;
     }
 
@@ -446,27 +593,20 @@ async fn claim_in_community(
         qb.push_bind(claim_id);
         qb.push(", attempts = attempts + 1, next_attempt_at = now() + ");
         qb.push_bind(lease);
-        qb.push(" WHERE community_id = ");
-        qb.push_bind(community.as_uuid());
-        push_keys(&mut qb, leased);
+        push_scope(&mut qb, community, channel_id);
+        qb.push(" AND id");
+        push_in_list(&mut qb, leased);
         qb.build().execute(tx.conn()).await?;
     }
     Ok(claim)
 }
 
-/// Append ` AND (channel_id, id) IN ((c1, i1), ...)` for `keys`, which must
-/// not be empty.
-fn push_keys(qb: &mut QueryBuilder<Postgres>, keys: Vec<(Uuid, Uuid)>) {
-    qb.push(" AND (channel_id, id) IN");
-    qb.push_tuples(keys, |mut tuple, (channel, id)| {
-        tuple.push_bind(channel).push_bind(id);
-    });
-}
-
 /// End `item`'s claim as `finish` says, in one admitted transaction.
 ///
 /// Changes nothing and returns [`Finished::Lost`] when the item no longer
-/// carries `item.claim_id`, or when the community's deletion has started.
+/// carries `item.claim_id`, when its lease has ended by the database clock
+/// at the moment the item's row is locked, or when the community's deletion
+/// has started.
 pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result<Finished> {
     let Some(mut tx) = crate::begin_community_sweep_transaction(
         pool,
@@ -477,72 +617,98 @@ pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result
     else {
         return Ok(Finished::Lost);
     };
+    // Lock the row, then check the lease in a second statement, against
+    // the clock at that moment. Postgres computes a locking SELECT's output
+    // before it waits for the lock and does not recompute it for a row the
+    // holder did not change, so a check in the locking statement would pass
+    // for a finish that waited past the end of the lease.
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT claim_id FROM outbox");
+    push_scope(&mut qb, item.community, item.channel_id);
+    qb.push(" AND id = ");
+    qb.push_bind(item.id);
+    qb.push(" AND claim_id = ");
+    qb.push_bind(item.claim_id);
+    qb.push(" AND state = 'pending' FOR UPDATE");
+    let held: Option<Uuid> = qb.build_query_scalar().fetch_optional(tx.conn()).await?;
+    let live = match held {
+        Some(_) => {
+            let mut qb = QueryBuilder::<Postgres>::new(
+                "SELECT COALESCE(next_attempt_at > clock_timestamp(), FALSE) FROM outbox",
+            );
+            push_scope(&mut qb, item.community, item.channel_id);
+            qb.push(" AND id = ");
+            qb.push_bind(item.id);
+            qb.build_query_scalar::<bool>().fetch_one(tx.conn()).await?
+        }
+        None => false,
+    };
+    if !live {
+        tx.rollback().await?;
+        return Ok(Finished::Lost);
+    }
+
     // A retry on the last attempt fails the item instead.
     let exhausted = matches!(finish, Finish::Retry { .. }) && item.attempt >= item.max_attempts;
     let finish = match finish {
         Finish::Retry { error, .. } if exhausted => Finish::Fail { error },
         finish => finish,
     };
-    let (sql, finished, value) = match &finish {
-        Finish::Done { keep: false } => ("DELETE FROM outbox", Finished::Done, None),
+    let (mut qb, finished) = match &finish {
+        Finish::Done { keep: false } => (QueryBuilder::new("DELETE FROM outbox"), Finished::Done),
         Finish::Done { keep: true } => (
-            "UPDATE outbox SET state = 'done', finished_at = now(), next_attempt_at = NULL, \
-             claim_id = NULL, last_error = NULL",
+            QueryBuilder::new(
+                "UPDATE outbox SET state = 'done', finished_at = now(), \
+                 next_attempt_at = NULL, claim_id = NULL, last_error = NULL",
+            ),
             Finished::Done,
-            None,
         ),
-        Finish::Retry { error, .. } => (
-            "UPDATE outbox SET claim_id = NULL, next_attempt_at = now() + $6, last_error = $5",
-            Finished::Retrying,
-            Some(bounded_error(error)),
-        ),
-        Finish::Release => (
-            "UPDATE outbox SET claim_id = NULL, next_attempt_at = now(), \
-             attempts = attempts - 1",
-            Finished::Released,
-            None,
-        ),
-        Finish::Fail { error } => (
-            "UPDATE outbox SET state = 'failed', finished_at = now(), next_attempt_at = NULL, \
-             claim_id = NULL, last_error = $5",
-            if exhausted {
+        Finish::Retry { after, error } => {
+            let mut qb =
+                QueryBuilder::new("UPDATE outbox SET claim_id = NULL, next_attempt_at = now() + ");
+            qb.push_bind(interval(*after));
+            qb.push(", last_error = ");
+            qb.push_bind(bounded_error(error));
+            (qb, Finished::Retrying)
+        }
+        Finish::Release { after } => {
+            let mut qb = QueryBuilder::new(
+                "UPDATE outbox SET claim_id = NULL, attempts = attempts - 1, \
+                 next_attempt_at = now() + ",
+            );
+            qb.push_bind(interval(*after));
+            (qb, Finished::Released)
+        }
+        Finish::Fail { error } => {
+            let mut qb = QueryBuilder::new(
+                "UPDATE outbox SET state = 'failed', finished_at = now(), \
+                 next_attempt_at = NULL, claim_id = NULL, last_error = ",
+            );
+            qb.push_bind(bounded_error(error));
+            let finished = if exhausted {
                 Finished::Exhausted
             } else {
                 Finished::Failed
-            },
-            Some(bounded_error(error)),
-        ),
+            };
+            (qb, finished)
+        }
     };
-    let statement = format!(
-        "{sql} WHERE community_id = $1 AND channel_id = $2 AND id = $3 AND claim_id = $4 \
-         AND state = 'pending'"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .bind(item.community.as_uuid())
-        .bind(item.channel_id.unwrap_or(NO_CHANNEL))
-        .bind(item.id)
-        .bind(item.claim_id);
-    if let Some(value) = value {
-        query = query.bind(value);
-    }
-    if let Finish::Retry { after, .. } = &finish {
-        query = query.bind(interval(*after));
-    }
-    let changed = query.execute(tx.conn()).await?.rows_affected();
-    if changed == 0 {
-        tx.rollback().await?;
-        return Ok(Finished::Lost);
-    }
+    push_scope(&mut qb, item.community, item.channel_id);
+    qb.push(" AND id = ");
+    qb.push_bind(item.id);
+    qb.build().execute(tx.conn()).await?;
     tx.commit().await?;
     Ok(finished)
 }
 
-/// Delete up to `limit` finished items of `kind` per community: done items
+/// Delete up to `limit` finished items of `kind` in one scope: done items
 /// finished more than `done_age` ago and failed items finished more than
-/// `failed_age` ago. Visits at most 16 active communities per call and
-/// returns how many items it deleted; call it again while that is nonzero.
+/// `failed_age` ago, oldest first. Returns how many it deleted, which is 0
+/// when the community's deletion has started; call it again while that
+/// equals `limit`.
 pub async fn prune(
     pool: &PgPool,
+    community: CommunityId,
+    channel_id: Option<Uuid>,
     kind: &str,
     done_age: Duration,
     failed_age: Duration,
@@ -553,58 +719,22 @@ pub async fn prune(
     if limit == 0 {
         return Ok(0);
     }
-    let (done_age, failed_age) = (interval(done_age), interval(failed_age));
-    let newest = done_age.min(failed_age);
-    // Parameters $2 to $5 are shared by both statements. The redundant
-    // `newest` bound lets the planner use the `finished_at` index.
-    let finished_filter = "kind = $2 AND finished_at < now() - $5 \
-         AND ((state = 'done' AND finished_at < now() - $3) \
-              OR (state = 'failed' AND finished_at < now() - $4))";
-    let candidates: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT DISTINCT community_id FROM outbox \
-         WHERE {finished_filter} \
-           AND community_id IN ( \
-               SELECT id FROM communities \
-               WHERE deletion_state = 'active' AND deleted_at IS NULL) \
-         LIMIT $1"
-    )))
-    .bind(PRUNE_COMMUNITIES)
-    .bind(kind)
-    .bind(done_age)
-    .bind(failed_age)
-    .bind(newest)
-    .fetch_all(pool)
-    .await?;
-
-    let delete = format!(
-        "DELETE FROM outbox WHERE community_id = $1 AND (channel_id, id) IN ( \
-             SELECT channel_id, id FROM outbox \
-             WHERE community_id = $1 AND {finished_filter} \
-             ORDER BY finished_at LIMIT $6)"
-    );
-    let mut deleted = 0;
-    for id in candidates {
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            CommunityId::from_uuid(id),
-            WriterOperation::Maintenance,
-        )
-        .await?
-        else {
-            continue;
-        };
-        deleted += sqlx::query(sqlx::AssertSqlSafe(delete.clone()))
-            .bind(id)
-            .bind(kind)
-            .bind(done_age)
-            .bind(failed_age)
-            .bind(newest)
-            .bind(limit)
-            .execute(tx.conn())
+    let Some(mut tx) =
+        crate::begin_community_sweep_transaction(pool, community, WriterOperation::Maintenance)
             .await?
-            .rows_affected();
-        tx.commit().await?;
-    }
+    else {
+        return Ok(0);
+    };
+    let mut qb = QueryBuilder::<Postgres>::new("DELETE FROM outbox");
+    push_scope(&mut qb, community, channel_id);
+    qb.push(" AND id IN (SELECT id FROM outbox");
+    push_scope(&mut qb, community, channel_id);
+    push_finished(&mut qb, kind, done_age, failed_age);
+    qb.push(" ORDER BY finished_at LIMIT ");
+    qb.push_bind(limit);
+    qb.push(")");
+    let deleted = qb.build().execute(tx.conn()).await?.rows_affected();
+    tx.commit().await?;
     Ok(deleted)
 }
 
@@ -634,7 +764,9 @@ mod tests {
         let long_key = "d".repeat(MAX_DEDUP_KEY_LEN + 1);
         let exact_key = "d".repeat(MAX_DEDUP_KEY_LEN);
         let big = serde_json::Value::String("x".repeat(MAX_PAYLOAD_BYTES));
-        let cases: [(NewOutboxItem<'_>, bool); 8] = [
+        let nul_value = serde_json::json!({"a": [1, {"b": "x\u{0}y"}]});
+        let nul_key = serde_json::json!({"a\u{0}": 1});
+        let cases: [(NewOutboxItem<'_>, bool); 12] = [
             (
                 NewOutboxItem {
                     kind: "",
@@ -685,6 +817,22 @@ mod tests {
                 false,
             ),
             (item(&big), false),
+            (
+                NewOutboxItem {
+                    kind: "a\0b",
+                    ..item(&payload)
+                },
+                false,
+            ),
+            (
+                NewOutboxItem {
+                    dedup_key: Some("a\0b"),
+                    ..item(&payload)
+                },
+                false,
+            ),
+            (item(&nul_value), false),
+            (item(&nul_key), false),
         ];
         for (case, ok) in cases {
             assert_eq!(validate(&case).is_ok(), ok, "{case:?}");
@@ -702,9 +850,12 @@ mod tests {
     }
 
     #[test]
-    fn errors_are_cut_to_the_column_bound() {
+    fn errors_lose_nul_and_are_cut_to_the_column_bound() {
         let long = "é".repeat(MAX_ERROR_LEN + 10);
         assert_eq!(bounded_error(&long).chars().count(), MAX_ERROR_LEN);
         assert_eq!(bounded_error("short"), "short");
+        assert_eq!(bounded_error("a\0b"), "a\u{FFFD}b");
+        let nul_at_bound = format!("{}\0", "x".repeat(MAX_ERROR_LEN - 1));
+        assert!(bounded_error(&nul_at_bound).ends_with('\u{FFFD}'));
     }
 }
