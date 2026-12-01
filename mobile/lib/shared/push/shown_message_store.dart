@@ -71,10 +71,11 @@ Future<ShownMessageStore> openShownMessageStore() async {
 /// - `w-<time>-<id>`, the watermark, kept in the `w` subdirectory so a won
 ///   claim can read the newest one without listing every claim marker the
 ///   app recorded during a long foreground session. It is written by the
-///   first wake to claim the message, whether it won or lost to [recordShown]: the message's time
-///   capped at the present, so a future-dated message can't hold back later
-///   ones. Uncapped, its name is derived from the message alone, so a later
-///   lost claim stops at it with one exclusive create.
+///   first wake to claim the message, whether it won or lost to
+///   [recordShown]: the message's time capped at the present, so a
+///   future-dated message can't hold back later ones. Uncapped, its name is
+///   derived from the message alone, so a later lost claim stops at it with
+///   one exclusive create.
 /// - `a-<time>-<id>`, written only when the watermark was capped, whose name
 ///   then depends on the clock: a wake has accounted for this message. A
 ///   later lost claim stops at it, so a future-dated message moves the
@@ -126,8 +127,10 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// lost claim for an uncapped message at or below it can't raise the newest
   /// watermark, so it writes nothing more, and a won claim's window starts no
   /// earlier than it. The newest watermark on disk is never pruned, so it can
-  /// only be at or above this.
-  final _floor = <String, int>{};
+  /// only be at or above this. A community is a key here, with no value when
+  /// there was no watermark, from its first [newestShown] on: only then has
+  /// this store read any watermark kept beside the claim markers.
+  final _floor = <String, int?>{};
 
   static const _maxMarkerSeconds = 999999999999;
 
@@ -225,16 +228,13 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   Future<DateTime?> newestShown(String community) async {
     final all = await _listed(_directory(community), everything: true);
     final newest = _newest(all);
-    if (newest == null) {
-      _floor.remove(community);
-      return null;
-    }
     _floor[community] = newest;
+    _pruneBudget[community] = maxPrunedPerWake;
+    if (newest == null) return null;
     // Every wake starts here, so a wake whose claims all lose, which never
     // lists the directory, still cleans up. The deletes are bounded so a
     // directory the app filled can't hold up the fetch that follows. Stale
     // watermarks go first, since they are all a won claim lists.
-    _pruneBudget[community] = maxPrunedPerWake;
     await _prune(community, all, newest - shownMessageReorderWindow.inSeconds);
     return DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true);
   }
@@ -301,7 +301,10 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       // the newest it read as a floor for any an older store kept beside the
       // claim markers.
       final floor = _floor[community];
-      final all = await _listed(directory, everything: floor == null);
+      final all = await _listed(
+        directory,
+        everything: !_floor.containsKey(community),
+      );
       final newest = _max(_newest(all) ?? 0, floor ?? 0);
       final cutoff = newest - shownMessageReorderWindow.inSeconds;
       await _prune(community, all, cutoff);
