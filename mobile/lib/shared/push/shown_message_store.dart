@@ -90,8 +90,9 @@ Future<ShownMessageStore> openShownMessageStore() async {
 /// it would had the claim marker been the only file written.
 ///
 /// Markers whose time is older than the reorder window before the newest
-/// watermark are deleted: a won claim deletes them all, and [newestShown],
-/// which every wake calls first, deletes up to [maxPrunedPerWake]. Retention
+/// watermark are deleted by [newestShown], which every wake calls first, and
+/// by won claims, up to [maxPrunedPerWake] in all for each community between
+/// one [newestShown] and the next. Retention
 /// follows the time in each name. For the claim and accounting markers that
 /// is the message's own time, not the capped watermark: a future-dated
 /// message still matches the fetch window after its watermark has aged out,
@@ -119,9 +120,15 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 
   static const _maxMarkerSeconds = 999999999999;
 
-  /// The most stale markers [newestShown] tries to delete, so a directory the
-  /// app filled can't hold up the fetch that follows it.
+  /// The most stale markers a wake tries to delete for one community, between
+  /// its [newestShown] and its won claims, so a directory the app filled
+  /// during a long foreground session can't hold up the fetch that follows or
+  /// a notification already claimed. The rest wait for later wakes.
   static const maxPrunedPerWake = 256;
+
+  /// What is left of each community's [maxPrunedPerWake], reset by
+  /// [newestShown].
+  final _pruneBudget = <String, int>{};
 
   static int _seconds(DateTime time) =>
       (time.millisecondsSinceEpoch ~/ 1000).clamp(0, _maxMarkerSeconds);
@@ -174,6 +181,24 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     }
   }
 
+  /// Deletes markers of [all] older than [cutoff], as many as is left of
+  /// [community]'s budget. Failed deletes count too, so a directory where
+  /// deletes fail is still bounded.
+  Future<void> _prune(
+    String community,
+    Iterable<({String kind, int seconds, File file})> all,
+    int cutoff,
+  ) async {
+    for (final marker in all) {
+      final left = _pruneBudget[community] ?? maxPrunedPerWake;
+      if (left <= 0) return;
+      if (marker.seconds < cutoff) {
+        _pruneBudget[community] = left - 1;
+        await _delete(marker.file);
+      }
+    }
+  }
+
   @override
   Future<DateTime?> newestShown(String community) async {
     final all = await _markers(_directory(community));
@@ -186,15 +211,8 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     // Every wake starts here, so a wake whose claims all lose, which never
     // lists the directory, still cleans up. The deletes are bounded so a
     // directory the app filled can't hold up the fetch that follows.
-    final cutoff = newest - shownMessageReorderWindow.inSeconds;
-    var attempted = 0;
-    for (final marker in all) {
-      if (attempted == maxPrunedPerWake) break;
-      if (marker.seconds < cutoff) {
-        await _delete(marker.file);
-        attempted++;
-      }
-    }
+    _pruneBudget[community] = maxPrunedPerWake;
+    await _prune(community, all, newest - shownMessageReorderWindow.inSeconds);
     return DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true);
   }
 
@@ -243,8 +261,8 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     // The claim is won and can't be undone, so nothing after this may throw:
     // a throw would leave a claim that no later wake can win, for a message
     // never shown. If the bookkeeping fails, the message is shown. A missing
-    // watermark only makes later fetches start earlier, and a skipped prune
-    // runs again on the next wake.
+    // watermark only makes later fetches start earlier, and a skipped or
+    // partial prune continues on the next claim or wake.
     try {
       // Before the watermark, so a crash between them leaves no watermark a
       // later claim could add a second one to.
@@ -258,9 +276,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       // again.
       final all = await _markers(directory);
       final cutoff = _newest(all)! - shownMessageReorderWindow.inSeconds;
-      for (final marker in all) {
-        if (marker.seconds < cutoff) await _delete(marker.file);
-      }
+      await _prune(community, all, cutoff);
       return created >= cutoff;
     } on Object {
       return true;

@@ -336,6 +336,54 @@ void main() {
       expect(left(ids), 0);
     });
 
+    test('left by a long foreground session hold up a won claim by at most '
+        'one bounded prune per wake', () async {
+      const budget = DirectoryShownMessageStore.maxPrunedPerWake;
+      final store = open();
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      // Received in the app over the hours before the next wake.
+      final ids = [for (var n = 2; n < 2 + 3 * budget; n++) n];
+      for (final n in ids) {
+        await store.recordShown(
+          'community',
+          _id(n),
+          now.add(Duration(seconds: 15 * n)),
+        );
+      }
+      final later = now.add(const Duration(hours: 5));
+      final wake = DirectoryShownMessageStore(directory, now: () => later);
+      await wake.newestShown('community');
+      expect(left(ids), 3 * budget);
+      expect(await wake.claim('community', _id(9999), later), isTrue);
+      expect(left(ids), greaterThanOrEqualTo(2 * budget));
+      // A recorded message not yet pruned still stops a claim.
+      final unpruned = ids.firstWhere(
+        (n) => files().any((name) => name.endsWith(_id(n))),
+      );
+      expect(
+        await wake.claim(
+          'community',
+          _id(unpruned),
+          now.add(Duration(seconds: 15 * unpruned)),
+        ),
+        isFalse,
+      );
+      for (var i = 0; i < 3 && left(ids) > 0; i++) {
+        await DirectoryShownMessageStore(
+          directory,
+          now: () => later,
+        ).newestShown('community');
+      }
+      expect(left(ids), 0);
+    });
+
     test('are pruned past one that cannot be deleted', () async {
       final store = open();
       expect(
