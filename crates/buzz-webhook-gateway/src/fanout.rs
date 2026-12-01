@@ -374,7 +374,11 @@ async fn evaluate_delivery(
         };
         if integration.config.delivery_mode == DeliveryMode::ChannelSubscriptions {
             match source
-                .snapshot(&integration.community_host, integration.id)
+                .snapshot(
+                    &integration.community_host,
+                    integration.id,
+                    delivery.source_agent,
+                )
                 .await
             {
                 Ok(snapshot) => Some(snapshot),

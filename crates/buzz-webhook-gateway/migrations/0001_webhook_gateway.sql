@@ -90,6 +90,7 @@ CREATE TABLE webhook_gateway_messages (
     received_at TIMESTAMPTZ NOT NULL,
     completed_at TIMESTAMPTZ,
     signed_at TIMESTAMPTZ,
+    signed_event JSONB,
     group_id TEXT,
     group_position BIGINT,
     group_key_action TEXT,

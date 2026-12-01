@@ -27,7 +27,11 @@ pub struct Config {
     pub private_addr: SocketAddr,
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
-    pub signing_keys: Keys,
+    pub signing_keys: Option<Keys>,
+    /// Operator-configured directory of the remote custody HTTP API.
+    pub signer_url: Option<nostr::Url>,
+    /// Request a fresh NIP-FI assertion for each remote-signer WebSocket session.
+    pub signer_assertions: bool,
     /// Keys that seal provider secrets at rest; the first entry seals new secrets.
     pub secret_keyring: Vec<KeyConfig>,
     /// Relay pubkeys allowed to call the management API.
@@ -99,8 +103,42 @@ impl Config {
             .unwrap_or("0.0.0.0:8081")
             .parse()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PRIVATE_ADDR"))?;
-        let signing_keys = Keys::parse(req(env, "BUZZ_WEBHOOK_SIGNING_KEY")?)
+        let signer_url = env
+            .get("BUZZ_WEBHOOK_SIGNER_URL")
+            .map(|value| {
+                let invalid = ConfigError::Invalid("BUZZ_WEBHOOK_SIGNER_URL");
+                let mut url = nostr::Url::parse(value).map_err(|_| invalid)?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SIGNER_URL"));
+                }
+                if !url.path().ends_with('/') {
+                    url.set_path(&format!("{}/", url.path()));
+                }
+                Ok(url)
+            })
+            .transpose()?;
+        let signing_keys = env
+            .get("BUZZ_WEBHOOK_SIGNING_KEY")
+            .map(|value| Keys::parse(value))
+            .transpose()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SIGNING_KEY"))?;
+        if signing_keys.is_none() && signer_url.is_none() {
+            return Err(ConfigError::Missing("BUZZ_WEBHOOK_SIGNING_KEY"));
+        }
+        let signer_assertions = match env
+            .get("BUZZ_WEBHOOK_SIGNER_ASSERTIONS")
+            .map(String::as_str)
+        {
+            None | Some("true") => true,
+            Some("false") => false,
+            _ => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SIGNER_ASSERTIONS")),
+        };
         let secret_keyring = parse_keyring(
             req(env, "BUZZ_WEBHOOK_SECRET_KEYRING")?,
             "BUZZ_WEBHOOK_SECRET_KEYRING",
@@ -148,6 +186,8 @@ impl Config {
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
             signing_keys,
+            signer_url,
+            signer_assertions,
             secret_keyring,
             relay_pubkeys,
             relay_scheme,

@@ -165,13 +165,26 @@ impl NostrWsConnection {
         signer: &S,
         auth_tag: Option<&Tag>,
     ) -> Result<(), WsClientError> {
+        let url = self.relay_url.clone();
+        self.authenticate_with(|challenge| async move {
+            build_auth_event(&challenge, &url, signer, auth_tag).await
+        })
+        .await
+    }
+
+    /// Authenticate using a custodian that only signs a typed relay challenge.
+    pub async fn authenticate_with<F, Fut>(&mut self, sign: F) -> Result<(), WsClientError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Event, WsClientError>>,
+    {
         // Each network phase is capped as a whole, writes (and Pongs sent
         // while reading) included. Signing between them is the signer's to
         // bound: a remote signer may hold it for a person's decision.
         let wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
         let challenge = phase(wait, self.wait_for_auth_challenge(wait)).await?;
 
-        let auth_event = build_auth_event(&challenge, &self.relay_url, signer, auth_tag).await?;
+        let auth_event = sign(challenge).await?;
         let event_id = auth_event.id.to_hex();
 
         let wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
