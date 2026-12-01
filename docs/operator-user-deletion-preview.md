@@ -2,6 +2,8 @@
 
 Start with the [operator runbook](operator-user-deletion.md) to submit, run and inspect the preview. Use these checks at step 3 with the same private output directory.
 
+If the preview paused at `wait_for_draining` with exit code 3, wait for the blocking upload ticket to clear. Resume with the **preview ID** and the same row report, then inspect that preview again before verifying the rows.
+
 For a completed single-invocation preview, check every line against the saved stage history and print counts grouped by stage, community, and proposed action. For a resumed preview, pass the row files in invocation order in place of `"$OUT/preview.ndjson"`. Files from failed attempts can contain repeated proposals.
 
 ```bash

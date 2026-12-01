@@ -173,10 +173,10 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
     assert_eq!(paused.request.status, "running");
     assert!(paused.execution.lease_owner.is_none());
     assert_eq!(paused.stage_history.len(), 2);
-    assert_eq!(paused.stage_history[1].stage, "purge_media");
+    assert_eq!(paused.stage_history[1].stage, "wait_for_draining");
     assert_eq!(paused.stage_history[1].status, "pending");
     let gate = serde_json::to_value(&paused.stage_history[0]).unwrap();
-    for completed_handlers in 2..=9 {
+    for completed_handlers in 2..=10 {
         run(store, id, "worker-b", &one, &CancellationToken::new())
             .await
             .unwrap();
@@ -190,13 +190,13 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 .count(),
             completed_handlers
         );
-        if completed_handlers < 9 {
+        if completed_handlers < 10 {
             assert_eq!(after.stage_history.len(), completed_handlers + 1);
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
             assert!(current.started_at.is_none());
         } else {
-            assert_eq!(after.stage_history.len(), 9);
+            assert_eq!(after.stage_history.len(), 10);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }

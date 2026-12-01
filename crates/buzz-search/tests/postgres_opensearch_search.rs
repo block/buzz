@@ -12,7 +12,11 @@ use search_suite::{search_suite_tests, Backend};
 
 // Not run here, with the reason:
 // - kind0_* and artifact_*: kinds 0 and 45010 are not searchable kinds;
-// - prefix_*: prefix mode is reworked with prefix analysis (issue 06).
+// - prefix_mode_matches_final_token_prefix_without_changing_full_text and
+//   prefix_relevance_ranks_only_the_newest_matches: Postgres' own prefix
+//   rules (a three-character minimum, all words required, only the newest
+//   1000 matches ranked). OpenSearch's prefix and word matching are checked
+//   in postgres_opensearch_relevance.
 search_suite_tests! {
     Backend::OpenSearch;
     #[ignore = "requires Postgres and OpenSearch"]
@@ -33,6 +37,8 @@ search_suite_tests! {
     fn author_only_kinds_are_storage_level_unsearchable,
     fn p_gated_persistent_kinds_have_storage_null_tsvector,
     fn deleted_events_are_excluded,
+    fn prefix_mode_handles_tsquery_boundary_punctuation,
+    fn prefix_mode_preserves_storage_level_privacy_exclusions,
 }
 
 use std::time::Duration;
@@ -45,7 +51,7 @@ use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
 use buzz_search::indexer::{Indexer, IndexerError};
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
@@ -127,6 +133,20 @@ async fn wait_until_indexed(db: &Db, index: &SearchIndex) {
 }
 
 async fn find(service: &SearchService, community: CommunityId, q: &str) -> Vec<[u8; 32]> {
+    search(service, community, q)
+        .await
+        .expect("search")
+        .hits
+        .into_iter()
+        .map(|hit| hit.event_id)
+        .collect()
+}
+
+async fn search(
+    service: &SearchService,
+    community: CommunityId,
+    q: &str,
+) -> Result<buzz_search::SearchResult, buzz_search::SearchError> {
     service
         .search(&SearchQuery {
             community,
@@ -143,11 +163,6 @@ async fn find(service: &SearchService, community: CommunityId, q: &str) -> Vec<[
             sort: SearchSort::Newest,
         })
         .await
-        .expect("search")
-        .hits
-        .into_iter()
-        .map(|hit| hit.event_id)
-        .collect()
 }
 
 /// An admitted message becomes searchable once the lease-holding indexer
@@ -299,20 +314,22 @@ fn raw_client() -> OpenSearch {
     OpenSearch::new(Transport::single_node(&opensearch_url()).expect("transport"))
 }
 
-/// A bulk item the cluster rejects keeps only its own row queued: the other
-/// items of the same request are indexed and their rows removed, other
-/// communities are indexed in the same pass, and the pass does not fail, so
-/// nothing backs off.
+/// A bulk item the cluster rejects for good is parked: the other items of
+/// the same request and newer rows of the same community are indexed without
+/// delay, parked rows do not count toward the backfill threshold, and the
+/// pass does not fail.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn a_failed_bulk_item_keeps_only_its_own_row() {
+async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
     let db = sync_db().await;
     // An index whose `content` is a keyword: a term longer than 32766 bytes
     // is rejected per document with HTTP 400.
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
     let response = raw_client()
         .indices()
-        .create(IndicesCreateParts::Index(&format!("{prefix}messages-v1")))
+        .create(IndicesCreateParts::Index(&format!(
+            "{prefix}messages-v{MAPPING_VERSION}"
+        )))
         .body(serde_json::json!({
             "mappings": { "properties": { "content": { "type": "keyword" } } },
             "aliases": { format!("{prefix}messages"): {} }
@@ -332,9 +349,9 @@ async fn a_failed_bulk_item_keeps_only_its_own_row() {
     let poisoned = search_suite::mk_community(db.pool(), "poisoned.example").await;
     let healthy = search_suite::mk_community(db.pool(), "healthy.example").await;
     let keys = Keys::generate();
-    let oversized = message(&keys, &"x".repeat(40_000));
-    let neighbour = message(&keys, "fine neighbour");
-    let elsewhere = message(&keys, "fine elsewhere");
+    let oversized = message_at(&keys, &"x".repeat(40_000), -20);
+    let neighbour = message_at(&keys, "fine neighbour", -10);
+    let elsewhere = message_at(&keys, "fine elsewhere", -5);
     for (community, event) in [
         (poisoned, &oversized),
         (poisoned, &neighbour),
@@ -345,14 +362,35 @@ async fn a_failed_bulk_item_keeps_only_its_own_row() {
             .expect("insert");
     }
 
+    // Batch size 1 proves the parked row is not re-claimed ahead of `neighbour`.
     let report = Indexer::new(db.clone(), index.clone())
+        .with_batch_size(1)
         .drain()
         .await
         .expect("a rejected item does not fail the pass");
-    // The refused item is tried again with its community's next batch,
-    // which holds nothing else, so that community is skipped.
-    assert_eq!((report.written, report.failed), (2, 2));
+    assert_eq!((report.written, report.failed, report.parked), (2, 0, 1));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        1
+    );
     assert_eq!(queued_events(&db).await, vec![*oversized.id.as_bytes()]);
+    // Parked rows do not count toward the backfill threshold.
+    assert!(
+        buzz_db::search_backfill::outbox_below(db.pool(), 1)
+            .await
+            .expect("outbox_below"),
+        "a parked row must not pause backfill"
+    );
+    let counts: std::collections::HashMap<_, _> = search_outbox::parked_counts(db.pool())
+        .await
+        .expect("parked counts")
+        .into_iter()
+        .collect();
+    assert_eq!(counts.get(&poisoned), Some(&1));
+    assert_eq!(counts.get(&healthy), None);
     for (community, event, found) in [
         (poisoned, &oversized, false),
         (poisoned, &neighbour, true),
@@ -390,7 +428,7 @@ async fn writes_never_create_an_index() {
     let exists = raw_client()
         .indices()
         .exists(IndicesExistsParts::Index(&[&format!(
-            "{prefix}messages-v1"
+            "{prefix}messages-v{MAPPING_VERSION}"
         )]))
         .send()
         .await
@@ -403,6 +441,70 @@ async fn writes_never_create_an_index() {
     index.refresh().await.expect("refresh");
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     assert_eq!(find(&service, community, "orphan").await.len(), 1);
+    index.delete().await.expect("delete index");
+}
+
+/// A relay on a newer mapping version neither adopts, writes into nor
+/// searches an older version's index behind the alias: `ensure`, which the
+/// indexer runs before every pass, refuses it and names the fix, and a
+/// search fails. Once that index is deleted, `ensure` creates this
+/// version's and indexing resumes.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn an_older_mapping_version_behind_the_alias_is_refused() {
+    let db = sync_db().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let older = format!("{prefix}messages-v{}", MAPPING_VERSION - 1);
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&older))
+        .body(serde_json::json!({
+            // Fields a search reads, as an older index had them.
+            "mappings": { "properties": {
+                "content": { "type": "text" },
+                "community": { "type": "keyword" },
+                "event_id": { "type": "keyword" },
+                "kind": { "type": "integer" },
+                "created_at": { "type": "date", "format": "epoch_second" }
+            } },
+            "aliases": { format!("{prefix}messages"): {} }
+        }))
+        .send()
+        .await
+        .expect("create older index");
+    assert!(response.status_code().is_success());
+    let index = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.clone(),
+    })
+    .expect("client");
+
+    let refused = index.ensure().await.expect_err("an older index is refused");
+    assert!(refused.to_string().contains(&older), "{refused}");
+    let community = search_suite::mk_community(db.pool(), "versioned.example").await;
+    let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
+    search(&service, community, "versioned")
+        .await
+        .expect_err("a search does not read an older index");
+
+    raw_client()
+        .indices()
+        .delete(opensearch::indices::IndicesDeleteParts::Index(&[&older]))
+        .send()
+        .await
+        .expect("delete older index");
+    index.ensure().await.expect("create this version's index");
+    db.insert_event(community, &message(&Keys::generate(), "versioned"), None)
+        .await
+        .expect("insert");
+    Indexer::new(db.clone(), index.clone())
+        .drain()
+        .await
+        .expect("drain");
+    index.refresh().await.expect("refresh");
+    assert_eq!(find(&service, community, "versioned").await.len(), 1);
     index.delete().await.expect("delete index");
 }
 
@@ -1011,6 +1113,14 @@ enum Bulk {
     Pass,
     /// Answer HTTP 429, as Serverless does while it scales.
     Throttle,
+    /// Answer HTTP 400 for the whole request, as OpenSearch does for an
+    /// invalid bulk parameter or cluster-level rejection.
+    Reject,
+    /// Answer HTTP 413 whenever a bulk request body exceeds this byte limit,
+    /// as OpenSearch's `http.max_content_length` or a gateway limit does.
+    LimitBytes(usize),
+    /// Forward every bulk request after this long, as a slow cluster does.
+    Delay(Duration),
     /// Signal `arrived`, wait for `release`, then forward it.
     Hold {
         arrived: tokio::sync::oneshot::Sender<()>,
@@ -1145,6 +1255,32 @@ async fn proxy_request(
                     ))
                     .expect("throttled response");
             }
+            Bulk::Reject => {
+                *bulk.lock().await = Bulk::Reject;
+                return axum::response::Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"error":{"type":"illegal_argument_exception"},"status":400}"#,
+                    ))
+                    .expect("rejected response");
+            }
+            Bulk::LimitBytes(limit) => {
+                *bulk.lock().await = Bulk::LimitBytes(limit);
+                if body.len() > limit {
+                    return axum::response::Response::builder()
+                        .status(413)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"error":{"type":"content_too_large"},"status":413}"#,
+                        ))
+                        .expect("413 response");
+                }
+            }
+            Bulk::Delay(delay) => {
+                *bulk.lock().await = Bulk::Delay(delay);
+                tokio::time::sleep(delay).await;
+            }
             Bulk::Hold { arrived, release } => {
                 let _ = arrived.send(());
                 let _ = release.await;
@@ -1207,6 +1343,64 @@ async fn throttling_keeps_rows_queued() {
     index.refresh().await.expect("refresh");
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     assert_eq!(find(&service, community, "slowword").await.len(), 2);
+    index.delete().await.expect("delete index");
+}
+
+/// A batch too large for one bulk request ends within its time budget on a
+/// slow cluster: the batch's transaction is idle meanwhile, and Postgres
+/// ends one that idles too long. The request that ran out fails, and the
+/// one applied before it still counts.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_slow_batch_write_ends_within_its_budget() {
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let (community, keys, channel) = late_community(&db).await;
+    // Two documents of five mebibytes: one bulk request each.
+    let text = "word ".repeat(1024 * 1024);
+    let events = [
+        channel_message(&keys, channel, 9, "first", &[], 0),
+        channel_message(&keys, channel, 9, "second", &[], 1),
+    ];
+    let documents: Vec<SearchDocument> = events
+        .iter()
+        .map(|event| document_of(event, channel, &text))
+        .collect();
+
+    // The first request goes through undelayed; the second is held past
+    // whatever is left of the budget.
+    let budget = Duration::from_secs(10);
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived: arrived_tx,
+            release: release_rx,
+        })
+        .await;
+    let started = std::time::Instant::now();
+    let search_index = proxy.index(&prefix);
+    let write = search_index.write_within(community, &documents, &[], 1, budget);
+    tokio::pin!(write);
+    tokio::select! {
+        _ = &mut write => panic!("the write ended before its first request arrived"),
+        _ = arrived => {}
+    }
+    proxy.set(Bulk::Delay(Duration::from_secs(60))).await;
+    release.send(()).expect("release the first request");
+    let outcome = write.await.expect("the first request was applied");
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome.failed, vec![events[1].id.to_bytes()]);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("opensearch: request timed out")
+    );
+    assert!(
+        elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+        "the write ends at its budget: {elapsed:?}"
+    );
     index.delete().await.expect("delete index");
 }
 
@@ -1678,5 +1872,447 @@ async fn instances_started_together_elect_one_leader() {
     for instance in instances {
         instance.abort();
     }
+    index.delete().await.expect("delete index");
+}
+
+/// Parked rows are retried at a limited rate and re-read from Postgres, so
+/// they clear without operator action once either the cluster-side cause is
+/// fixed or the message is edited or deleted.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn parked_rows_recover_after_cluster_fix_or_message_change() {
+    let db = sync_db().await;
+    // A `keyword` mapping rejects content over 32,766 bytes with HTTP 400.
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&format!(
+            "{prefix}messages-v{MAPPING_VERSION}"
+        )))
+        .body(serde_json::json!({
+            "mappings": { "properties": { "content": { "type": "keyword" } } },
+            "aliases": { format!("{prefix}messages"): {} }
+        }))
+        .send()
+        .await
+        .expect("create index");
+    assert!(response.status_code().is_success());
+    let index = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.clone(),
+    })
+    .expect("client");
+
+    let community = search_suite::mk_community(db.pool(), "recover.example").await;
+    let keys = Keys::generate();
+    let chan = channel(&db, community, &keys).await;
+    let valid = channel_message(&keys, chan, 9, "short valid text", &[], 0);
+    let edited_target = channel_message(&keys, chan, 9, &"a".repeat(40_000), &[], 1);
+    let deleted_target = channel_message(&keys, chan, 9, &"b".repeat(40_000), &[], 2);
+    let cluster_fixed = channel_message(&keys, chan, 9, &"c".repeat(40_000), &[], 3);
+    for event in [&valid, &edited_target, &deleted_target, &cluster_fixed] {
+        db.insert_event(community, event, Some(chan))
+            .await
+            .expect("insert");
+    }
+
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let report = indexer.drain().await.expect("drain parks rejected rows");
+    assert_eq!((report.written, report.failed, report.parked), (1, 0, 3));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        3
+    );
+
+    // 1) Editing the message replaces what was rejected: the new row succeeds
+    //    and clears the stale parked row as well.
+    let edit = channel_message(
+        &keys,
+        chan,
+        40003,
+        "short edited text",
+        &[&["e", &edited_target.id.to_hex()]],
+        10,
+    );
+    db.insert_event(community, &edit, Some(chan))
+        .await
+        .expect("insert edit");
+    let after_edit = indexer.drain().await.expect("drain edit");
+    assert_eq!((after_edit.written, after_edit.parked), (1, 0));
+    assert!(indexed(&prefix, community, &edited_target).await);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        2
+    );
+
+    // 2) Deleting a parked message clears its parked row when the delete drains.
+    delete(&db, community, &keys, chan, &deleted_target).await;
+    let after_delete = indexer.drain().await.expect("drain delete");
+    assert_eq!(
+        (
+            after_delete.written,
+            after_delete.removed,
+            after_delete.parked
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        1
+    );
+
+    // 3) Fixing the index mapping clears the remaining parked row on retry.
+    index.delete().await.expect("delete broken index");
+    index
+        .ensure()
+        .await
+        .expect("recreate index with text mapping");
+    let retry_now = indexer.clone().with_parked_retry_interval(Duration::ZERO);
+    let after_fix = retry_now
+        .retry_parked()
+        .await
+        .expect("retry_parked indexes after cluster fix");
+    assert_eq!(
+        (after_fix.written, after_fix.failed, after_fix.parked),
+        (1, 0, 0)
+    );
+    assert!(indexed(&prefix, community, &cluster_fixed).await);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        0
+    );
+
+    index.delete().await.expect("delete index");
+}
+
+/// A whole-request HTTP 400 keeps rows queued (not parked), while a batch
+/// holding only individually oversized documents behind a 413 limit parks all
+/// of them instead of leaving them stuck in the active queue.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let community = search_suite::mk_community(db.pool(), "cluster-reject.example").await;
+    let keys = Keys::generate();
+    let first = message_at(&keys, "clusterreject one", -20);
+    let second = message_at(&keys, "clusterreject two", -10);
+    for event in [&first, &second] {
+        db.insert_event(community, event, None)
+            .await
+            .expect("insert");
+    }
+
+    // 1) Whole-request HTTP 400 keeps rows queued, not parked.
+    proxy.set(Bulk::Reject).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let report = indexer
+        .drain()
+        .await
+        .expect("whole-request 400 skips community");
+    assert_eq!((report.written, report.parked), (0, 0));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 2);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        0
+    );
+
+    // Once the cluster stops rejecting, the queued rows index normally.
+    proxy.set(Bulk::Pass).await;
+    let report = indexer.drain().await.expect("drain after fix");
+    assert_eq!((report.written, report.parked), (2, 0));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+
+    // 2) Two oversized documents alone in a batch behind a 413 limit are both
+    //    parked rather than remaining queued forever.
+    let bad1 = message_at(&keys, &format!("giant1 {}", "x".repeat(3_000)), -5);
+    let bad2 = message_at(&keys, &format!("giant2 {}", "y".repeat(3_000)), -4);
+    for event in [&bad1, &bad2] {
+        db.insert_event(community, event, None)
+            .await
+            .expect("insert");
+    }
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let report = indexer
+        .drain()
+        .await
+        .expect("oversized-only batch parks both rows");
+    assert_eq!((report.written, report.failed, report.parked), (0, 0, 2));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        2
+    );
+
+    index.delete().await.expect("delete index");
+}
+
+/// An HTTP 413 bulk response splits the request and retries so neighbours are
+/// indexed instead of parked; only a document too large on its own is parked,
+/// and it recovers once the limit is lifted.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parked() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let community = search_suite::mk_community(db.pool(), "split413.example").await;
+    let keys = Keys::generate();
+    // Three ~900-byte messages exceed the 2,500-byte proxy limit together,
+    // while each fits on its own; `too_large` exceeds 2,500 bytes alone.
+    let first = message_at(&keys, &format!("alpha {}", "a".repeat(900)), -40);
+    let too_large = message_at(&keys, &format!("giant {}", "z".repeat(3_000)), -30);
+    let second = message_at(&keys, &format!("bravo {}", "b".repeat(900)), -20);
+    let third = message_at(&keys, &format!("charlie {}", "c".repeat(900)), -10);
+    for event in [&first, &too_large, &second, &third] {
+        db.insert_event(community, event, None)
+            .await
+            .expect("insert");
+    }
+
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let report = indexer
+        .drain()
+        .await
+        .expect("413 splits the batch instead of failing");
+    assert_eq!((report.written, report.failed, report.parked), (3, 0, 1));
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        1
+    );
+    assert_eq!(queued_events(&db).await, vec![*too_large.id.as_bytes()]);
+    for (event, expected) in [
+        (&first, true),
+        (&too_large, false),
+        (&second, true),
+        (&third, true),
+    ] {
+        assert_eq!(
+            indexed(&prefix, community, event).await,
+            expected,
+            "event {:?}",
+            event.id
+        );
+    }
+
+    // Lift the size limit: the parked oversized document is now indexed on retry.
+    proxy.set(Bulk::Pass).await;
+    let recovered = indexer
+        .with_parked_retry_interval(Duration::ZERO)
+        .retry_parked()
+        .await
+        .expect("retry_parked");
+    assert_eq!((recovered.written, recovered.parked), (1, 0));
+    assert!(indexed(&prefix, community, &too_large).await);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        0
+    );
+
+    index.delete().await.expect("delete index");
+}
+
+/// A parked batch that hits a persistent transient failure (such as a 409
+/// version conflict) rotates its `parked_at` to `now()` so it cannot starve
+/// recoverable parked rows in other communities.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn transient_parked_retry_failure_rotates_behind_other_communities() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let stuck = search_suite::mk_community(db.pool(), "stuck-parked.example").await;
+    let recoverable = search_suite::mk_community(db.pool(), "recover-parked.example").await;
+    let keys = Keys::generate();
+    let stuck_msg = message_at(&keys, &format!("stuck {}", "s".repeat(3_000)), -20);
+    let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -10);
+    db.insert_event(stuck, &stuck_msg, None)
+        .await
+        .expect("insert stuck");
+    db.insert_event(recoverable, &rec_msg, None)
+        .await
+        .expect("insert recoverable");
+
+    // Park both rows behind a size limit, then backdate `parked_at` so both
+    // are eligible for retry with `stuck` oldest.
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let parked = indexer.drain().await.expect("drain parks both");
+    assert_eq!(parked.parked, 2);
+    sqlx::query(
+        "UPDATE search_outbox \
+         SET parked_at = CASE WHEN community_id = $1 THEN now() - interval '10 minutes' \
+                              ELSE now() - interval '5 minutes' END",
+    )
+    .bind(stuck.as_uuid())
+    .execute(db.pool())
+    .await
+    .expect("backdate parked_at");
+
+    // Plant a much higher external version for `stuck_msg` in OpenSearch so
+    // retrying `stuck` fails transiently with HTTP 409.
+    proxy.set(Bulk::Pass).await;
+    let future_doc = buzz_db::search_outbox::SearchDocument {
+        event_id: *stuck_msg.id.as_bytes(),
+        kind: i32::from(stuck_msg.kind.as_u16()),
+        pubkey: stuck_msg.pubkey.to_bytes(),
+        channel_id: None,
+        channel_type: None,
+        thread_root: None,
+        created_at: chrono::DateTime::from_timestamp(stuck_msg.created_at.as_secs() as i64, 0)
+            .expect("timestamp"),
+        content: stuck_msg.content.clone(),
+        author_is_agent: false,
+        mentions: Vec::new(),
+    };
+    let ahead = next_version(&db).await + 1_000;
+    let planted = index
+        .write(stuck, &[future_doc], &[], ahead)
+        .await
+        .expect("plant higher version");
+    assert!(planted.failed.is_empty() && planted.rejected.is_empty());
+
+    // First parked retry claims `stuck`, hits 409, and rotates `stuck` behind
+    // the cooldown.
+    let first = indexer.retry_parked().await;
+    assert!(first.is_err(), "409 conflict reports failure: {first:?}");
+
+    // Second parked retry immediately claims `recoverable` instead of starving
+    // on `stuck`, and indexes `rec_msg`.
+    let second = indexer
+        .retry_parked()
+        .await
+        .expect("recoverable community is not starved");
+    assert_eq!((second.written, second.failed, second.parked), (1, 0, 0));
+    assert!(indexed(&prefix, recoverable, &rec_msg).await);
+    assert_eq!(
+        search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth"),
+        1
+    );
+
+    index.delete().await.expect("delete index");
+}
+
+/// A persistent non-throttled `drain()` error in one community must not
+/// prevent `Indexer::pass` from retrying parked rows in another community.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another() {
+    let db = sync_db().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
+    index.ensure().await.expect("create index");
+
+    let failing = search_suite::mk_community(db.pool(), "drain-fail.example").await;
+    let recoverable = search_suite::mk_community(db.pool(), "parked-recover.example").await;
+    let keys = Keys::generate();
+
+    // Complete backfill on both empty communities so `Indexer::run` cannot
+    // clear `rec_msg` via a backfill re-queue instead of `retry_parked`.
+    let indexer = Indexer::new(db.clone(), index.clone());
+    assert_eq!(
+        indexer.backfill().await.expect("complete empty backfill"),
+        0
+    );
+
+    // 1) Park a row in `recoverable` behind a size limit, then lift the limit.
+    let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -20);
+    db.insert_event(recoverable, &rec_msg, None)
+        .await
+        .expect("insert recoverable");
+    proxy.set(Bulk::LimitBytes(2_500)).await;
+    let parked = indexer.drain().await.expect("park rec_msg");
+    assert_eq!(parked.parked, 1);
+    proxy.set(Bulk::Pass).await;
+
+    // 2) Queue an active row in `failing` that will persistently fail `drain()`
+    //    with HTTP 409 because OpenSearch already holds a higher version.
+    let fail_msg = message_at(&keys, "failing active row", -10);
+    db.insert_event(failing, &fail_msg, None)
+        .await
+        .expect("insert failing");
+    let future_doc = buzz_db::search_outbox::SearchDocument {
+        event_id: *fail_msg.id.as_bytes(),
+        kind: i32::from(fail_msg.kind.as_u16()),
+        pubkey: fail_msg.pubkey.to_bytes(),
+        channel_id: None,
+        channel_type: None,
+        thread_root: None,
+        created_at: chrono::DateTime::from_timestamp(fail_msg.created_at.as_secs() as i64, 0)
+            .expect("timestamp"),
+        content: fail_msg.content.clone(),
+        author_is_agent: false,
+        mentions: Vec::new(),
+    };
+    let ahead = next_version(&db).await + 1_000;
+    let planted = index
+        .write(failing, &[future_doc], &[], ahead)
+        .await
+        .expect("plant higher version");
+    assert!(planted.failed.is_empty() && planted.rejected.is_empty());
+
+    // 3) Run the indexer loop: even though `drain()` fails on `failing` on
+    //    every pass, `recoverable`'s parked row is still retried and cleared.
+    let runner = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_parked_retry_interval(Duration::ZERO)
+            .run(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if search_outbox::parked_depth(db.pool())
+            .await
+            .expect("parked depth")
+            == 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parked row was starved by failing drain"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    runner.abort();
+    let _ = runner.await;
+
+    assert!(indexed(&prefix, recoverable, &rec_msg).await);
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 1);
+
     index.delete().await.expect("delete index");
 }

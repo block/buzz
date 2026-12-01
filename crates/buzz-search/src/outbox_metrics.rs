@@ -30,12 +30,12 @@ pub struct OutboxStats {
     pub lag: Duration,
 }
 
-/// Read the queue's depth and lag.
+/// Read the queue's active (unparked) depth and lag.
 pub async fn read(pool: &PgPool) -> Result<OutboxStats, SearchError> {
     let (depth, lag_seconds): (i64, Option<f64>) = sqlx::query_as(
         "SELECT \
-             (SELECT count(*) FROM (SELECT 1 FROM search_outbox LIMIT $1) AS capped), \
-             (SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM search_outbox)",
+             (SELECT count(*) FROM (SELECT 1 FROM search_outbox WHERE parked_at IS NULL LIMIT $1) AS capped), \
+             (SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM search_outbox WHERE parked_at IS NULL)",
     )
     .bind(DEPTH_COUNT_CAP)
     .fetch_one(pool)

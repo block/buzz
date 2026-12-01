@@ -163,7 +163,7 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
         stages[0]["metadata_json"]["result"]["execution_mode"],
         "delete"
     );
-    assert_eq!(stages[1]["stage"], "purge_media");
+    assert_eq!(stages[1]["stage"], "wait_for_draining");
     assert_eq!(stages[1]["status"], "pending");
     assert_eq!(stages[1]["is_current"], true);
     assert!(stepped["execution"]["lease_owner"].is_null());

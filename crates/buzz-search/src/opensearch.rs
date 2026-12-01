@@ -1,7 +1,8 @@
 //! The OpenSearch message index: layout, writes and searches.
 //!
 //! One alias, `{prefix}messages`, points at the index of the mapping version
-//! this code writes, `{prefix}messages-v1`. A document is one message, with
+//! this code writes, `{prefix}messages-v{MAPPING_VERSION}`; text analysis
+//! and ranking are in [`relevance`]. A document is one message, with
 //! id `community:event_id`. Documents are routed by id, so messages spread
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
@@ -10,6 +11,9 @@
 //! relay re-reads every hit from Postgres, so the index holds only what search
 //! needs.
 
+mod relevance;
+
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -23,7 +27,8 @@ use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
 use opensearch::indices::IndicesRefreshParts;
 use opensearch::indices::{
-    IndicesCreateParts, IndicesDeleteParts, IndicesExistsParts, IndicesGetSettingsParts,
+    IndicesCreateParts, IndicesDeleteParts, IndicesExistsParts, IndicesGetAliasParts,
+    IndicesGetSettingsParts,
 };
 use opensearch::params::VersionType;
 use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
@@ -32,12 +37,18 @@ use serde_json::{json, Value};
 use crate::aws_credentials::{default_chain, CachedCredentials};
 use crate::query::{normalized_search_text, page_bounds, PageBounds};
 use crate::{
-    ChannelScope, SearchError, SearchHit, SearchMode, SearchQuery, SearchResult, SearchSort,
+    ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit, SearchQuery,
+    SearchResult, SearchSort,
 };
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
-/// whenever the mapping or analysis changes.
-const MAPPING_VERSION: u32 = 1;
+/// whenever the mapping or analysis changes. Until reindexing exists, a
+/// relay refuses an alias that points at an older version's index, and the
+/// operator deletes that index; the relay then creates this version's and
+/// backfills it (see `docs/opensearch-search-deployment.md`).
+///
+/// 2: word parts, accent folding, stems, prefixes and recency.
+pub const MAPPING_VERSION: u32 = 2;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -53,10 +64,13 @@ pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a bulk write, which is slower than a search: the first writes
 /// into a new Serverless index took 20 seconds. A write that times out is
 /// sent again while the first may still be applied late.
-const BULK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The status OpenSearch throttles with, notably Serverless while it scales.
 const THROTTLED: u16 = 429;
+/// The status OpenSearch (or a proxy in front of it) returns when a bulk
+/// request exceeds its HTTP body size limit.
+const PAYLOAD_TOO_LARGE: u16 = 413;
 /// Item status when the index holds the document at a newer version.
 const VERSION_CONFLICT: u64 = 409;
 
@@ -68,16 +82,26 @@ const MAX_BULK_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes allowed for one item's action line, and for a whole delete.
 const BULK_ITEM_OVERHEAD: usize = 256;
 
+/// Outcome of one bulk HTTP request before any 413 splitting.
+enum RequestResult {
+    Outcome(BulkOutcome),
+    PayloadTooLarge,
+}
+
 /// What a bulk write did, item by item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkOutcome {
-    /// Events whose item failed: their outbox rows stay queued.
+    /// Events whose item failed transiently (5xx, 409 conflict, 429
+    /// throttled, a later request that failed or was refused as a whole, or
+    /// unsent after an earlier failure): their outbox rows stay queued as
+    /// they are.
     pub failed: Vec<[u8; 32]>,
-    /// How many of those OpenSearch refused for good (HTTP 400 or 413):
-    /// retrying them fails the same way until the document or mapping
-    /// changes.
-    pub rejected: usize,
-    /// How many of those the index already held at this version or a newer
+    /// Events OpenSearch refused for good (per-item HTTP 400 or 413, or a
+    /// single-item request refused with HTTP 413): their outbox rows should
+    /// be parked. A later request refused as a whole (HTTP 400) is reported
+    /// in `failed` instead so its rows are retried.
+    pub rejected: Vec<[u8; 32]>,
+    /// How many of `failed` the index already held at this version or a newer
     /// one (HTTP 409). A request applied after its batch ended has no one
     /// reading its response, and a live batch holds its events' partitions,
     /// so it is their newest writer: its conflict means the version source
@@ -189,6 +213,9 @@ impl SearchIndex {
     /// Create the versioned index behind the alias unless the alias exists.
     /// Returns whether this call created it. For tests and tools: the
     /// indexer clears the backfill progress between `missing` and `create`.
+    /// An alias pointing anywhere but this mapping version's index is an
+    /// error, so the indexer never writes documents of one mapping into an
+    /// index of another.
     pub async fn ensure(&self) -> Result<bool, SearchError> {
         if !self.missing().await? {
             return Ok(false);
@@ -200,7 +227,7 @@ impl SearchIndex {
     /// index exists. Any other answer is an error, so a cluster that fails
     /// or throttles a lookup is never taken for one that lost the index.
     pub(crate) async fn missing(&self) -> Result<bool, SearchError> {
-        if self.exists(&self.alias).await? {
+        if self.alias_checked().await? {
             return Ok(false);
         }
         if self.exists(&self.index).await? {
@@ -224,7 +251,7 @@ impl SearchIndex {
         if response.status_code().as_u16() == 400 {
             let body: Value = response.json().await.map_err(transport_error)?;
             if body["error"]["type"] == "resource_already_exists_exception" {
-                if self.exists(&self.alias).await? {
+                if self.alias_checked().await? {
                     return Ok(false);
                 }
                 return Err(SearchError::Engine("index exists without its alias".into()));
@@ -249,6 +276,35 @@ impl SearchIndex {
             404 => Ok(false),
             status => Err(SearchError::Engine(format!("HTTP {status}"))),
         }
+    }
+
+    /// Whether the alias exists, failing if it points at anything but this
+    /// version's index.
+    async fn alias_checked(&self) -> Result<bool, SearchError> {
+        let response = self
+            .client
+            .indices()
+            .get_alias(IndicesGetAliasParts::Name(&[&self.alias]))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if response.status_code().as_u16() == 404 {
+            return Ok(false);
+        }
+        let body = checked(response).await?;
+        let targets: Vec<&String> = body
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .collect();
+        if targets != [&self.index] {
+            return Err(SearchError::Engine(format!(
+                "alias {} points at {targets:?}, not {}: delete that index to rebuild \
+                 it at this version",
+                self.alias, self.index
+            )));
+        }
+        Ok(true)
     }
 
     /// How long ago the versioned index was created, by the cluster's
@@ -306,10 +362,13 @@ impl SearchIndex {
     /// Upsert `documents` and delete `removed` for one community through the
     /// alias, and report each item's result. A batch of more than
     /// [`MAX_BULK_BYTES`] goes out as several bulk requests, one after the
-    /// other; once one is throttled or fails the rest are not sent and count
-    /// as failed. After the first, a failed request's items count as failed
-    /// and a refused one's as rejected, so the items of the requests already
-    /// applied still count as written.
+    /// other; a multi-item request that still gets HTTP 413 is split in half
+    /// and retried, so only a document too large on its own is reported as
+    /// rejected. Once one request is throttled or fails, the rest are not
+    /// sent and count as failed. After the first completed request, any later
+    /// failed or whole-request refused (HTTP 400) request's items count as
+    /// failed and are retried, so the items of the requests already applied
+    /// still count as written.
     /// Deleting a document that is not there succeeds. The request requires
     /// the alias, so a missing index fails the write instead of being created
     /// with a dynamic mapping.
@@ -328,16 +387,43 @@ impl SearchIndex {
         removed: &[[u8; 32]],
         version: i64,
     ) -> Result<BulkOutcome, SearchError> {
+        self.write_within(community, documents, removed, version, BULK_TIMEOUT)
+            .await
+    }
+
+    /// [`SearchIndex::write`] that ends within `budget`, however many
+    /// requests the batch takes: each request may use what is left of it, and
+    /// one that runs out fails like any other.
+    pub async fn write_within(
+        &self,
+        community: CommunityId,
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+        version: i64,
+        budget: Duration,
+    ) -> Result<BulkOutcome, SearchError> {
+        let deadline = std::time::Instant::now() + budget;
         let sizes = documents
             .iter()
             .map(|document| document_bytes(community, document))
             .chain(removed.iter().map(|_| BULK_ITEM_OVERHEAD));
+        let mut pending: VecDeque<Range<usize>> =
+            request_ranges(sizes, MAX_BULK_BYTES).into_iter().collect();
         let mut outcome = BulkOutcome::default();
         let mut stopped = false;
-        for range in request_ranges(sizes, MAX_BULK_BYTES) {
+        let mut any_processed = false;
+        while let Some(range) = pending.pop_front() {
             let (documents, removed) = split_items(documents, removed, &range);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if range.start > 0 && left.is_zero() && !stopped {
+                stopped = true;
+                outcome
+                    .reason
+                    .get_or_insert_with(|| "bulk write ran out of time".into());
+            }
             if outcome.throttled || stopped {
-                // Not sent: the cluster asked for less, or is failing.
+                // Not sent: the cluster asked for less, is failing, or the
+                // batch is out of time.
                 outcome
                     .failed
                     .extend(documents.iter().map(|document| document.event_id));
@@ -345,22 +431,43 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, removed, version)
+                .write_request(community, documents, removed, version, left)
                 .await
             {
-                Ok(part) => part,
+                Ok(RequestResult::Outcome(part)) => {
+                    any_processed = true;
+                    part
+                }
+                Ok(RequestResult::PayloadTooLarge) if range.len() > 1 => {
+                    let mid = range.start + range.len() / 2;
+                    pending.push_front(mid..range.end);
+                    pending.push_front(range.start..mid);
+                    continue;
+                }
+                Ok(RequestResult::PayloadTooLarge) => {
+                    any_processed = true;
+                    let rejected: Vec<[u8; 32]> = documents
+                        .iter()
+                        .map(|document| document.event_id)
+                        .chain(removed.iter().copied())
+                        .collect();
+                    BulkOutcome {
+                        rejected,
+                        reason: Some(format!("HTTP {PAYLOAD_TOO_LARGE}")),
+                        ..BulkOutcome::default()
+                    }
+                }
                 // Earlier requests were applied: report this one's items as
-                // failed, so the rows of the applied ones are completed.
-                Err(error) if range.start > 0 => {
-                    let refused = matches!(error, SearchError::Rejected(_));
-                    stopped = !refused;
+                // failed so the rows of the applied ones are completed and
+                // these stay queued.
+                Err(error) if any_processed => {
+                    stopped = true;
                     let failed: Vec<[u8; 32]> = documents
                         .iter()
                         .map(|document| document.event_id)
                         .chain(removed.iter().copied())
                         .collect();
                     BulkOutcome {
-                        rejected: if refused { failed.len() } else { 0 },
                         failed,
                         reason: Some(error.kind()),
                         ..BulkOutcome::default()
@@ -369,9 +476,9 @@ impl SearchIndex {
                 Err(error) => return Err(error),
             };
             outcome.failed.extend(part.failed);
-            outcome.rejected += part.rejected;
+            outcome.rejected.extend(part.rejected);
             outcome.conflicts += part.conflicts;
-            outcome.throttled = part.throttled;
+            outcome.throttled |= part.throttled;
             if outcome.reason.is_none() {
                 outcome.reason = part.reason;
             }
@@ -386,9 +493,10 @@ impl SearchIndex {
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
-    ) -> Result<BulkOutcome, SearchError> {
+        timeout: Duration,
+    ) -> Result<RequestResult, SearchError> {
         if documents.is_empty() && removed.is_empty() {
-            return Ok(BulkOutcome::default());
+            return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
         let index = &self.alias;
         let mut operations: Vec<BulkOperation<Value>> =
@@ -418,27 +526,52 @@ impl SearchIndex {
             .map(|document| document.event_id)
             .chain(removed.iter().copied())
             .collect();
-        let response = self
-            .client
-            .bulk(BulkParts::None)
-            .require_alias(true)
-            .request_timeout(BULK_TIMEOUT)
-            .body(operations)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == THROTTLED {
-            return Ok(BulkOutcome {
-                failed: events,
-                rejected: 0,
-                conflicts: 0,
-                throttled: true,
-                reason: Some(format!("HTTP {THROTTLED}")),
-            });
+        enum BulkResponse {
+            Throttled,
+            PayloadTooLarge,
+            Body(Value),
         }
-        let body = checked(response).await?;
+        let timeout = timeout.min(BULK_TIMEOUT);
+        let exchange = async {
+            let response = self
+                .client
+                .bulk(BulkParts::None)
+                .require_alias(true)
+                .request_timeout(timeout)
+                .body(operations)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            let status = response.status_code().as_u16();
+            if status == THROTTLED {
+                return Ok(BulkResponse::Throttled);
+            }
+            if status == PAYLOAD_TOO_LARGE {
+                return Ok(BulkResponse::PayloadTooLarge);
+            }
+            checked(response).await.map(BulkResponse::Body)
+        };
+        // The request timeout starts only once the request is signed, and
+        // SigV4 signing can first wait on a credential refresh: bound the
+        // whole exchange too.
+        let body = match tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("request timed out"))??
+        {
+            BulkResponse::Throttled => {
+                return Ok(RequestResult::Outcome(BulkOutcome {
+                    failed: events,
+                    rejected: Vec::new(),
+                    conflicts: 0,
+                    throttled: true,
+                    reason: Some(format!("HTTP {THROTTLED}")),
+                }));
+            }
+            BulkResponse::PayloadTooLarge => return Ok(RequestResult::PayloadTooLarge),
+            BulkResponse::Body(body) => body,
+        };
         if body["errors"] != true {
-            return Ok(BulkOutcome::default());
+            return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
         let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if items.len() != events.len() {
@@ -459,9 +592,6 @@ impl SearchIndex {
                 outcome.conflicts += 1;
             }
             outcome.throttled |= status == u64::from(THROTTLED);
-            if rejects(status) {
-                outcome.rejected += 1;
-            }
             if outcome.reason.is_none() {
                 outcome.reason = Some(
                     result["error"]["type"]
@@ -470,12 +600,15 @@ impl SearchIndex {
                         .to_string(),
                 );
             }
-            outcome.failed.push(event);
+            if rejects(status) {
+                outcome.rejected.push(event);
+            } else {
+                outcome.failed.push(event);
+            }
         }
-        Ok(outcome)
+        Ok(RequestResult::Outcome(outcome))
     }
 
-    /// Run a message search against the alias.
     /// Search the index, bounded by `timeout` on both the client and the
     /// cluster.
     pub(crate) async fn search(
@@ -483,33 +616,62 @@ impl SearchIndex {
         query: &SearchQuery,
         timeout: Duration,
     ) -> Result<SearchResult, SearchError> {
+        self.search_scored(query, timeout).await.map(Into::into)
+    }
+
+    /// [`Self::search`], keeping each hit's score parts.
+    pub(crate) async fn search_scored(
+        &self,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Result<ScoredResult, SearchError> {
         let PageBounds {
             page,
             per_page,
             offset,
         } = page_bounds(query);
-        let Some(text) = normalized_search_text(&query.q) else {
-            return Ok(SearchResult {
+        let empty = || {
+            Ok(ScoredResult {
                 hits: Vec::new(),
                 page,
-            });
+            })
+        };
+        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
+            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
+        }) else {
+            return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
-            return Ok(SearchResult {
-                hits: Vec::new(),
-                page,
-            });
+            return empty();
         }
+        let rescored = query.sort == SearchSort::Relevance;
+        // Relevance results end at the rescore window: hits past it keep Q
+        // without the age factor, so a page reaching past it would mix them
+        // with the window's and repeat or skip hits of other pages.
+        let size = if rescored {
+            (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
+        } else {
+            i64::from(per_page)
+        };
+        let Ok(size @ 1..) = u32::try_from(size) else {
+            return empty();
+        };
+        let now = chrono::Utc::now().timestamp();
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            // This version's index, not the alias: if the alias still points
+            // at an older index, whose fields differ, the search fails
+            // instead of quietly matching less.
+            .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
-            .body(search_body(query, &text, offset, per_page, timeout))
+            .body(search_body(query, text, offset, size, now, timeout))
             .send()
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        // A partly failed search is an error, not fewer hits.
+        // A partly failed search is an error, not fewer hits. Serverless
+        // reports `_shards` as all zeros, so there only `timed_out` can
+        // catch it.
         if body["timed_out"] == true {
             return Err(SearchError::Timeout("search timed out"));
         }
@@ -520,16 +682,36 @@ impl SearchIndex {
             .as_array()
             .into_iter()
             .flatten()
-            .map(parse_hit)
-            .collect::<Result<_, _>>()?;
-        Ok(SearchResult { hits, page })
+            .map(|hit| {
+                let hit = parse_hit(hit)?;
+                // Every relevance hit is in the rescore window, so its rank
+                // carries the age factor; a hit sorted by time has none.
+                let parts = if rescored {
+                    let age = relevance::age_factor(hit.created_at, now);
+                    ScoreParts {
+                        query_match: (f64::from(hit.rank) / age) as f32,
+                        age: age as f32,
+                    }
+                } else {
+                    ScoreParts {
+                        query_match: hit.rank,
+                        age: 1.0,
+                    }
+                };
+                Ok(ScoredHit { hit, parts })
+            })
+            .collect::<Result<_, SearchError>>()?;
+        Ok(ScoredResult { hits, page })
     }
 }
 
 /// Settings, mapping and alias of a new index.
 fn index_definition(alias: &str) -> Value {
     json!({
-        "settings": { "index": { "refresh_interval": "30s" } },
+        "settings": {
+            "index": { "refresh_interval": "30s" },
+            "analysis": relevance::analysis()
+        },
         "mappings": {
             "dynamic": "strict",
             "_source": { "excludes": ["content"] },
@@ -544,7 +726,7 @@ fn index_definition(alias: &str) -> Value {
                 "thread_root": { "type": "keyword" },
                 "mentions": { "type": "keyword" },
                 "created_at": { "type": "date", "format": "epoch_second" },
-                "content": { "type": "text" }
+                "content": relevance::content_mapping()
             }
         },
         "aliases": { alias: {} }
@@ -610,12 +792,15 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 }
 
 /// The request body of a search: filters on the community first, then on
-/// scope, kinds, authors and time; the text must match every word.
+/// scope, kinds, authors and time; `text` decides what matches and its Q.
+/// Relevance order is Q times the age factor at `now`; newest order is by
+/// time alone. `timeout` bounds the search on the cluster.
 fn search_body(
     query: &SearchQuery,
-    text: &str,
+    text: relevance::TextQuery,
     offset: i64,
     per_page: u32,
+    now: i64,
     timeout: Duration,
 ) -> Value {
     let mut filter =
@@ -647,32 +832,26 @@ fn search_body(
     if !range.is_empty() {
         filter.push(json!({ "range": { "created_at": range } }));
     }
-    let text_match = match query.mode {
-        SearchMode::FullText => {
-            json!({ "match": { "content": { "query": text, "operator": "and" } } })
-        }
-        SearchMode::Prefix => {
-            json!({ "match_bool_prefix": { "content": { "query": text, "operator": "and" } } })
-        }
-    };
-    let tiebreak = [
-        json!({ "created_at": "desc" }),
-        json!({ "event_id": "asc" }),
-    ];
-    let sort: Vec<Value> = match query.sort {
-        SearchSort::Relevance => std::iter::once(json!("_score")).chain(tiebreak).collect(),
-        SearchSort::Newest => tiebreak.into(),
-    };
-    json!({
+    let mut body = json!({
         "from": offset,
         "size": per_page,
+        // No hit count: counting would visit every match.
         "track_total_hits": false,
-        "track_scores": true,
         "timeout": format!("{}ms", timeout.as_millis()),
         "_source": ["event_id", "kind", "author", "channel", "created_at"],
-        "query": { "bool": { "filter": filter, "must": [text_match] } },
-        "sort": sort
-    })
+        "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
+    });
+    match query.sort {
+        // A rescore cannot follow a sort, so ties keep the engine's order;
+        // the age factor already puts the newer of two equal matches first.
+        SearchSort::Relevance => body["rescore"] = relevance::rescore(&text, now),
+        // No scores: computing them made a common word's search six times
+        // slower on a million messages, and time alone orders the hits.
+        SearchSort::Newest => {
+            body["sort"] = json!([{ "created_at": "desc" }, { "event_id": "asc" }]);
+        }
+    }
+    body
 }
 
 fn parse_hit(hit: &Value) -> Result<SearchHit, SearchError> {
@@ -796,12 +975,29 @@ mod tests {
             )
             .await
             .expect("the first request was applied");
-        server.abort();
 
         // Mutation: propagate a later request's error → RED.
         assert_eq!(outcome.failed, [[2; 32], [3; 32]]);
-        assert_eq!(outcome.rejected, 0);
+        assert!(outcome.rejected.is_empty());
         assert_eq!(requests.load(Ordering::SeqCst), 2, "the rest is not sent");
+
+        // A batch with no time left fails without sending anything.
+        let timed_out = index
+            .write_within(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[],
+                1,
+                Duration::ZERO,
+            )
+            .await;
+        server.abort();
+        // Mutation: send without bounding the request by what is left → RED.
+        assert!(
+            matches!(&timed_out, Err(SearchError::Timeout("request timed out"))),
+            "{timed_out:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
     #[test]
