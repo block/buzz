@@ -1,6 +1,8 @@
 name: Webhook gateway packages
 
 on:
+  # Before merging the spike into main, follow the push gateway release workflow:
+  # validate PRs by path, publish images on relevant main pushes, and release charts from version tags.
   pull_request:
     branches: [wh-ingress-gw-spike]
   push:
