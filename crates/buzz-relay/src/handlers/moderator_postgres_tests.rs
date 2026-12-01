@@ -618,3 +618,88 @@ async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list(
         .expect("removal task")
         .expect("the removal completes after the edit");
 }
+
+/// A moderated removal takes the channel's pin list before its channel row,
+/// as a pin command does before its commit-time TTL refresh, so while it waits
+/// behind a pin command it holds no channel row that the pin's refresh needs.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_removal_waiting_on_a_pin_command_does_not_hold_the_channel_row() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-pin-order",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    let message = home.post(&state, &member).await.expect("member posts");
+
+    let mut pin = state.db.pool().begin().await.expect("begin pin command");
+    let pinner: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *pin)
+        .await
+        .expect("pin backend");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::pins::pin_list_lock_key(
+            home.tenant.community(),
+            home.channel,
+            &state.relay_keypair.public_key().to_bytes(),
+        ))
+        .execute(&mut *pin)
+        .await
+        .expect("hold the pin list");
+
+    let removal = tokio::spawn({
+        let (state, home, moderator, message) = (
+            state.clone(),
+            (home.tenant.clone(), home.channel),
+            moderator.clone(),
+            message.clone(),
+        );
+        async move {
+            let home = Community {
+                tenant: home.0,
+                channel: home.1,
+                owner: String::new(),
+            };
+            home.remove(&state, &moderator, &message).await
+        }
+    });
+    let blocked = async {
+        loop {
+            let waits: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(pinner)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read lock waits");
+            if waits > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+        .await
+        .expect("the removal waits on the pin command's pin list");
+
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *pin)
+        .await
+        .expect("bound the wait");
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(&mut *pin)
+        .await
+        .expect("the pin command reaches the channel row while the removal waits");
+    pin.commit().await.expect("commit pin command");
+    removal
+        .await
+        .expect("removal task")
+        .expect("the removal completes after the pin command");
+}
