@@ -3618,7 +3618,9 @@ pub(crate) async fn persist_deletion(
         .collect::<anyhow::Result<_>>()?;
     let actor = event.pubkey.to_bytes().to_vec();
     let removed_author = match planned.first() {
-        Some(p) if is_group_deletion => moderated_author(tenant, state, &actor, &p.target).await?,
+        Some(p) if is_group_deletion => {
+            moderated_author(tenant, state, event, channel_id, &actor, &p.target).await?
+        }
         _ => None,
     };
     // A moderated removal repeats its authorization with both standings
@@ -3710,11 +3712,30 @@ pub(crate) async fn persist_deletion(
 async fn moderated_author(
     tenant: &TenantContext,
     state: &Arc<AppState>,
+    event: &Event,
+    channel_id: Option<Uuid>,
     actor: &[u8],
     target: &StoredEvent,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let author = effective_message_author(&target.event, &state.relay_keypair.public_key());
-    if author == actor
+    // Unmoderated only when the removal qualifies through the same path
+    // `may_delete_channel_event` accepted without community authority.
+    let self_delete = match channel_id {
+        Some(channel_id) if author_delete_can_use_self_delete_path(&author, actor, event) => {
+            super::ingest::check_channel_membership(
+                tenant.community(),
+                state,
+                channel_id,
+                actor,
+                None,
+                super::ingest::ChannelWrite::Post,
+            )
+            .await
+            .is_ok()
+        }
+        _ => false,
+    };
+    if self_delete
         || state
             .db
             .is_agent_owner(tenant.community(), &author, actor)

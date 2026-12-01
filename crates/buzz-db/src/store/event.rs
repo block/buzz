@@ -3006,34 +3006,6 @@ impl Db {
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
-        if let Some(check) = standing {
-            // Lock order: the channel's pin list, channel TTL (shared),
-            // channel row, then the membership list last. A pin command takes
-            // the pin list before its commit-time TTL refresh, every roster
-            // writer and settings edit takes the list lock last, and the
-            // deletion's own unpin step and TTL refresh then reacquire locks
-            // and update a row this transaction already holds.
-            if let Some(channel_id) = channel_id {
-                crate::replaceable::take_replacement_lock(
-                    &mut tx,
-                    buzz_core::kind::KIND_CHANNEL_PINS as i32,
-                    &relay_signer.public_key().to_bytes(),
-                    Some(channel_id),
-                )
-                .await?;
-                crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
-                    .await?;
-                sqlx::query(
-                    "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
-                     FOR NO KEY UPDATE",
-                )
-                .bind(community_id.as_uuid())
-                .bind(channel_id)
-                .execute(tx.conn())
-                .await?;
-            }
-            crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
-        }
         let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
             &mut tx,
             event,
@@ -3064,6 +3036,26 @@ impl Db {
         }
         let pin_lists =
             crate::pins::unpin_deleted_messages(&mut tx, &messages, relay_signer).await?;
+        if let Some(check) = standing {
+            // After the deletion's own writes, in the order every writer
+            // takes them: target and thread rows, the pin list, then the
+            // channel's TTL lock and row (which the commit-time refresh would
+            // otherwise take), and the membership list last, as roster writers
+            // and settings edits do. Commit then updates a row already held.
+            if let Some(channel_id) = channel_id {
+                crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
+                    .await?;
+                sqlx::query(
+                    "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
+                     FOR NO KEY UPDATE",
+                )
+                .bind(community_id.as_uuid())
+                .bind(channel_id)
+                .execute(tx.conn())
+                .await?;
+            }
+            crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
+        }
         tx.commit().await?;
         Ok((stored, inserted, deleted, pin_lists))
     }
