@@ -139,7 +139,11 @@ impl Db {
             // A delta runs every check of a full read over every current
             // event, so it fails exactly when a full read would; only then
             // does it leave out those received at or before its cursor.
-            if received_after.is_none_or(|cursor| stored.received_at.timestamp_millis() > cursor) {
+            // Compare at stored precision: a row received within the
+            // cursor's millisecond but after it is still newer.
+            if received_after.is_none_or(|cursor| {
+                stored.received_at.timestamp_micros() > cursor.saturating_mul(1000)
+            }) {
                 events.push(value);
             }
         }
@@ -336,6 +340,29 @@ mod postgres_tests {
         expected.sort();
         assert_eq!(ids, expected);
         assert!(delta.cursor >= full.cursor);
+
+        // A write received within the cursor's millisecond, but after it,
+        // is newer than the cursor.
+        let same_ms = event("read-state:same-ms");
+        db.insert_event(community, &same_ms, None).await.unwrap();
+        sqlx::query(
+            "UPDATE events SET received_at = to_timestamp($3::double precision / 1000) + interval '500 microseconds'
+             WHERE community_id=$1 AND id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(same_ms.id.as_bytes().as_slice())
+        .bind(delta.cursor)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let after = db
+            .read_state_snapshot(community, &key.public_key(), Some(delta.cursor))
+            .await
+            .unwrap();
+        assert!(after
+            .events
+            .iter()
+            .any(|e| e["id"].as_str() == Some(same_ms.id.to_hex().as_str())));
     }
 
     #[tokio::test]
