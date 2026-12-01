@@ -34,9 +34,13 @@ pub struct ChannelMissingDiscovery {
 
 // The kinds of `$kinds` that channel `ch` lacks, as `missing.missing_kinds`:
 // ascending, or NULL when it lacks none. One probe per kind on
-// `idx_events_addressable`. A channel's discovery events are written after
-// its row, so `created_at` bounds them from below and, at run time, prunes
-// the monthly `events` partitions to the ones since the channel was created.
+// `idx_events_addressable`. The probe is a scalar subquery tested with
+// `IS NULL` rather than `NOT EXISTS`: PostgreSQL pulls a `NOT EXISTS` up into
+// an anti join, which can walk the channel's whole history on the
+// channel/time index instead of probing each kind. A channel's discovery
+// events are written after its row, so `created_at` bounds them from below
+// and, at run time, prunes the monthly `events` partitions to the ones since
+// the channel was created.
 // The hour of slack covers a relay clock behind the database's: events carry
 // the relay's time, the channel row the database's. `$also` adds further
 // conditions on `e`, such as a constant floor the planner can prune with
@@ -45,7 +49,6 @@ pub struct ChannelMissingDiscovery {
 // Expands to a `CROSS JOIN LATERAL` as a string literal, with the kinds
 // array and relay pubkey as the given bind parameters, so each query stays
 // static SQL.
-// scope-lint: manual: probe reads events with e.community_id = ch.community_id (outer row is filtered)
 macro_rules! missing_kinds_join {
     ($kinds:literal, $relay:literal, $also:literal) => {
         concat!(
@@ -54,7 +57,7 @@ macro_rules! missing_kinds_join {
                  FROM unnest(",
             $kinds,
             "::int[]) AS wanted(kind)
-                 WHERE NOT EXISTS (
+                 WHERE (
                      SELECT 1 FROM events e
                      WHERE e.community_id = ch.community_id
                        AND e.kind = wanted.kind
@@ -67,7 +70,8 @@ macro_rules! missing_kinds_join {
                        ",
             $also,
             "
-                 )
+                     LIMIT 1
+                 ) IS NULL
              ) missing"
         )
     };
