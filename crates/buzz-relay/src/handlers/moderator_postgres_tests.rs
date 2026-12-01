@@ -434,3 +434,91 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
         .expect("the member was never timed out");
     assert!(home.audit(&state).await.is_empty());
 }
+
+/// A moderator whose grant is revoked while their removal waits for the
+/// membership-list lock gets the deletion denial, not a server error, and the
+/// message stays.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-revoke-removal",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    let message = home.post(&state, &member).await.expect("member posts");
+
+    let mut revoke = state.db.pool().begin().await.expect("begin revoke");
+    let revoker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revoke)
+        .await
+        .expect("revoke backend");
+    sqlx::query(
+        "UPDATE relay_members SET grants = array_remove(grants, 'moderator') \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(home.tenant.community().as_uuid())
+    .bind(moderator.public_key().to_hex())
+    .execute(&mut *revoke)
+    .await
+    .expect("revoke the grant");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(buzz_db::relay_members::membership_list_lock_key(
+            home.tenant.community(),
+            &state.relay_keypair.public_key().to_bytes(),
+        ))
+        .execute(&mut *revoke)
+        .await
+        .expect("hold the membership list");
+
+    let pending = {
+        let (state, home, moderator, message) =
+            (state.clone(), &home, moderator.clone(), message.clone());
+        async move { home.remove(&state, &moderator, &message).await }
+    };
+    let waiting = async {
+        let blocked = async {
+            loop {
+                let waits: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                     AND query LIKE '%pg_advisory_xact_lock%'",
+                )
+                .bind(revoker)
+                .fetch_one(state.db.pool())
+                .await
+                .expect("read lock waits");
+                if waits > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+            .await
+            .expect("the removal waits on the revoke's membership-list lock");
+        revoke.commit().await.expect("commit revoke");
+    };
+    let (outcome, ()) = tokio::join!(pending, waiting);
+
+    let refusal = outcome.expect_err("the revoked moderator's removal is refused");
+    assert!(
+        refusal.contains(crate::handlers::side_effects::DELETION_TARGET_DENIED)
+            && !refusal.contains("Internal"),
+        "the client gets the deletion denial, not a server error: {refusal}"
+    );
+    let deleted: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(home.tenant.community().as_uuid())
+            .bind(message.id.as_bytes().as_slice())
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read target");
+    assert!(deleted.is_none(), "the message stays");
+    assert!(home.audit(&state).await.is_empty());
+}

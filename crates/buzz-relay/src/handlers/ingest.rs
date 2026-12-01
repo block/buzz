@@ -4335,7 +4335,13 @@ async fn ingest_event_in_mode(
             thread_params,
         )
         .await
-        .map_err(|e| IngestError::Internal(format!("error: deletion failed: {e}")))?
+        .map_err(|e| {
+            if e.is::<crate::handlers::side_effects::DeletionRefused>() {
+                IngestError::Rejected(format!("invalid: {e}"))
+            } else {
+                IngestError::Internal(format!("error: deletion failed: {e}"))
+            }
+        })?
     } else if let Some(plan) = put_user {
         // One commit stores the event and applies its membership changes. A
         // failure stores nothing, so the client is told and can resend it.
