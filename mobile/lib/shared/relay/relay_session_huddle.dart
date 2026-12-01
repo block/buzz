@@ -14,7 +14,7 @@ extension RelayHuddleRequests on RelaySessionNotifier {
         generation == _contextGeneration &&
         scope.isSameCommunity(_currentConfig);
     if (!current()) throw StateError('Relay session is unavailable');
-    final pubkey = ref.read(myPubkeyProvider);
+    final pubkey = _signingPubkey;
     if (pubkey == null) throw StateError('Relay session has no signing key');
 
     final url = Uri.parse(
@@ -39,14 +39,15 @@ extension RelayHuddleRequests on RelaySessionNotifier {
       timeout: const Duration(seconds: 8),
       call: null,
       decorate: (client, active) => HostedRelayHttpClient(
-        ref.read(hostedRelayAuthProvider),
+        _snapshotAuth,
         scope,
         inner: client,
         canSend: () => active() && current(),
       ),
     );
-    if (!current())
+    if (!current()) {
       throw StateError('Huddle request belongs to a retired session');
+    }
     return (response, pubkey);
   }
 }
