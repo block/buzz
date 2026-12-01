@@ -8,8 +8,10 @@
 //! retirement point in `[max_lifetime - jitter, max_lifetime]`, checked in
 //! the pools' `after_release` hooks: retiring on release closes a connection
 //! after its request is done, and sqlx's floor maintenance dials any
-//! replacement in the background. sqlx's `max_lifetime` stays the hard
-//! ceiling.
+//! replacement in the background. sqlx's `max_lifetime` still applies, but
+//! sqlx checks it only on release and in its reaper pass, not on idle
+//! checkout, so a connection past it is recycled on release or at the next
+//! reaper pass.
 //!
 //! The check runs whenever a connection is released, which covers idle
 //! connections too while the pool serves any traffic: sqlx's idle queue is
@@ -60,7 +62,8 @@ impl ConnectionLifetime {
         }
     }
 
-    /// The hard ceiling to hand sqlx as `max_lifetime`.
+    /// The lifetime to hand sqlx as `max_lifetime`: connections older than
+    /// this are recycled on release or at the next reaper pass.
     pub(crate) fn max(&self) -> Duration {
         self.max
     }

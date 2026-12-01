@@ -698,8 +698,10 @@ pub struct DbConfig {
     /// Seconds to wait when acquiring a connection before timing out.
     pub acquire_timeout_secs: u64,
     /// Maximum connection lifetime in seconds before recycling (env
-    /// `BUZZ_DB_MAX_LIFETIME_SECS`). A hard ceiling for writer and reader
-    /// connections; see [`Self::max_lifetime_jitter_secs`].
+    /// `BUZZ_DB_MAX_LIFETIME_SECS`). Writer and reader connections older
+    /// than this are recycled on release or at the next reaper pass; sqlx
+    /// does not check age on idle checkout, so an older connection can still
+    /// start a request. See [`Self::max_lifetime_jitter_secs`].
     pub max_lifetime_secs: u64,
     /// Width in seconds of the window before [`Self::max_lifetime_secs`] in
     /// which writer and reader connections retire (env
