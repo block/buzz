@@ -4023,15 +4023,20 @@ async fn deletion_catalog_on(
 }
 
 /// Check the catalog in one purge transaction against the attempt's first
-/// check, which skipped and logged the unlisted tables in `skipped`. Every
-/// [`EXPECTED_SCOPED_TABLES`] entry must still exist, and no other unlisted
-/// table may appear, so a table a migration added mid-purge fails the attempt.
+/// check, which skipped and logged the unlisted tables in `skipped`. A missing
+/// [`EXPECTED_SCOPED_TABLES`] entry fails closed. An unlisted table that a
+/// migration added mid-purge fails the attempt with a retryable error, and the
+/// next attempt's first check skips and logs it.
 async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result<()> {
     let drift = catalog_drift_on(conn).await?;
-    if drift.missing.is_empty() && drift.unknown.iter().all(|table| skipped.contains(table)) {
-        Ok(())
-    } else {
-        Err(drift.error())
+    if !drift.missing.is_empty() {
+        return Err(drift.error());
+    }
+    match drift.unknown.iter().find(|table| !skipped.contains(table)) {
+        Some(table) => Err(DbError::InvalidData(format!(
+            "tenant table {table} appeared during the purge; the next attempt skips it"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -11648,7 +11653,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     }
 
     /// A purge batch checks the catalog against the attempt's first check.
-    /// An unlisted table a migration adds mid-purge fails the attempt; the
+    /// An unlisted table a migration adds mid-purge fails the attempt with a
+    /// retryable error, not a safety error that would block the request; the
     /// next attempt skips it and finishes.
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -11672,8 +11678,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let Err(error) = store.begin_purge_batch(&token, generation, &[]).await else {
             panic!("a new unlisted table fails the batch");
         };
-        let error = error.to_string();
-        assert!(error.contains("unknown=unlisted_tenant_rows"), "{error}");
+        assert!(
+            matches!(&error, DbError::InvalidData(message) if message.contains("unlisted_tenant_rows")),
+            "{error:?}"
+        );
         store
             .begin_purge_batch(&token, generation, &["unlisted_tenant_rows".to_owned()])
             .await
