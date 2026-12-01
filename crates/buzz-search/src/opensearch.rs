@@ -47,7 +47,8 @@ use crate::{
 /// backfills it (see `docs/opensearch-search-deployment.md`).
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
-pub const MAPPING_VERSION: u32 = 2;
+/// 3: the agent owner of each message's author (`author_owner`).
+pub const MAPPING_VERSION: u32 = 3;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";

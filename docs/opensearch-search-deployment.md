@@ -177,7 +177,7 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v2`), and a relay
+The index name carries its mapping version (`buzz-messages-v3`), and a relay
 never writes into an index of another version: if the alias `buzz-messages`
 points elsewhere, every indexing pass fails, searches through OpenSearch
 fail, and the outbox grows. To move to a new version:

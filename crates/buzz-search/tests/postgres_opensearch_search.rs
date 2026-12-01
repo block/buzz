@@ -2195,7 +2195,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         created_at: chrono::DateTime::from_timestamp(stuck_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: stuck_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
@@ -2277,7 +2277,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         created_at: chrono::DateTime::from_timestamp(fail_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: fail_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
