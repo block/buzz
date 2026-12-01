@@ -372,3 +372,51 @@ fn driver_errors_export_sqlstate_and_constraint_but_never_text() {
         assert!(!format!("{span:?}").contains("Key (name)"));
     }
 }
+
+#[datastore_span(
+    name = "filtered_child_operation",
+    system = "postgresql",
+    pool = "reader"
+)]
+async fn filtered_child_operation() -> Result<(), sqlx::Error> {
+    Err(sqlx::Error::PoolTimedOut)
+}
+
+#[datastore_span(name = "parent_operation", system = "postgresql")]
+async fn parent_operation() -> Result<(), sqlx::Error> {
+    // The parent handles the child's failure and succeeds.
+    let _ = filtered_child_operation().await;
+    Ok(())
+}
+
+/// A child datastore span that a filter disables records nothing, and in
+/// particular nothing onto the enabled datastore span that called it: each
+/// field is written once, on its own span.
+#[test]
+fn a_filtered_out_child_records_nothing_on_its_parent() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let otel = tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("datastore-macro-test"))
+        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+            metadata.name() != "filtered_child_operation"
+        }));
+    let subscriber = tracing_subscriber::registry().with(otel);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async { assert!(parent_operation().await.is_ok()) })
+    });
+    provider.force_flush().expect("spans flush");
+    let spans = exporter.get_finished_spans().expect("exported spans");
+
+    assert_eq!(spans.len(), 1, "only the parent is exported");
+    assert_eq!(spans[0].name, "parent_operation");
+    let parent = attributes(&spans[0]);
+    assert_eq!(parent["db.pool.role"], "writer");
+    assert!(!parent.contains_key("error.type"), "{parent:?}");
+    assert_ne!(spans[0].status, Status::error(""));
+}

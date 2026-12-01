@@ -132,25 +132,28 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
 
     let name = args.name;
     let extra_fields = args.fields.map(|tokens| quote!(, #tokens));
-    function.attrs.push(syn::parse_quote!(
-        #[::tracing::instrument(
-            target = "buzz_datastore",
-            name = #name,
-            skip_all,
-            fields(
-                otel.kind = "client",
-                db.system.name = "postgresql",
-                otel.status_code = ::tracing::field::Empty,
-                error.type = ::tracing::field::Empty,
-                db.response.status_code = ::tracing::field::Empty,
-                db.error.constraint = ::tracing::field::Empty,
-                db.pool.role = ::tracing::field::Empty,
-                db.route.decision = ::tracing::field::Empty,
-                db.route.reason = ::tracing::field::Empty
-                #extra_fields
-            )
-        )]
-    ));
+    // The span is built here and every field is recorded through this handle,
+    // never through `Span::current()`. When a filter disables this span the
+    // handle is disabled and records nothing; `Span::current()` would be the
+    // caller's span, and this operation's fields would land on it.
+    let span = format_ident!("__buzz_datastore_span_7f3a9c");
+    let build_span = quote! {
+        let #span = ::tracing::span!(
+            target: "buzz_datastore",
+            ::tracing::Level::INFO,
+            #name,
+            otel.kind = "client",
+            db.system.name = "postgresql",
+            otel.status_code = ::tracing::field::Empty,
+            error.type = ::tracing::field::Empty,
+            db.response.status_code = ::tracing::field::Empty,
+            db.error.constraint = ::tracing::field::Empty,
+            db.pool.role = ::tracing::field::Empty,
+            db.route.decision = ::tracing::field::Empty,
+            db.route.reason = ::tracing::field::Empty
+            #extra_fields
+        );
+    };
 
     let return_type: Type = match &function.sig.output {
         ReturnType::Type(_, ty) => *ty.clone(),
@@ -169,10 +172,9 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
     let record_error = returns_result.then(|| {
         quote! {
             if let ::std::result::Result::Err(__buzz_datastore_error_7f3a9c) = &#result {
-                let __buzz_datastore_span_7f3a9c = ::tracing::Span::current();
-                __buzz_datastore_span_7f3a9c.record("otel.status_code", "ERROR");
+                #span.record("otel.status_code", "ERROR");
                 ::buzz_db::datastore_span::record_error(
-                    &__buzz_datastore_span_7f3a9c,
+                    &#span,
                     __buzz_datastore_error_7f3a9c,
                     __buzz_datastore_route_7f3a9c,
                 );
@@ -187,11 +189,16 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
         quote!("success")
     };
     function.block = Box::new(syn::parse_quote!({
+        #build_span
         let __buzz_datastore_started_7f3a9c = ::std::time::Instant::now();
         let (#result, __buzz_datastore_route_7f3a9c): (#return_type, _) =
-            ::buzz_db::datastore_span::scoped(async #original_body).await;
+            ::tracing::Instrument::instrument(
+                ::buzz_db::datastore_span::scoped(async #original_body),
+                #span.clone(),
+            )
+            .await;
         ::buzz_db::datastore_span::record_route(
-            &::tracing::Span::current(),
+            &#span,
             #pool,
             __buzz_datastore_route_7f3a9c,
         );
