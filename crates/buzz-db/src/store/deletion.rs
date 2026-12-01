@@ -4,6 +4,9 @@
 //! retries, tombstoning, and logical verification. CLI claim-loop policy and
 //! external storage adapters live above it; they never implement state changes.
 
+mod media_uploads;
+pub use media_uploads::MediaUploadActivity;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
@@ -920,6 +923,18 @@ impl DeletionStore {
         .unwrap_or(false)
     }
 
+    /// Whether an indexing relay has ever maintained a search index against
+    /// this database.
+    pub async fn search_index_maintained(&self) -> Result<bool> {
+        crate::search_outbox::is_index_maintained(&self.pool).await
+    }
+
+    /// Take the next monotonic external version for OpenSearch document
+    /// deletes during community purge.
+    pub async fn next_search_index_version(&self) -> Result<i64> {
+        crate::search_outbox::next_index_version(&self.pool).await
+    }
+
     /// Persist a request. Only active non-tombstone communities may be submitted.
     ///
     /// `requested_by` is recorded on a new row and is also the convergence key
@@ -1309,6 +1324,20 @@ impl DeletionStore {
                     .collect::<Vec<_>>()
                     .join(",")
             )));
+        }
+
+        let upload_columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_attribute
+             WHERE attrelid = 'public.community_serving_write_leases'::regclass
+               AND attname = 'actor_pubkey'
+               AND atttypid = 'bytea'::regtype AND NOT attisdropped",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if upload_columns != 1 {
+            return Err(DbError::DeletionSafety(
+                "upload attribution column missing or incompatible; apply migration 0111".into(),
+            ));
         }
 
         // The five single-table guards and the deletion lock key are
@@ -3128,6 +3157,24 @@ impl DeletionStore {
         owner: &str,
         lease_duration: Duration,
     ) -> Result<ServingWriteLease> {
+        self.acquire_attributed_serving_write_lease(
+            community,
+            operation,
+            owner,
+            lease_duration,
+            None,
+        )
+        .await
+    }
+
+    async fn acquire_attributed_serving_write_lease(
+        &self,
+        community: CommunityId,
+        operation: &str,
+        owner: &str,
+        lease_duration: Duration,
+        actor: Option<&[u8]>,
+    ) -> Result<ServingWriteLease> {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
@@ -3137,9 +3184,9 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until) \
+             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
-                    now() + make_interval(secs => $4) \
+                    now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
@@ -3148,6 +3195,7 @@ impl DeletionStore {
             .bind(operation)
             .bind(owner)
             .bind(lease_seconds)
+            .bind(actor)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -4873,9 +4921,9 @@ pub(crate) mod postgres_tests {
         crate::migration::run_migrations_through(&db.pool, 89)
             .await
             .expect("migrate with fence objects present");
-        crate::migration::create_tenant_tables_added_after_fence_retirement(&db.pool)
+        crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
-            .expect("tenant tables added since");
+            .expect("current catalog prerequisites");
         let store = db.deletion_store();
         let community = db
             .ensure_configured_community("optional-fences.example")
@@ -5021,9 +5069,9 @@ DROP FUNCTION community_deletion_lock_key(UUID);
         crate::migration::run_migrations_through(&db.pool, 86)
             .await
             .expect("phase-one schema");
-        crate::migration::create_tenant_tables_added_after_fence_retirement(&db.pool)
+        crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
-            .expect("tenant tables added since");
+            .expect("current catalog prerequisites");
         let community = db
             .ensure_configured_community("optional-guards.example")
             .await

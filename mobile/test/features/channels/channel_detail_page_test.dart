@@ -1335,6 +1335,15 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(BestieWelcome), findsOneWidget);
+    // The welcome bubble reads in the same type as the chat bubbles below it.
+    final welcome = tester.widget<MessageContent>(
+      find.descendant(
+        of: find.byType(BestieWelcome),
+        matching: find.byType(MessageContent),
+      ),
+    );
+    expect(welcome.baseStyle?.fontSize, chatBodyTextStyle.fontSize);
+    expect(welcome.baseStyle?.height, chatBodyTextStyle.height);
     expect(messagesNotifier.fetchOlderCalls, 5);
     expect(find.text('Load earlier messages'), findsOneWidget);
 
@@ -6600,7 +6609,7 @@ void main() {
       final helloText = tester.widget<RichText>(helloContent);
       expect(
         effectiveFontSizeForText(helloText.text, 'Hello world!'),
-        messageBodyTextStyle.fontSize,
+        chatBodyTextStyle.fontSize,
       );
       final messageList = tester.widget<ScrollablePositionedList>(
         find.byKey(const ValueKey('channel-message-list')),
@@ -8053,12 +8062,7 @@ void main() {
         }
         await tester.pumpAndSettle();
 
-        expect(
-          tester.getSize(composerDock).height,
-          defaultTargetPlatform == TargetPlatform.iOS
-              ? equals(compactDockHeight)
-              : greaterThan(compactDockHeight),
-        );
+        expect(tester.getSize(composerDock).height, equals(compactDockHeight));
         expect(
           tester.getBottomLeft(latestMessage).dy,
           closeTo(tester.getTopLeft(composerDock).dy, 1),
@@ -16525,13 +16529,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsNothing);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
 
       await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsOneWidget);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
     });
 
     testWidgets('shows hint text', (tester) async {
@@ -17443,27 +17447,34 @@ void main() {
       },
     );
 
-    testWidgets('shows lock icon for private channel', (tester) async {
-      final privateChannel = Channel(
-        id: _channelId,
-        name: 'secret',
-        channelType: 'stream',
-        visibility: 'private',
-        description: 'Private channel',
-        createdBy: 'abc',
-        createdAt: DateTime(2025),
-        memberCount: 3,
-        isMember: true,
-      );
+    testWidgets(
+      'Android private channel title announces privacy without a lock',
+      (tester) async {
+        final privateChannel = Channel(
+          id: _channelId,
+          name: 'secret',
+          channelType: 'stream',
+          visibility: 'private',
+          description: 'Private channel',
+          createdBy: 'abc',
+          createdAt: DateTime(2025),
+          memberCount: 3,
+          isMember: true,
+        );
 
-      await tester.pumpWidget(
-        _buildTestable(messages: [], channel: privateChannel),
-      );
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          _buildTestable(messages: [], channel: privateChannel),
+        );
+        await tester.pumpAndSettle();
 
-      expect(find.text('secret'), findsOneWidget);
-      expect(find.byIcon(BuzzIcons.lock), findsOneWidget);
-    });
+        expect(find.text('secret'), findsOneWidget);
+        expect(find.byIcon(BuzzIcons.lock), findsNothing);
+        expect(
+          find.bySemanticsLabel('secret, Private channel'),
+          findsOneWidget,
+        );
+      },
+    );
   });
 
   group('Error and loading states', () {
@@ -19508,6 +19519,8 @@ void main() {
       await tester.tap(find.text('Reply in thread…').hitTestable());
       await tester.pumpAndSettle();
 
+      await tester.enterText(find.byType(TextField), 'one\ntwo\nthree');
+      await tester.pumpAndSettle();
       expect(tester.getSize(dock).height, greaterThan(compactDockHeight));
       expect(latestReply, findsOneWidget);
       expect(

@@ -1,6 +1,6 @@
 # Inspect community memberships for user deletion
 
-Inventory, read-only submission and deletion submission select the subject’s current community and channel memberships, plus communities owned by their direct agents. A saved request keeps the list approved for that run.
+Inventory and submission select the subject’s current community and channel memberships, plus communities owned by their direct agents. Submission saves that list for deletion and every preview of the request.
 
 ## Build and choose a database
 
@@ -29,64 +29,9 @@ docker exec buzz-user-inventory pg_isready -U buzz -d buzz
 
 Use a different container name and port if those are occupied. A full workflow also needs a configured versioned media store. The examples use Bash and jq.
 
-## 1. Preview the memberships
+## Inspect the saved inventory
 
-```bash
-SUBJECT="$SUBJECT_PUBKEY"
-MODE=(--read-only)
-./target/debug/buzz-admin user-deletions inventory --pubkey "$SUBJECT"
-```
-
-The command accepts hex or npub. Each entry contains a community ID, host label and relationship. An entry with `owned_by_agent: true` means a direct agent owns that community. The worker routes it to a separate community deletion request and approval, including when the human has never joined. Use `MODE=(--delete)` only when executing an ordinary deletion request on disposable test data. Omit `--read-only` on submission for that mode.
-
-## 2. Submit and inspect
-
-```bash
-./target/debug/buzz-admin user-deletions submit \
-  --pubkey "$SUBJECT" --read-only --requested-by operator-a > /tmp/user-deletion-request.json
-REQUEST_ID=$(jq -r '.id' /tmp/user-deletion-request.json)
-./target/debug/buzz-admin user-deletions inspect "$REQUEST_ID" > /tmp/user-deletion-inspection.json
-jq '{id, target, status, inventory_manifest, inventory_digest}' /tmp/user-deletion-inspection.json
-DIGEST=$(jq -r '.inventory_digest' /tmp/user-deletion-inspection.json)
-```
-
-Submit runs the same inventory generator as preview, then atomically saves one
-`entity_deletion_requests` row with `status = inventoried`, the manifest and
-its digest. Preview is optional; approval always refers to the saved inventory.
-Deletion targets are canonical public keys. Read-only requests use the same key with a `read-only:` prefix for independent progress.
-
-The same target, operator and reason return the existing request. Resubmission
-does not refresh its inventory or restart a completed run. Use a fresh disposable database to test another initial submission.
-
-## 3. Approve the inspected inventory
-
-```bash
-./target/debug/buzz-admin user-deletions approve "$REQUEST_ID" \
-  --approved-by operator-b --inventory-digest "$DIGEST"
-```
-
-This writes an `entity_deletion_approvals` row and changes the parent status to
-`approved`. No stage has run yet. A wrong digest is rejected, and `run` before
-approval is rejected. Operator identities remain self-asserted.
-
-## 4. Step once, then resume to completion
-
-```bash
-./target/debug/buzz-admin user-deletions run "$REQUEST_ID" "${MODE[@]}" --next-step
-./target/debug/buzz-admin user-deletions inspect "$REQUEST_ID" \
-  | jq '{status, execution, stage_history}'
-./target/debug/buzz-admin user-deletions run "$REQUEST_ID" "${MODE[@]}"
-./target/debug/buzz-admin user-deletions inspect "$REQUEST_ID" \
-  | jq '{status, stages: [.stage_history[] | {stage, target_community_id, status, is_current}]}'
-```
-
-The first run claims the request, creates and completes `gate_user`, saves the
-next current stage, and releases ownership. The second process resumes from
-that saved stage and processes communities in inventory order. Each completion
-updates `entity_deletion_stage_history` and advances the current marker under
-the parent lease. On completion the parent is `completed` and no stage is current.
-
-Runs are bounded to 100 handlers per invocation. For larger inventories, repeat `run` until inspection shows `completed`.
+Use the [operator runbook](operator-user-deletion.md) to run read-only, inspect the saved inventory and verify the selection. A read-only run copies the original request's saved inventory and prints the new preview ID. Inspect that ID for preview results. Approve the original request's digest to run deletion. Matching resubmissions reuse the original inventory and progress.
 
 ## Optional: local membership fixture for your key
 
@@ -110,10 +55,10 @@ VALUES ('00000000-0000-0000-0000-000000000101',
         '00000000-0000-0000-0000-000000000102', decode(:'subject', 'hex'));
 COMMIT;
 SQL
-SUBJECT="$HEX_KEY"
+USER_PUBKEY="$HEX_KEY"
 ```
 
-Now repeat steps 1–4. Create the fixture before submitting; a saved request's
+Now follow the operator runbook. Create the fixture before submitting; a saved request's
 inventory is not regenerated on resubmission.
 
 ## Discovery and limits
@@ -128,12 +73,12 @@ cap. Errors and oversized results fail rather than return partial inventories.
 A failed discovery during submission rolls back the request too.
 
 The saved inventory determines the route for each community on every run and retry. If an outside owner joins after inventory, an exclusively owned community still proceeds to ordinary community deletion after separate approval. Inspect the saved relationship and owner counts for the original decision and the stage history for its outcome.
-Preview uses a read-only transaction and needs no workflow tables or migrations.
+The standalone `inventory` command uses a read-only transaction and needs no workflow tables or migrations.
 
-Preview and submission use the same selector. Read-only execution records the ID of each owned
+The standalone `inventory` command and `submit` use the same selector. A preview copies the saved inventory from its original request. Read-only execution records the ID of each owned
 community it would submit. Delete mode submits or reuses the community-deletion
 request for independent approval.
 
-A workflow uses the saved version-2 inventory. An unsupported workflow version is rejected before execution. Inspect an existing request to see its saved scope. Rerunning it resumes progress against that scope.
+A workflow uses the saved version-2 inventory. An unsupported workflow version is rejected before execution. Inspect an existing request to see its saved scope. To resume a preview, pass its preview ID. To resume deletion, pass the original ID.
 
 See [the executor guide](operator-user-deletion-executor.md) for the owned-community completion check and [the preview guide](operator-user-deletion-preview.md) for a full read-only rehearsal.

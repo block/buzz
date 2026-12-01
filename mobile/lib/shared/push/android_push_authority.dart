@@ -57,7 +57,15 @@ abstract interface class AndroidPushStateStore {
 
 class SecureAndroidPushStateStore implements AndroidPushStateStore {
   SecureAndroidPushStateStore({FlutterSecureStorage? secure})
-    : _secure = secure ?? communitySecureStorage;
+    : _secure = secure ?? communitySecureStorage,
+      _readOnly = false;
+
+  /// A store that only reads, for the background wake handler: it leaves the
+  /// legacy state for the foreground app to drop, so a wake makes no storage
+  /// write, and it can't write.
+  SecureAndroidPushStateStore.readOnly({FlutterSecureStorage? secure})
+    : _secure = secure ?? communitySecureStorage,
+      _readOnly = true;
 
   static const _key = 'buzz_android_push_authority_v2';
 
@@ -66,18 +74,26 @@ class SecureAndroidPushStateStore implements AndroidPushStateStore {
   static const _legacyKey = 'buzz_android_push_authority_v1';
 
   final FlutterSecureStorage _secure;
+  final bool _readOnly;
   Future<void>? _legacyDropped;
 
   @override
   Future<String?> read() async {
-    await (_legacyDropped ??= _secure.delete(key: _legacyKey));
+    if (!_readOnly) {
+      await (_legacyDropped ??= _secure.delete(key: _legacyKey));
+    }
     return _secure.read(key: _key);
   }
 
   @override
-  Future<void> write(String? value) => value == null
-      ? _secure.delete(key: _key)
-      : _secure.write(key: _key, value: value);
+  Future<void> write(String? value) {
+    if (_readOnly) {
+      throw StateError('A read-only Android push state store was written.');
+    }
+    return value == null
+        ? _secure.delete(key: _key)
+        : _secure.write(key: _key, value: value);
+  }
 }
 
 /// The Android installation and its delegations.
@@ -143,6 +159,11 @@ class AndroidPushAuthority {
   /// a grant from the installation to [relayPubkey] for [relayOrigin],
   /// enrolling, rotating and delegating only as far as the stored state needs.
   ///
+  /// [relayMetadataPubkey] is the key the relay signs its channel metadata
+  /// with (NIP-11 `self`), or null when it advertises none. It is recorded for
+  /// [readAndroidPushRelayMetadataKeys] on every call, so a rotation reaches
+  /// the wake handler.
+  ///
   /// [stillWanted] is read inside the call queue, before each gateway call
   /// that creates authority, so an opt-out that lands while this waited its
   /// turn or the enrollment jitter leaves nothing behind. Returns null when it
@@ -155,6 +176,7 @@ class AndroidPushAuthority {
   Future<AndroidPushGrant?> enroll({
     required String relayOrigin,
     required String relayPubkey,
+    String? relayMetadataPubkey,
     required String endpoint,
     required bool Function() stillWanted,
     required Set<String> Function() desiredRelays,
@@ -191,7 +213,11 @@ class AndroidPushAuthority {
             continue;
           }
         }
-        final grant = await _pointOrigin(relayOrigin, relayPubkey);
+        final grant = await _pointOrigin(
+          relayOrigin,
+          relayPubkey,
+          relayMetadataPubkey,
+        );
         // This origin counts as desired even before the caller's list shows
         // it, but only while it is still wanted: an opt-out that landed
         // during the delegation must see that delegation revoked.
@@ -500,10 +526,13 @@ class AndroidPushAuthority {
   }
 
   /// Points [relayOrigin] at [relayPubkey], whose delegation is current, and
-  /// returns the origin's grant.
+  /// returns the origin's grant. The origin also records [metadataPubkey], so
+  /// a relay that rotated its signing key is followed even when the grant is
+  /// reused.
   Future<AndroidPushGrant> _pointOrigin(
     String relayOrigin,
     String relayPubkey,
+    String? metadataPubkey,
   ) async {
     final state = await _load();
     final existing = state.origins[relayOrigin];
@@ -511,8 +540,10 @@ class AndroidPushAuthority {
       origin: relayOrigin,
       installationId: existing?.installationId ?? _newInstallationId(),
       pubkey: relayPubkey,
+      metadataPubkey: metadataPubkey,
     );
-    if (existing?.pubkey != relayPubkey) {
+    if (existing?.pubkey != relayPubkey ||
+        existing?.metadataPubkey != metadataPubkey) {
       await _save(
         state.copyWith(origins: {...state.origins, relayOrigin: origin}),
       );
@@ -725,22 +756,7 @@ class AndroidPushAuthority {
 
   // ---- storage ----
 
-  Future<_State> _load() async {
-    final json = _decode(await store.read());
-    if (json == null || json['gatewayOrigin'] != _gatewayOrigin) {
-      return _State.empty;
-    }
-    return _State.fromJson(json);
-  }
-
-  Map<String, Object?>? _decode(String? raw) {
-    if (raw == null) return null;
-    final decoded = jsonDecode(raw);
-    if (decoded is! Map<String, Object?>) {
-      throw const FormatException('Android push authority state is malformed.');
-    }
-    return decoded;
-  }
+  Future<_State> _load() => _readState(store, _gatewayOrigin);
 
   /// State stored for another gateway is dropped: its installation and key
   /// mean nothing to this one, which enrolls afresh. The old installation
@@ -757,6 +773,43 @@ class AndroidPushAuthority {
         ? null
         : jsonEncode({...state.toJson(), 'gatewayOrigin': _gatewayOrigin}),
   );
+}
+
+Future<_State> _readState(
+  AndroidPushStateStore store,
+  String gatewayOrigin,
+) async {
+  final json = _decode(await store.read());
+  if (json == null || json['gatewayOrigin'] != gatewayOrigin) {
+    return _State.empty;
+  }
+  return _State.fromJson(json);
+}
+
+Map<String, Object?>? _decode(String? raw) {
+  if (raw == null) return null;
+  final decoded = jsonDecode(raw);
+  if (decoded is! Map<String, Object?>) {
+    throw const FormatException('Android push authority state is malformed.');
+  }
+  return decoded;
+}
+
+/// The key each relay origin signs its channel metadata with (NIP-11 `self`),
+/// as of the origin's last enrollment with the gateway at [gatewayUrl].
+/// Origins whose relay advertised none are left out.
+///
+/// A plain read of [store], with no Keystore or gateway, so the background
+/// wake handler can use it.
+Future<Map<String, String>> readAndroidPushRelayMetadataKeys(
+  AndroidPushStateStore store, {
+  required Uri gatewayUrl,
+}) async {
+  final state = await _readState(store, gatewayUrl.origin);
+  return {
+    for (final origin in state.origins.values)
+      if (origin.metadataPubkey != null) origin.origin: origin.metadataPubkey!,
+  };
 }
 
 bool _always() => true;
@@ -947,6 +1000,7 @@ class _Origin {
     required this.origin,
     required this.installationId,
     required this.pubkey,
+    this.metadataPubkey,
   });
 
   final String origin;
@@ -955,16 +1009,23 @@ class _Origin {
   final String installationId;
   final String pubkey;
 
+  /// The key the relay signs its channel metadata with (NIP-11 `self`) as of
+  /// the last enrollment, or null when the relay advertised none or the state
+  /// predates it.
+  final String? metadataPubkey;
+
   Map<String, Object?> toJson() => {
     'origin': origin,
     'installationId': installationId,
     'pubkey': pubkey,
+    'metadataPubkey': ?metadataPubkey,
   };
 
   factory _Origin.fromJson(Map<String, Object?> json) => _Origin(
     origin: json['origin']! as String,
     installationId: json['installationId']! as String,
     pubkey: json['pubkey']! as String,
+    metadataPubkey: json['metadataPubkey'] as String?,
   );
 }
 

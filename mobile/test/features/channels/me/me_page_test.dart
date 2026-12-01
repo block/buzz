@@ -411,7 +411,6 @@ void main() {
     expect(updatedLabels ?? await nativeMenu.labels.future, [
       'Mark unread',
       'Pin',
-      'Star',
       'Rename',
       'Change workspace',
       'Archive',
@@ -610,6 +609,7 @@ void main() {
       await tester.tap(find.text('Message Choose an agent'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'Hello');
+      await tester.pumpAndSettle();
       await tester.tap(find.byIcon(BuzzIcons.arrowUp).hitTestable().last);
       await tester.pumpAndSettle();
       expect(

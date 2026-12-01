@@ -880,6 +880,27 @@ fn extract_search_sort(raw: &Value) -> buzz_search::SearchSort {
     }
 }
 
+/// Bridge-only `search_from` extension, advertised as `buzz-search-from`:
+/// `"people"` keeps messages people wrote, `"agents"` messages agents wrote.
+/// It is refused when unknown or on a filter without search text, which
+/// would otherwise drop it, so a client never gets unfiltered results it
+/// asked to filter.
+fn extract_search_from(
+    raw: &Value,
+    filter: &nostr::Filter,
+) -> Result<Option<buzz_search::AuthorKind>, &'static str> {
+    let kind = match raw.get("search_from") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(value)) if value == "people" => buzz_search::AuthorKind::Person,
+        Some(Value::String(value)) if value == "agents" => buzz_search::AuthorKind::Agent,
+        Some(_) => return Err("search_from must be \"people\" or \"agents\""),
+    };
+    if filter.search.as_deref().is_none_or(str::is_empty) {
+        return Err("search_from needs search text");
+    }
+    Ok(Some(kind))
+}
+
 fn extract_search_page(raw: &Value) -> u32 {
     raw.get("page")
         .or_else(|| raw.get("search_page"))
@@ -1869,6 +1890,10 @@ async fn query_member_events(
     )
     .await?;
 
+    for (raw, filter) in raw_filters.iter().zip(&filters) {
+        extract_search_from(raw, filter)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+    }
     if filters.iter().any(|f| f.search.is_some()) {
         if has_mixed_search_filters(&filters) {
             return Err(api_error(
@@ -2843,6 +2868,12 @@ async fn handle_bridge_search(
             per_page: limit,
             mode: search_mode,
             sort: extract_search_sort(raw),
+            from: extract_search_from(raw, filter)
+                .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?
+                .map(|kind| buzz_search::AuthorFilter {
+                    kind,
+                    relay: state.relay_keypair.public_key().to_bytes(),
+                }),
         };
 
         let search_result = state
@@ -3774,6 +3805,41 @@ pub(crate) mod postgres_tests {
             ),
         ] {
             assert_eq!(extract_search_sort(&raw), expected);
+        }
+    }
+
+    #[test]
+    fn bridge_search_from_extension_is_refused_rather_than_dropped() {
+        use buzz_search::AuthorKind::{Agent, Person};
+        for (raw, expected) in [
+            (serde_json::json!({ "search": "pro" }), Ok(None)),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "people" }),
+                Ok(Some(Person)),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "agents" }),
+                Ok(Some(Agent)),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "humans" }),
+                Err("search_from must be \"people\" or \"agents\""),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": true }),
+                Err("search_from must be \"people\" or \"agents\""),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_from": "people" }),
+                Err("search_from needs search text"),
+            ),
+            (
+                serde_json::json!({ "search": "", "search_from": "people" }),
+                Err("search_from needs search text"),
+            ),
+        ] {
+            let filter: nostr::Filter = serde_json::from_value(raw.clone()).expect("filter");
+            assert_eq!(extract_search_from(&raw, &filter), expected, "{raw}");
         }
     }
 
