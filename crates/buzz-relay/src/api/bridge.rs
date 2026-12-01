@@ -8036,6 +8036,12 @@ pub(crate) mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn nip_fi_buzz_v1_mentions_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/mentions?limit=1", b"").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn nip_fi_buzz_v1_write_wire_contract() {
         let body = serde_json::to_vec(&serde_json::json!({"intents":[{
             "type":"mark_through", "target":{"channel_id":uuid::Uuid::new_v4()},
@@ -9013,6 +9019,9 @@ pub(crate) mod postgres_tests {
                 body.as_ref(),
                 br#"{"outcomes":[{"status":"blocked"}],"rows":[]}"#
             );
+        } else if path.starts_with("/buzz/v1/me/mentions") {
+            // The feed carries only rows and where they continue.
+            assert_eq!(value, serde_json::json!({"rows": [], "next": null}));
         } else {
             assert_eq!(value["rows"], serde_json::json!([]));
             assert_eq!(value["removed"], serde_json::json!([]));
