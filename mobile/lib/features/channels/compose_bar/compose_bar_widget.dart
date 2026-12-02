@@ -889,6 +889,14 @@ class ComposeBar extends HookConsumerWidget {
       androidImeFallbackTimer: androidImeFallbackTimer,
     );
 
+    final focusForShortcut = useRef<VoidCallback>(expandComposer);
+    focusForShortcut.value = () =>
+        isComposerExpanded.value ? focusNode.requestFocus() : expandComposer();
+    useEffect(
+      () => registerShortcutComposer(context, () => focusForShortcut.value()),
+      const [],
+    );
+
     _useComposerFocusRestorer(
       onChanged: onFocusRestorerChanged,
       isExpanded: isComposerExpanded,
@@ -941,6 +949,7 @@ class ComposeBar extends HookConsumerWidget {
             if (attachmentSurface.value != _AttachmentSurface.closed) return;
             if (canSend()) _runComposerAction(() => unawaited(send()));
           },
+          format: readOnly ? null : format,
         );
 
     final suggestionPanel = chooserOpen && emojiSuggestions.isNotEmpty

@@ -1,3 +1,4 @@
+import 'dart:async';
 import '../../shared/widgets/native_route_controls.dart';
 import 'dart:ui' as ui;
 
@@ -20,6 +21,7 @@ import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
 import '../../shared/community/community_membership_provider.dart';
 import '../../shared/community/community_provider.dart';
+import '../../shared/shortcuts/keyboard_shortcuts.dart';
 import '../../shared/community/community_icon_provider.dart';
 import '../../shared/community/community_avatar.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
@@ -94,6 +96,9 @@ class HomePage extends HookConsumerWidget {
     final newWorkspace = useValueNotifier<VoidCallback?>(null);
     final newChannel = useValueNotifier<VoidCallback?>(null);
     final newDm = useValueNotifier<VoidCallback?>(null);
+    final conversationStepper = useMemoized(ConversationStepperSlot.new, [
+      communityId,
+    ]);
     useListenable(newChat);
     useListenable(newWorkspace);
     useListenable(newChannel);
@@ -309,6 +314,7 @@ class HomePage extends HookConsumerWidget {
       soloSliver: solo,
       newChannelAction: newChannel,
       newDmAction: newDm,
+      conversationStepper: conversationStepper,
       communityInvitePageBuilder: communityInvitePageBuilder,
       communityAppearancePageBuilder: communityAppearancePageBuilder,
       onSettingsTransitionProgress: (progress) {
@@ -550,9 +556,68 @@ class HomePage extends HookConsumerWidget {
         ),
       ),
     );
+    VoidCallback? step({required bool forward, bool unreadOnly = false}) =>
+        switch (conversationStepper.step) {
+          null => null,
+          final step => () => step(forward: forward, unreadOnly: unreadOnly),
+        };
+    VoidCallback? stepCommunity(int by) {
+      if (OrganizationEnvironment.enabled) return null;
+      final communities = ref.read(communityListProvider).value ?? const [];
+      final active = communities.indexWhere((c) => c.id == communityId);
+      if (communities.length < 2 || active < 0) return null;
+      final target = communities[(active + by) % communities.length];
+      return () => unawaited(
+        ref.read(communityListProvider.notifier).switchCommunity(target.id),
+      );
+    }
+
+    final shortcuts = AppKeyboardShortcuts(
+      actionFor: (shortcut) => switch (shortcut) {
+        AppShortcut.search => openSearch,
+        AppShortcut.newChat => newChat.value,
+        AppShortcut.activity => openInbox,
+        AppShortcut.settings => openSettings,
+        AppShortcut.focusComposer => shortcutComposerFocus(),
+        AppShortcut.back => () {
+          final route = ModalRoute.of(context);
+          if (route != null) popCompactConversationDestination(route);
+        },
+        AppShortcut.previousConversation => step(forward: false),
+        AppShortcut.nextConversation => step(forward: true),
+        AppShortcut.previousUnreadConversation => step(
+          forward: false,
+          unreadOnly: true,
+        ),
+        AppShortcut.nextUnreadConversation => step(
+          forward: true,
+          unreadOnly: true,
+        ),
+        AppShortcut.previousCommunity => stepCommunity(-1),
+        AppShortcut.nextCommunity => stepCommunity(1),
+        AppShortcut.help => null,
+      },
+      onCommunity: (index) {
+        if (OrganizationEnvironment.enabled) return false;
+        final communities = ref.read(communityListProvider).value ?? const [];
+        if (index >= communities.length) return false;
+        unawaited(
+          ref
+              .read(communityListProvider.notifier)
+              .switchCommunity(communities[index].id),
+        );
+        return true;
+      },
+      // Mod+[ leaves a screen opened over Home, unless it refuses to close.
+      onBackWhenCovered: () {
+        unawaited(Navigator.of(context).maybePop());
+        return true;
+      },
+      child: workspace,
+    );
     return defaultTargetPlatform == TargetPlatform.android
-        ? MenuSnapshotBoundary(child: workspace)
-        : workspace;
+        ? MenuSnapshotBoundary(child: shortcuts)
+        : shortcuts;
   }
 }
 
