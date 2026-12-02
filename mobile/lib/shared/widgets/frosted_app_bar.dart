@@ -1,5 +1,7 @@
+import 'compact_navigation_title.dart';
 import 'adaptive_conversation_pane.dart';
 import 'bottom_up_page_route.dart';
+
 import 'package:duo_kit/duo_kit.dart';
 
 import 'duo_toolbar.dart';
@@ -326,6 +328,8 @@ class FrostedAppBar extends StatelessWidget {
       if (ConversationPaneScope.isReplacedBaseRouteOf(context)) {
         return const SizedBox.shrink();
       }
+      final compactTitle = CompactNavigationTitle.of(context);
+      final titleContentHeight = compactTitle ? 0.0 : this.titleContentHeight;
       final toolbarScope = DuoToolbarScope.maybeOf(context);
       final strip = toolbarScope == null
           ? FoldGeometry.of(context).strip
@@ -465,8 +469,10 @@ class FrostedAppBar extends StatelessWidget {
         title: nativeTitle ?? (title is Text ? (title as Text).data ?? '' : ''),
         subtitle: nativeSubtitle,
         ephemeralLabel: nativeEphemeralLabel,
-        titleAvatar: nativeTitleAvatar,
-        titleAvatars: nativeTitleAvatars,
+        titleAvatar: compactTitle
+            ? nativeTitleAvatars.firstOrNull ?? nativeTitleAvatar
+            : nativeTitleAvatar,
+        titleAvatars: compactTitle ? const [] : nativeTitleAvatars,
         titleMaxWidth: nativeTitleMaxWidth,
         titlePresenceColor: nativeTitlePresenceColor,
         titleRefreshing: nativeTitleRefreshing,

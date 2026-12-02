@@ -8017,6 +8017,27 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(FrostedAppBar), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('collapsed-composer-input')));
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField).first;
+      for (final keyboard in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.enterText(field, 'Sounds good');
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        await tester.tapAt(
+          tester.getRect(editor).centerLeft + const Offset(1, 0),
+        );
+        expect(
+          tester.widget<EditableText>(editor).controller.selection.extentOffset,
+          0,
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+        expect(
+          tester.getRect(find.byType(FrostedAppBar)).height,
+          lessThanOrEqualTo(44),
+        );
+      }
       expect(
         tester
             .widget<FrostedAppBar>(find.byType(FrostedAppBar))

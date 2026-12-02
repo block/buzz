@@ -1,6 +1,7 @@
 import 'solo_follow_ups.dart';
 import 'solo_queue_store.dart';
 import '../../shared/widgets/app_list.dart';
+
 import 'package:duo_kit/duo_kit.dart';
 
 import '../../shared/widgets/ios_navigation_bar.dart';
@@ -821,6 +822,8 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       yieldHeaderToLandscapeKeyboard:
           (showsComposer || resolvedChannel.isForum) &&
           (!personalChat || assistant.selected != null),
+      compactHeaderForLandscapeKeyboard:
+          showsComposer && personalChat && assistant.selected == null,
       extendHeaderUnderRail: true,
       foreground:
           !resolvedChannel.isForum &&
