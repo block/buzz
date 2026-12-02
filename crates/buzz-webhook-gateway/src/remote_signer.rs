@@ -103,7 +103,11 @@ impl RemoteSigner {
             post: Option<Signed>,
             edit: Option<Signed>,
         }
-        let (field, kind, reference) = match &message.target {
+        let root = message
+            .follow_up
+            .as_ref()
+            .map(|f| (f.action, &f.root_event_id));
+        let (field, kind, reference) = match root {
             None => ("post", 9, None),
             Some((GroupKeyAction::ReplyInThread, root)) => (
                 "post",

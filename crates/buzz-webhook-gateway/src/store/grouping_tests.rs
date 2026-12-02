@@ -82,7 +82,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     );
     assert!(roots
         .iter()
-        .all(|root| root.target.is_none() && root.key.delivery_id == "triggered"));
+        .all(|root| root.follow_up.is_none() && root.key.delivery_id == "triggered"));
     assert!(
         claim(now).await.unwrap().is_empty(),
         "followers must wait for acceptance"
@@ -129,7 +129,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     );
     for reply in &replies {
         assert_eq!(
-            reply.target.as_ref().unwrap().0,
+            reply.follow_up.as_ref().unwrap().action,
             GroupKeyAction::ReplyInThread
         );
     }
@@ -146,7 +146,14 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             .unwrap()
             .1;
         assert_eq!(reply.key.delivery_id, "resolved");
-        assert_eq!(reply.target, Some((action, id.clone())));
+        let root_event_id = id.clone();
+        assert_eq!(
+            reply.follow_up,
+            Some(FollowUp {
+                action,
+                root_event_id
+            })
+        );
         let event = build_message_event(&signer, &reply).await.unwrap();
         assert_eq!(event.content, "pagerduty: resolved");
         let tag = event.tags.iter().find(|t| t.as_slice()[0] == "e").unwrap();
@@ -189,8 +196,11 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         assert_eq!(reply.key.integration_id, actions[2].0);
         let root = &expected[&(reply.key.integration_id, reply.channel_id)];
         assert_eq!(
-            reply.target,
-            Some((GroupKeyAction::ReplyInThread, root.clone()))
+            reply.follow_up,
+            Some(FollowUp {
+                action: GroupKeyAction::ReplyInThread,
+                root_event_id: root.clone()
+            })
         );
         assert!(reply.event_id.is_none());
         let event = build_message_event(&signer, &reply).await.unwrap();

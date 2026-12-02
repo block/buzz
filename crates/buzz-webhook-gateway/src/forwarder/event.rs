@@ -1,6 +1,6 @@
 //! Nostr events for queued messages, thread replies and edits.
 use crate::config::RelayScheme;
-use crate::store::{ClaimedMessage, GroupKeyAction};
+use crate::store::{ClaimedMessage, FollowUp, GroupKeyAction};
 use nostr::Url;
 use nostr::{Event, EventBuilder, EventId, Kind, NostrSigner, PublicKey, Tag, TagKind, Timestamp};
 use sha2::{Digest, Sha256};
@@ -33,16 +33,17 @@ pub fn message_tag(message: &ClaimedMessage) -> String {
 
 fn builder(message: &ClaimedMessage) -> EventBuilder {
     let created_at = u64::try_from(message.signed_at.timestamp()).unwrap_or(0);
-    let event = match &message.target {
+    let event = match &message.follow_up {
         None => EventBuilder::new(CHANNEL_MESSAGE_KIND, &message.content),
-        Some((GroupKeyAction::ReplyInThread, root)) => {
-            EventBuilder::new(CHANNEL_MESSAGE_KIND, &message.content)
-                .tag(Tag::custom(TagKind::e(), [root.as_str(), "", "reply"]))
-        }
-        Some((
-            GroupKeyAction::UpdateMessage | GroupKeyAction::UpdateMessageAndReplyInThread,
-            root,
-        )) => EventBuilder::new(Kind::Custom(40003), &message.content)
+        Some(FollowUp {
+            action: GroupKeyAction::ReplyInThread,
+            root_event_id: root,
+        }) => EventBuilder::new(CHANNEL_MESSAGE_KIND, &message.content)
+            .tag(Tag::custom(TagKind::e(), [root.as_str(), "", "reply"])),
+        Some(FollowUp {
+            action: GroupKeyAction::UpdateMessage | GroupKeyAction::UpdateMessageAndReplyInThread,
+            root_event_id: root,
+        }) => EventBuilder::new(Kind::Custom(40003), &message.content)
             .tag(Tag::custom(TagKind::e(), [root.as_str()])),
     };
     let event = event
