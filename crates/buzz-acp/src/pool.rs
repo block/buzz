@@ -957,6 +957,10 @@ impl AgentPool {
     /// loop skips failed agents — `new()` would pack agents densely and break
     /// the index invariant.
     pub fn from_slots(slots: Vec<Option<OwnedAgent>>) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "at most one result per agent slot is in flight"
+        )]
         let (result_tx, result_rx) = mpsc::unbounded_channel();
         Self {
             agents: slots,
