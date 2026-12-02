@@ -91,7 +91,8 @@ extension HostedFlowIdentityRecovery on HostedFlow {
             account.lastRejectedRequest?.reason == _refusedKeyReason) {
           // Persisted before any release, so a restart after a replacement
           // key is saved still sets the refused key aside. An unrecorded
-          // refusal keeps the generic rejection, whose retry records it.
+          // refusal keeps the generic rejection; signing in again verifies
+          // and records it.
           try {
             await identity.recordRefused(pubkey, subject: subject);
           } on AccountIdentityFailure {

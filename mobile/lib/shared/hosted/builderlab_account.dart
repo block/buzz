@@ -138,9 +138,6 @@ class BuilderlabAccountClient {
     '/v3/beekeeper/list-agents',
   };
 
-  /// Agent listings carry each agent's instructions (up to 20,000 characters
-  /// apiece), so they get room for many full agents; every other route keeps
-  /// the default bound.
   /// Routes whose callers act on a conflict's error code. Every other 409
   /// fails on its headers, so a slow error body never holds the queue.
   static const _conflictReasonPaths = {'/v1/buzz/nostr-identities/verify'};
@@ -149,6 +146,9 @@ class BuilderlabAccountClient {
   /// conflict is reported without its reason.
   static const conflictBodyTimeout = Duration(seconds: 2);
 
+  /// Agent listings carry each agent's instructions (up to 20,000 characters
+  /// apiece), so they get room for many full agents; every other route keeps
+  /// the default bound.
   static int _responseLimit(String path) =>
       path == '/v3/beekeeper/list-agents' ? 4 * 1024 * 1024 : 65536;
 
