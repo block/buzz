@@ -873,12 +873,14 @@ pub enum MemberPutEventWrite {
 ///
 /// The locks of [`put_members`] come first, so a second copy of the event
 /// waits for the first and then finds it stored.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_members_with_event(
     pool: &PgPool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
     event: &nostr::Event,
+    actor: &[u8],
     targets: &[MemberPut<'_>],
     thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
 ) -> Result<MemberPutEventWrite> {
@@ -906,8 +908,7 @@ pub(crate) async fn put_members_with_event(
     }
     crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
 
-    let actor = event.pubkey.to_bytes();
-    let results = put_members_on(&mut tx, channel_id, targets, Some(&actor)).await?;
+    let results = put_members_on(&mut tx, channel_id, targets, Some(actor)).await?;
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
         return Ok(MemberPutEventWrite::Refused(
@@ -2562,7 +2563,8 @@ impl Db {
     }
 
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,
-    /// with the event's author as the actor, in one transaction (see
+    /// with `actor` (the event's author, or the person a relay-signed command
+    /// names) as the actor, in one transaction (see
     /// [`put_members_with_event`]).
     #[datastore_span(name = "put_members_with_event", system = "postgresql")]
     pub async fn put_members_with_event(
@@ -2570,6 +2572,7 @@ impl Db {
         community_id: CommunityId,
         channel_id: Uuid,
         event: &nostr::Event,
+        actor: &[u8],
         targets: &[MemberPut<'_>],
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<MemberPutEventWrite> {
@@ -2579,6 +2582,7 @@ impl Db {
             community_id,
             channel_id,
             event,
+            actor,
             targets,
             thread_meta,
         )
@@ -2764,13 +2768,12 @@ impl Db {
         channel_id: Uuid,
         pubkey: &[u8],
         event: &nostr::Event,
+        actor: &[u8],
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(buzz_core::StoredEvent, bool)> {
-        let actor = event.pubkey.to_bytes();
         // Immutable authorization lookups, before taking a pooled transaction.
-        let actor_may_remove_target = pubkey != actor.as_slice()
-            && actor_may_remove_member(&self.pool, community_id, channel_id, pubkey, &actor)
-                .await?;
+        let actor_may_remove_target = pubkey != actor
+            && actor_may_remove_member(&self.pool, community_id, channel_id, pubkey, actor).await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
             community_id,
@@ -2791,7 +2794,7 @@ impl Db {
             return Ok((stored, false));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
-        remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        remove_member_on(&mut tx, channel_id, pubkey, actor, actor_may_remove_target).await?;
         tx.commit().await?;
         Ok((stored, true))
     }
@@ -4446,10 +4449,18 @@ mod postgres_tests {
 
         // A non-member may not add anyone to a private channel.
         let refused = event(&outsider);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &refused, &targets, None)
-                .await
-                .expect("refused write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            &refused,
+            &refused.pubkey.to_bytes(),
+            &targets,
+            None,
+        )
+        .await
+        .expect("refused write");
         assert!(
             matches!(&write, MemberPutEventWrite::Refused(errors)
                 if matches!(errors.as_slice(), [DbError::AccessDenied(_)])),
@@ -4464,10 +4475,18 @@ mod postgres_tests {
         );
 
         let added = event(&owner);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("applied write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            &added,
+            &added.pubkey.to_bytes(),
+            &targets,
+            None,
+        )
+        .await
+        .expect("applied write");
         let MemberPutEventWrite::Applied { results, .. } = write else {
             panic!("expected the event to apply");
         };
@@ -4479,10 +4498,18 @@ mod postgres_tests {
         remove_member(&pool, community, channel.id, &person, &owner_pk)
             .await
             .expect("remove person");
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("duplicate write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            &added,
+            &added.pubkey.to_bytes(),
+            &targets,
+            None,
+        )
+        .await
+        .expect("duplicate write");
         assert!(matches!(write, MemberPutEventWrite::Duplicate(_)));
         assert_eq!(
             get_member_role(&pool, community, channel.id, &person)
@@ -4828,8 +4855,17 @@ mod postgres_tests {
                     pubkey: &invitee,
                     requested: None,
                 }];
-                put_members_with_event(&add_pool, None, community, channel_id, &add, &targets, None)
-                    .await
+                put_members_with_event(
+                    &add_pool,
+                    None,
+                    community,
+                    channel_id,
+                    &add,
+                    &add.pubkey.to_bytes(),
+                    &targets,
+                    None,
+                )
+                .await
             }
         });
         crate::test_support::wait_for_lock_wait(&pool, "put-members-event-archive-race").await;
@@ -5001,6 +5037,7 @@ mod postgres_tests {
                             community,
                             channel_id,
                             &edit_event,
+                            &edit_event.pubkey.to_bytes(),
                             crate::channel::ChannelMetadataEdit {
                                 columns: updates,
                                 ..Default::default()

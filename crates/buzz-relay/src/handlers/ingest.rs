@@ -2573,8 +2573,8 @@ fn validate_canvas_future_timestamp(event_ts: i64, now: i64) -> Result<(), &'sta
 }
 
 /// A validated kind:9007 whose channel is created when the event is stored.
-struct ChannelCreateRequest {
-    channel_id: Uuid,
+pub(crate) struct ChannelCreateRequest {
+    pub(crate) channel_id: Uuid,
     name: String,
     channel_type: buzz_db::channel::ChannelType,
     visibility: buzz_db::channel::ChannelVisibility,
@@ -2584,6 +2584,131 @@ struct ChannelCreateRequest {
     unlisted: bool,
     admin_adds: bool,
     members: Vec<Vec<u8>>,
+}
+
+/// Validate a kind:9007's tags into the channel it creates, before storage.
+/// `channel_id` is its `h` tag, the new channel's id.
+pub(crate) fn channel_create_request(
+    state: &AppState,
+    event: &Event,
+    channel_id: Option<Uuid>,
+) -> Result<ChannelCreateRequest, IngestError> {
+    // Validate name tag is present and non-empty before any DB work.
+    let create_name = event.tags.iter().find_map(|t| {
+        if t.kind().to_string() == "name" {
+            t.content().map(|s| s.to_string())
+        } else {
+            None
+        }
+    });
+    let name_error = match create_name.as_deref() {
+        Some(n) => buzz_core::channel::channel_name_error(n),
+        None => Some("channel name is required"),
+    };
+    if let Some(error) = name_error {
+        return Err(IngestError::Rejected(format!("invalid: {error}")));
+    }
+
+    // Validate visibility/channel_type for ALL kind:9007 events (with or without h-tag).
+    // This runs pre-storage so invalid enums are rejected before the event is persisted.
+    let channel_type = super::side_effects::create_channel_type(event)
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    let visibility: buzz_db::channel::ChannelVisibility = match event.tags.iter().find_map(|t| {
+        if t.kind().to_string() == "visibility" {
+            t.content().map(|s| s.to_string())
+        } else {
+            None
+        }
+    }) {
+        Some(visibility_str) => visibility_str
+            .parse()
+            .map_err(|_| IngestError::Rejected(format!("invalid visibility: {visibility_str}")))?,
+        None => channel_type.default_visibility(),
+    };
+    let labels = super::side_effects::channel_labels_from_tags(event)
+        .transpose()
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
+        .unwrap_or_default();
+    let unlisted = super::side_effects::create_flag_from_tags(event, "unlisted")
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    let admin_adds = super::side_effects::create_flag_from_tags(event, "admin_adds")
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    let admin_adds = super::groups::create_admin_adds(channel_type, event, admin_adds)
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+
+    if let Some(client_uuid) = channel_id {
+        let members = super::side_effects::initial_members(event)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Ok(ChannelCreateRequest {
+            channel_id: client_uuid,
+            name: create_name.unwrap_or_default(),
+            channel_type,
+            visibility,
+            description: event.tags.iter().find_map(|t| {
+                if t.kind().to_string() == "about" {
+                    t.content().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            }),
+            ttl_seconds: super::resolve_ttl(event, state.config.ephemeral_ttl_override),
+            labels,
+            unlisted,
+            admin_adds,
+            members,
+        })
+    } else {
+        // The channel is created in the same commit as its event, so a
+        // refused create (a taken name, for example) reaches the client.
+        Err(IngestError::Rejected(
+            "invalid: create-group must include an h tag with the new channel id".into(),
+        ))
+    }
+}
+
+/// Create the channel a validated kind:9007 names and store the event, in one
+/// commit. The creator is [`super::side_effects::command_actor`].
+pub(crate) async fn create_channel_with_event(
+    tenant: &TenantContext,
+    state: &AppState,
+    create: &ChannelCreateRequest,
+    event: &Event,
+) -> Result<buzz_db::channel::ChannelCreate, IngestError> {
+    let creator = super::side_effects::command_actor(event, state);
+    let channel = buzz_db::channel::NewChannel {
+        name: &create.name,
+        channel_type: create.channel_type,
+        visibility: create.visibility,
+        description: create.description.as_deref(),
+        created_by: &creator,
+        ttl_seconds: create.ttl_seconds,
+        labels: &create.labels,
+        unlisted: create.unlisted,
+        admin_adds: create.admin_adds,
+        members: &create.members,
+    };
+    let created = state
+        .db
+        .create_channel_with_event(tenant.community(), create.channel_id, channel, event)
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::ChannelNameTaken(_) => IngestError::Rejected(format!("invalid: {e}")),
+            // A setting the create may not have (for example
+            // `admin_adds` on a starter channel) is the client's error.
+            buzz_db::DbError::AccessDenied(reason) => {
+                IngestError::Rejected(format!("invalid: {reason}"))
+            }
+            _ => IngestError::Internal(format!("error: {}", e.kind())),
+        })?;
+    if matches!(created, buzz_db::channel::ChannelCreate::Created(_)) {
+        metrics::counter!(
+            "buzz_channels_created_total",
+            "community" => tenant.host().to_owned(),
+            "type" => create.channel_type.to_string()
+        )
+        .increment(1);
+    }
+    Ok(created)
 }
 
 async fn validate_event_imeta(
@@ -3324,78 +3449,7 @@ async fn ingest_event_inner(
     let mut channel_create: Option<ChannelCreateRequest> = None;
 
     if kind_u32 == KIND_NIP29_CREATE_GROUP {
-        // Validate name tag is present and non-empty before any DB work.
-        let create_name = event.tags.iter().find_map(|t| {
-            if t.kind().to_string() == "name" {
-                t.content().map(|s| s.to_string())
-            } else {
-                None
-            }
-        });
-        let name_error = match create_name.as_deref() {
-            Some(n) => buzz_core::channel::channel_name_error(n),
-            None => Some("channel name is required"),
-        };
-        if let Some(error) = name_error {
-            return Err(IngestError::Rejected(format!("invalid: {error}")));
-        }
-
-        // Validate visibility/channel_type for ALL kind:9007 events (with or without h-tag).
-        // This runs pre-storage so invalid enums are rejected before the event is persisted.
-        let channel_type = super::side_effects::create_channel_type(&event)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        let visibility: buzz_db::channel::ChannelVisibility =
-            match event.tags.iter().find_map(|t| {
-                if t.kind().to_string() == "visibility" {
-                    t.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            }) {
-                Some(visibility_str) => visibility_str.parse().map_err(|_| {
-                    IngestError::Rejected(format!("invalid visibility: {visibility_str}"))
-                })?,
-                None => channel_type.default_visibility(),
-            };
-        let labels = super::side_effects::channel_labels_from_tags(&event)
-            .transpose()
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
-            .unwrap_or_default();
-        let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-
-        if let Some(client_uuid) = channel_id {
-            let members = super::side_effects::initial_members(&event)
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-            channel_create = Some(ChannelCreateRequest {
-                channel_id: client_uuid,
-                name: create_name.unwrap_or_default(),
-                channel_type,
-                visibility,
-                description: event.tags.iter().find_map(|t| {
-                    if t.kind().to_string() == "about" {
-                        t.content().map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                }),
-                ttl_seconds: super::resolve_ttl(&event, state.config.ephemeral_ttl_override),
-                labels,
-                unlisted,
-                admin_adds,
-                members,
-            });
-        } else {
-            // The channel is created in the same commit as its event, so a
-            // refused create (a taken name, for example) reaches the client.
-            return Err(IngestError::Rejected(
-                "invalid: create-group must include an h tag with the new channel id".into(),
-            ));
-        }
+        channel_create = Some(channel_create_request(state, &event, channel_id)?);
     }
 
     if kind_u32 == KIND_NIP29_JOIN_REQUEST {
@@ -3661,43 +3715,8 @@ async fn ingest_event_inner(
     let mut dm_snapshots = Vec::new();
     let mut message = String::new();
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
-        let creator = event.pubkey.to_bytes();
-        let channel = buzz_db::channel::NewChannel {
-            name: &create.name,
-            channel_type: create.channel_type,
-            visibility: create.visibility,
-            description: create.description.as_deref(),
-            created_by: &creator,
-            ttl_seconds: create.ttl_seconds,
-            labels: &create.labels,
-            unlisted: create.unlisted,
-            admin_adds: create.admin_adds,
-            members: &create.members,
-        };
-        match state
-            .db
-            .create_channel_with_event(tenant.community(), create.channel_id, channel, &event)
-            .await
-            .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) => {
-                    IngestError::Rejected(format!("invalid: {e}"))
-                }
-                // A setting the create may not have (for example
-                // `admin_adds` on a starter channel) is the client's error.
-                buzz_db::DbError::AccessDenied(reason) => {
-                    IngestError::Rejected(format!("invalid: {reason}"))
-                }
-                _ => IngestError::Internal(format!("error: {}", e.kind())),
-            })? {
-            buzz_db::channel::ChannelCreate::Created(stored) => {
-                metrics::counter!(
-                    "buzz_channels_created_total",
-                    "community" => tenant.host().to_owned(),
-                    "type" => create.channel_type.to_string()
-                )
-                .increment(1);
-                (*stored, true)
-            }
+        match create_channel_with_event(tenant, state, create, &event).await? {
+            buzz_db::channel::ChannelCreate::Created(stored) => (*stored, true),
             // Resending a create whose OK was lost confirms it. Anything else
             // for a taken UUID is refused. Neither writes anything, so the
             // create's side effects never run again.
@@ -3740,7 +3759,7 @@ async fn ingest_event_inner(
         // Refusing everyone under the membership lock is the client's error;
         // anything else is ours.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let (stored, inserted, ok_message) = crate::handlers::side_effects::persist_put_user(
+        let (stored, inserted, ok_message, _) = crate::handlers::side_effects::persist_put_user(
             tenant,
             &event,
             state,

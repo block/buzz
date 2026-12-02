@@ -2,11 +2,15 @@
 //!
 //! These routes are outside the Nostr event data plane. They still use NIP-98
 //! request signing and replay protection, but they do not run through event
-//! ingest, relay membership, channel scoping, storage, or fan-out.
+//! ingest, relay membership, channel scoping, storage, or fan-out. The group
+//! routes are the exception: each write runs the group command a client
+//! would send, as the person the operator names (see `groups`).
 
 mod community_policy;
+mod groups;
 mod invites;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
+pub use groups::{create_group, list_groups, search_people, update_group, update_members};
 pub use invites::mint_community_invite;
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
@@ -1255,6 +1259,7 @@ pub async fn no_store_policy_response(
 #[cfg(test)]
 mod postgres_tests {
     mod creation_policy_postgres_tests;
+    mod group_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;
     use std::{

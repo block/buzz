@@ -713,6 +713,41 @@ async fn list_channels_with_operation(
     rows.into_iter().map(row_to_channel_record).collect()
 }
 
+/// Lists a community's unarchived, undeleted channels of one type, oldest
+/// first, at most 1000.
+pub async fn list_channels_of_type(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_type: ChannelType,
+) -> Result<Vec<ChannelRecord>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, channel_type::text AS channel_type, visibility::text AS visibility,
+               description, canvas,
+               created_by, created_at, updated_at, archived_at, deleted_at,
+               nip29_group_id, topic_required, max_members,
+               topic, topic_set_by, topic_set_at,
+               purpose, purpose_set_by, purpose_set_at,
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+        FROM channels
+        WHERE community_id = $1 AND channel_type::text = $2
+          AND deleted_at IS NULL AND archived_at IS NULL
+        ORDER BY created_at ASC
+        LIMIT 1000
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_type.as_str())
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.into_iter().map(row_to_channel_record).collect()
+}
+
 /// Lists the channels whose `auto_join` is effective: set on a stream channel
 /// that is open, unarchived and not deleted. Oldest first, so the first
 /// default channel a member sees is the one that was flagged first.
@@ -1872,12 +1907,14 @@ async fn has_member_besides_sender_and_agents(
     .await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_channel_metadata_event(
     pool: &PgPool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
     event: &nostr::Event,
+    actor: &[u8],
     edit: ChannelMetadataEdit,
     system_messages: &[nostr::Event],
 ) -> Result<ChannelMetadataWrite> {
@@ -1986,15 +2023,14 @@ pub(crate) async fn apply_channel_metadata_event(
         operator_rename: _,
         channel_authority: _,
     } = edit;
-    let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
-        update_channel_on(&mut locked, columns, &actor).await?;
+        update_channel_on(&mut locked, columns, actor).await?;
     }
     if let Some(topic) = topic {
-        set_topic_on(&mut locked, &topic, &actor).await?;
+        set_topic_on(&mut locked, &topic, actor).await?;
     }
     if let Some(purpose) = purpose {
-        set_purpose_on(&mut locked, &purpose, &actor).await?;
+        set_purpose_on(&mut locked, &purpose, actor).await?;
     }
     if let Some(archive) = archived {
         set_archived_on(&mut locked, archive).await?;
@@ -2275,6 +2311,7 @@ impl Db {
         community_id: CommunityId,
         channel_id: Uuid,
         event: &nostr::Event,
+        actor: &[u8],
         edit: ChannelMetadataEdit,
         system_messages: &[nostr::Event],
     ) -> Result<ChannelMetadataWrite> {
@@ -2284,6 +2321,7 @@ impl Db {
             community_id,
             channel_id,
             event,
+            actor,
             edit,
             system_messages,
         )
@@ -2390,6 +2428,17 @@ impl Db {
         visibility: Option<&str>,
     ) -> Result<Vec<ChannelRecord>> {
         list_channels(&self.pool, community_id, visibility).await
+    }
+
+    /// Lists a community's unarchived channels of one type, oldest first, at
+    /// most 1000.
+    #[datastore_span(name = "list_channels_of_type", system = "postgresql")]
+    pub async fn list_channels_of_type(
+        &self,
+        community_id: CommunityId,
+        channel_type: ChannelType,
+    ) -> Result<Vec<ChannelRecord>> {
+        list_channels_of_type(&self.pool, community_id, channel_type).await
     }
 
     /// Lists the channels the relay joins new community members into:

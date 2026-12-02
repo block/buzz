@@ -589,7 +589,7 @@ fn check_deletion_privacy_k_tag(event: &Event, target_kind: u32) -> anyhow::Resu
 /// owner or admin, or the owning human of an active owner-role agent in the
 /// channel, even when that human is not a member (this diverges from
 /// kind:9001 intentionally).
-async fn actor_has_channel_authority(
+pub(crate) async fn actor_has_channel_authority(
     state: &Arc<AppState>,
     community_id: buzz_core::CommunityId,
     channel_id: Uuid,
@@ -633,6 +633,24 @@ async fn actor_owns_any_owner_agent(
 /// (for a person) any agent, are refused on a DM.
 const DM_MEMBERSHIP_REFUSAL: &str = "DM members change only through kind:41011";
 
+/// Who a kind:9000, 9001, 9002 or 9007 acts for: its signer, or, for one the
+/// relay signed itself, the person its `["actor", <pubkey>]` tag names. The
+/// relay signs these only for an operator-attested person
+/// (`api::operator::groups`), and nobody else can sign as the relay, so a
+/// client-signed event always acts for its signer. The same rules then run
+/// for both.
+pub(crate) fn command_actor(event: &Event, state: &crate::state::AppState) -> [u8; 32] {
+    if event.pubkey == state.relay_keypair.public_key() {
+        if let Some(actor) = extract_tag_value(event, "actor")
+            .and_then(|value| hex::decode(value).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        {
+            return actor;
+        }
+    }
+    event.pubkey.to_bytes()
+}
+
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
     tenant: &TenantContext,
@@ -656,7 +674,7 @@ pub async fn validate_admin_event(
         {
             return Ok(());
         }
-        let actor_bytes = event.pubkey.to_bytes().to_vec();
+        let actor_bytes = command_actor(event, state).to_vec();
         if group {
             // The creator becomes the group's owner, so they must be a
             // person too.
@@ -680,7 +698,7 @@ pub async fn validate_admin_event(
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
 
     // Reject mutations on archived channels, except a member leaving by
     // themselves (still subject to the last-owner rule). kind:9002 is not
@@ -863,7 +881,10 @@ pub async fn validate_admin_event(
             if sets_auto_join {
                 let relay_role = state
                     .db
-                    .get_relay_member(tenant.community(), &event.pubkey.to_hex())
+                    .get_relay_member(
+                        tenant.community(),
+                        &hex::encode(command_actor(event, state)),
+                    )
                     .await?
                     .map(|m| m.role);
                 if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
@@ -1548,7 +1569,7 @@ async fn operator_may_rename(
         && channel.deleted_at.is_none();
     Ok(listed
         && is_rename_only(event)
-        && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?)
+        && actor_is_relay_operator(state, command_actor(event, state)).await?)
 }
 
 /// True when the only metadata a kind:9002 changes is the channel name.
@@ -1960,7 +1981,7 @@ pub(crate) async fn validate_put_user(
     }
     let targets = put_user_targets(event)?;
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
     let mut members = state.db.get_members(tenant.community(), channel_id).await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
@@ -2045,15 +2066,12 @@ pub(crate) async fn validate_put_user(
     }
 
     if checked.iter().all(|(_, refusal)| refusal.is_some()) {
-        // One person keeps the single-add error text.
-        if let [(_, Some(reason))] = checked.as_slice() {
-            anyhow::bail!("{reason}");
-        }
+        let single = checked.len() == 1;
         let mut report = PutUserReport::default();
         for (target, refusal) in checked {
             report.reject(&target.pubkey, refusal.unwrap_or_default());
         }
-        anyhow::bail!("{}", report.message());
+        return Err(PutUserRefused { report, single }.into());
     }
     Ok(PutUserPlan {
         channel_id,
@@ -2061,20 +2079,39 @@ pub(crate) async fn validate_put_user(
     })
 }
 
+/// A kind:9000 that refused everyone it named, with each person's reason.
+/// Its text is the single refusal for one person, or the report for several.
+#[derive(Debug)]
+pub(crate) struct PutUserRefused {
+    pub(crate) report: PutUserReport,
+    single: bool,
+}
+
+impl std::fmt::Display for PutUserRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.report.rejected.as_slice() {
+            [(reason, _)] if self.single => f.write_str(reason),
+            _ => f.write_str(&self.report.message()),
+        }
+    }
+}
+
+impl std::error::Error for PutUserRefused {}
+
 /// What a kind:9000 did for each person it named, as hex pubkeys.
-#[derive(Default)]
-struct PutUserReport {
-    added: Vec<String>,
+#[derive(Debug, Default)]
+pub(crate) struct PutUserReport {
+    pub(crate) added: Vec<String>,
     /// Already active members whose role changed.
-    updated: Vec<String>,
+    pub(crate) updated: Vec<String>,
     /// Already active members at the requested role: nothing changed.
-    already_member: Vec<String>,
+    pub(crate) already_member: Vec<String>,
     /// Refused people, grouped by reason in first-seen order.
-    rejected: Vec<(String, Vec<String>)>,
+    pub(crate) rejected: Vec<(String, Vec<String>)>,
 }
 
 impl PutUserReport {
-    fn reject(&mut self, pubkey: &[u8], reason: String) {
+    pub(crate) fn reject(&mut self, pubkey: &[u8], reason: String) {
         let pubkey = hex::encode(pubkey);
         match self.rejected.iter_mut().find(|(seen, _)| *seen == reason) {
             Some((_, pubkeys)) => pubkeys.push(pubkey),
@@ -2086,6 +2123,12 @@ impl PutUserReport {
     /// Grouping refusals by reason keeps 100 people well under a client's
     /// receipt size limit.
     fn message(&self) -> String {
+        format!("members: {}", self.json())
+    }
+
+    /// The non-empty lists as a JSON object, `rejected` as
+    /// `[{reason, pubkeys}]`.
+    pub(crate) fn json(&self) -> serde_json::Value {
         let mut report = serde_json::Map::new();
         for (key, pubkeys) in [
             ("added", &self.added),
@@ -2106,12 +2149,17 @@ impl PutUserReport {
                 .collect();
             report.insert("rejected".into(), rejected.into());
         }
-        format!("members: {}", serde_json::Value::Object(report))
+        serde_json::Value::Object(report)
+    }
+
+    /// Whether anyone it names was added or already in.
+    pub(crate) fn any_applied(&self) -> bool {
+        !self.added.is_empty() || !self.updated.is_empty() || !self.already_member.is_empty()
     }
 }
 
 /// Store a validated kind:9000 and apply it, returning the stored event,
-/// whether it was new, and its OK message.
+/// whether it was new, its OK message and what it did for each person.
 ///
 /// One transaction stores the event and writes every allowed person. If it
 /// fails, nothing is stored and the client is told, so it can resend the same
@@ -2130,10 +2178,10 @@ pub(crate) async fn persist_put_user(
     state: &Arc<AppState>,
     plan: PutUserPlan,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
-) -> anyhow::Result<(buzz_core::StoredEvent, bool, String)> {
+) -> anyhow::Result<(buzz_core::StoredEvent, bool, String, PutUserReport)> {
     let channel_id = plan.channel_id;
     let batch = plan.targets.len() > 1;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
     let actor_hex = hex::encode(&actor_bytes);
     let mut report = PutUserReport::default();
     let mut allowed = Vec::with_capacity(plan.targets.len());
@@ -2152,14 +2200,21 @@ pub(crate) async fn persist_put_user(
         .collect();
     let (stored, results) = match state
         .db
-        .put_members_with_event(tenant.community(), channel_id, event, &puts, thread_meta)
+        .put_members_with_event(
+            tenant.community(),
+            channel_id,
+            event,
+            &actor_bytes,
+            &puts,
+            thread_meta,
+        )
         .await?
     {
         buzz_db::channel_members::MemberPutEventWrite::Applied { stored, results } => {
             (stored, results)
         }
         buzz_db::channel_members::MemberPutEventWrite::Duplicate(stored) => {
-            return Ok((stored, false, String::new()));
+            return Ok((stored, false, String::new(), report));
         }
         buzz_db::channel_members::MemberPutEventWrite::Refused(errors) => {
             for (target, error) in allowed.iter().zip(errors) {
@@ -2252,7 +2307,7 @@ pub(crate) async fn persist_put_user(
         }
     }
 
-    if !report.added.is_empty() || !report.updated.is_empty() || !report.already_member.is_empty() {
+    if report.any_applied() {
         if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
             warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
         }
@@ -2271,7 +2326,7 @@ pub(crate) async fn persist_put_user(
     } else {
         String::new()
     };
-    Ok((stored, true, message))
+    Ok((stored, true, message, report))
 }
 
 /// The reported reason a person was refused under the membership lock.
@@ -2293,7 +2348,7 @@ pub(crate) async fn persist_remove_user(
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let target_pubkey = extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
 
     let (stored, inserted) = state
         .db
@@ -2302,6 +2357,7 @@ pub(crate) async fn persist_remove_user(
             channel_id,
             &target_pubkey,
             event,
+            &actor_bytes,
             thread_meta,
         )
         .await?;
@@ -2369,7 +2425,7 @@ pub(crate) async fn persist_edit_metadata(
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
     let actor_hex = hex::encode(&actor_bytes);
 
     // kind:9002 is a partial update: a missing tag means "no change". If a
@@ -2448,8 +2504,8 @@ pub(crate) async fn persist_edit_metadata(
     // listed channel. The store decides both under the channel row lock, so
     // an owner who makes the channel private or unlisted meanwhile is seen.
     // Channel authority is looked up only for an operator's rename.
-    edit.operator_rename =
-        is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
+    edit.operator_rename = is_rename_only(event)
+        && actor_is_relay_operator(state, command_actor(event, state)).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
 
@@ -2518,6 +2574,7 @@ pub(crate) async fn persist_edit_metadata(
             tenant.community(),
             channel_id,
             event,
+            &command_actor(event, state),
             edit,
             &system_messages,
         )
@@ -2787,7 +2844,7 @@ async fn handle_create_group(
             None => channel_type.default_visibility(),
         };
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = command_actor(event, state).to_vec();
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
     let labels = channel_labels_from_tags(event)
