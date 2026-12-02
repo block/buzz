@@ -185,13 +185,17 @@ pub(super) async fn wanting(
                 SELECT f.channel_id, f.root_id,
                     row_number() OVER (ORDER BY f.engaged_at DESC NULLS LAST) AS probe_rank
                 FROM personal_read_frontiers f
+                -- Ranked only among threads the read lists, so a left or
+                -- deleted channel's threads take no probe and are not rebuilt.
+                JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
+                    AND c.deleted_at IS NULL
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
                     AND (f.state <> 'default' OR f.marked_unread
                         OR f.engaged_at >= clock_timestamp() - make_interval(secs => $5))
                     AND ($3::bytea[] IS NULL OR f.root_id = ANY($3))
             ) f
-            JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-                AND cm.pubkey = $2 AND cm.removed_at IS NULL
             LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
             WHERE CASE WHEN h.root_id IS NULL THEN true
                 WHEN f.probe_rank <= $6 THEN {wanting}
