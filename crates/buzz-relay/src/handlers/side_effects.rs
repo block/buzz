@@ -723,7 +723,11 @@ pub async fn validate_admin_event(
                 .await?
             && !state
                 .db
-                .may_remove_agent_from_dm(tenant.community(), channel_id, &target, &actor_bytes)
+                .may_remove_agent_from_dm(
+                    Scope::Channel(tenant.community(), channel_id),
+                    &target,
+                    &actor_bytes,
+                )
                 .await?
         {
             return Err(anyhow::anyhow!(DM_MEMBERSHIP_REFUSAL));

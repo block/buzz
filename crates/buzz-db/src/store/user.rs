@@ -821,15 +821,17 @@ impl Db {
     }
 
     /// Check whether `actor_pubkey`, a person, may remove the agent
-    /// `target_pubkey` from the DM `channel_id`.
+    /// `target_pubkey` from the DM the scope names.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "may_remove_agent_from_dm", system = "postgresql")]
     pub async fn may_remove_agent_from_dm(
         &self,
-        community_id: CommunityId,
-        channel_id: uuid::Uuid,
+        scope: Scope,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::user::may_remove_agent_from_dm(
             &self.pool,
             community_id,
