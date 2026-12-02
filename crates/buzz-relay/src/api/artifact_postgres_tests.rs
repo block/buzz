@@ -156,6 +156,7 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
             Tag::parse(["op", "create"]).unwrap(),
             Tag::parse(["title", "A document"]).unwrap(),
             Tag::parse(["preview", "A short excerpt", ""]).unwrap(),
+            Tag::parse(["annotation", "op", "delete"]).unwrap(),
         ])
         .sign_with_keys(&f.owner)
         .unwrap();
@@ -205,6 +206,8 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
     assert_eq!(deleted["deleted"], true);
     assert_eq!(deleted["revision"], deletion.id.to_hex());
     assert_eq!(deleted["previousRevision"], task.id.to_hex());
+    assert_eq!(deleted["title"], Value::Null);
+    assert_eq!(deleted["preview"], Value::Null);
     let current = json!([{"artifact":"summary","query":{"artifact":"current","#d":[task_id]}}]);
     let (status, body) = f.request("/query", current).await;
     assert!(status.is_success(), "{status}: {body}");
@@ -230,6 +233,13 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
 
     let private_history = json!([{"artifact":"summary","query":{
         "artifact":"history","#h":[f.private],"#d":[doc_id]}}]);
+    let (status, body) = f.request("/query", private_history.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let live = &body["summaries"][0];
+    assert_eq!(live["revision"], doc.id.to_hex());
+    assert_eq!(live["deleted"], false);
+    assert_eq!(live["title"], "A document");
+    assert_eq!(live["preview"], Value::Null);
     let (status, body) = f.request_as(&f.peer, "/query", private_history).await;
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(body["summaries"], json!([]));
