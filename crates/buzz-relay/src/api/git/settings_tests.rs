@@ -3621,11 +3621,23 @@ mod external_infra {
                 },
                 async |_tx, authority| {
                     let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                    // Each route carries the latest expiry among the grants
+                    // that reach it: the manage grant's for admin, the push
+                    // grant's for member and guest, and none for the agent's
+                    // own (absent) role.
+                    let left = authority
+                        .valid_until
+                        .map(|at| (at - chrono::Utc::now()).num_seconds());
+                    match authority.role {
+                        Some(MemberRole::Admin) => {
+                            assert!(matches!(left, Some(0..=2)), "admin: {left:?}")
+                        }
+                        Some(MemberRole::Member | MemberRole::Guest) => {
+                            assert!(matches!(left, Some(400..=500)), "member: {left:?}")
+                        }
+                        role => assert_eq!(left, None, "{role:?}"),
+                    }
                     if permitted {
-                        assert!(
-                            authority.valid_until.is_some(),
-                            "a bounded grant carries its expiry into the swap"
-                        );
                         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     }
                     Ok(super::super::super::gate::Decision {

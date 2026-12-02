@@ -220,8 +220,8 @@ pub(crate) mod test_grants {
         sqlx::query(
             "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
              repo_owner, repo_id, level, created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() - interval '20 seconds', \
-             clock_timestamp() + make_interval(secs => $8::bigint))",
+             SELECT $1, $2, $3, $4, $5, $6, $7, t - interval '20 seconds', \
+             t + make_interval(secs => $8::bigint) FROM clock_timestamp() AS t",
         )
         .bind(community.as_uuid())
         .bind(&id)

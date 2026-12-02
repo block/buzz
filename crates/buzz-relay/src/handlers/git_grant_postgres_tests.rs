@@ -497,6 +497,20 @@ async fn a_wildcard_follows_the_owners_current_role_in_each_repository() {
         .await
         .unwrap();
     assert_eq!(f.credited(read_ch, &reads).await, Some(MemberRole::Guest));
+    // And so does expiring it.
+    crate::api::git::authority::test_grants::give(
+        f.state.db.pool(),
+        f.tenant.community(),
+        f.owner.public_key().as_bytes(),
+        f.agent.public_key().as_bytes(),
+        Some(&reads),
+        "push",
+        Some(1),
+    )
+    .await;
+    assert_eq!(f.credited(read_ch, &reads).await, Some(MemberRole::Member));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(f.credited(read_ch, &reads).await, Some(MemberRole::Guest));
     // An agent's own admin role stands when its owner is only a member.
     f.role(f.channel, &f.agent, Some("admin")).await;
     f.role(f.channel, &f.owner, Some("member")).await;
@@ -588,6 +602,62 @@ async fn a_revocation_orders_against_a_land() {
             "{scope}: revoked grant still live"
         );
         after.rollback().await.unwrap();
+    }
+}
+
+/// The other order: a revocation that holds its locks first makes a land on
+/// a covered repo wait, and the land then sees no grant.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_land_orders_behind_a_revocation() {
+    let f = F::new().await;
+    f.role(f.channel, &f.owner, Some("admin")).await;
+    for scope in [f.scope(), GrantScope::Community] {
+        let id = f.grant(&f.owner, &scope, GrantAction::Push).await;
+        let mut revoking = f
+            .state
+            .db
+            .begin_event_write_transaction(f.tenant.community())
+            .await
+            .unwrap();
+        let revoke = f.revoke_event(&f.owner, &scope, &id);
+        let outcome = buzz_db::git_grants::prepare_command(&mut revoking, &revoke, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                buzz_db::git_grants::GrantOutcome::Revoked { replay: false, .. }
+            ),
+            "{scope}: {outcome:?}"
+        );
+        let land = async {
+            let mut land = f
+                .state
+                .db
+                .begin_event_write_transaction(f.tenant.community())
+                .await
+                .unwrap();
+            buzz_db::git_land::hold(&mut land, &f.repo)
+                .await
+                .unwrap()
+                .unwrap();
+            let n = live(&f, &mut land).await;
+            land.rollback().await.unwrap();
+            n
+        };
+        let mut land = Box::pin(land);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut land)
+                .await
+                .is_err(),
+            "{scope}: land passed the held revocation"
+        );
+        revoking.commit().await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), land)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{scope}: land saw a revoked grant");
     }
 }
 
