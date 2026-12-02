@@ -52,6 +52,8 @@ enum HostedFlowProblem {
   unsupportedPlatform,
   invalidResponse,
   requestRejected,
+  identityRefused,
+  identityAlreadyBound,
   identityMismatch,
   identityUnavailable,
   backupRequired,
@@ -721,13 +723,18 @@ class HostedFlow extends ChangeNotifier {
           HostedIdentityState.needsBinding,
           HostedIdentityState.needsBackup,
         }.contains(resolved.state)) {
-      final returnTo = await WebConnectBindingService().complete(
-        request: target,
-        subject: session.subject,
-        expectedPubkey: pubkey,
-        withKeys: store.withKeys,
-        verify: _verifyBinding,
-        isCurrent: _isCurrent(generation),
+      final returnTo = await _observeBinding(
+        session.subject,
+        pubkey,
+        generation,
+        () => WebConnectBindingService().complete(
+          request: target,
+          subject: session.subject,
+          expectedPubkey: pubkey,
+          withKeys: store.withKeys,
+          verify: _verifyBinding,
+          isCurrent: _isCurrent(generation),
+        ),
       );
       if (generation != _generation || _disposed) return;
       if (!await _openWeb(returnTo)) throw BrowserAuthFailure.unavailable;
@@ -1031,6 +1038,8 @@ class HostedFlow extends ChangeNotifier {
       HostedFlowProblem.accountSetupRequired,
     AccountFailure.rejected ||
     HostedBackupFailure.rejected => HostedFlowProblem.requestRejected,
+    _BindingFailure.refused => HostedFlowProblem.identityRefused,
+    _BindingFailure.alreadyBound => HostedFlowProblem.identityAlreadyBound,
     HostedBackupFailure.unavailable => HostedFlowProblem.backupUnavailable,
     AccountFailure.differentAccount => HostedFlowProblem.differentAccount,
     AccountIdentityFailure.unreadable ||

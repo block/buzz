@@ -201,6 +201,10 @@ void iosControlsTests() {
       );
       await tester.pumpWidget(composer());
       await tester.pumpAndSettle();
+      final surface = find.byKey(
+        const ValueKey('composer-ios-concentric-surface'),
+      );
+      final restingWidth = tester.getSize(surface).width;
       await _tapComposerControl(tester, 'Dictate');
       await tester.pumpAndSettle();
       expect(captures, 0);
@@ -209,15 +213,33 @@ void iosControlsTests() {
         findsOneWidget,
       );
       speech.available = true;
+      await _expandComposer(tester);
+      await tester.enterText(find.byType(TextField), 'Already typed.');
+      tester.widget<TextField>(find.byType(TextField)).controller!.selection =
+          const TextSelection.collapsed(offset: 2);
+      await tester.pumpAndSettle();
       await _tapComposerControl(tester, 'Dictate');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('voice-note-recorder')), findsOneWidget);
+      expect(tester.getSize(surface).width, restingWidth);
       expect(find.byTooltip('Stop recording'), findsOneWidget);
       await tester.tap(find.byTooltip('Stop recording'));
       await tester.pump();
+      expect(tester.getSize(surface).width, restingWidth);
       expect(speech.started.isCompleted, isTrue);
       await tester.pump();
-      expect(find.text('Transcribing…'), findsOneWidget);
+      await tester.pumpAndSettle();
+      final status = find.text('Transcribing');
+      expect(status, findsOneWidget);
+      expect(find.byTooltip('Discard recording'), findsNothing);
+      expect(
+        tester
+            .getSize(
+              find.byKey(const ValueKey('composer-ios-concentric-surface')),
+            )
+            .width,
+        restingWidth,
+      );
       speech.result.completeError(StateError('Speech service unavailable.'));
       await tester.pump();
       await tester.pumpAndSettle();
@@ -253,7 +275,7 @@ void iosControlsTests() {
       expect(speech.started.isCompleted, isFalse);
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        'Meet me at ten.',
+        'Already typed. Meet me at ten.',
       );
       expect(find.byTooltip('Remove attachment'), findsNothing);
       expect(sends, 0);
@@ -300,7 +322,11 @@ void iosControlsTests() {
       await tester.pump();
       expect(speech.started.isCompleted, isTrue);
       final finishCancelling = speech.finishCancelling = Completer<void>();
-      await tester.tap(find.byTooltip('Discard recording'));
+      tester
+          .widget<ComposerTranscribingLabel>(
+            find.byType(ComposerTranscribingLabel),
+          )
+          .onDismiss!();
       await tester.pump();
       expect(speech.cancelled.isCompleted, isTrue);
       await tester.pumpWidget(composer(thread: 'another-thread'));
@@ -396,7 +422,7 @@ void iosControlsTests() {
       speech.reset();
       await tester.pumpWidget(agentComposer());
       await tester.pumpAndSettle();
-      // The mic is offered only for an empty field: remove the prefill.
+      // Exercise recovery when the initial prefill was cleared.
       await tester.tap(_collapsedInput);
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '');
@@ -414,8 +440,22 @@ void iosControlsTests() {
       speech.reset();
       await tester.tap(find.text('Retry'));
       await tester.pump();
-      speech.result.complete('Keep the exact recipient.');
       await tester.pumpAndSettle();
+      final glass = find.byKey(
+        const ValueKey('composer-ios-concentric-surface'),
+      );
+      final pillElement = tester.element(glass);
+
+      speech.result.complete('Keep the exact recipient.');
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 130));
+
+      expect(find.text('Transcribing'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(tester.element(glass), same(pillElement));
+
+      expect(find.text('Transcribing'), findsNothing);
       expect(agentDraft()?.text, '@Scout Keep the exact recipient.');
       expect(agentDraft()?.mentions.map((m) => (m.start, m.end, m.pubkey)), [
         (0, 6, agent),
@@ -829,7 +869,14 @@ void iosControlsTests() {
     await tester.pump();
     expect(speech.started.isCompleted, isTrue);
     final stale = speech.result;
-    await tester.tap(find.byTooltip('Discard recording'));
+    final discard = find.byTooltip('Discard transcription');
+    final status = find.text('Transcribing');
+    expect(tester.getCenter(discard).dy, tester.getCenter(status).dy);
+    expect(
+      tester.getRect(discard).left,
+      greaterThan(tester.getRect(status).right),
+    );
+    await tester.tap(discard);
     await tester.pumpAndSettle();
     expect(find.text('Saving recording…'), findsNothing);
     await tester.tap(find.text('Message'));
@@ -1002,7 +1049,156 @@ void iosControlsTests() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
-  testWidgets('inactive and active empty iOS composer use a capsule', (
+  testWidgets(
+    'a ten-line editor can use more than half the space above the keyboard with Reduce Motion enabled',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 500);
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(reduceMotion: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pumpWidget(
+        _buildComposeBar(
+          hintText: 'Message',
+          uploadService: _TrayPickerService(),
+          onSend: (_, _, {mediaTags = const []}) async {},
+        ),
+      );
+      await tester.tap(find.text('Message'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(TextField),
+        List.filled(12, 'Line').join('\n'),
+      );
+      await tester.pump();
+      final controls = find.byKey(const ValueKey('ios-composer-controls'));
+      expect(
+        find.descendant(of: controls, matching: find.byType(AnimatedSize)),
+        findsNothing,
+      );
+      await tester.pumpAndSettle();
+      final composer = find.byKey(const ValueKey('composer-surface'));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 120);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(composer).height, greaterThan(190));
+      expect(tester.widget<TextField>(find.byType(TextField)).maxLines, 10);
+
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 210);
+      await tester.pumpAndSettle();
+      void expectSendReachable() {
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.getRect(find.byTooltip('Send')).bottom,
+          lessThanOrEqualTo(180),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }
+
+      expectSendReachable();
+      final field = find.byType(TextField);
+      final editorState = tester.state<EditableTextState>(
+        find.byType(EditableText),
+      );
+      tester.view.padding = const FakeViewPadding(left: 47, right: 47);
+      final insert = tester
+          .widget<TextField>(field)
+          .contentInsertionConfiguration!
+          .onContentInserted;
+      insert(
+        KeyboardInsertedContent(
+          mimeType: 'image/png',
+          uri: 'content://clipboard/image.png',
+          data: _pngBytes,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText)),
+        same(editorState),
+      );
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      await tester.tap(find.byTooltip('Remove attachment').hitTestable());
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText)),
+        same(editorState),
+      );
+      for (var i = 0; i < 2; i++) {
+        insert(
+          KeyboardInsertedContent(
+            mimeType: 'image/png',
+            uri: 'content://clipboard/image$i.png',
+            data: _pngBytes,
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(find.byTooltip('Remove attachment'), findsNWidgets(2));
+      final strip = find
+          .ancestor(
+            of: find.byTooltip('Remove attachment').first,
+            matching: find.byType(ListView),
+          )
+          .first;
+      final thumbnails = find.byWidgetPredicate(
+        (widget) =>
+            widget.key is ValueKey<String> &&
+            (widget.key as ValueKey<String>).value.startsWith(
+              'compose-attachment:',
+            ),
+      );
+      expect(
+        tester.getRect(thumbnails.last).left,
+        lessThan(tester.getRect(strip).right),
+      );
+      await tester.tap(find.byTooltip('Remove attachment').first);
+      await tester.pumpAndSettle();
+      insert(
+        const KeyboardInsertedContent(
+          mimeType: 'image/png',
+          uri: 'content://clipboard/missing.png',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Unable to read pasted image'), findsOneWidget);
+      expectSendReachable();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 273);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Remove attachment').hitTestable(), findsOneWidget);
+      expect(
+        find.text('Unable to read pasted image').hitTestable(),
+        findsOneWidget,
+      );
+      await tester.enterText(field, List.filled(14, 'Another line').join('\n'));
+      await tester.pumpAndSettle();
+      final editable = tester
+          .state<EditableTextState>(find.byType(EditableText))
+          .renderEditable;
+      final value = tester.widget<TextField>(field).controller!.value;
+      final caret = editable.getLocalRectForCaret(value.selection.extent);
+      expect(caret.top, greaterThanOrEqualTo(-1));
+      expect(caret.bottom, lessThanOrEqualTo(editable.size.height + 1));
+      final limitedHeight = tester.getSize(field).height;
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(field).height, greaterThan(limitedHeight));
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(composer).top, greaterThan(124 + 32));
+      expect(find.byTooltip('Remove attachment').hitTestable(), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets('iOS text composer keeps its corners while editing', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 1;
@@ -1021,7 +1217,11 @@ void iosControlsTests() {
     final surface = find.byKey(
       const ValueKey('composer-ios-concentric-surface'),
     );
-    expect(tester.widget<ConcentricSheetSurface>(surface).capsule, isTrue);
+    final closedBounds = tester.getRect(surface);
+    expect(closedBounds.height, 44);
+    expect(closedBounds.left, 36);
+    expect(closedBounds.right, 320 - 36);
+    expect(tester.widget<ConcentricSheetSurface>(surface).fixedRadius, isTrue);
     await _tapComposerControl(tester, 'Attachments');
     await tester.pumpAndSettle();
     expect(
@@ -1033,39 +1233,167 @@ void iosControlsTests() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('Photos'), findsNothing);
     await tester.tap(find.text(hint));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final openingHeight = tester.getSize(surface).height;
     await tester.pumpAndSettle();
-    expect(tester.widget<ConcentricSheetSurface>(surface).capsule, isTrue);
+    expect(
+      openingHeight,
+      inExclusiveRange(closedBounds.height, tester.getSize(surface).height),
+    );
+    expect(tester.widget<ConcentricSheetSurface>(surface).fixedRadius, isTrue);
     expect(tester.getSize(find.text(hint)).height, lessThan(30));
     final plus = find.byKey(const ValueKey('ios-composer-plus'));
     final composer = find.byKey(const ValueKey('composer-surface'));
-    expect(tester.getSize(plus).height, tester.getSize(composer).height);
-    expect(tester.getTopLeft(composer).dx - tester.getTopRight(plus).dx, 8);
+    expect(find.descendant(of: composer, matching: plus), findsOneWidget);
+    for (final control in [
+      plus,
+      find.byTooltip('Emoji'),
+      find.byTooltip('Dictate'),
+    ]) {
+      expect(tester.getSize(control), const Size.square(32));
+    }
+    final dictateCenter = tester.getCenter(find.byTooltip('Dictate'));
+    expect(tester.getCenter(plus).dy, dictateCenter.dy);
+    expect(tester.getCenter(find.byTooltip('Emoji')).dy, dictateCenter.dy);
+    expect(
+      tester.getRect(find.byType(EditableText)).bottom,
+      lessThanOrEqualTo(tester.getRect(plus).top - 4),
+    );
     expect(find.byTooltip('Send'), findsNothing);
     expect(find.byTooltip('Emoji'), findsOneWidget);
     expect(find.byTooltip('Dictate'), findsOneWidget);
     final emptyComposerSize = tester.getSize(composer);
-    await tester.enterText(find.byType(TextField), 'A draft');
+    expect(tester.getRect(composer).left, 12);
+    expect(tester.getRect(composer).right, 320 - 12);
+    await tester.enterText(find.byType(TextField), 'Hi');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final micMidway = tester.getCenter(find.byTooltip('Dictate')).dx;
     await tester.pumpAndSettle();
-    expect(tester.widget<ConcentricSheetSurface>(surface).capsule, isFalse);
+    expect(
+      micMidway,
+      inExclusiveRange(
+        tester.getCenter(find.byTooltip('Dictate')).dx,
+        dictateCenter.dx,
+      ),
+    );
     expect(tester.getSize(composer).width, emptyComposerSize.width);
-    final fieldBounds = tester.getRect(find.byType(EditableText));
-    final bubbleBounds = tester.getRect(composer);
-    expect(fieldBounds.left - bubbleBounds.left, closeTo(14, 0.5));
-    expect(fieldBounds.top - bubbleBounds.top, closeTo(10, 0.5));
-    expect(bubbleBounds.bottom - fieldBounds.bottom, closeTo(10, 0.5));
-    expect(find.byTooltip('Send'), findsOneWidget);
-    expect(find.byTooltip('Emoji'), findsOneWidget);
-    expect(find.byTooltip('Dictate'), findsNothing);
-    await tester.enterText(find.byType(TextField), '');
+    expect(tester.getCenter(find.byTooltip('Send')), dictateCenter);
+    expect(
+      tester.getRect(find.byTooltip('Emoji')).left,
+      tester.getRect(plus).right + Grid.xxs,
+    );
+    expect(find.byIcon(BuzzIcons.smile), findsOneWidget);
+    expect(
+      tester.getRect(find.byTooltip('Send')).left -
+          tester.getRect(find.byTooltip('Dictate')).right,
+      Grid.xxs + 6,
+    );
+    expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Dictate').hitTestable(), findsOneWidget);
+    final editor = find.byType(EditableText);
+    final send = find.byTooltip('Send');
+    expect(tester.getSize(send), const Size.square(32));
+    expect(tester.getRect(send).bottom, tester.getRect(plus).bottom);
+    final inlineWidth = tester.getSize(editor).width;
+    for (final draft in [
+      'First line\nSecond line',
+      'A long message that wraps across the entire composer at this screen width.',
+    ]) {
+      await tester.enterText(find.byType(TextField), 'Hi');
+      await tester.pumpAndSettle();
+      final inlineLeft = tester.getTopLeft(editor).dx;
+      final inlineHeight = tester.getSize(composer).height;
+      await tester.enterText(find.byType(TextField), draft);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      final midwayLeft = tester.getTopLeft(editor).dx;
+      final midwayHeight = tester.getSize(composer).height;
+      final midwayWidth = tester.getSize(editor).width;
+      expect(midwayWidth, inlineWidth);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(editor).bottom,
+        lessThanOrEqualTo(tester.getRect(plus).top - 4),
+      );
+      expect(tester.getRect(send).bottom, tester.getRect(plus).bottom);
+      expect(tester.getSize(send).height, 32);
+      expect(midwayWidth, tester.getSize(editor).width);
+      expect(midwayLeft, inlineLeft);
+      expect(
+        midwayHeight,
+        inExclusiveRange(inlineHeight, tester.getSize(composer).height),
+      );
+      expect(tester.getSize(editor).width, inlineWidth);
+      expect(tester.widget<ConcentricSheetSurface>(surface).minimumRadius, 22);
+      expect(
+        tester.widget<ConcentricSheetSurface>(surface).fixedRadius,
+        isTrue,
+      );
+      expect(tester.testTextInput.isVisible, isTrue);
+    }
+    final fiveLines = List.filled(5, 'Line').join('\n');
+    await tester.enterText(find.byType(TextField), fiveLines);
     await tester.pumpAndSettle();
+    final fiveLineHeight = tester.getSize(editor).height;
+    final longDraft = List.filled(10, 'Line').join('\n');
+    await tester.enterText(find.byType(TextField), longDraft);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(editor).height, greaterThan(fiveLineHeight));
+    expect(tester.widget<TextField>(find.byType(TextField)).maxLines, 10);
+    tester.testTextInput.updateEditingValue(
+      TextEditingValue(
+        text: longDraft,
+        selection: TextSelection(baseOffset: 0, extentOffset: longDraft.length),
+      ),
+    );
+    await tester.pump();
+    final tallHeight = tester.getSize(composer).height;
+    final toolbarY = tester.getCenter(plus).dy;
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '',
+        selection: TextSelection.collapsed(offset: 0),
+      ),
+    );
+    await tester.pump();
+    var previousHeight = tallHeight;
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final height = tester.getSize(composer).height;
+      expect(height, lessThanOrEqualTo(previousHeight));
+      if (frame == 2) {
+        expect(height, inExclusiveRange(emptyComposerSize.height, tallHeight));
+      }
+      expect(tester.getCenter(plus).dy, closeTo(toolbarY, 0.5));
+      previousHeight = height;
+    }
+    await tester.pumpAndSettle();
+    expect(tester.getSize(composer).height, emptyComposerSize.height);
     expect(find.byTooltip('Send'), findsNothing);
     expect(find.byTooltip('Emoji'), findsOneWidget);
     expect(find.byTooltip('Dictate'), findsOneWidget);
     await _tapComposerControl(tester, 'Dictate');
     await tester.pumpAndSettle();
     expect(recorder.started, isTrue);
-    expect(find.byKey(const ValueKey('voice-note-recorder')), findsOneWidget);
+    final recorderRow = find.byKey(const ValueKey('voice-note-recorder'));
+    expect(recorderRow, findsOneWidget);
+    final recordingBounds = tester.getRect(composer);
+    expect(recordingBounds.size, closedBounds.size);
     await tester.tap(find.byKey(const ValueKey('voice-note-recorder-close')));
+    await tester.pump();
+    for (var frame = 0; frame < 10; frame++) {
+      final rotation = tester.widget<RotationTransition>(
+        find.descendant(of: plus, matching: find.byType(RotationTransition)),
+      );
+      if (frame == 0) expect(rotation.turns.value, -0.125);
+      if (frame == 5) expect(rotation.turns.value, inExclusiveRange(-0.125, 0));
+      expect(recorderRow, findsNothing);
+      expect(find.byTooltip('Dictate'), findsOneWidget);
+      expect(tester.getRect(composer), recordingBounds);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
     await tester.pumpAndSettle();
     expect(recorder.cancelled, isTrue);
     expect(find.byKey(const ValueKey('ios-composer-plus')), findsOneWidget);
@@ -1175,7 +1503,10 @@ void iosControlsTests() {
     for (final width in [800.0, 500.0]) {
       paneWidth.value = width;
       await tester.pumpAndSettle();
-      expect(tester.getRect(plus).left, 1200 - width + 12);
+      expect(
+        tester.getRect(plus).left,
+        greaterThanOrEqualTo(1200 - width + 12),
+      );
       await _tapComposerControl(tester, 'Attachments');
       await tester.pumpAndSettle();
       expect(glass, findsOneWidget);

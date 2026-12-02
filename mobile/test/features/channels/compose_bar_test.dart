@@ -78,6 +78,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 part 'compose_bar_test/exact_mention_tests.dart';
 part 'compose_bar_test/ios_controls_tests.dart';
+part 'compose_bar_test/voice_note_preview_tests.dart';
 part 'compose_bar_test/mixed_gallery_tests.dart';
 part 'compose_bar_test/solo_draft_tests.dart';
 part 'compose_bar_test/durable_mention_tests.dart';
@@ -545,53 +546,6 @@ class _DelayedVoiceNoteRecorder extends _FakeVoiceNoteRecorder {
   }
 }
 
-class _FakeVoiceNotePlayer extends VoiceNotePlayerController {
-  VoiceNotePlaybackState _state = const VoiceNotePlaybackState(
-    duration: Duration(seconds: 3),
-  );
-
-  @override
-  VoiceNotePlaybackState get state => _state;
-  double speed = 1;
-
-  @override
-  Future<void> loadLocal(
-    String path, {
-    required Duration fallbackDuration,
-  }) async {
-    _state = VoiceNotePlaybackState(duration: fallbackDuration);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> loadRemote(
-    String url, {
-    required FutureOr<Map<String, String>> Function() headers,
-    required Duration fallbackDuration,
-  }) => loadLocal(url, fallbackDuration: fallbackDuration);
-
-  @override
-  Future<void> pause() async {
-    _state = _state.copyWith(isPlaying: false);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> seek(Duration position) async {
-    _state = _state.copyWith(position: position);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> setSpeed(double value) async => speed = value;
-
-  @override
-  Future<void> toggle() async {
-    _state = _state.copyWith(isPlaying: !_state.isPlaying);
-    notifyListeners();
-  }
-}
-
 class _FakePhotoLibrary implements PhotoLibrary {
   final List<RecentPhoto> photos;
 
@@ -849,6 +803,7 @@ void main() {
   }
 
   iosControlsTests();
+  voiceNotePreviewTests();
   _mixedGalleryTests();
   soloDraftTests();
   exactMentionTests();
@@ -1021,12 +976,9 @@ void main() {
                       BorderRadius.circular(24),
             ),
           );
-          final surface = find
-              .descendant(
-                of: find.byKey(const ValueKey('ios-composer-controls')),
-                matching: find.byType(IosGlassNavigationButton),
-              )
-              .last;
+          final surface = find.byKey(
+            const ValueKey('composer-ios-concentric-surface'),
+          );
           expect(
             tester.getTopRight(pill).dx,
             closeTo(tester.getTopRight(surface).dx, .01),
@@ -3634,7 +3586,7 @@ void main() {
           final controller = await pumpComposer(tester);
           await tester.enterText(find.byType(TextField), 'hello');
           await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(BuzzIcons.smilePlus));
+          await tester.tap(find.byTooltip('Emoji'));
           await tester.pumpAndSettle();
           expect(presented, isTrue);
           for (final key in [
@@ -8930,7 +8882,7 @@ Future<void> _tapComposerControl(
   if (native.evaluate().isNotEmpty) {
     tester.widget<IosGlassNavigationButton>(native.at(index)).onPressed?.call();
   } else {
-    await tester.tap(find.byTooltip(semanticLabel));
+    await tester.tap(find.byTooltip(semanticLabel).at(index));
   }
 }
 
