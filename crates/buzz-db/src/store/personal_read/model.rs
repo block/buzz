@@ -82,9 +82,10 @@ pub enum ReadIntent {
     },
     /// The one-time carryover of NIP-RS unread state at the switch to
     /// `/buzz/v1`: flag a context unread, as `MarkUnread` without a message
-    /// does, but only while the person has made no other read-state change
-    /// here. After their first one it changes nothing, so a carryover retried
-    /// late cannot undo what they did since.
+    /// does, but only while the person has made no mark or unread here; a
+    /// `set_state` of any kind leaves it open. After their first mark or
+    /// unread it changes nothing, so a carryover retried late cannot undo what
+    /// they did since.
     CarryUnread {
         /// Channel or canonical thread unread under NIP-RS.
         target: ReadTarget,
