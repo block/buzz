@@ -4,6 +4,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
 
 import '../../shared/identity_archives/identity_archives.dart';
+import '../../shared/identity_names/identity_names_provider.dart';
 import '../../shared/theme/theme.dart';
 import '../../shared/widgets/sheet_action_section.dart';
 import '../../shared/widgets/avatar_image.dart';
@@ -71,10 +72,16 @@ class MembersSheet extends HookConsumerWidget {
         currentMember.isElevated &&
         !channel.isDm &&
         !channel.isArchived;
-    // A DM has no admins, but any person in it may remove any agent.
+    // A DM has no admins, but any person in it may remove any agent. Agent
+    // status comes from verified owner facts, as in the profile sheet, so an
+    // unverified bot row offers no remove the relay would refuse.
+    final names = ref.watch(identityNameSourcesProvider);
+    bool hasVerifiedOwner(String? pubkey) =>
+        pubkey != null && names.factFor(pubkey)?.ownerPubkey != null;
     final canRemoveDmAgents =
         currentMember != null &&
         !currentMember.isBot &&
+        !hasVerifiedOwner(currentPubkey) &&
         channel.isDm &&
         !channel.isArchived;
 
@@ -121,7 +128,11 @@ class MembersSheet extends HookConsumerWidget {
         currentPubkey: currentPubkey,
         profile: userCache[key],
         canManage: canManage,
-        canRemoveDmAgent: canRemoveDmAgents,
+        canRemoveDmAgent:
+            canRemoveDmAgents &&
+            key != currentPubkey?.toLowerCase() &&
+            !member.isOwner &&
+            hasVerifiedOwner(key),
         isArchived: isArchived(member),
         isSelf: !member.isBot && key == currentPubkey?.toLowerCase(),
         channelId: channel.id,
@@ -209,7 +220,8 @@ class _MemberTile extends ConsumerWidget {
   final UserProfile? profile;
   final bool canManage;
 
-  /// The viewer is a person in this DM, so may remove it if it is an agent.
+  /// This member is a verified agent the viewer, a person in this DM, may
+  /// remove.
   final bool canRemoveDmAgent;
 
   /// Known-archived: the row says so, in text a screen reader reads too.
@@ -252,7 +264,7 @@ class _MemberTile extends ConsumerWidget {
         : (member.pubkey.isNotEmpty ? member.pubkey[0].toUpperCase() : '?');
     final isAgent = member.isBot || profile?.isAgent == true;
     final showManagementActions = canManage && !isSelf && !member.isOwner;
-    final showRemove = showManagementActions || (canRemoveDmAgent && isAgent);
+    final showRemove = showManagementActions || canRemoveDmAgent;
     final showMenu = showRemove || onViewActivity != null;
 
     return ListTile(
