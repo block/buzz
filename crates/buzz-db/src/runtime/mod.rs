@@ -250,11 +250,11 @@ where
         match result {
             Ok(value) => committed.push(value),
             Err(error) if error.is_connection_unavailable() => {
-                tracing::warn!(sweep, community_id = %id, error = %error,
+                tracing::warn!(sweep, community_id = %id, error_kind = %error.kind(),
                     "Fleet sweep stopped: database unavailable; remaining tenants retry next tick");
                 break;
             }
-            Err(error) => tracing::warn!(sweep, community_id = %id, error = %error,
+            Err(error) => tracing::warn!(sweep, community_id = %id, error_kind = %error.kind(),
                 "Fleet sweep tenant failed; retained rows retry next tick"),
         }
     }
@@ -363,14 +363,27 @@ impl ReadSession {
     pub async fn query_events(&mut self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
         let degraded = match &mut self.inner {
             ReadSessionInner::Replica { tx, writer } => {
+                crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
                 match event::query_events_on(tx, q, event::ReadDeadline::Session).await {
                     Ok(rows) => return Ok(rows),
                     // Surface a cancel instead of re-running it on the writer; see
                     // `DbError::is_statement_cancelled` for the trade-off.
-                    Err(e) if e.is_statement_cancelled() => return Err(e),
+                    Err(e) if e.is_statement_cancelled() => {
+                        crate::datastore_span::set_route(
+                            DbPoolRole::Reader,
+                            "replica",
+                            "statement_cancelled",
+                        );
+                        return Err(e);
+                    }
                     Err(e) => {
+                        crate::datastore_span::set_route(
+                            DbPoolRole::Writer,
+                            "writer",
+                            "replica_error",
+                        );
                         tracing::warn!(
-                            error = %e,
+                            error_kind = %e.kind(),
                             "replica session query failed mid-request; degrading to writer"
                         );
                         // Deliberately not a `buzz_db_route_decision` event:
@@ -1560,6 +1573,21 @@ impl Db {
         &self.history_reads
     }
 
+    /// Check one connection out of the reader pool.
+    ///
+    /// A datastore span of its own, on the reader pool. A routed read that
+    /// misses its reader acquire may still be served by the writer, and the
+    /// operation's span then names the writer; this child keeps the typed
+    /// failure (`error.type=pool_timed_out`, `db.pool.role=reader`) so reader
+    /// saturation stays visible in traces.
+    #[datastore_span(name = "acquire_reader", system = "postgresql", pool = "reader")]
+    async fn checkout_reader(
+        read_pool: &PgPool,
+        operation: observability::ReaderOperation,
+    ) -> sqlx::Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        observability::acquire_reader_with_legacy_metrics(read_pool, operation).await
+    }
+
     /// Open a reader request transaction and complete the connection-local
     /// half of the fence proof: `BEGIN ISOLATION LEVEL REPEATABLE READ, READ
     /// ONLY`, then observe the heartbeat token/epoch as the transaction's
@@ -1593,18 +1621,17 @@ impl Db {
         // `read_pool` separately would spend a second budget whenever the
         // capability is uncached — i.e. after a failed boot ping, which is
         // precisely the reader-unavailable case the bound must hold for.
-        let mut conn =
-            match observability::acquire_reader_with_legacy_metrics(read_pool, operation).await {
-                Ok(conn) => conn,
-                Err(sqlx::Error::PoolTimedOut) => {
-                    tracing::warn!("reader pool acquire timed out");
-                    return Err("reader_acquire_timeout");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "reader connection acquire failed");
-                    return Err("reader_validation_error");
-                }
-            };
+        let mut conn = match Self::checkout_reader(read_pool, operation).await {
+            Ok(conn) => conn,
+            Err(sqlx::Error::PoolTimedOut) => {
+                tracing::warn!("reader pool acquire timed out");
+                return Err("reader_acquire_timeout");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reader connection acquire failed");
+                return Err("reader_validation_error");
+            }
+        };
         // The proof is the reader's first wire round trip (no pre-acquire
         // ping, see `connect_read_pool`), so it carries the liveness bound:
         // a half-open socket to a vanished reader would otherwise hang the
@@ -1740,6 +1767,11 @@ impl Db {
 
     /// Record one route decision (Rev 2 observability): which path, where it
     /// went, and why.
+    ///
+    /// The enclosing `#[datastore_span]` gets the same decision and reason,
+    /// and the pool that served (or, for `rejected`, refused) the read. A
+    /// later call within the same span, such as a writer re-run after a
+    /// replica failure, replaces an earlier one.
     pub(crate) fn record_route(path: &'static str, decision: &'static str, reason: &'static str) {
         metrics::counter!(
             "buzz_db_route_decision",
@@ -1748,6 +1780,11 @@ impl Db {
             "reason" => reason,
         )
         .increment(1);
+        let pool = match decision {
+            "writer" => DbPoolRole::Writer,
+            _ => DbPoolRole::Reader,
+        };
+        crate::datastore_span::set_route(pool, decision, reason);
     }
 
     /// Run pending database migrations.
@@ -1873,6 +1910,10 @@ impl Db {
     /// `community`, so the compiler rejects a raw transaction or one admitted
     /// for another community. Outside this crate, [`AdmittedTx::commit`] is
     /// the only commit path; see [`AdmittedTx`] for the in-crate limit.
+    ///
+    /// Its own datastore span, so a writer acquire timeout is recorded with
+    /// its typed error even when the caller maps the error into its own type.
+    #[datastore_span(name = "begin_event_write_transaction", system = "postgresql")]
     pub async fn begin_event_write_transaction(
         &self,
         community: CommunityId,
@@ -1950,7 +1991,7 @@ impl Db {
                     sqlx::query("ROLLBACK TO SAVEPOINT serving_write_mentions")
                         .execute(tx.conn())
                         .await?;
-                    tracing::warn!(event_id = %event.id, "Failed to insert mentions: {e}");
+                    tracing::warn!(event_id = %event.id, error_kind = %e.kind(), "Failed to insert mentions");
                 }
             }
         }
@@ -2035,10 +2076,18 @@ impl Db {
             }
             return Ok(RouteDecision::Writer);
         }
+        // From here the read waits on the reader (admission, checkout,
+        // proof). If it is cancelled before deciding, the span still names
+        // the reader; every decision below replaces this.
+        crate::datastore_span::set_pending_pool(DbPoolRole::Reader);
         let history = operation == observability::ReaderOperation::SubscriptionHistory;
         let permit = if history {
             let Some(permit) = self.history_reads.admit(history_reads::PERMIT_WAIT).await else {
-                return Err(Self::reject_history_read(path, "history_read_cap"));
+                let rejected = Self::reject_history_read(path, "history_read_cap");
+                // The client still gets the retryable `PoolTimedOut`, but no
+                // reader was asked for a connection: the span says so.
+                crate::datastore_span::mark_admission_expired();
+                return Err(rejected);
             };
             Some(permit)
         } else {
@@ -2069,11 +2118,17 @@ impl Db {
                     }
                 };
                 match verdict {
-                    Some(reason) => Ok(RouteDecision::Replica(
-                        history_reads::ReaderTx::new(tx, permit),
-                        entry,
-                        reason,
-                    )),
+                    Some(reason) => {
+                        // Span only: the caller records the metric once the
+                        // page is served. Until then, an early return from
+                        // replica work is still attributed to the reader.
+                        crate::datastore_span::set_route(DbPoolRole::Reader, "replica", reason);
+                        Ok(RouteDecision::Replica(
+                            history_reads::ReaderTx::new(tx, permit),
+                            entry,
+                            reason,
+                        ))
+                    }
                     None => {
                         // The session proves an older entry than the
                         // predicate needs (replication lag) — fail closed.
@@ -2294,3 +2349,404 @@ fn media_authorization_slots(pool: &PgPool) -> std::sync::Arc<tokio::sync::Semap
 #[cfg(test)]
 #[path = "tests/floor_retirement.rs"]
 mod floor_retirement_postgres_tests;
+
+#[cfg(test)]
+mod span_route_tests {
+    use super::{Db, DbPoolRole};
+    use buzz_datastore_tracing::datastore_span;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    /// Every value a span field was given, in order. An exported OTel span
+    /// carries one attribute per record, so a field recorded twice would
+    /// export two conflicting values.
+    type Records = Arc<Mutex<Vec<(String, String)>>>;
+
+    struct Capture(Records);
+
+    impl Visit for Capture {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let mut records = self.0.lock().expect("capture lock");
+            records.push((field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct SpanRecords(Records);
+
+    impl<S: tracing::Subscriber> Layer<S> for SpanRecords {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
+            attrs.record(&mut Capture(Arc::clone(&self.0)));
+        }
+
+        fn on_record(
+            &self,
+            _: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _: Context<'_, S>,
+        ) {
+            values.record(&mut Capture(Arc::clone(&self.0)));
+        }
+    }
+
+    #[datastore_span(name = "routed_test", system = "postgresql")]
+    async fn routed(decisions: &[(&'static str, &'static str)]) -> crate::Result<()> {
+        for (decision, reason) in decisions {
+            Db::record_route("test", decision, reason);
+        }
+        Ok(())
+    }
+
+    #[datastore_span(name = "session_test", system = "postgresql")]
+    async fn degraded_session() -> crate::Result<()> {
+        crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
+        crate::datastore_span::set_route(DbPoolRole::Writer, "writer", "replica_error");
+        Ok(())
+    }
+
+    #[datastore_span(name = "outer_test", system = "postgresql")]
+    async fn outer_with_routed_child() -> crate::Result<()> {
+        routed(&[("replica", "covered")]).await
+    }
+
+    #[datastore_span(name = "cancelled_test", system = "postgresql")]
+    async fn routed_then_pending() -> crate::Result<()> {
+        crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "covered");
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
+    /// Every value a span field was given, with the name of the span it was
+    /// given to.
+    type NamedRecords = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    struct NamedCapture(String, NamedRecords);
+
+    impl Visit for NamedCapture {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let mut records = self.1.lock().expect("capture lock");
+            records.push((self.0.clone(), field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct NamedSpanRecords(NamedRecords);
+
+    impl<S> Layer<S> for NamedSpanRecords
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
+            let name = attrs.metadata().name().to_owned();
+            attrs.record(&mut NamedCapture(name, Arc::clone(&self.0)));
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            context: Context<'_, S>,
+        ) {
+            let name = context
+                .span(id)
+                .map(|span| span.name().to_owned())
+                .unwrap_or_default();
+            values.record(&mut NamedCapture(name, Arc::clone(&self.0)));
+        }
+    }
+
+    /// Run `operation` and return what each of its spans recorded.
+    pub(super) async fn named_records<T>(
+        operation: impl std::future::Future<Output = T>,
+    ) -> (T, NamedFields) {
+        let records = NamedRecords::default();
+        let subscriber =
+            tracing_subscriber::registry().with(NamedSpanRecords(Arc::clone(&records)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let output = operation.await;
+        let records = records.lock().expect("capture lock").clone();
+        (output, NamedFields(records))
+    }
+
+    pub(super) struct NamedFields(Vec<(String, String, String)>);
+
+    impl NamedFields {
+        /// The single value `field` was given on `span`; panics if it was
+        /// recorded twice.
+        pub(super) fn once(&self, span: &str, field: &str) -> Option<&str> {
+            let mut values = self
+                .0
+                .iter()
+                .filter(|(s, f, _)| s == span && f == field)
+                .map(|(_, _, value)| value.as_str());
+            let value = values.next();
+            assert!(
+                values.next().is_none(),
+                "{span}.{field} recorded twice: {:?}",
+                self.0
+            );
+            value
+        }
+    }
+
+    /// A routed read dropped before it finishes (its history request failed
+    /// on a sibling filter, or the client went away) still exports the pool
+    /// and route it was using, each exactly once, and no error. Fails if the
+    /// route is recorded only after the operation completes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_operation_records_its_route_once() {
+        let ((), fields) = named_records(async {
+            let mut read = Box::pin(routed_then_pending());
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            drop(read);
+        })
+        .await;
+        assert_eq!(
+            fields.once("cancelled_test", "db.pool.role"),
+            Some("reader")
+        );
+        assert_eq!(
+            fields.once("cancelled_test", "db.route.decision"),
+            Some("replica")
+        );
+        assert_eq!(
+            fields.once("cancelled_test", "db.route.reason"),
+            Some("covered")
+        );
+        assert_eq!(fields.once("cancelled_test", "error.type"), None);
+    }
+
+    /// A lazy reader pool whose server accepts TCP and never answers, so every
+    /// acquire runs out `Db::READER_ACQUIRE_TIMEOUT` mid-dial.
+    async fn unresponsive_reader_pool() -> sqlx::PgPool {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let url = format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable");
+        let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parse url");
+        Db::read_pool_options(1).connect_lazy_with(options)
+    }
+
+    /// An armed `Db` whose writer and reader pools are never answered, with
+    /// the replica fence open for bounded reads.
+    async fn unreachable_db(reader: sqlx::PgPool) -> Db {
+        let writer = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy writer pool");
+        let mut db = Db::from_pools(writer, reader);
+        db.fence().force_open_for_tests(chrono::Utc::now());
+        db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
+        db
+    }
+
+    /// A production routed read dropped while it waits on its reader
+    /// checkout names the reader it was waiting on, with no route decision,
+    /// rather than the macro's `writer` default. Fails if the reader role is
+    /// recorded only once the route is decided.
+    #[tokio::test(flavor = "current_thread")]
+    async fn routed_read_cancelled_in_reader_checkout_names_the_reader() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+        let mut query = crate::EventQuery::for_community(buzz_core::CommunityId::from_uuid(
+            uuid::Uuid::new_v4(),
+        ));
+        query.kinds = Some(vec![1]);
+        let ((), fields) = named_records(async {
+            let mut read = Box::pin(db.query_events_routed("cancel_test", &query));
+            assert!(futures_util::poll!(read.as_mut()).is_pending());
+            drop(read);
+        })
+        .await;
+        // It was in the reader checkout when dropped.
+        assert_eq!(
+            fields.once("acquire_reader", "db.pool.role"),
+            Some("reader")
+        );
+        let span = "query_events_routed";
+        assert_eq!(fields.once(span, "db.pool.role"), Some("reader"));
+        assert_eq!(fields.once(span, "db.route.decision"), None);
+        assert_eq!(fields.once(span, "db.route.reason"), None);
+        assert_eq!(fields.once(span, "error.type"), None);
+    }
+
+    #[datastore_span(name = "history_admission_test", system = "postgresql")]
+    async fn routed_history_read(db: &Db) -> crate::Result<()> {
+        db.route_read(
+            "admission_test",
+            super::RoutePredicate::Bounded,
+            super::observability::ReaderOperation::SubscriptionHistory,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[datastore_span(name = "authorization_fallback_test", system = "postgresql")]
+    async fn routed_authorization_read(db: &Db) -> crate::Result<()> {
+        match db
+            .route_read(
+                "fallback_test",
+                super::RoutePredicate::Bounded,
+                super::observability::ReaderOperation::Authorization,
+            )
+            .await?
+        {
+            super::RouteDecision::Writer => Ok(()),
+            super::RouteDecision::Replica(..) => panic!("an unreachable reader cannot serve"),
+        }
+    }
+
+    /// A history read that waits out its admission permit is shed with the
+    /// retryable `PoolTimedOut`, but it never asked a reader for a connection.
+    /// Its span must not export `pool_timed_out`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn history_admission_expiry_exports_its_own_error_type() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+        let mut held = Vec::new();
+        while let Some(permit) = db.history_reads.admit(std::time::Duration::ZERO).await {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "the fixture must fill the gate");
+
+        let (result, fields) = named_records(routed_history_read(&db)).await;
+
+        // The client still gets the retryable pool timeout.
+        assert!(
+            matches!(result, Err(crate::DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+            "{result:?}"
+        );
+        let span = "history_admission_test";
+        assert_eq!(
+            fields.once(span, "error.type"),
+            Some(crate::datastore_span::ADMISSION_TIMED_OUT)
+        );
+        assert_eq!(fields.once(span, "db.route.decision"), Some("rejected"));
+        assert_eq!(
+            fields.once(span, "db.route.reason"),
+            Some("history_read_cap")
+        );
+        // No reader pool was asked for a connection.
+        assert!(fields.0.iter().all(|(span, ..)| span != "acquire_reader"));
+        assert_eq!(db.history_reads.available(), 0);
+    }
+
+    /// A routed read that misses its reader acquire and is served by the
+    /// writer keeps the reader timeout on a child span, while the operation's
+    /// span names the writer that served it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_fallback_keeps_the_reader_acquire_timeout_on_a_child_span() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+
+        let (result, fields) = named_records(routed_authorization_read(&db)).await;
+
+        result.expect("an authorization read falls back to the writer");
+        let parent = "authorization_fallback_test";
+        assert_eq!(fields.once(parent, "db.pool.role"), Some("writer"));
+        assert_eq!(fields.once(parent, "db.route.decision"), Some("writer"));
+        assert_eq!(
+            fields.once(parent, "db.route.reason"),
+            Some("reader_acquire_timeout")
+        );
+        assert_eq!(fields.once(parent, "error.type"), None);
+
+        let child = "acquire_reader";
+        assert_eq!(fields.once(child, "error.type"), Some("pool_timed_out"));
+        assert_eq!(fields.once(child, "db.pool.role"), Some("reader"));
+    }
+
+    async fn records<F: std::future::Future<Output = crate::Result<()>>>(
+        operation: F,
+    ) -> Vec<(String, String)> {
+        let records = Records::default();
+        let subscriber = tracing_subscriber::registry().with(SpanRecords(Arc::clone(&records)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        operation.await.expect("operation");
+        let records = records.lock().expect("capture lock").clone();
+        records
+    }
+
+    /// The single value `field` was given; panics if it was recorded twice.
+    fn once<'a>(records: &'a [(String, String)], field: &str) -> Option<&'a str> {
+        let mut values = records
+            .iter()
+            .filter(|(name, _)| name == field)
+            .map(|(_, value)| value.as_str());
+        let value = values.next();
+        assert!(
+            values.next().is_none(),
+            "{field} recorded twice: {records:?}"
+        );
+        value
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn route_decisions_name_the_pool_once_on_the_datastore_span() {
+        let unrouted = records(routed(&[])).await;
+        assert_eq!(once(&unrouted, "db.pool.role"), Some("writer"));
+        assert_eq!(once(&unrouted, "db.route.decision"), None);
+
+        for (decision, reason, pool) in [
+            ("replica", "covered", "reader"),
+            ("replica", "statement_cancelled", "reader"),
+            ("writer", "reader_acquire_timeout", "writer"),
+            ("rejected", "history_read_cap", "reader"),
+        ] {
+            let fields = records(routed(&[(decision, reason)])).await;
+            assert_eq!(
+                once(&fields, "db.pool.role"),
+                Some(pool),
+                "{decision}/{reason}"
+            );
+            assert_eq!(once(&fields, "db.route.decision"), Some(decision));
+            assert_eq!(once(&fields, "db.route.reason"), Some(reason));
+        }
+
+        // A writer re-run after a replica failure replaces the replica.
+        let rerun = records(routed(&[
+            ("replica", "covered"),
+            ("writer", "replica_error"),
+        ]))
+        .await;
+        assert_eq!(once(&rerun, "db.pool.role"), Some("writer"));
+        assert_eq!(once(&rerun, "db.route.reason"), Some("replica_error"));
+
+        let degraded = records(degraded_session()).await;
+        assert_eq!(once(&degraded, "db.pool.role"), Some("writer"));
+        assert_eq!(once(&degraded, "db.route.decision"), Some("writer"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_child_span_route_stays_on_the_child() {
+        let fields = records(outer_with_routed_child()).await;
+        let roles = fields
+            .iter()
+            .filter(|(name, _)| name == "db.pool.role")
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>();
+        // The child finishes first.
+        assert_eq!(roles, ["reader", "writer"]);
+    }
+}

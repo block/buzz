@@ -1,0 +1,3 @@
+# The desktop workspace keeps Clippy's defaults. The bans in the root
+# clippy.toml are for the server crates, and Clippy reads only the nearest
+# clippy.toml, so this empty file keeps them out of the desktop crates.

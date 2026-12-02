@@ -2,10 +2,15 @@
 #![warn(missing_docs)]
 //! NIP-01 WebSocket relay for Buzz private team communication.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Stdout access log: reads, auth attempts, and connection lifecycle.
 pub(crate) mod access;
 mod admission;
 mod build_info;
+#[cfg(test)]
+mod clippy_ban_witness;
 mod community_active;
 mod fenced_cache;
 mod host_cache;

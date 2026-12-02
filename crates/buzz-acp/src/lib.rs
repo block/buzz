@@ -1,4 +1,6 @@
 #![deny(unsafe_code)]
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod git;
 #[cfg(all(test, unix))]
@@ -3281,6 +3283,10 @@ async fn run_harness(
     //   2. We must never drop a steer outcome — losing an ack would leak a
     //      withheld event in `EventQueue::withheld_native_steer` until
     //      `IN_FLIGHT_DEADLINE_SECS` expires.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "producers are bounded by in-flight turns, and a dropped ack would leak a withheld event; see the comment above"
+    )]
     let (steer_ack_tx, mut steer_ack_rx) = mpsc::unbounded_channel::<SteerAckEvent>();
 
     // Startup is complete; the main loop now owns graceful shutdown.

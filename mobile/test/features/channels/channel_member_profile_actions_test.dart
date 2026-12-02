@@ -349,15 +349,37 @@ void main() {
       },
     );
 
-    for (final scenario in ['other owner', 'unowned', 'person']) {
+    testWidgets('anyone in the DM removes another person\'s agent', (
+      tester,
+    ) async {
+      final actions = _Actions();
+      await pumpDm(
+        tester,
+        owners: {agent: 'd' * 64},
+        inSheet: true,
+        actions: actions,
+      );
+      await tester.tap(find.text('Remove from conversation'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['test:$agent:remove']);
+    });
+
+    for (final scenario in ['unowned', 'person', 'agent viewer', 'outsider']) {
       testWidgets('no Remove for $scenario', (tester) async {
         await pumpDm(
           tester,
           targetRole: scenario == 'person' ? 'member' : 'bot',
           owners: {
-            if (scenario == 'other owner') agent: 'd' * 64,
             // A person has no verified owner; even an admin viewer is no use.
+            if (scenario != 'unowned' && scenario != 'person') agent: 'd' * 64,
+            // An agent viewing the DM may remove only agents it owns.
+            if (scenario == 'agent viewer') me: 'd' * 64,
           },
+          load: scenario == 'outsider'
+              ? () async => [_member(agent, 'bot')]
+              : null,
         );
         await tester.pumpAndSettle();
         expect(find.text('Remove from conversation'), findsNothing);
