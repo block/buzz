@@ -456,15 +456,27 @@ async fn conversation_unread_follows_read_intents() {
     assert_eq!(preview_text(&row), Some("mine"));
 
     // A manual unread lasts until the next mark_through.
+    let mine = f.conversation().await.preview.expect("preview").id;
     let flag = ReadIntent::MarkUnread {
         target: f.target(None),
     };
     assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
-    // My own later post moves my position but leaves the flag: its write runs
+    // My own later post leaves the flag and the position: its write runs
     // after the post committed and cannot tell which came first.
     let again = f.post(&f.me, "mine again", 35).await;
     assert!(f.conversation().await.unread);
+    let position: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("position");
+    assert_eq!(position.map(hex::encode), Some(mine));
     assert_eq!(f.mark_through(None, &again).await, IntentOutcome::Applied);
     assert!(!f.conversation().await.unread);
 

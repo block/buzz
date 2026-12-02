@@ -276,7 +276,8 @@ The two keep independent read positions.
 
 Posting a message moves your own read position to it, in the thread and, for a
 top-level or broadcast message, in the channel. No intent is needed. It does not
-clear a manual unread; only `mark_through` does.
+clear a manual unread, and while one is set it leaves the position alone too;
+only `mark_through` clears it.
 
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
