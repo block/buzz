@@ -13,6 +13,8 @@ use tokio_tungstenite::tungstenite::{
     Message,
 };
 
+const CARD: &str = r#"{"schema":"example","version":"1","payload":{}}"#;
+
 #[derive(Clone)]
 struct Custodian {
     keys: Keys,
@@ -27,17 +29,18 @@ async fn sign(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Va
     assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
     c.signs.fetch_add(1, Ordering::SeqCst);
     let post = &request["post"];
-    let event = EventBuilder::new(Kind::Custom(9), post["content"].as_str().unwrap())
+    let mut event = EventBuilder::new(Kind::Custom(9), post["content"].as_str().unwrap())
         .tags([
             Tag::parse(["h", request["channel_id"].as_str().unwrap()]).unwrap(),
             Tag::parse(["nonce", post["operation_id"].as_str().unwrap()]).unwrap(),
         ])
         .custom_created_at(Timestamp::from_secs(
             request["created_at"].as_u64().unwrap(),
-        ))
-        .sign_with_keys(&c.keys)
-        .unwrap();
-    Json(json!({"post":response(event)}))
+        ));
+    if let Some(data) = post["message_data_json"].as_str() {
+        event = event.tag(Tag::parse([MESSAGE_DATA_TAG, data]).unwrap());
+    }
+    Json(json!({"post":response(event.sign_with_keys(&c.keys).unwrap())}))
 }
 
 async fn auth(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Value> {
@@ -62,7 +65,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         owner: Keys::generate().public_key(),
         secret: Some(("fixture".into(), vec![1])),
     };
-    let (store, key) = seed_message("localhost", Some(registration)).await;
+    let (store, key) = seed_message("localhost", Some(registration), Some(CARD)).await;
     let (custody, relay) = tokio::try_join!(
         TcpListener::bind("127.0.0.1:0"),
         TcpListener::bind("127.0.0.1:0")
@@ -154,12 +157,50 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
     let queued = store.message(&key).unwrap();
     assert_eq!(queued.state, DeliveryState::Queued);
     let saved = queued.signed_event.unwrap();
+    assert!(saved
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == [MESSAGE_DATA_TAG, CARD]));
     worker.now = || t0() + Duration::seconds(3);
     assert_eq!(worker.run_once().await.unwrap(), 1);
     assert_eq!(store.message(&key).unwrap().state, DeliveryState::Accepted);
     assert_eq!(accepted.await.unwrap(), vec![saved.clone(), saved]);
     assert_eq!(signs.load(Ordering::SeqCst), 1);
     assert_eq!(assertions.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn custody_cannot_add_or_replace_card_data() {
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let api = Router::new()
+        .route(
+            "/sign-message",
+            post(
+                |state: State<Custodian>, Json(mut request): Json<Value>| async move {
+                    request["post"]["message_data_json"] = json!("{}");
+                    sign(state, Json(request)).await
+                },
+            ),
+        )
+        .with_state(Custodian {
+            keys,
+            signs: Arc::new(AtomicUsize::new(0)),
+        });
+    let server = tokio::spawn(async { axum::serve(listener, api).await.unwrap() });
+    let remote = RemoteSigner::new(base, false).unwrap();
+    let mut message = claimed(1, Uuid::new_v4());
+    for data in [None, Some(CARD.to_owned())] {
+        message.data = data;
+        assert!(matches!(
+            remote.sign_message(author, &message).await,
+            Err(SignerError::Unavailable(reason))
+                if reason == "custody service returned an invalid response"
+        ));
+    }
     server.abort();
 }
 
@@ -171,7 +212,7 @@ async fn custody_refusal_never_falls_back_to_the_local_key() {
         owner: Keys::generate().public_key(),
         secret: Some(("test".into(), vec![1])),
     };
-    let (store, key) = seed_message("localhost", Some(registration)).await;
+    let (store, key) = seed_message("localhost", Some(registration), None).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let api = Router::new().route(

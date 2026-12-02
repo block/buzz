@@ -215,12 +215,13 @@ impl MessageSigner for NoSigner {
 
 /// A store holding one fanned-out, queued message.
 async fn seeded_store() -> (Arc<MemoryStore>, MessageKey) {
-    seed_message("acme.communities.example.org", None).await
+    seed_message("acme.communities.example.org", None, None).await
 }
 
 async fn seed_message(
     host: &str,
     registration: Option<crate::store::Registration>,
+    data: Option<&str>,
 ) -> (Arc<MemoryStore>, MessageKey) {
     let store = Arc::new(MemoryStore::default());
     let integration_id = Uuid::new_v4();
@@ -263,7 +264,7 @@ async fn seed_message(
         subscription_id,
         channel_id: Uuid::from_u128(7),
         content: Ok("github: push".to_owned()),
-        data: None,
+        data: data.map(str::to_owned),
     };
     store
         .complete_fanout(

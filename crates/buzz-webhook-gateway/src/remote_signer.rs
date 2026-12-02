@@ -1,7 +1,7 @@
 //! Client for operator-provided source-agent custody. Only typed message and relay-auth
 //! requests cross this boundary. The deployment authenticates the gateway to the custodian.
 use crate::{
-    forwarder::message_tag,
+    forwarder::{message_tag, MESSAGE_DATA_TAG},
     relay_client::bounded_body,
     relay_ws::RelaySession,
     signer::SignerError,
@@ -120,6 +120,9 @@ impl RemoteSigner {
             .into_uuid()
             .to_string();
         let mut payload = json!({ "content": message.content, "operation_id": operation });
+        if let Some(data) = &message.data {
+            payload["message_data_json"] = json!(data);
+        }
         if let Some((key, tags)) = &reference {
             payload[key] = json!(tags[1]);
         }
@@ -150,17 +153,27 @@ impl RemoteSigner {
             Some((_, expected)) => refs.next().is_some_and(|tag| tag == expected.as_slice()),
             None => true,
         };
+        let data_matches = match &message.data {
+            Some(data) => one_tag(&event, MESSAGE_DATA_TAG, data),
+            None => !event
+                .tags
+                .iter()
+                .any(|tag| tag.as_slice()[0] == MESSAGE_DATA_TAG),
+        };
         if event.kind.as_u16() != kind
             || event.created_at.as_secs() != message.signed_at.timestamp() as u64
             || event.content != message.content
             || !one_tag(&event, "h", &channel)
             || !nonce_matches
             || !reference_matches
+            || !data_matches
             || refs.next().is_some()
-            || event
-                .tags
-                .iter()
-                .any(|t| !matches!(t.as_slice()[0].as_str(), "h" | "nonce" | "e" | "auth"))
+            || event.tags.iter().any(|t| {
+                !matches!(
+                    t.as_slice()[0].as_str(),
+                    "h" | "nonce" | "e" | "auth" | MESSAGE_DATA_TAG
+                )
+            })
         {
             return Err(invalid_response());
         }
