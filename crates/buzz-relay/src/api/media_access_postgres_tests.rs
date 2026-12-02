@@ -14,6 +14,7 @@ use axum::{
 };
 use base64::Engine;
 use buzz_db::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 use std::{
@@ -356,7 +357,7 @@ async fn private_media_revocation_http_journey() {
     );
     state
         .db
-        .insert_event(tenant.community(), &message, Some(channel))
+        .insert_event(Scope::Channel(tenant.community(), channel), &message)
         .await
         .unwrap();
     // A normal channel view can request attachments and avatars in parallel.
@@ -730,7 +731,7 @@ async fn private_media_revocation_http_journey() {
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &shared, Some(open))
+        .insert_event(Scope::Channel(tenant.community(), open), &shared)
         .await
         .unwrap();
     assert_eq!(

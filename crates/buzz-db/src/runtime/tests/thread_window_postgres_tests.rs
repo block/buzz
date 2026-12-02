@@ -1,5 +1,6 @@
 use super::*;
 use crate::thread_window::{AuxQuery, ScanBudget};
+use crate::Scope;
 use buzz_core::thread_window::Request;
 use nostr::{EventBuilder, Kind, Tag, Timestamp};
 
@@ -36,7 +37,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     db.fence()
         .force_open_for_tests(chrono::DateTime::from_timestamp(base as i64 + 15, 0).unwrap());
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -49,7 +54,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // Counterfactual: over-claiming coverage demonstrably loses the middle row.
     db.fence().force_open_for_tests(chrono::Utc::now());
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(session.is_replica());
@@ -60,7 +69,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // Default head route remains writer despite an open fence.
     req.cursor = None;
     let (head, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -72,7 +85,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     insert_thread_reply(&replica, cid, channel, &root, &middle).await;
     req = request(channel, &root, base + 30);
     let (_, mut session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(session.is_replica());
@@ -111,7 +128,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         "held snapshot must not advance after page proof"
     );
     let (_, mut fresh) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -141,7 +162,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // not reinterpret an unavailable reader as an empty terminal window.
     replica.close().await;
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -162,12 +187,19 @@ async fn migration_schema_thread_window_prebuild_validation_and_old_ledger() {
     ] {
         sqlx::raw_sql(setup).execute(&pool).await.unwrap();
         let error = migration::run_migrations(&pool).await.unwrap_err();
-        assert!(error.to_string().contains("invalid or wrong definition"),
-            "must reject catalog shape, not merely time out: {error}");
+        assert!(
+            error.to_string().contains("invalid or wrong definition"),
+            "must reject catalog shape, not merely time out: {error}"
+        );
         let version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(version, 48);
-        sqlx::query("DROP INDEX CONCURRENTLY idx_thread_metadata_window").execute(&pool).await.unwrap();
+        sqlx::query("DROP INDEX CONCURRENTLY idx_thread_metadata_window")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     sqlx::query("CREATE INDEX CONCURRENTLY idx_thread_metadata_window ON thread_metadata (community_id,root_event_id,event_created_at DESC,event_id ASC)")
         .execute(&pool).await.unwrap();

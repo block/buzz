@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::PausingProxy;
+use buzz_db::Scope;
 use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
@@ -361,7 +362,7 @@ async fn thread_window_batch_discards_earlier_windows_after_revocation() {
             );
             f.state
                 .db
-                .insert_event(f.community, &root, Some(channel))
+                .insert_event(Scope::Channel(f.community, channel), &root)
                 .await
                 .unwrap();
             f.aux(7, &root, Some(channel)).await;

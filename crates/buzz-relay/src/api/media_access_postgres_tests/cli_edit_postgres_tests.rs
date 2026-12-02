@@ -1,5 +1,6 @@
 //! Exercise the real CLI, HTTP bridge, ingest, and media reads in enforce mode.
 use super::*;
+use buzz_db::Scope;
 
 // Keep the large ingest future off the enclosing test thread's stack.
 async fn publish(
@@ -265,12 +266,17 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     // restoration. The uploader still has authority to republish these bytes.
     state
         .db
-        .insert_event(tenant.community(), &deleted, Some(channel))
+        .insert_event(Scope::Channel(tenant.community(), channel), &deleted)
         .await
         .unwrap();
     state
         .db
-        .soft_delete_event_and_update_thread(tenant.community(), deleted.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Home(tenant.community()),
+            deleted.id.as_bytes(),
+            None,
+            None,
+        )
         .await
         .unwrap();
     cli_edit(&url, &owner, original.id, false, &body).await;
@@ -369,7 +375,12 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     .await;
     state
         .db
-        .soft_delete_event_and_update_thread(tenant.community(), second.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Home(tenant.community()),
+            second.id.as_bytes(),
+            None,
+            None,
+        )
         .await
         .unwrap();
     readable(
@@ -470,7 +481,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
             .unwrap();
         state
             .db
-            .insert_event(tenant.community(), &unsupported, Some(open))
+            .insert_event(Scope::Channel(tenant.community(), open), &unsupported)
             .await
             .unwrap();
         assert_eq!(
@@ -583,7 +594,7 @@ async fn governed_kinds_journey(
             .unwrap();
         state
             .db
-            .insert_event(tenant.community(), &source, Some(channel))
+            .insert_event(Scope::Channel(tenant.community(), channel), &source)
             .await
             .unwrap();
         targets.push(source.id);
@@ -685,7 +696,7 @@ async fn governed_kinds_journey(
                 .unwrap();
             state
                 .db
-                .insert_event(tenant.community(), &preview, Some(channel))
+                .insert_event(Scope::Channel(tenant.community(), channel), &preview)
                 .await
                 .unwrap();
             readable(state, host, &hashes[..1], &[member], &[StatusCode::OK]).await;
@@ -722,7 +733,7 @@ async fn governed_kinds_journey(
             .unwrap();
         state
             .db
-            .insert_event(tenant.community(), &public, Some(open))
+            .insert_event(Scope::Channel(tenant.community(), open), &public)
             .await
             .unwrap();
         assert_eq!(

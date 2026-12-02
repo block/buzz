@@ -57,21 +57,33 @@ async fn discovery_preserves_claim_eligibility_and_recovers_expired_workers() {
                 expected.push(community);
                 "UPDATE push_wake_outbox SET state = 'sending', lease_until = now() - interval '1 second' WHERE community_id = $1"
             }
-            "live_worker" => "UPDATE push_wake_outbox SET state = 'sending', lease_until = now() + interval '1 hour' WHERE community_id = $1",
-            "future_retry" => "UPDATE push_wake_outbox SET next_attempt_at = now() + interval '1 hour' WHERE community_id = $1",
+            "live_worker" => {
+                "UPDATE push_wake_outbox SET state = 'sending', lease_until = now() + interval '1 hour' WHERE community_id = $1"
+            }
+            "future_retry" => {
+                "UPDATE push_wake_outbox SET next_attempt_at = now() + interval '1 hour' WHERE community_id = $1"
+            }
             "expired_wake" => "UPDATE push_wake_outbox SET expires_at = 1 WHERE community_id = $1",
-            "inactive_lease" => "UPDATE push_leases SET active = false, endpoint_hash = NULL, endpoint_grant = NULL, max_class = NULL, subscriptions = NULL WHERE community_id = $1",
-            "disabled_endpoint" => "UPDATE push_leases SET endpoint_enabled = false WHERE community_id = $1",
+            "inactive_lease" => {
+                "UPDATE push_leases SET active = false, endpoint_hash = NULL, endpoint_grant = NULL, max_class = NULL, subscriptions = NULL WHERE community_id = $1"
+            }
+            "disabled_endpoint" => {
+                "UPDATE push_leases SET endpoint_enabled = false WHERE community_id = $1"
+            }
             "expired_lease" => "UPDATE push_leases SET expires_at = 1 WHERE community_id = $1",
-            "old_generation" => "UPDATE push_wake_outbox SET lease_generation = 2 WHERE community_id = $1",
-            "old_endpoint" => "UPDATE push_wake_outbox SET endpoint_hash = decode(repeat('ff', 32), 'hex') WHERE community_id = $1",
+            "old_generation" => {
+                "UPDATE push_wake_outbox SET lease_generation = 2 WHERE community_id = $1"
+            }
+            "old_endpoint" => {
+                "UPDATE push_wake_outbox SET endpoint_hash = decode(repeat('ff', 32), 'hex') WHERE community_id = $1"
+            }
             "deleted_event" => "UPDATE events SET deleted_at = now() WHERE community_id = $1",
             "missing_event" => "DELETE FROM events WHERE community_id = $1",
             "archived" => "UPDATE communities SET archived_at = now() WHERE id = $1",
             "quiescing" => {
                 quiesce_test_community(&pool, community).await;
                 continue;
-            },
+            }
             _ => unreachable!(),
         };
         sqlx::query(update)
@@ -218,7 +230,10 @@ async fn invalid_backlog_cannot_hide_ready_communities() {
     for _ in 0..10 {
         assert_eq!(due_wake_communities(&pool, None).await.unwrap(), expected);
     }
-    eprintln!("10 discoveries with 1,136 communities, 128 invalid jobs, 27,200 terminal jobs, 8 ready jobs: {:?}", started.elapsed());
+    eprintln!(
+        "10 discoveries with 1,136 communities, 128 invalid jobs, 27,200 terminal jobs, 8 ready jobs: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

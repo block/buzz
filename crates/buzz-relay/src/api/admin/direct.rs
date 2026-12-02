@@ -7,6 +7,7 @@
 //! (for example a delete whose event the first attempt already removed)
 //! replays instead of failing.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -164,7 +165,7 @@ async fn direct_action(
             return Err(ApiError::bad_request(
                 "unknown_community_host",
                 "no community is served at this host",
-            ))
+            ));
         }
         Err(crate::tenant::BindError::Lookup(_)) => return Err(ApiError::internal()),
     };
@@ -174,14 +175,14 @@ async fn direct_action(
             return Err(ApiError::bad_request(
                 "invalid_expiration",
                 "expirationSecs is required",
-            ))
+            ));
         }
         (_, None) => None,
         (_, Some(_)) => {
             return Err(ApiError::bad_request(
                 "invalid_expiration",
                 "expirationSecs is only valid for timeout",
-            ))
+            ));
         }
     };
     let (action, event_target, pubkey_target) = match kind {
@@ -225,7 +226,7 @@ async fn direct_action(
             Kind::Delete => {
                 let event = state
                     .db
-                    .get_event_by_id(tenant.community(), &target)
+                    .get_event_by_id(Scope::Home(tenant.community()), &target)
                     .await?
                     .ok_or(ApiError {
                         status: StatusCode::NOT_FOUND,
@@ -251,7 +252,7 @@ async fn direct_action(
             return match state.db.find_direct_action(&input).await? {
                 Some(claim) => drive(&state, &tenant, claim).await,
                 None => Err(e),
-            }
+            };
         }
     };
     if author.is_some() {
@@ -277,7 +278,7 @@ async fn drive(
                 status: StatusCode::CONFLICT,
                 code: "request_id_conflict",
                 message: "requestId was already used for a different action".into(),
-            })
+            });
         }
     };
     let body = |status: &str| {

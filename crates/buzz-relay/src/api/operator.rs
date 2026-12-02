@@ -1086,6 +1086,7 @@ pub async fn community_nip_fi_binding(
 
 #[cfg(test)]
 mod tests {
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag, TagKind, Timestamp};
 
     use super::*;
@@ -1546,12 +1547,15 @@ mod postgres_tests {
     ) {
         let snapshot = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
-                global_only: true,
-                limit: Some(1),
-                ..EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Home(community),
+                &EventQuery {
+                    kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
+                    global_only: true,
+                    limit: Some(1),
+                    ..EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query membership snapshot")
             .into_iter()

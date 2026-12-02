@@ -1,5 +1,6 @@
 //! NIP-CW thread-mode bridge adapter. Legacy thread and channel-window code stays separate.
 
+use buzz_db::Scope;
 use std::{collections::HashSet, time::Duration};
 
 use axum::{http::StatusCode, Json};
@@ -172,7 +173,11 @@ async fn query(
 ) -> Result<Vec<Value>, Error> {
     let (window, mut session) = state
         .db
-        .get_thread_window_with_session(tenant.community(), request, &mut budget.scan)
+        .get_thread_window_with_session(
+            Scope::Channel(tenant.community(), request.channel),
+            request,
+            &mut budget.scan,
+        )
         .await
         .map_err(|e| database_error("window", e))?;
     // An unsupported, missing or out-of-scope root is not a served window.

@@ -53,7 +53,7 @@ use buzz_db::event::ThreadMetadataParams;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
-use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
+use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::indexer::{Indexer, IndexerError};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
@@ -192,11 +192,11 @@ async fn admitted_messages_become_searchable() {
     );
 
     let kept = message(&keys, "syncword kept");
-    db.insert_event(community, &kept, None)
+    db.insert_event(Scope::Home(community), &kept)
         .await
         .expect("insert");
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(Scope::Home(community))
         .await
         .expect("begin");
     buzz_db::event::insert_event_in_transaction(
@@ -259,7 +259,7 @@ async fn the_indexer_lease_hands_over() {
             .with_new_index_settle(Duration::ZERO)
             .run(),
     );
-    db.insert_event(community, &before, None)
+    db.insert_event(Scope::Home(community), &before)
         .await
         .expect("insert");
     wait_until_indexed(&db, &index).await;
@@ -272,7 +272,7 @@ async fn the_indexer_lease_hands_over() {
     );
     first.abort();
     let _ = first.await;
-    db.insert_event(community, &after, None)
+    db.insert_event(Scope::Home(community), &after)
         .await
         .expect("insert");
     wait_until_indexed(&db, &index).await;
@@ -299,9 +299,12 @@ async fn admission_queues_while_opensearch_is_unreachable() {
         index_prefix: "unreachable-".into(),
     })
     .expect("client");
-    db.insert_event(community, &message(&Keys::generate(), "downword"), None)
-        .await
-        .expect("a message is stored while OpenSearch is down");
+    db.insert_event(
+        Scope::Home(community),
+        &message(&Keys::generate(), "downword"),
+    )
+    .await
+    .expect("a message is stored while OpenSearch is down");
 
     Indexer::new(db.clone(), unreachable)
         .drain()
@@ -367,7 +370,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
         (poisoned, &neighbour),
         (healthy, &elsewhere),
     ] {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -426,9 +429,12 @@ async fn writes_never_create_an_index() {
     let (index, prefix) = sync_index().await;
     index.delete().await.expect("delete index");
     let community = search_suite::mk_community(db.pool(), "gone.example").await;
-    db.insert_event(community, &message(&Keys::generate(), "orphan"), None)
-        .await
-        .expect("insert");
+    db.insert_event(
+        Scope::Home(community),
+        &message(&Keys::generate(), "orphan"),
+    )
+    .await
+    .expect("insert");
 
     let indexer = Indexer::new(db.clone(), index.clone());
     indexer
@@ -506,9 +512,12 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
         .await
         .expect("delete older index");
     index.ensure().await.expect("create this version's index");
-    db.insert_event(community, &message(&Keys::generate(), "versioned"), None)
-        .await
-        .expect("insert");
+    db.insert_event(
+        Scope::Home(community),
+        &message(&Keys::generate(), "versioned"),
+    )
+    .await
+    .expect("insert");
     Indexer::new(db.clone(), index.clone())
         .drain()
         .await
@@ -569,9 +578,8 @@ async fn delete(db: &Db, community: CommunityId, keys: &Keys, channel: Uuid, tar
     let deletion = channel_message(keys, channel, 5, "", &[&["e", &target.id.to_hex()]], 2);
     let (_, _, deleted, _) = db
         .insert_deletion_event(
-            community,
+            Scope::Channel(community, channel),
             &deletion,
-            Some(channel),
             None,
             &[DeletionTarget {
                 event_id: target.id.as_bytes(),
@@ -605,7 +613,7 @@ async fn a_deleted_message_no_longer_matches() {
     let doomed = channel_message(&keys, channel, 9, "deleteword doomed", &[], 0);
     let kept = channel_message(&keys, channel, 9, "deleteword kept", &[], 0);
     for event in [&doomed, &kept] {
-        db.insert_event(community, event, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), event)
             .await
             .expect("insert");
     }
@@ -641,7 +649,7 @@ async fn an_edited_message_matches_its_current_text() {
     );
 
     let original = channel_message(&keys, channel, 9, "oldword typo", &[], 0);
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .expect("insert");
     wait_until_indexed(&db, &index).await;
@@ -661,7 +669,7 @@ async fn an_edited_message_matches_its_current_text() {
         2,
     );
     for edit in [&latest, &first] {
-        db.insert_event(community, edit, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), edit)
             .await
             .expect("insert edit");
     }
@@ -708,7 +716,7 @@ async fn scrubbed_and_erased_messages_no_longer_match() {
     let root = channel_message(&leaving, channel, 9, "scrubword referenced", &[], -2);
     let erased = channel_message(&leaving, channel, 9, "scrubword alone", &[], -1);
     for event in [&root, &erased] {
-        db.insert_event(community, event, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), event)
             .await
             .expect("insert");
     }
@@ -725,9 +733,8 @@ async fn scrubbed_and_erased_messages_no_longer_match() {
         0,
     );
     db.insert_event_with_thread_metadata(
-        community,
+        Scope::Channel(community, channel),
         &reply,
-        Some(channel),
         Some(ThreadMetadataParams {
             event_id: reply.id.as_bytes(),
             event_created_at: signed_at(&reply),
@@ -814,7 +821,7 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
         .map(|n| message_at(&keys, &format!("oldword {n}"), n - 10))
         .collect();
     for event in &stored {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -860,7 +867,7 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
 
     // A live message admitted mid-backfill is indexed by the next drain.
     let live = message(&keys, "oldword live");
-    db.insert_event(community, &live, None)
+    db.insert_event(Scope::Home(community), &live)
         .await
         .expect("insert live");
     drain(&restarted, &index).await;
@@ -963,9 +970,8 @@ async fn the_indexer_backfills_on_its_own() {
     let keys = Keys::generate();
     for n in 0..5 {
         db.insert_event(
-            community,
+            Scope::Home(community),
             &message_at(&keys, &format!("autoword {n}"), -n),
-            None,
         )
         .await
         .expect("insert");
@@ -1040,9 +1046,8 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         let community = search_suite::mk_community(db.pool(), host).await;
         for n in 0..3 {
             db.insert_event(
-                community,
+                Scope::Home(community),
                 &message_at(&keys, &format!("gaugeword {n}"), -n),
-                None,
             )
             .await
             .expect("insert");
@@ -1093,9 +1098,8 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let late = search_suite::mk_community(db.pool(), "third.example").await;
     for n in 0..3 {
         db.insert_event(
-            late,
+            Scope::Home(late),
             &message_at(&keys, &format!("gaugeword {n}"), -n),
-            None,
         )
         .await
         .expect("insert");
@@ -1143,7 +1147,7 @@ async fn backfill_out_of_candidates_still_counts_the_rest() {
     let keys = Keys::generate();
     for n in 0..9 {
         let community = search_suite::mk_community(db.pool(), &format!("c{n}.example")).await;
-        db.insert_event(community, &message(&keys, "pending"), None)
+        db.insert_event(Scope::Home(community), &message(&keys, "pending"))
             .await
             .expect("insert");
     }
@@ -1454,7 +1458,7 @@ async fn throttling_keeps_rows_queued() {
         message(&keys, "slowword two"),
     ];
     for event in &queued {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -1545,7 +1549,7 @@ async fn a_change_during_indexing_is_indexed_afterwards() {
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
     let original = channel_message(&keys, channel, 9, "firstword", &[], 0);
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .expect("insert");
 
@@ -1570,7 +1574,7 @@ async fn a_change_during_indexing_is_indexed_afterwards() {
         &[&["e", &original.id.to_hex()]],
         1,
     );
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .expect("insert edit");
     assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 2);
@@ -1684,7 +1688,7 @@ async fn a_late_write_cannot_undo_a_newer_one() {
     let (index, prefix) = sync_index().await;
     let (community, keys, channel) = late_community(&db).await;
     let event = channel_message(&keys, channel, 9, "firstword", &[], 0);
-    db.insert_event(community, &event, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &event)
         .await
         .expect("insert");
     let document = |content: &str| document_of(&event, channel, content);
@@ -1732,7 +1736,7 @@ async fn a_newer_state_below_the_held_version_stays_queued() {
     let (index, _prefix) = sync_index().await;
     let (community, keys, channel) = late_community(&db).await;
     let original = channel_message(&keys, channel, 9, "firstword", &[], 0);
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .expect("insert");
     let ahead = next_version(&db).await + 1_000;
@@ -1754,7 +1758,7 @@ async fn a_newer_state_below_the_held_version_stays_queued() {
         &[&["e", &original.id.to_hex()]],
         1,
     );
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .expect("insert edit");
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
@@ -1796,7 +1800,7 @@ async fn a_late_request_from_before_a_clock_step_changes_nothing() {
     let skewed = skewed_clock_db().await;
     let (community, keys, channel) = late_community(&db).await;
     let original = channel_message(&keys, channel, 9, "firstword", &[], 0);
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .expect("insert");
 
@@ -1835,7 +1839,7 @@ async fn a_late_request_from_before_a_clock_step_changes_nothing() {
         &[&["e", &original.id.to_hex()]],
         1,
     );
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .expect("insert edit");
     let indexer = Indexer::new(skewed.clone(), index.clone());
@@ -1875,7 +1879,7 @@ async fn two_workers_drain_without_loss() {
         let channel = channel(&db, community, &keys).await;
         for m in 0..30 {
             let event = channel_message(&keys, channel, 9, &format!("workword {n} {m}"), &[], -m);
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .expect("insert");
             stored.push((community, channel, event));
@@ -1907,7 +1911,7 @@ async fn two_workers_drain_without_loss() {
                 &[&["e", &event.id.to_hex()]],
                 1,
             );
-            db.insert_event(*community, &edit, Some(*channel))
+            db.insert_event(Scope::Channel(*community, *channel), &edit)
                 .await
                 .expect("insert edit");
         }
@@ -1959,7 +1963,7 @@ async fn instances_started_together_elect_one_leader() {
     let (index, _) = sync_index().await;
     let community = search_suite::mk_community(db.pool(), "fleet.example").await;
     let event = message(&Keys::generate(), "fleetword");
-    db.insert_event(community, &event, None)
+    db.insert_event(Scope::Home(community), &event)
         .await
         .expect("insert");
     let instances: Vec<_> = (0..4)
@@ -2041,7 +2045,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
     let deleted_target = channel_message(&keys, chan, 9, &"b".repeat(40_000), &[], 2);
     let cluster_fixed = channel_message(&keys, chan, 9, &"c".repeat(40_000), &[], 3);
     for event in [&valid, &edited_target, &deleted_target, &cluster_fixed] {
-        db.insert_event(community, event, Some(chan))
+        db.insert_event(Scope::Channel(community, chan), event)
             .await
             .expect("insert");
     }
@@ -2067,7 +2071,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
         &[&["e", &edited_target.id.to_hex()]],
         10,
     );
-    db.insert_event(community, &edit, Some(chan))
+    db.insert_event(Scope::Channel(community, chan), &edit)
         .await
         .expect("insert edit");
     let after_edit = indexer.drain().await.expect("drain edit");
@@ -2141,7 +2145,7 @@ async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
     let first = message_at(&keys, "clusterreject one", -20);
     let second = message_at(&keys, "clusterreject two", -10);
     for event in [&first, &second] {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -2173,7 +2177,7 @@ async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
     let bad1 = message_at(&keys, &format!("giant1 {}", "x".repeat(3_000)), -5);
     let bad2 = message_at(&keys, &format!("giant2 {}", "y".repeat(3_000)), -4);
     for event in [&bad1, &bad2] {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -2215,7 +2219,7 @@ async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parke
     let second = message_at(&keys, &format!("bravo {}", "b".repeat(900)), -20);
     let third = message_at(&keys, &format!("charlie {}", "c".repeat(900)), -10);
     for event in [&first, &too_large, &second, &third] {
-        db.insert_event(community, event, None)
+        db.insert_event(Scope::Home(community), event)
             .await
             .expect("insert");
     }
@@ -2285,10 +2289,10 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
     let keys = Keys::generate();
     let stuck_msg = message_at(&keys, &format!("stuck {}", "s".repeat(3_000)), -20);
     let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -10);
-    db.insert_event(stuck, &stuck_msg, None)
+    db.insert_event(Scope::Home(stuck), &stuck_msg)
         .await
         .expect("insert stuck");
-    db.insert_event(recoverable, &rec_msg, None)
+    db.insert_event(Scope::Home(recoverable), &rec_msg)
         .await
         .expect("insert recoverable");
 
@@ -2379,7 +2383,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
 
     // 1) Park a row in `recoverable` behind a size limit, then lift the limit.
     let rec_msg = message_at(&keys, &format!("recover {}", "r".repeat(3_000)), -20);
-    db.insert_event(recoverable, &rec_msg, None)
+    db.insert_event(Scope::Home(recoverable), &rec_msg)
         .await
         .expect("insert recoverable");
     proxy.set(Bulk::LimitBytes(2_500)).await;
@@ -2390,7 +2394,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
     // 2) Queue an active row in `failing` that will persistently fail `drain()`
     //    with HTTP 409 because OpenSearch already holds a higher version.
     let fail_msg = message_at(&keys, "failing active row", -10);
-    db.insert_event(failing, &fail_msg, None)
+    db.insert_event(Scope::Home(failing), &fail_msg)
         .await
         .expect("insert failing");
     let future_doc = buzz_db::search_outbox::SearchDocument {

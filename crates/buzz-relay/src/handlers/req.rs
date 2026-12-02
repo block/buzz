@@ -606,7 +606,9 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    let filter_events = db.query_events_routed("req_historical", &params).await;
+                    let filter_events = db
+                        .query_events_routed(event_query_scope(&params), "req_historical", &params)
+                        .await;
                     (idx, per_filter_channel, filter_events)
                 }
             },
@@ -1063,8 +1065,8 @@ async fn handle_search_req(
                 let events = match state
                     .db
                     .get_events_by_ids_at_routed(
+                        buzz_db::Scope::Home(tenant.community()),
                         "req_search_hydrate",
-                        tenant.community(),
                         &hit_keys,
                     )
                     .await
@@ -1323,6 +1325,20 @@ fn extract_channel_id_from_filter(filter: &Filter) -> Option<uuid::Uuid> {
 
 /// [`buzz_db::DEFAULT_MAX_PAGE_LIMIT`] as the `u32` that [`buzz_core::filter::clamp_limit`] takes.
 const PAGE_LIMIT_MAX: u32 = buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32;
+
+/// The store scope of a history read, from the channel pins the query carries.
+///
+/// One `h` channel reads [`buzz_db::Scope::Channel`]. Several `h` channels, or
+/// the viewer's readable channels, read [`buzz_db::Scope::Channels`]. A query
+/// with neither has no channel to name and reads [`buzz_db::Scope::Home`]; that
+/// is a remaining cross-scope read.
+pub(crate) fn event_query_scope(query: &EventQuery) -> buzz_db::Scope {
+    match (&query.channel_id, &query.channel_ids) {
+        (Some(channel), _) => buzz_db::Scope::Channel(query.community_id, *channel),
+        (None, Some(channels)) => buzz_db::Scope::Channels(query.community_id, channels.clone()),
+        (None, None) => buzz_db::Scope::Home(query.community_id),
+    }
+}
 
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
 ///
@@ -1664,7 +1680,10 @@ async fn handle_huddle_liveness_req(
     crate::nip_fi_test_hooks::before_liveness_query(conn.tenant.community());
     let linked_sessions = match state
         .db
-        .huddle_started_links(conn.tenant.community(), parent_channel_ids, &session_ids)
+        .huddle_started_links(
+            buzz_db::Scope::Channels(conn.tenant.community(), parent_channel_ids.to_vec()),
+            &session_ids,
+        )
         .await
     {
         Ok(links) => links,
@@ -4855,7 +4874,7 @@ mod tests {
                 .sign_with_keys(&author)
                 .expect("sign bare");
             for event in [&root, &bare] {
-                db.insert_event(community, event, Some(channel))
+                db.insert_event(buzz_db::Scope::Channel(community, channel), event)
                     .await
                     .expect("insert event");
             }
@@ -4867,7 +4886,11 @@ mod tests {
                 .pubkeys([alice.public_key(), bob.public_key()]);
             let params = filter_to_query_params(&filter, Some(channel), community);
             let ids: Vec<_> = db
-                .query_events_routed("req_historical", &params)
+                .query_events_routed(
+                    buzz_db::Scope::Home(params.community_id),
+                    "req_historical",
+                    &params,
+                )
                 .await
                 .expect("query")
                 .into_iter()

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-use crate::{Db, DbConfig};
+use crate::{Db, DbConfig, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
 #[tokio::test]
@@ -64,7 +64,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     .execute(db.pool())
     .await
     .unwrap();
-    let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+    let mut tx = db
+        .begin_event_write_transaction(Scope::Home(community))
+        .await
+        .unwrap();
     assert!(
         crate::event::insert_event_in_transaction(&mut tx, &retained, None)
             .await
@@ -74,10 +77,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     assert_eq!(tx.push_events.len(), 1);
     let error = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &failed,
             "failed",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -86,10 +89,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     assert_eq!(tx.push_events.len(), 1, "failed savepoint stages nothing");
     let replay = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &duplicate,
             "duplicate",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -102,10 +105,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     );
     let result = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &later,
             "later",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -151,7 +154,10 @@ async fn admission_records_the_scope_and_rejects_fleet() {
     admitted.rollback().await.unwrap();
 
     // Community-only constructors record the community's home scope.
-    let event_write = db.begin_event_write_transaction(community).await.unwrap();
+    let event_write = db
+        .begin_event_write_transaction(Scope::Home(community))
+        .await
+        .unwrap();
     assert_eq!(event_write.scope(), &Scope::Home(community));
     event_write.rollback().await.unwrap();
 

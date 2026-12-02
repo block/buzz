@@ -786,7 +786,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
     );
 
     let legacy_db_wrapper = runtime
-        .split_once("pub async fn begin_event_write_transaction(\n")
+        .split_once("pub async fn begin_event_write_transaction(")
         .expect("Db must expose the public event-write entrypoint")
         .1
         .split_once("/// Insert an event while holding and validating an admitted serving-write")
@@ -2291,7 +2291,12 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     ] {
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.contains(&format!(".get_events_by_ids_at_routed(\"{path}\"")),
+            compact
+                .split(".get_events_by_ids_at_routed(")
+                .skip(1)
+                .any(|call| call
+                    .split_once(&format!(",\"{path}\","))
+                    .is_some_and(|(scope, _)| scope.contains("Scope::"))),
             "{path}: must use exact-key hydration"
         );
         assert!(
@@ -3582,14 +3587,18 @@ fn single_table_guard_violations(
             {
                 freezes_destructive_storage = true;
                 if !plain_guard(predicate, DESTRUCTIVE_FROZEN_OR_EQUAL) {
-                    reject("request destructive storage UPDATE requires the frozen-or-equal guard in WHERE");
+                    reject(
+                        "request destructive storage UPDATE requires the frozen-or-equal guard in WHERE",
+                    );
                 }
                 if columns
                     .iter()
                     .filter(|column| column.starts_with("destructive_storage_"))
                     .any(|column| !set.contains(&format!("{column} = coalesce({column},")))
                 {
-                    reject("request destructive storage UPDATE must preserve a frozen value with COALESCE");
+                    reject(
+                        "request destructive storage UPDATE must preserve a frozen value with COALESCE",
+                    );
                 }
             }
         }
@@ -3723,7 +3732,9 @@ fn single_table_policy_requires_inventory_freeze_predicate() {
         "inventory_digest",
         "inventory_frozen_at",
     ] {
-        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = NULL WHERE id = $1\"); }}");
+        let source = format!(
+            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = NULL WHERE id = $1\"); }}"
+        );
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3748,7 +3759,9 @@ fn single_table_policy_requires_destructive_freeze_predicate() {
         "destructive_storage_manifest",
         "destructive_storage_frozen_at",
     ] {
-        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = COALESCE({column}, $2) WHERE id = $1\"); }}");
+        let source = format!(
+            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = COALESCE({column}, $2) WHERE id = $1\"); }}"
+        );
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3775,15 +3788,36 @@ fn single_table_policy_requires_destructive_freeze_predicate() {
 #[test]
 fn single_table_policy_checks_conflict_updates() {
     for (sql, reason) in [
-        ("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET icon = NULL", "requires an active predicate"),
-        ("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET deleted_at = now() WHERE communities.deletion_state = 'active'", "lifecycle UPDATE"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET community_id = $2", "identity/provenance UPDATE"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET inventory_digest = NULL", "inventory_frozen_at IS NULL"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET destructive_storage_manifest = NULL", "frozen-or-equal guard"),
+        (
+            "INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET icon = NULL",
+            "requires an active predicate",
+        ),
+        (
+            "INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET deleted_at = now() WHERE communities.deletion_state = 'active'",
+            "lifecycle UPDATE",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET community_id = $2",
+            "identity/provenance UPDATE",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET inventory_digest = NULL",
+            "inventory_frozen_at IS NULL",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET destructive_storage_manifest = NULL",
+            "frozen-or-equal guard",
+        ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
-        let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
-        assert!(violations.iter().any(|violation| violation.contains(reason)), "{sql}: {violations:?}");
+        let violations =
+            single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(reason)),
+            "{sql}: {violations:?}"
+        );
     }
     let source = r#"async fn guarded() {
         query("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET host = communities.host WHERE communities.deletion_state = 'active'");
@@ -3820,16 +3854,40 @@ fn single_table_policy_rejects_implicit_community_insert_columns() {
 #[test]
 fn single_table_policy_checks_tuple_assignments() {
     for (sql, reason) in [
-        ("UPDATE channels SET (name, community_id) = ($1, $2) WHERE id = $3", "channels.community_id UPDATE"),
-        ("UPDATE channels SET(name, community_id) = ($1, $2) WHERE id = $3", "channels.community_id UPDATE"),
-        ("UPDATE communities SET (icon, deletion_state) = (NULL, 'active') WHERE id = $1 AND deletion_state = 'active'", "lifecycle UPDATE"),
-        ("UPDATE community_deletion_requests SET (stage, community_id) = ($1, $2) WHERE id = $3", "identity/provenance UPDATE"),
-        ("UPDATE community_deletion_requests SET (inventory_digest, inventory_manifest) = (NULL, NULL) WHERE id = $1", "inventory_frozen_at IS NULL"),
-        ("UPDATE community_deletion_requests SET (destructive_storage_manifest, destructive_storage_frozen_at) = (NULL, NULL) WHERE id = $1", "frozen-or-equal guard"),
+        (
+            "UPDATE channels SET (name, community_id) = ($1, $2) WHERE id = $3",
+            "channels.community_id UPDATE",
+        ),
+        (
+            "UPDATE channels SET(name, community_id) = ($1, $2) WHERE id = $3",
+            "channels.community_id UPDATE",
+        ),
+        (
+            "UPDATE communities SET (icon, deletion_state) = (NULL, 'active') WHERE id = $1 AND deletion_state = 'active'",
+            "lifecycle UPDATE",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (stage, community_id) = ($1, $2) WHERE id = $3",
+            "identity/provenance UPDATE",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (inventory_digest, inventory_manifest) = (NULL, NULL) WHERE id = $1",
+            "inventory_frozen_at IS NULL",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (destructive_storage_manifest, destructive_storage_frozen_at) = (NULL, NULL) WHERE id = $1",
+            "frozen-or-equal guard",
+        ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
-        let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
-        assert!(violations.iter().any(|violation| violation.contains(reason)), "{sql}: {violations:?}");
+        let violations =
+            single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(reason)),
+            "{sql}: {violations:?}"
+        );
     }
     let guarded = r#"async fn freeze() { query("UPDATE community_deletion_requests SET (inventory_manifest, inventory_digest) = ($2, $3) WHERE id = $1 AND inventory_frozen_at IS NULL"); }"#;
     assert!(
@@ -3841,7 +3899,9 @@ fn single_table_policy_checks_tuple_assignments() {
 #[test]
 fn single_table_policy_rejects_community_lifecycle_bypasses() {
     for column in ["deletion_state", "deletion_fence_generation", "deleted_at"] {
-        let source = format!("async fn bypass() {{ query(\"UPDATE communities SET {column} = $1 WHERE id = $2 AND deletion_state = 'active'\"); }}");
+        let source = format!(
+            "async fn bypass() {{ query(\"UPDATE communities SET {column} = $1 WHERE id = $2 AND deletion_state = 'active'\"); }}"
+        );
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3866,7 +3926,9 @@ fn single_table_policy_rejects_community_lifecycle_bypasses() {
         );
     }
     for column in ["deletion_state", "deletion_fence_generation", "deleted_at"] {
-        let source = format!("async fn bypass() {{ query(\"INSERT INTO communities (id, {column}) VALUES ($1, $2)\"); }}");
+        let source = format!(
+            "async fn bypass() {{ query(\"INSERT INTO communities (id, {column}) VALUES ($1, $2)\"); }}"
+        );
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3891,7 +3953,9 @@ fn single_table_policy_rejects_request_retargeting() {
         "mediating_operator_pubkey",
         "acknowledgement_version",
     ] {
-        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = $1 WHERE id = $2\"); }}");
+        let source = format!(
+            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = $1 WHERE id = $2\"); }}"
+        );
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3982,7 +4046,8 @@ fn single_table_policy_rejects_manifest_content_updates() {
         "INSERT INTO community_deletion_manifest_keys (request_id, chunk_no, keys) VALUES ($1, $2, $3) ON CONFLICT (request_id, chunk_no) DO UPDATE SET keys = EXCLUDED.keys",
         "INSERT INTO community_deletion_manifest_keys (request_id, chunk_no, keys) VALUES ($1, $2, $3) ON CONFLICT(request_id, chunk_no) DO UPDATE SET keys = EXCLUDED.keys",
     ] {
-        let source = format!("async fn append() {{ guard_manifest_chunk_write(); query(\"{sql}\"); }}");
+        let source =
+            format!("async fn append() {{ guard_manifest_chunk_write(); query(\"{sql}\"); }}");
         let violations =
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
         assert_eq!(violations.len(), 1, "{sql}: {violations:?}");

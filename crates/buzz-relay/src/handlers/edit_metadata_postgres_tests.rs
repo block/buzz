@@ -2,6 +2,7 @@
 //! names commit together, or not at all.
 
 use buzz_db::event::EventQuery;
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
@@ -19,11 +20,14 @@ async fn count_kind(
 ) -> usize {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query events")
         .len()
@@ -335,11 +339,14 @@ async fn join_role_edit_is_applied_and_announced() {
     assert_eq!(after.join_role, "guest");
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![40099]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![40099]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query events");
     assert_eq!(notices.len(), notices_before + 1);
@@ -432,11 +439,14 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     ));
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![40099]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![40099]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query events");
     assert_eq!(notices.len(), notices_before + 1);

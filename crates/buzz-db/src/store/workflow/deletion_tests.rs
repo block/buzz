@@ -1,6 +1,7 @@
 use super::*;
 use crate::event::EventQuery;
 use crate::workflow::{create_workflow_run, get_workflow, upsert_workflow};
+use crate::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
 async fn setup() -> (Db, CommunityId) {
@@ -48,7 +49,7 @@ async fn seed(
     .custom_created_at(Timestamp::from(created_at))
     .sign_with_keys(keys)
     .expect("sign definition");
-    db.replace_parameterized_event(community, &event, d_tag, None)
+    db.replace_parameterized_event(Scope::Home(community), &event, d_tag)
         .await
         .expect("seed definition");
     EventQuery {
@@ -61,7 +62,7 @@ async fn seed(
 
 async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
     assert_eq!(
-        db.query_events(query)
+        db.query_events(Scope::Home(query.community_id), query)
             .await
             .expect("fresh definition query")
             .len(),
@@ -72,7 +73,7 @@ async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
 
 async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
     assert!(db
-        .query_events(query)
+        .query_events(Scope::Home(query.community_id), query)
         .await
         .expect("fresh definition query")
         .is_empty());
@@ -188,7 +189,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
         .await
         .expect("legacy deletion");
     assert_eq!(
-        db.query_events(&query)
+        db.query_events(Scope::Home(query.community_id), &query)
             .await
             .expect("orphan definition")
             .len(),
@@ -205,7 +206,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let legacy_id = Uuid::new_v4();
     let legacy = seed(&db, community, &keys, legacy_id, "legacy-name", now).await;
     db.soft_delete_by_coordinate(
-        community,
+        Scope::Home(community),
         KIND_WORKFLOW_DEF as i32,
         &owner,
         "legacy-name",
@@ -281,7 +282,7 @@ async fn legacy_stored_deletion_repair_has_one_committed_dispatch_owner() {
         .sign_with_keys(&keys)
         .expect("sign legacy deletion");
     // Older relay versions could persist the request without applying deletion.
-    db.insert_event_with_thread_metadata(community, &deletion, None, None)
+    db.insert_event_with_thread_metadata(Scope::Home(community), &deletion, None)
         .await
         .expect("legacy request");
     let (first, second) = tokio::join!(
@@ -677,7 +678,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
 /// [`delete_workflow_with_children`] and commits.
 async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> CommunityTx {
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(Scope::Home(community))
         .await
         .expect("begin delete");
     sqlx::query("SELECT id FROM workflows WHERE community_id = $1 AND id = $2 FOR UPDATE")

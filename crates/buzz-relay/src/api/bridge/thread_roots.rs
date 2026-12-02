@@ -2,6 +2,7 @@
 
 use axum::{http::StatusCode, Json};
 use buzz_core::{kind::KIND_THREAD_SUMMARY, TenantContext};
+use buzz_db::Scope;
 use nostr::{EventBuilder, Filter, Kind, Tag};
 use serde_json::Value;
 use uuid::Uuid;
@@ -58,7 +59,7 @@ pub(super) async fn query(
         .collect::<Vec<_>>();
     let summaries = state
         .db
-        .resolve_thread_root_summaries(tenant.community(), channel, &ids)
+        .resolve_thread_root_summaries(Scope::Channel(tenant.community(), channel), &ids)
         .await
         .map_err(|e| internal_error(&format!("thread ownership summaries: {e}")))?;
     let mut events = Vec::with_capacity(summaries.len());

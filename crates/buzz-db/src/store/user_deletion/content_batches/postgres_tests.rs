@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     user_deletion::ExecutionMode,
-    Db,
+    Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -50,7 +50,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     let mut authored = vec![original.clone()];
@@ -67,7 +67,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
                 .custom_created_at(Timestamp::from(original.created_at.as_secs() + 1))
                 .sign_with_keys(author)
                 .unwrap();
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
             if kind == 7 {

@@ -92,7 +92,10 @@ async fn sync_downloads_ten_thousand_tasks_with_sixty_thousand_memberships() {
     assert!(status.is_success(), "{status}: {delta}");
     assert_eq!(delta["changes"], json!([]));
     assert!(delta["checkpoint"].is_string());
-    eprintln!("10,050 tasks; 60,002 memberships; {event_bytes}-byte events; {pages} cold pages: {cold:?}; empty warm sync: {:?}",warm.elapsed());
+    eprintln!(
+        "10,050 tasks; 60,002 memberships; {event_bytes}-byte events; {pages} cold pages: {cold:?}; empty warm sync: {:?}",
+        warm.elapsed()
+    );
     server.abort();
 }
 

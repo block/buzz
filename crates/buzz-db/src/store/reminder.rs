@@ -126,7 +126,7 @@ pub async fn claim_due_reminder_with_stamp(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -166,7 +166,7 @@ pub async fn release_due_reminder(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;

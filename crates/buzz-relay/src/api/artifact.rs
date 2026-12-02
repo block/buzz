@@ -4,6 +4,7 @@ use crate::state::AppState;
 use axum::{http::StatusCode, Json};
 use buzz_core::artifact::{route_filter, FilterRoute};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -72,7 +73,12 @@ async fn execute(
     // The query's statement_timeout is the enforced execution budget.
     let (events, n) = state
         .db
-        .query_artifacts(tenant.community(), reader.as_bytes(), &query, count)
+        .query_artifacts(
+            Scope::Home(tenant.community()),
+            reader.as_bytes(),
+            &query,
+            count,
+        )
         .await
         .map_err(|_| {
             api_error(

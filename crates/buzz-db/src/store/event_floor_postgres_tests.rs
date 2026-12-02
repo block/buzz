@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::replica_fence::{
     probe_once, ReplicaFence, CREATED_AT_FLOOR_SECS, FENCE_CLOCK_MARGIN_SECS,
 };
-use crate::{event, CommunityTx, Db, DbError};
+use crate::{event, CommunityTx, Db, DbError, Scope};
 
 async fn fixture() -> (Db, CommunityId, Uuid, Keys) {
     let pool = PgPoolOptions::new()
@@ -73,7 +73,7 @@ async fn count(db: &Db, community: CommunityId, event: &Event) -> i64 {
 }
 
 async fn begin(db: &Db, community: CommunityId) -> CommunityTx {
-    db.begin_event_write_transaction(community)
+    db.begin_event_write_transaction(Scope::Home(community))
         .await
         .expect("admission")
 }
@@ -223,16 +223,24 @@ async fn parameterized_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     rejected(
-        db.replace_parameterized_event(community, &old, &channel.to_string(), Some(channel))
-            .await,
+        db.replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &old,
+            &channel.to_string(),
+        )
+        .await,
     );
     assert_eq!(count(&db, community, &old).await, 0);
     let fresh = signed(&keys, 30078, channel, now);
     assert!(
-        db.replace_parameterized_event(community, &fresh, &channel.to_string(), Some(channel))
-            .await
-            .expect("fresh")
-            .1
+        db.replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &fresh,
+            &channel.to_string()
+        )
+        .await
+        .expect("fresh")
+        .1
     );
     assert_eq!(count(&db, community, &fresh).await, 1);
 }
@@ -249,13 +257,13 @@ async fn addressable_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     rejected(
-        db.replace_addressable_event(community, &old, Some(channel))
+        db.replace_addressable_event(Scope::Channel(community, channel), &old)
             .await,
     );
     assert_eq!(count(&db, community, &old).await, 0);
     let fresh = signed(&keys, 39000, channel, now);
     assert!(
-        db.replace_addressable_event(community, &fresh, Some(channel))
+        db.replace_addressable_event(Scope::Channel(community, channel), &fresh)
             .await
             .expect("fresh")
             .1
@@ -294,7 +302,11 @@ async fn parameterized_replay_of_soft_deleted_aged_event_is_a_duplicate() {
     let (db, community, channel, keys) = fixture().await;
     let aged = soft_deleted_aged(&db, community, channel, &keys, 30078).await;
     let (_, stored) = db
-        .replace_parameterized_event(community, &aged, &channel.to_string(), Some(channel))
+        .replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &aged,
+            &channel.to_string(),
+        )
         .await
         .expect("replay of a stored id is a duplicate, not a floor rejection");
     assert!(!stored);
@@ -307,7 +319,7 @@ async fn addressable_replay_of_soft_deleted_aged_event_is_a_duplicate() {
     let (db, community, channel, keys) = fixture().await;
     let aged = soft_deleted_aged(&db, community, channel, &keys, 39000).await;
     let (_, stored) = db
-        .replace_addressable_event(community, &aged, Some(channel))
+        .replace_addressable_event(Scope::Channel(community, channel), &aged)
         .await
         .expect("replay of a stored id is a duplicate, not a floor rejection");
     assert!(!stored);

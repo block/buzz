@@ -1,5 +1,5 @@
 //! Permission-scoped NIP-AR queries. Predicates precede pagination and counts.
-use crate::{Db, Result};
+use crate::{Db, Result, Scope};
 use buzz_core::{
     artifact::{ArtifactQuery, ArtifactView},
     CommunityId, StoredEvent,
@@ -189,13 +189,18 @@ impl Db {
     /// Execute a bounded query against current artifacts, current heads
     /// including deletions, or revision history. Permission is resolved in
     /// the query snapshot.
+    ///
+    /// Scope: any community scope. A query with `h` channels passes
+    /// [`Scope::Channels`]; one without passes [`Scope::Home`], a remaining
+    /// cross-scope read.
     pub async fn query_artifacts(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
         query: &ArtifactQuery,
         count: bool,
     ) -> Result<(Vec<StoredEvent>, i64)> {
+        let community = scope.community_key()?;
         let connection = read_connection(self).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
         sqlx::query("SET LOCAL statement_timeout='2s'")
@@ -224,13 +229,17 @@ impl Db {
     /// The current head of one artifact, including a deletion, when the
     /// reader can read the head's channel, with whether it is a deletion.
     /// `named_channels` are the system channels the caller's request names.
+    ///
+    /// Scope: any community scope (lookup by artifact id). The caller passes
+    /// the most specific scope it knows; this is a remaining cross-scope read.
     pub async fn artifact_head(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
         artifact: Uuid,
         named_channels: &[Uuid],
     ) -> Result<Option<(StoredEvent, bool)>> {
+        let community = scope.community_key()?;
         let mut connection = read_connection(self).await?;
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.deleted FROM events e ",
@@ -252,12 +261,14 @@ impl Db {
     /// Open a sync snapshot over `channels`, after confirming in the same
     /// snapshot that the reader can read every one of them.
     /// `statement_timeout` bounds each page read.
+    ///
+    /// Scope: [`Scope::Channels`] listing the channels to snapshot.
     pub async fn open_artifact_snapshot(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
-        channels: &[Uuid],
     ) -> Result<std::result::Result<ArtifactSnapshot, SnapshotDenied>> {
+        let (community, channels) = scope.channels_key()?;
         let connection = read_connection(self).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")

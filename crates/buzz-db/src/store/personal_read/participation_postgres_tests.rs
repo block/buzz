@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -100,7 +100,12 @@ impl World {
     async fn delete(&self, event: &nostr::Event) {
         assert!(self
             .db
-            .soft_delete_event_and_update_thread(self.community, event.id.as_bytes(), None, None)
+            .soft_delete_event_and_update_thread(
+                Scope::Home(self.community),
+                event.id.as_bytes(),
+                None,
+                None
+            )
             .await
             .unwrap());
     }

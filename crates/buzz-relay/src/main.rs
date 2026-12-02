@@ -1765,6 +1765,7 @@ fn log_discovery_repair_result(
 #[cfg(test)]
 mod env_filter_tests {
     use super::log_filter;
+    use buzz_db::Scope;
     use buzz_relay::telemetry::{otel_filter, DirectiveFilter};
     use std::io;
     use std::sync::{Arc, Mutex};
@@ -2532,7 +2533,11 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        match state.db.reap_expired_pin_command_records().await {
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
             Ok(removed) if removed > 0 => {
                 info!(removed, "reaped expired pin command records");
             }

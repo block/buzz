@@ -2185,9 +2185,9 @@ mod postgres_tests {
                 apply_count += 1;
                 let following_lines = &lines[index + 1..(index + 7).min(lines.len())];
                 assert!(
-                    following_lines.iter().any(|line| line.contains(
-                        "scripts/reconcile-schema-after-pgschema.sql"
-                    )),
+                    following_lines
+                        .iter()
+                        .any(|line| line.contains("scripts/reconcile-schema-after-pgschema.sql")),
                     "{} must run scripts/reconcile-schema-after-pgschema.sql immediately after pgschema apply",
                     path.display()
                 );
@@ -2443,8 +2443,7 @@ mod postgres_tests {
                             panic!("{file} may only hold CREATE TABLE/INDEX: {statement:.80}")
                         });
                     assert!(
-                        !index.starts_with("IF NOT EXISTS ")
-                            && !index.starts_with("CONCURRENTLY "),
+                        !index.starts_with("IF NOT EXISTS ") && !index.starts_with("CONCURRENTLY "),
                         "{file} must use a plain CREATE INDEX (SchemaBot refuses IF NOT EXISTS and CONCURRENTLY): {statement:.80}"
                     );
                     assert!(

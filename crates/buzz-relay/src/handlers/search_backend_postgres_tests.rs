@@ -8,6 +8,7 @@
 //! test runs on a current-thread runtime so the shadow task's metrics and log
 //! line land in the test's recorder and log capture.
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -974,7 +975,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         .expect("sign");
     f.state
         .db
-        .insert_event(c.tenant.community(), &profile, None)
+        .insert_event(Scope::Home(c.tenant.community()), &profile)
         .await
         .expect("store the profile");
     let query = |kinds: Option<Vec<i32>>, mode: buzz_search::SearchMode| buzz_search::SearchQuery {

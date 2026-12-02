@@ -114,7 +114,7 @@ pub async fn add_reaction(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::Scope::Home(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -184,7 +184,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -252,7 +252,7 @@ pub async fn remove_reaction(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::Scope::Home(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -291,7 +291,7 @@ pub async fn remove_reaction_by_source_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::Scope::Home(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -372,7 +372,7 @@ pub async fn set_reaction_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::Scope::Home(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1588,7 +1588,7 @@ mod postgres_tests {
 
         let writer = crate::begin_community_event_write_transaction(
             &pool,
-            community,
+            crate::Scope::Home(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

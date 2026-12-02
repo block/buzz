@@ -8,6 +8,7 @@
 //! that: reopening a DM checks the one DM it returns, and a startup sweep
 //! checks recently created channels.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
@@ -37,7 +38,10 @@ pub async fn republish_missing_discovery(
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     if !state
         .db
-        .channel_missing_discovery(tenant.community(), channel_id, &relay_pubkey)
+        .channel_missing_discovery(
+            Scope::Channel(tenant.community(), channel_id),
+            &relay_pubkey,
+        )
         .await?
     {
         return Ok(false);
@@ -78,6 +82,7 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
         let page = state
             .db
             .list_channels_missing_discovery(
+                Scope::Fleet,
                 &relay_pubkey,
                 created_since,
                 created_before,

@@ -35,7 +35,7 @@ use buzz_db::channel::{ChannelType, ChannelVisibility};
 use buzz_db::event::ThreadMetadataParams;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
-use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
+use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -634,7 +634,7 @@ async fn write_message(
     let community_id = world.communities[community];
     match &parent {
         None => {
-            db.insert_event(community_id, &event, Some(channel))
+            db.insert_event(Scope::Channel(community_id, channel), &event)
                 .await
                 .expect("insert message");
         }
@@ -650,9 +650,8 @@ async fn write_message(
             let root = root.expect("root");
             let stored = db
                 .insert_event_with_thread_metadata(
-                    community_id,
+                    Scope::Channel(community_id, channel),
                     &event,
-                    Some(channel),
                     Some(ThreadMetadataParams {
                         event_id: event.id.as_bytes(),
                         event_created_at: signed_at(&event),
@@ -715,9 +714,8 @@ async fn delete_event(
         world.tick(),
     );
     db.insert_deletion_event(
-        world.communities[community],
+        Scope::Channel(world.communities[community], channel),
         &deletion,
-        Some(channel),
         None,
         &[DeletionTarget {
             event_id: target.id.as_bytes(),
@@ -798,9 +796,12 @@ async fn writer(db: Db, world: Arc<World>, author: usize, seed: u64, ops: usize)
                 ],
                 world.tick(),
             );
-            db.insert_event(world.communities[community], &edit, Some(message.channel))
-                .await
-                .expect("insert edit");
+            db.insert_event(
+                Scope::Channel(world.communities[community], message.channel),
+                &edit,
+            )
+            .await
+            .expect("insert edit");
             world.messages.lock().expect("model")[target]
                 .edits
                 .push(Edit {
@@ -1003,9 +1004,8 @@ async fn stored_history(db: &Db, world: &World, rng: &mut StdRng) {
                 world.tick(),
             );
             db.insert_event(
-                world.communities[message.community],
+                Scope::Channel(world.communities[message.community], message.channel),
                 &edit,
-                Some(message.channel),
             )
             .await
             .expect("insert edit");

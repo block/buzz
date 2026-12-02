@@ -140,7 +140,7 @@ pub async fn soft_delete_by_coordinate(
         .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -383,7 +383,7 @@ pub async fn soft_delete_event_and_update_thread(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;

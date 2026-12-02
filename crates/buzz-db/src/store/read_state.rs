@@ -125,6 +125,7 @@ impl Db {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use crate::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
     use sqlx::{postgres::PgPoolOptions, PgPool};
     use std::time::Duration;
@@ -152,7 +153,7 @@ mod postgres_tests {
         };
         let before = make(1789090000, "before");
         let after = make(1789090001, "after");
-        db.replace_parameterized_event(community, &before, &slot, None)
+        db.replace_parameterized_event(Scope::Home(community), &before, &slot)
             .await
             .unwrap();
 
@@ -208,7 +209,7 @@ mod postgres_tests {
         .await
         .expect("snapshot must reach the real metadata read");
         assert!(
-            db.replace_parameterized_event(community, &after, &slot, None)
+            db.replace_parameterized_event(Scope::Home(community), &after, &slot)
                 .await
                 .unwrap()
                 .1
@@ -249,7 +250,9 @@ mod postgres_tests {
             .tags([Tag::identifier("escape-fixture")])
             .sign_with_keys(&key)
             .unwrap();
-        db.insert_event(community, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .unwrap();
         let dead_replica = PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/absent")
             .unwrap();

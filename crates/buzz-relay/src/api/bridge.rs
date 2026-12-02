@@ -8,6 +8,7 @@ mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -1012,7 +1013,10 @@ impl AuxReader<'_> {
     ) -> buzz_db::Result<Vec<buzz_core::StoredEvent>> {
         match self {
             AuxReader::Session(session) => session.query_events(query).await,
-            AuxReader::Routed(db, path) => db.query_events_routed(path, query).await,
+            AuxReader::Routed(db, path) => {
+                db.query_events_routed(crate::handlers::req::event_query_scope(query), path, query)
+                    .await
+            }
             #[cfg(test)]
             AuxReader::Fake(fetch) => Ok(fetch(query)),
         }
@@ -1128,8 +1132,7 @@ async fn handle_channel_window_filter(
     let (window, mut session) = state
         .db
         .get_channel_window_with_session(
-            tenant.community(),
-            ch_id,
+            Scope::Channel(tenant.community(), ch_id),
             limit,
             cursor.clone(),
             kind_filter.as_deref(),
@@ -2013,9 +2016,8 @@ async fn query_member_events(
                 "mentions" => state
                     .db
                     .query_feed_mentions_routed(
+                        Scope::User(tenant.community(), pubkey),
                         "bridge_feed",
-                        tenant.community(),
-                        &pubkey_bytes,
                         &accessible_channels,
                         since,
                         remaining,
@@ -2025,9 +2027,8 @@ async fn query_member_events(
                 "needs_action" => state
                     .db
                     .query_feed_needs_action_routed(
+                        Scope::User(tenant.community(), pubkey),
                         "bridge_feed",
-                        tenant.community(),
-                        &pubkey_bytes,
                         &accessible_channels,
                         since,
                         remaining,
@@ -2037,9 +2038,8 @@ async fn query_member_events(
                 "activity" => state
                     .db
                     .query_feed_activity_routed(
+                        Scope::Channels(tenant.community(), accessible_channels.to_vec()),
                         "bridge_feed",
-                        tenant.community(),
-                        &accessible_channels,
                         since,
                         remaining,
                     )
@@ -2108,7 +2108,7 @@ async fn query_member_events(
         let thread_replies = state
             .db
             .get_thread_replies(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &root_bytes,
                 Some(depth),
                 limit,
@@ -2279,15 +2279,28 @@ async fn query_member_events(
                 // identical concurrent ones; phase 3 still scopes them per
                 // request.
                 let result = match read_route {
-                    ReadRoute::Writer => db.query_events(&query).await.map(Arc::new),
+                    ReadRoute::Writer => db
+                        .query_events(crate::handlers::req::event_query_scope(&query), &query)
+                        .await
+                        .map(Arc::new),
                     ReadRoute::Routed => match crate::shared_lookups::lookup_key(&query) {
                         Some(key) => {
                             lookups
-                                .read(key, || db.query_events_routed("bridge_query", &query))
+                                .read(key, || {
+                                    db.query_events_routed(
+                                        crate::handlers::req::event_query_scope(&query),
+                                        "bridge_query",
+                                        &query,
+                                    )
+                                })
                                 .await
                         }
                         None => db
-                            .query_events_routed("bridge_query", &query)
+                            .query_events_routed(
+                                crate::handlers::req::event_query_scope(&query),
+                                "bridge_query",
+                                &query,
+                            )
                             .await
                             .map(Arc::new),
                     },
@@ -2634,7 +2647,15 @@ async fn count_member_events(
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
-                match state.db.count_events_routed("bridge_count", &query).await {
+                match state
+                    .db
+                    .count_events_routed(
+                        crate::handlers::req::event_query_scope(&query),
+                        "bridge_count",
+                        &query,
+                    )
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         return Err(db_read_error("count error", &e));
@@ -2646,7 +2667,11 @@ async fn count_member_events(
                 crate::handlers::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded("bridge_count_fallback", &q)
+                    .query_events_routed_bounded(
+                        crate::handlers::req::event_query_scope(&q),
+                        "bridge_count_fallback",
+                        &q,
+                    )
                     .await
                 {
                     Ok(stored_events) => {
@@ -2708,7 +2733,15 @@ async fn count_member_events(
                 && !needs_shared_gate_filtering
             {
                 query.limit = None;
-                match state.db.count_events_routed("bridge_count", &query).await {
+                match state
+                    .db
+                    .count_events_routed(
+                        crate::handlers::req::event_query_scope(&query),
+                        "bridge_count",
+                        &query,
+                    )
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         return Err(db_read_error("count error", &e));
@@ -2719,7 +2752,11 @@ async fn count_member_events(
                 crate::handlers::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded("bridge_count_fallback", &query)
+                    .query_events_routed_bounded(
+                        crate::handlers::req::event_query_scope(&query),
+                        "bridge_count_fallback",
+                        &query,
+                    )
                     .await
                 {
                     Ok(stored_events) => {
@@ -2910,7 +2947,11 @@ async fn handle_bridge_search(
 
         let stored_events = state
             .db
-            .get_events_by_ids_at_routed("bridge_search_hydrate", tenant.community(), &hit_keys)
+            .get_events_by_ids_at_routed(
+                Scope::Home(tenant.community()),
+                "bridge_search_hydrate",
+                &hit_keys,
+            )
             .await
             .map_err(|e| db_read_error("search fetch error", &e))?;
 
@@ -5394,7 +5435,9 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
+            panic!(
+                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
+            );
         };
 
         // Provision a fresh community so bind_community succeeds.
@@ -5450,7 +5493,9 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
+            panic!(
+                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
+            );
         };
 
         let host = {
@@ -5522,7 +5567,9 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
+            panic!(
+                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
+            );
         };
 
         let host = {
@@ -5615,7 +5662,9 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
+            panic!(
+                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
+            );
         };
 
         let (host, channel_id) = rt.block_on(async {
@@ -5797,7 +5846,7 @@ pub(crate) mod postgres_tests {
             async move {
                 state
                     .db
-                    .insert_event(community.id, &event, None)
+                    .insert_event(Scope::Home(community.id), &event)
                     .await
                     .expect("insert");
                 event.id
@@ -5806,7 +5855,7 @@ pub(crate) mod postgres_tests {
         let new_row = build(9, now, None);
         state
             .db
-            .insert_event(community.id, &new_row, Some(channel.id))
+            .insert_event(Scope::Channel(community.id, channel.id), &new_row)
             .await
             .expect("insert new row");
         let old_at = now - 40 * day;
@@ -6730,7 +6779,7 @@ pub(crate) mod postgres_tests {
             .expect("sign event");
         state
             .db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert event");
         let body = format!(
@@ -7644,8 +7693,12 @@ pub(crate) mod postgres_tests {
             let event = nostr::EventBuilder::new(nostr::Kind::Metadata, content)
                 .sign_with_keys(&Keys::generate())
                 .expect("sign profile");
-            rt.block_on(state.db.replace_addressable_event(community, &event, None))
-                .expect("store profile");
+            rt.block_on(
+                state
+                    .db
+                    .replace_addressable_event(Scope::Home(community), &event),
+            )
+            .expect("store profile");
             event
         };
         let named = store(r#"{"name":"wes","display_name":"Wes Anderson"}"#);
@@ -7724,7 +7777,7 @@ pub(crate) mod postgres_tests {
         rt.block_on(
             advertised
                 .db
-                .replace_addressable_event(community, &profile, None),
+                .replace_addressable_event(Scope::Home(community), &profile),
         )
         .expect("store profile");
         let now = chrono::Utc::now();
@@ -10484,9 +10537,8 @@ pub(crate) mod postgres_tests {
         rt.block_on(async {
             let db_w = buzz_db::Db::from_pool(writer_pool.clone());
             db_w.insert_event(
-                CommunityId::from_uuid(community),
+                Scope::Channel(CommunityId::from_uuid(community), channel_id),
                 &canvas_ev,
-                Some(channel_id),
             )
             .await
             .expect("insert canvas event on writer");
@@ -10709,7 +10761,7 @@ pub(crate) mod postgres_tests {
             .await
             .expect("create channel");
             buzz_db::Db::from_pool(pool.clone())
-                .insert_event(cid, &root, Some(channel))
+                .insert_event(Scope::Channel(cid, channel), &root)
                 .await
                 .expect("insert root");
             pools.push(pool);
@@ -11289,7 +11341,7 @@ pub(crate) mod postgres_tests {
                 .expect("sign");
             for pool in [&fx.writer, &fx.replica] {
                 buzz_db::Db::from_pool(pool.clone())
-                    .insert_event(fx.community, &event, Some(channel))
+                    .insert_event(Scope::Channel(fx.community, channel), &event)
                     .await
                     .expect("insert event");
             }

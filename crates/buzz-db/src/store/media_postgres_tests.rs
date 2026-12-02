@@ -1,7 +1,7 @@
 use super::media::MediaAccess;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -99,7 +99,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     db.record_media_publications(community, vec![a.clone(), b.clone()])
         .await
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     assert_eq!(
@@ -111,7 +111,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         MediaAccess::Restricted
     );
     let decoy = attachment(&owner, "", channel, 9, None, now + 1);
-    db.insert_event(community, &decoy, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &decoy)
         .await
         .unwrap();
     let edit = attachment(&owner, &b, channel, 40003, Some(&original), now + 1);
@@ -121,7 +121,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .custom_created_at(Timestamp::from(now + 1))
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .unwrap();
     assert_eq!(
@@ -151,7 +151,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .await
         .unwrap();
     let edit2 = attachment(&owner, "", channel, 40003, Some(&original), now + 2);
-    db.insert_event(community, &edit2, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit2)
         .await
         .unwrap();
     assert_eq!(
@@ -180,7 +180,9 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     )
     .sign_with_keys(&owner)
     .unwrap();
-    db.insert_event(community, &profile, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &profile)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &a, &base, &outsider).await,
         MediaAccess::Allowed
@@ -221,7 +223,9 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         let current = EventBuilder::new(Kind::Metadata, content.to_string())
             .sign_with_keys(&owner)
             .unwrap();
-        db.insert_event(community, &current, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &current)
+            .await
+            .unwrap();
         assert_eq!(
             allowed(&db, community, &a, &base, &outsider).await,
             expected
@@ -291,7 +295,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         ])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &live, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &live)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &hash, &base, &reader).await,
         MediaAccess::Allowed
@@ -309,7 +315,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         None,
         Timestamp::now().as_secs(),
     );
-    db.insert_event(community, &public, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &public)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &shared_hash, &base, &reader).await,
         MediaAccess::Allowed
@@ -355,7 +363,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         ])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &snapshot, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &snapshot)
         .await
         .unwrap();
     assert_eq!(
@@ -439,7 +447,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         )
         .sign_with_keys(&Keys::generate())
         .unwrap();
-        db.insert_event(community, &profile, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &profile)
+            .await
+            .unwrap();
         db.record_media_publications(community, vec![canonical_hash.clone()])
             .await
             .unwrap();
@@ -465,7 +475,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap()])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &huge, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &huge)
+        .await
+        .unwrap();
     let error = db
         .media_access(
             community,
@@ -593,7 +605,9 @@ async fn media_reference_full_query_plans() {
                 .fetch_all(&mut *tx)
                 .await
                 .unwrap();
-            println!("FULL_QUERY_PROBE_{probe}_READABLE_{readable_only}: 24 partitions, 1200000 rows including 300000 live edits across 256 channels");
+            println!(
+                "FULL_QUERY_PROBE_{probe}_READABLE_{readable_only}: 24 partitions, 1200000 rows including 300000 live edits across 256 channels"
+            );
             let plan = rows
                 .iter()
                 .map(|row| row.get::<String, _>(0))

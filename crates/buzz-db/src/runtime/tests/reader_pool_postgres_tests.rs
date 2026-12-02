@@ -3,6 +3,7 @@
 //! reader).
 
 use super::*;
+use crate::Scope;
 
 /// A `Db` whose writer and lazy reader both point at one scratch database,
 /// with the fence open so routed reads attempt the reader.
@@ -235,7 +236,11 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
         let _guard = metrics::set_default_local_recorder(&recorder);
         tokio::time::timeout(
             Duration::from_secs(10),
-            db.count_events_routed("proof_timeout_probe", &query),
+            db.count_events_routed(
+                Scope::Home(query.community_id),
+                "proof_timeout_probe",
+                &query,
+            ),
         )
         .await
         .expect("routed read must not hang on an unresponsive reader")
@@ -295,8 +300,12 @@ async fn terminated_warm_reader_connection_fails_closed_to_writer() {
     let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
     let count = {
         let _guard = metrics::set_default_local_recorder(&recorder);
-        db.count_events_routed("terminated_reader_probe", &query)
-            .await
+        db.count_events_routed(
+            Scope::Home(query.community_id),
+            "terminated_reader_probe",
+            &query,
+        )
+        .await
     }
     .expect("a dead reader connection must not surface as a client error");
 
@@ -358,7 +367,11 @@ async fn proof_timeout_mid_begin_leaves_no_reader_transaction_open() {
     // on this (current-thread) runtime.
     let guard = metrics::set_default_local_recorder(&recorder);
     let count = db
-        .count_events_routed("proof_mid_begin_probe", &query)
+        .count_events_routed(
+            Scope::Home(query.community_id),
+            "proof_mid_begin_probe",
+            &query,
+        )
         .await
         .expect("writer fallback answers while the reader is paused");
     assert_eq!(count, 0, "writer answered on an empty scratch database");
@@ -453,9 +466,13 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
     let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
     let _guard = metrics::set_default_local_recorder(&recorder);
     for _ in 0..2 {
-        db.count_events_routed("stalled_reader_probe", &query)
-            .await
-            .expect("writer fallback answers while the reader is stalled");
+        db.count_events_routed(
+            Scope::Home(query.community_id),
+            "stalled_reader_probe",
+            &query,
+        )
+        .await
+        .expect("writer fallback answers while the reader is stalled");
     }
     let reasons = route_reasons(&snapshotter);
     assert_eq!(
@@ -482,7 +499,14 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
         // While both slots sit in the release check the reader pool is
         // saturated, so a history read is rejected as retryable rather than
         // moved to the writer; the caller retries, as a client would.
-        match db.count_events_routed("stalled_reader_probe", &query).await {
+        match db
+            .count_events_routed(
+                Scope::Home(query.community_id),
+                "stalled_reader_probe",
+                &query,
+            )
+            .await
+        {
             Ok(_) | Err(crate::error::DbError::Sqlx(sqlx::Error::PoolTimedOut)) => {}
             Err(e) => panic!("routed read answers or is rejected as retryable: {e:?}"),
         }
@@ -555,7 +579,7 @@ async fn reader_spills_are_counted_by_cause() {
 
     // A fresh heartbeat: the replica serves the read, nothing spills.
     db.fence().force_open_for_tests(chrono::Utc::now());
-    db.count_events_routed("spill_cause", &query)
+    db.count_events_routed(Scope::Home(query.community_id), "spill_cause", &query)
         .await
         .expect("replica read");
     let (_, spills) = step();
@@ -568,7 +592,7 @@ async fn reader_spills_are_counted_by_cause() {
     // late, the replica is fine.
     db.fence()
         .force_open_for_tests_at(chrono::Utc::now(), Instant::now() - Duration::from_secs(2));
-    db.count_events_routed("spill_cause", &query)
+    db.count_events_routed(Scope::Home(query.community_id), "spill_cause", &query)
         .await
         .expect("writer answers a late-heartbeat read");
     let (routes, spills) = step();
@@ -584,7 +608,7 @@ async fn reader_spills_are_counted_by_cause() {
         chrono::Utc::now(),
         Instant::now() - replica_fence::FENCE_STALENESS - Duration::from_secs(1),
     );
-    db.count_events_routed("spill_cause", &query)
+    db.count_events_routed(Scope::Home(query.community_id), "spill_cause", &query)
         .await
         .expect("writer answers a missing-heartbeat read");
     let (routes, spills) = step();
@@ -594,7 +618,7 @@ async fn reader_spills_are_counted_by_cause() {
     // A disabled bounded arm is configuration, not a spill.
     db.set_replica_read_max_age_for_tests(None);
     db.fence().force_open_for_tests(chrono::Utc::now());
-    db.count_events_routed("spill_cause", &query)
+    db.count_events_routed(Scope::Home(query.community_id), "spill_cause", &query)
         .await
         .expect("writer answers with routing disabled");
     let (routes, spills) = step();

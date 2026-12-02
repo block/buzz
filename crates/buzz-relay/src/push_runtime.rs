@@ -1,5 +1,6 @@
 //! Durable NIP-PL event matcher and gateway delivery worker.
 
+use buzz_db::Scope;
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -455,7 +456,7 @@ async fn channel_authorizes_wake(
     let author_hex = hex::encode(&wake.author);
     Ok(state
         .db
-        .get_event_by_id(wake.community, &wake.event_id)
+        .get_event_by_id(Scope::Home(wake.community), &wake.event_id)
         .await?
         .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
@@ -1390,7 +1391,7 @@ mod postgres_tests {
             let stored = state
                 .db
                 .get_event_by_id(
-                    community,
+                    Scope::Home(community),
                     nostr::EventId::from_hex(&event_id).unwrap().as_bytes(),
                 )
                 .await
@@ -1430,11 +1431,14 @@ mod postgres_tests {
         // live matching: only the message that mentions the owner is theirs.
         let owner_mentions = state
             .db
-            .query_events(&buzz_db::EventQuery {
-                kinds: Some(vec![9]),
-                p_tag_hex: Some(owner.public_key().to_hex()),
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![9]),
+                    p_tag_hex: Some(owner.public_key().to_hex()),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query owner mentions");
         assert_eq!(
@@ -1526,7 +1530,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Home(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1665,7 +1669,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Home(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");

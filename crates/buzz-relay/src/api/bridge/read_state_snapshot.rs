@@ -65,6 +65,7 @@ mod postgres_tests {
         body::{to_bytes, Body},
         http::Request,
     };
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -225,7 +226,11 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &event, "unrelated-app-without-t-tag", None)
+            .replace_parameterized_event(
+                Scope::Home(community),
+                &event,
+                "unrelated-app-without-t-tag",
+            )
             .await
             .unwrap();
         let other_event = EventBuilder::new(Kind::Custom(30078), "other-author")
@@ -234,16 +239,15 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &other_event, "other", None)
+            .replace_parameterized_event(Scope::Home(community), &other_event, "other")
             .await
             .unwrap();
         state
             .db
             .replace_parameterized_event(
-                other_community,
+                Scope::Home(other_community),
                 &event,
                 "unrelated-app-without-t-tag",
-                None,
             )
             .await
             .unwrap();
@@ -312,7 +316,7 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &event, "fixture", None)
+            .replace_parameterized_event(Scope::Home(community), &event, "fixture")
             .await
             .unwrap();
         let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
@@ -381,7 +385,7 @@ mod postgres_tests {
             );
             state
                 .db
-                .replace_parameterized_event(community, &event, "byte-boundary", None)
+                .replace_parameterized_event(Scope::Home(community), &event, "byte-boundary")
                 .await
                 .unwrap();
             let (status, body) = request(state.clone(), &host, Some(&key), filter(&key)).await;
@@ -415,7 +419,7 @@ mod postgres_tests {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &event, None)
+                .insert_event(Scope::Home(community), &event)
                 .await
                 .unwrap();
         }

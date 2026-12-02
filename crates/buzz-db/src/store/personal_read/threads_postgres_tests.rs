@@ -2,7 +2,7 @@
 use super::{postgres_tests::fixture, *};
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -136,7 +136,7 @@ async fn mark_through_rejects_unresolved_missing_auxiliary_and_malformed_anchors
     let reaction = EventBuilder::new(Kind::Custom(7), "+")
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &reaction, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &reaction)
         .await
         .unwrap();
     for (anchor, outcome) in [
@@ -312,7 +312,7 @@ async fn thread_on_a_never_unread_root_is_selectable_and_readable_by_itself() {
         .custom_created_at(nostr::Timestamp::from(base + 1))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &diff, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &diff)
         .await
         .unwrap();
     let on_diff = reply(&db, &pool, community, channel, &diff, base + 10, mention()).await;

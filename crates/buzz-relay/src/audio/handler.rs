@@ -12,6 +12,7 @@
 //! ```
 
 use crate::access::{auth_error_code, AuthAttempt, AuthLine, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3252,8 +3253,7 @@ async fn check_membership_for_admission(
         let linked = state
             .db
             .huddle_started_link_exists(
-                tenant.community(),
-                parent_id,
+                Scope::Channel(tenant.community(), parent_id),
                 channel_id,
                 &channel.created_by,
             )
@@ -3544,7 +3544,7 @@ async fn commit_participant_join(
     //    before any channel-row or huddle-link lock below.
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(Scope::Home(tenant.community()))
         .await?;
 
     // 3. Lock order. Every writer that takes more than one of a channel's
@@ -4039,7 +4039,10 @@ async fn emit_participant_event(
     //    for the duration of the Redis pub/sub delivery and are lost forever.
     let stored = match state
         .db
-        .insert_event(tenant.community(), &event, Some(parent_channel_id))
+        .insert_event(
+            Scope::Channel(tenant.community(), parent_channel_id),
+            &event,
+        )
         .await
     {
         Ok((stored, true)) => stored,
@@ -13825,7 +13828,9 @@ mod tests {
                     &self,
                     _lease: &HuddleLease,
                 ) -> Result<HuddleReleaseOutcome, MeshError> {
-                    unreachable!("FakeLocalOwner: lease release must not be called (reuse arm holds no lease)")
+                    unreachable!(
+                        "FakeLocalOwner: lease release must not be called (reuse arm holds no lease)"
+                    )
                 }
                 async fn validate(
                     &self,

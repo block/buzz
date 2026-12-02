@@ -46,7 +46,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::EventQuery;
+use buzz_db::{EventQuery, Scope};
 
 use crate::state::AppState;
 
@@ -272,7 +272,11 @@ pub async fn hook_policy_check(
         limit: Some(1),
         ..EventQuery::for_community(community)
     };
-    let repo_event = match state.db.query_events(&query).await {
+    let repo_event = match state
+        .db
+        .query_events(Scope::Home(query.community_id), &query)
+        .await
+    {
         Ok(mut events) => {
             if let Some(event) = events.pop() {
                 event
@@ -893,7 +897,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             .expect("sign 30617");
         state
             .db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert 30617");
 

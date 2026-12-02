@@ -609,7 +609,10 @@ async fn send_initial_set(
 ) -> Result<HashSet<Uuid>, Stop> {
     let mut snapshot = match state
         .db
-        .open_artifact_snapshot(conn.tenant.community(), reader, &filter.channels)
+        .open_artifact_snapshot(
+            buzz_db::Scope::Channels(conn.tenant.community(), filter.channels.to_vec()),
+            reader,
+        )
         .await
     {
         Ok(Ok(snapshot)) => snapshot,
@@ -771,7 +774,12 @@ async fn run_live(
             }
             let head = match state
                 .db
-                .artifact_head(conn.tenant.community(), reader, d, &filter.channels)
+                .artifact_head(
+                    buzz_db::Scope::Home(conn.tenant.community()),
+                    reader,
+                    d,
+                    &filter.channels,
+                )
                 .await
             {
                 Ok(head) => head.filter(|(head, _)| {

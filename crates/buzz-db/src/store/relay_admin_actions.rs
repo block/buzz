@@ -794,7 +794,7 @@ pub async fn execute_delete_with_marker(
 ) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2421,6 +2421,7 @@ impl crate::Db {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use crate::Scope;
 
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -3854,8 +3855,7 @@ mod postgres_tests {
         let notice = sign(40099, &relay);
         let pinned = crate::Db::from_pool(pool.clone())
             .apply_pin_command(
-                cid,
-                channel,
+                Scope::Channel(cid, channel),
                 &sign(40010, &Keys::generate()),
                 &root,
                 crate::pins::PinChange::Pin { notice: &notice },

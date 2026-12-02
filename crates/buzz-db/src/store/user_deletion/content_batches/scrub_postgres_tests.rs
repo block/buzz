@@ -3,7 +3,7 @@ use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
     user_deletion::ExecutionMode,
-    CommunityId, Db,
+    CommunityId, Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -75,7 +75,7 @@ pub(super) async fn message(
         depth,
         broadcast: false,
     });
-    db.insert_event_with_thread_metadata(community, &e, Some(channel), meta)
+    db.insert_event_with_thread_metadata(Scope::Channel(community, channel), &e, meta)
         .await
         .unwrap();
     e
@@ -111,7 +111,7 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
             .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - 101 + n))
             .sign_with_keys(&alice)
             .unwrap();
-        db.insert_event(c, &e, Some(ch)).await.unwrap();
+        db.insert_event(Scope::Channel(c, ch), &e).await.unwrap();
         if n == 100 {
             sqlx::query("INSERT INTO event_mentions (community_id,event_id,pubkey_hex,event_created_at) VALUES ($1,$2,$3,$4)")
                 .bind(c.as_uuid()).bind(e.id.as_bytes().as_slice())
@@ -157,13 +157,15 @@ async fn plain_references_do_not_require_ancestor_retention() {
         .custom_created_at(Timestamp::from(root.created_at.as_secs() - 1))
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(c, &edit, Some(ch)).await.unwrap();
+    db.insert_event(Scope::Channel(c, ch), &edit).await.unwrap();
     let deletion = EventBuilder::new(Kind::Custom(5), "")
         .tags([Tag::parse(["e", &edit.id.to_hex()]).unwrap()])
         .custom_created_at(Timestamp::from(root.created_at.as_secs() + 1))
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(c, &deletion, Some(ch)).await.unwrap();
+    db.insert_event(Scope::Channel(c, ch), &deletion)
+        .await
+        .unwrap();
     let result = db
         .user_deletion_store()
         .run_message_batches(
@@ -214,12 +216,12 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
             .iter()
             .all(|t| t[0] == "e" && t.as_array().unwrap().len() <= 4));
         assert!(db
-            .get_event_by_id_including_deleted(c, e.id.as_bytes())
+            .get_event_by_id_including_deleted(Scope::Home(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_none());
         assert!(db
-            .get_thread_metadata_by_event(c, e.id.as_bytes())
+            .get_thread_metadata_by_event(Scope::Home(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_some());
@@ -234,14 +236,14 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     assert!(!exists);
     assert_eq!(row(&db, c, &survivor).await, before);
     let meta = db
-        .get_thread_metadata_by_event(c, root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Home(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(meta.reply_count, 0);
     assert_eq!(meta.descendant_count, 1);
     let reply_meta = db
-        .get_thread_metadata_by_event(c, b.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Home(c), b.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -263,7 +265,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     let leaf2 = message(&db, c, ch, &alice, "manual leaf", Some((&root2, &root2, 1))).await;
     for (e, parent) in [(&a2, &root2), (&b2, &a2), (&leaf2, &root2)] {
         db.soft_delete_event_and_update_thread(
-            c,
+            Scope::Home(c),
             e.id.as_bytes(),
             Some(parent.id.as_bytes()),
             Some(root2.id.as_bytes()),
@@ -272,7 +274,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
         .unwrap();
     }
     let manual = db
-        .get_thread_metadata_by_event(c, root2.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Home(c), root2.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -311,14 +313,14 @@ async fn stale_resolved_reply_cannot_commit_after_parent_erasure() {
         .await
         .unwrap();
     let result = db
-        .insert_event_with_thread_metadata(c, &reply, Some(ch), Some(meta))
+        .insert_event_with_thread_metadata(Scope::Channel(c, ch), &reply, Some(meta))
         .await;
     assert!(result
         .unwrap_err()
         .to_string()
         .contains("reply parent disappeared"));
     assert!(db
-        .get_event_by_id(c, reply.id.as_bytes())
+        .get_event_by_id(Scope::Home(c), reply.id.as_bytes())
         .await
         .unwrap()
         .is_none());
@@ -385,7 +387,7 @@ async fn interruption_retries_without_losing_ancestry_or_decrementing_twice() {
         assert!(!row(&db, c, e).await["deleted_at"].is_null());
     }
     let meta = db
-        .get_thread_metadata_by_event(c, root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Home(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -504,9 +506,9 @@ pub(super) async fn legacy_reference(
         .sign_with_keys(author)
         .unwrap();
     event.verify().unwrap();
-    db.insert_event(c, &event, None).await.unwrap();
+    db.insert_event(Scope::Home(c), &event).await.unwrap();
     assert!(db
-        .get_thread_metadata_by_event(c, event.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Home(c), event.id.as_bytes())
         .await
         .unwrap()
         .is_none());
@@ -529,7 +531,7 @@ async fn legacy_references_preserve_parents_for_lower_and_upper_hex() {
             ])
             .sign_with_keys(&bob)
             .unwrap();
-        db.insert_event(c, &unrelated, None).await.unwrap();
+        db.insert_event(Scope::Home(c), &unrelated).await.unwrap();
         let before = row(&db, c, &survivor).await;
         let unrelated_before = row(&db, c, &unrelated).await;
         let root_before = row(&db, c, &root).await;
@@ -645,9 +647,15 @@ async fn erased_pin_commands_keep_only_a_replay_record() {
         } else {
             PinChange::Unpin
         };
-        db.apply_pin_command(c, ch, command, target.id.as_bytes(), change, relay)
-            .await
-            .unwrap()
+        db.apply_pin_command(
+            Scope::Channel(c, ch),
+            command,
+            target.id.as_bytes(),
+            change,
+            relay,
+        )
+        .await
+        .unwrap()
     }
 
     let (db, c, ch, alice, bob) = setup().await;

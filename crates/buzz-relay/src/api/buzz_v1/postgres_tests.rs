@@ -3,6 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::Engine;
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -195,7 +196,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
         .unwrap();
     state
         .db
-        .insert_event(community, &event, Some(channel))
+        .insert_event(Scope::Channel(community, channel), &event)
         .await
         .unwrap();
     state
@@ -307,7 +308,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &event, Some(channel))
+                .insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
             event.id.to_hex()
@@ -418,7 +419,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     state
         .db
-        .insert_event(community, &event, Some(channel))
+        .insert_event(Scope::Channel(community, channel), &event)
         .await
         .unwrap();
     let intent = buzz_db::personal_read::ReadIntent::MarkThrough {

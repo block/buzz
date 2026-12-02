@@ -4,6 +4,7 @@
 //! (WebSocket fan-out, Redis pub/sub, search indexing, audit logging) to the
 //! existing [`dispatch_persistent_event`] helper.
 
+use buzz_db::Scope;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -601,9 +602,8 @@ impl ActionSink for RelayActionSink {
                 let (stored_event, inserted) = state
                     .db
                     .insert_event_with_thread_metadata(
-                        tenant.community(),
+                        Scope::Channel(tenant.community(), channel_uuid),
                         &event,
-                        Some(channel_uuid),
                         thread_meta,
                     )
                     .await
@@ -1399,7 +1399,7 @@ mod postgres_tests {
             .expect("parse id");
             let stored = state
                 .db
-                .get_event_by_id_for_event_write(community, id.as_bytes())
+                .get_event_by_id_for_event_write(Scope::Home(community), id.as_bytes())
                 .await
                 .expect("load event")
                 .expect("persisted DM");
@@ -1442,7 +1442,7 @@ mod postgres_tests {
             assert_eq!(
                 state
                     .db
-                    .query_events_for_event_write(&query)
+                    .query_events_for_event_write(Scope::Home(query.community_id), &query)
                     .await
                     .expect("notices")
                     .len(),
@@ -1590,7 +1590,7 @@ mod postgres_tests {
                     .to_vec();
                 state
                     .db
-                    .get_event_by_id_for_event_write(community, &id_bytes)
+                    .get_event_by_id_for_event_write(Scope::Home(community), &id_bytes)
                     .await
                     .expect("query event")
                     .expect("event persisted")
@@ -1731,7 +1731,7 @@ mod postgres_tests {
             .to_vec();
         let stored = state
             .db
-            .get_event_by_id_for_event_write(community, &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Home(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1759,7 +1759,7 @@ mod postgres_tests {
         // Thread metadata reflects a depth-1 reply parented on the root.
         let meta = state
             .db
-            .get_thread_metadata_by_event(community, &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Home(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1823,7 +1823,7 @@ mod postgres_tests {
         let root_hex = root_event.id.to_hex();
         state
             .db
-            .insert_event(community, &root_event, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &root_event)
             .await
             .expect("insert root");
 
@@ -1841,13 +1841,13 @@ mod postgres_tests {
         let parent_hex = parent_event.id.to_hex();
         state
             .db
-            .insert_event(community, &parent_event, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &parent_event)
             .await
             .expect("insert parent");
         assert!(
             state
                 .db
-                .get_thread_metadata_by_event(community, parent_event.id.as_bytes())
+                .get_thread_metadata_by_event(Scope::Home(community), parent_event.id.as_bytes())
                 .await
                 .expect("query parent meta")
                 .is_none(),
@@ -1875,7 +1875,7 @@ mod postgres_tests {
             .to_vec();
         let meta = state
             .db
-            .get_thread_metadata_by_event(community, &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Home(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1903,7 +1903,7 @@ mod postgres_tests {
         // reply→the immediate parent (matching the ingest resolver).
         let stored = state
             .db
-            .get_event_by_id_for_event_write(community, &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Home(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1935,7 +1935,7 @@ mod postgres_tests {
         let root_only_parent_bytes = root_only_parent.id.as_bytes().to_vec();
         state
             .db
-            .insert_event(community, &root_only_parent, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &root_only_parent)
             .await
             .expect("insert root-only parent");
 
@@ -1958,7 +1958,7 @@ mod postgres_tests {
             .to_vec();
         let root_only_meta = state
             .db
-            .get_thread_metadata_by_event(community, &root_only_reply_bytes)
+            .get_thread_metadata_by_event(Scope::Home(community), &root_only_reply_bytes)
             .await
             .expect("query root-only reply meta")
             .expect("root-only reply has thread metadata");
@@ -2075,7 +2075,7 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .insert_event(community, &event, Some(channel_id))
+                    .insert_event(Scope::Channel(community, channel_id), &event)
                     .await
                     .expect("insert parent");
                 event.id.to_hex()
@@ -2348,7 +2348,7 @@ mod postgres_tests {
                 .to_vec();
             let stored = state
                 .db
-                .get_event_by_id_for_event_write(community, &id_bytes)
+                .get_event_by_id_for_event_write(Scope::Home(community), &id_bytes)
                 .await
                 .expect("query event")
                 .expect("event persisted");

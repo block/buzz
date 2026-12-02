@@ -733,6 +733,7 @@ fn claim_key_rate_limited(
 
 #[cfg(test)]
 mod postgres_tests {
+    use buzz_db::Scope;
     mod manage_tests;
     mod owner_admission_tests;
     mod recovery_postgres_tests;
@@ -949,11 +950,14 @@ mod postgres_tests {
     async fn event_count(state: &AppState, community: buzz_core::CommunityId, kind: i32) -> i64 {
         state
             .db
-            .count_events(&buzz_db::EventQuery {
-                kinds: Some(vec![kind]),
-                global_only: true,
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .count_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![kind]),
+                    global_only: true,
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("count side-effect events")
     }
@@ -1320,12 +1324,15 @@ mod postgres_tests {
     ) -> i64 {
         state
             .db
-            .count_events(&buzz_db::EventQuery {
-                kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                p_tag_hex: Some(member_hex.to_string()),
-                global_only: true,
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .count_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                    p_tag_hex: Some(member_hex.to_string()),
+                    global_only: true,
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("count 44100")
     }
@@ -1340,11 +1347,14 @@ mod postgres_tests {
     ) -> usize {
         state
             .db
-            .query_events(&buzz_db::EventQuery {
-                kinds: Some(vec![40099]),
-                channel_id: Some(channel_id),
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![40099]),
+                    channel_id: Some(channel_id),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query 40099")
             .iter()

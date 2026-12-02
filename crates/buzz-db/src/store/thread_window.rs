@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     event::row_to_stored_event, Db, DbError, DbPoolRole, ReadSession, ReadSessionInner, Result,
-    RouteDecision, RoutePredicate,
+    RouteDecision, RoutePredicate, Scope,
 };
 use buzz_datastore_tracing::datastore_span;
 
@@ -210,13 +210,23 @@ impl Db {
     /// inherits the existing default-off budget. Writer follow-ups are pooled,
     /// not a snapshot spanning the response or subsequent history pages. The
     /// caller must share `budget` with every window and auxiliary scan in the request.
+    ///
+    /// Scope: [`Scope::Channel`] of [`Request::channel`]; any other channel is
+    /// rejected.
     #[datastore_span(name = "get_thread_window", system = "postgresql")]
     pub async fn get_thread_window_with_session(
         &self,
-        community: CommunityId,
+        scope: Scope,
         request: &Request,
         budget: &mut ScanBudget,
     ) -> Result<(ThreadWindow, ReadSession)> {
+        let (community, channel) = scope.channel_key()?;
+        if channel != request.channel {
+            return Err(DbError::InvalidData(format!(
+                "thread window is for channel {}, but its scope is {scope:?}",
+                request.channel
+            )));
+        }
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
         let path = if cursor.is_some() {
             "thread_window_cursor"

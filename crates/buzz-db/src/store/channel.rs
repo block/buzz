@@ -9,7 +9,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
@@ -312,7 +312,7 @@ pub(crate) async fn create_channel_with_event(
 ) -> Result<ChannelCreate> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1100,7 +1100,7 @@ pub async fn lock_group_state_snapshot(
     // `Db::replace_addressable_event`, which stored these events before.
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1789,7 +1789,7 @@ pub(crate) async fn apply_channel_metadata_event(
 ) -> Result<ChannelMetadataWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2372,7 +2372,9 @@ impl Db {
     where
         Fut: std::future::Future<Output = Result<bool>> + Send,
     {
-        let mut tx = self.begin_event_write_transaction(community_id).await?;
+        let mut tx = self
+            .begin_event_write_transaction(Scope::Home(community_id))
+            .await?;
         let mut locked =
             lock_channel_for_settings_write(&mut tx, channel_id, &ChannelUpdate::default()).await?;
         if locked.archived {
@@ -3851,7 +3853,7 @@ mod postgres_tests {
             .expect("sign kind:0");
         assert!(
             Db::from_pool(pool.clone())
-                .replace_addressable_event(community, &profile, None)
+                .replace_addressable_event(Scope::Home(community), &profile)
                 .await
                 .expect("store kind:0")
                 .1

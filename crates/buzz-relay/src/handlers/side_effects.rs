@@ -1,5 +1,6 @@
 //! NIP-29 and NIP-25 side-effect handlers.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::{Event, EventBuilder, Kind, Tag};
@@ -178,8 +179,7 @@ pub(crate) async fn apply_kick_live_side_effects(
         state
             .db
             .soft_delete_discovery_events(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 state.relay_keypair.public_key().as_bytes(),
             )
             .await?;
@@ -439,7 +439,10 @@ pub(crate) async fn authorized_standard_deletion_target(
 ) -> anyhow::Result<Option<StoredEvent>> {
     let Some(target) = state
         .db
-        .get_event_by_id_including_deleted_for_event_write(tenant.community(), target_id)
+        .get_event_by_id_including_deleted_for_event_write(
+            Scope::Home(tenant.community()),
+            target_id,
+        )
         .await?
     else {
         return Ok(None);
@@ -649,7 +652,10 @@ pub async fn validate_admin_event(
         if members.is_empty()
             || state
                 .db
-                .get_event_by_id_for_event_write(tenant.community(), event.id.as_bytes())
+                .get_event_by_id_for_event_write(
+                    Scope::Home(tenant.community()),
+                    event.id.as_bytes(),
+                )
                 .await?
                 .is_some()
         {
@@ -993,7 +999,7 @@ pub async fn validate_admin_event(
             let denied = || anyhow::anyhow!(DELETION_TARGET_DENIED);
             let target_event = state
                 .db
-                .get_event_by_id_for_event_write(tenant.community(), &target_id)
+                .get_event_by_id_for_event_write(Scope::Home(tenant.community()), &target_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("db error looking up target: {e}"))?
                 .ok_or_else(denied)?;
@@ -1080,7 +1086,7 @@ pub async fn emit_system_message(
     // Durable insert is the completion boundary — propagate failure.
     state
         .db
-        .insert_event(tenant.community(), &event, Some(channel_id))
+        .insert_event(Scope::Channel(tenant.community(), channel_id), &event)
         .await
         .map_err(|e| anyhow::anyhow!("system message insert failed: {}", e.kind()))?;
 
@@ -1167,7 +1173,7 @@ async fn publish_live_thread_summary(
 ) {
     let summary = match state
         .db
-        .get_thread_summary(tenant.community(), &root_id)
+        .get_thread_summary(Scope::Channel(tenant.community(), channel_id), &root_id)
         .await
     {
         Ok(Some(summary)) => summary,
@@ -1446,7 +1452,7 @@ async fn emit_typed_membership_notification(
     // Store with channel_id = None → globally scoped, reachable by global subscribers.
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await
         .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
     if !was_inserted {
@@ -2653,7 +2659,10 @@ async fn plan_group_deletion_target(
     // by sending h=A, e=<event-in-B>.
     let Some(target) = state
         .db
-        .get_event_by_id_including_deleted_for_event_write(tenant.community(), &target_id)
+        .get_event_by_id_including_deleted_for_event_write(
+            Scope::Home(tenant.community()),
+            &target_id,
+        )
         .await
         .map_err(|e| anyhow::anyhow!("get_event_by_id failed: {e}"))?
     else {
@@ -2884,8 +2893,7 @@ async fn handle_delete_group(
     if let Err(e) = state
         .db
         .soft_delete_discovery_events(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             state.relay_keypair.public_key().as_bytes(),
         )
         .await
@@ -3437,7 +3445,7 @@ async fn handle_a_tag_deletion(
             let deleted = state
                 .db
                 .soft_delete_by_coordinate(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     kind_i32,
                     &pubkey_bytes,
                     d_tag,
@@ -3508,7 +3516,7 @@ impl PlannedDeletionTarget {
     ) -> anyhow::Result<Self> {
         let meta = state
             .db
-            .get_thread_metadata_by_event(tenant.community(), &id)
+            .get_thread_metadata_by_event(Scope::Home(tenant.community()), &id)
             .await?;
         Ok(Self {
             parent_id: meta.as_ref().and_then(|m| m.parent_event_id.clone()),
@@ -3569,9 +3577,8 @@ pub(crate) async fn persist_deletion(
     let (stored, inserted, deleted, pin_lists) = state
         .db
         .insert_deletion_event(
-            tenant.community(),
+            Scope::channel_or_home(tenant.community(), channel_id),
             event,
-            channel_id,
             thread_meta,
             &targets,
             &state.relay_keypair,
@@ -3615,7 +3622,10 @@ async fn plan_standard_deletion_targets(
     for target_id in extract_target_event_ids(event) {
         let Some(target) = state
             .db
-            .get_event_by_id_including_deleted_for_event_write(tenant.community(), &target_id)
+            .get_event_by_id_including_deleted_for_event_write(
+                Scope::Home(tenant.community()),
+                &target_id,
+            )
             .await?
         else {
             continue;
@@ -3681,7 +3691,7 @@ async fn remove_deleted_reaction(
     };
     if let Ok(Some(react_target_event)) = state
         .db
-        .get_event_by_id_for_event_write(tenant.community(), &react_target_id)
+        .get_event_by_id_for_event_write(Scope::Home(tenant.community()), &react_target_id)
         .await
     {
         let react_target_ts = chrono::DateTime::from_timestamp(
@@ -4409,7 +4419,7 @@ async fn publish_nip43_delta(
 
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await?;
     if !was_inserted {
         return Ok(());
@@ -4657,10 +4667,9 @@ pub async fn publish_nipia_archival_list(
         let (stored, was_inserted) = state
             .db
             .replace_addressable_event_after_head(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 KIND_IA_ARCHIVED_LIST as i32,
                 &relay_pubkey.to_bytes(),
-                None,
                 |previous| {
                     let now = nostr::Timestamp::now().as_secs();
                     let created_at = previous.map_or(now, |previous| (previous + 1).max(now));
@@ -4731,7 +4740,7 @@ pub async fn persist_dm_message(
     let author = effective_message_author(event, &state.relay_keypair.public_key());
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(Scope::Channel(tenant.community(), channel_id))
         .await?;
     // Agent-only coordination (`audience: agents`) does not resurface a DM.
     let agents_only = event.tags.iter().any(|tag| {
@@ -4771,7 +4780,7 @@ pub async fn publish_dm_visibility_snapshot(
 ) -> anyhow::Result<()> {
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(Scope::Home(tenant.community()))
         .await?;
     let stored = write_dm_visibility_snapshot(&mut tx, state, viewer).await?;
     tx.commit().await?;
@@ -4834,10 +4843,10 @@ async fn write_dm_visibility_snapshot(
     let result = state
         .db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             tx,
             &event,
             &viewer_hex,
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -4918,7 +4927,7 @@ async fn publish_nipia_delta(
 
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await?;
     if !was_inserted {
         return Ok(());

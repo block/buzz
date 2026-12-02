@@ -1,6 +1,6 @@
 use super::scrub_postgres_tests::{options, setup, PauseAfterPlan};
 use super::*;
-use crate::{user_deletion::ExecutionMode, CommunityId, Db};
+use crate::{user_deletion::ExecutionMode, CommunityId, Db, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
 pub(super) async fn definition(db: &Db, c: CommunityId, id: Uuid, owner: &Keys) {
@@ -125,7 +125,9 @@ async fn personal_workflow_cleanup_preserves_history_and_other_subjects_on_retry
                 .tags([Tag::parse(["d", &workflow.to_string()]).unwrap()])
                 .sign_with_keys(&alice)
                 .unwrap();
-            db.insert_event(community, &event, None).await.unwrap();
+            db.insert_event(Scope::Home(community), &event)
+                .await
+                .unwrap();
         }
         sqlx::query("UPDATE workflow_runs SET status='waiting_approval' WHERE community_id=$1 AND cause_source='manual'")
             .bind(community.as_uuid()).execute(db.pool()).await.unwrap();

@@ -23,7 +23,7 @@ use buzz_core::tenant::{CommunityId, TenantContext};
 use buzz_datastore_tracing::datastore_span;
 use buzz_db::dm::{DmGrowth, MAX_DM_PEOPLE};
 use buzz_db::workflow::{ApprovalStatus, RunStatus};
-use buzz_db::DbError;
+use buzz_db::{DbError, Scope};
 use buzz_workflow::executor::TriggerContext;
 
 use crate::state::AppState;
@@ -172,7 +172,7 @@ async fn persist_command_event_traced(
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(Scope::Home(tenant.community()))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -209,10 +209,10 @@ async fn persist_command_event_traced(
         };
         let result = db
             .replace_parameterized_event_in_transaction(
+                Scope::channel_or_home(tx.community(), channel_id),
                 &mut tx,
                 event,
                 d_tag,
-                channel_id,
                 precondition,
             )
             .await
@@ -2047,7 +2047,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(tenant.community())
+            .begin_event_write_transaction(Scope::Home(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(

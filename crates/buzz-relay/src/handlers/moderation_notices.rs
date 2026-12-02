@@ -19,6 +19,7 @@
 //!
 //! Lane ownership: L5 (Sami).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::{EventBuilder, Kind, Tag};
@@ -210,7 +211,7 @@ pub async fn send_moderation_notice(
 
     let (stored, _inserted) = state
         .db
-        .insert_event(tenant.community(), &event, Some(dm_channel_id))
+        .insert_event(Scope::Channel(tenant.community(), dm_channel_id), &event)
         .await?;
 
     let kind_u32 = event_kind_u32(&stored.event);
@@ -242,7 +243,7 @@ async fn publish_moderation_profile(
     // every other user profile so it is resolvable by any client.
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, None)
+        .replace_addressable_event(Scope::Home(tenant.community()), &event)
         .await
         .map_err(|e| anyhow::anyhow!("moderation notice write failed: {}", e.kind()))?;
     if was_inserted {

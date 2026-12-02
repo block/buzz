@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -782,7 +783,10 @@ pub(super) async fn authorize_git_read(
         limit: Some(1),
         ..buzz_db::EventQuery::for_community(community)
     };
-    let repo_event = match db.query_events(&query).await {
+    let repo_event = match db
+        .query_events(Scope::Home(query.community_id), &query)
+        .await
+    {
         Ok(mut events) => match events.pop() {
             Some(event) => event,
             None => return Err(denied()),
@@ -3208,7 +3212,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(Scope::Home(query.community_id), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(events.len(), 1, "kind:30618 must be durable before release");
         assert!(state
             .db
@@ -3328,7 +3336,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(Scope::Home(query.community_id), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(
             events.len(),
             1,
@@ -3394,7 +3406,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(Scope::Home(query.community_id), &query)
+            .await
+            .expect("query 30618");
         assert!(
             events.is_empty(),
             "a push that changed no ref must not be attributed to the caller"
@@ -4076,7 +4092,7 @@ mod sec005_postgres_tests {
             }
         }
         let event = announcement(&owner_keys, tags);
-        db.insert_event(community, &event, None)
+        db.insert_event(Scope::Home(community), &event)
             .await
             .expect("30617");
 
@@ -4287,7 +4303,7 @@ mod sec005_postgres_tests {
         // at-or-before scoping in `soft_delete_by_coordinate`.
         let deleted =
             f.db.soft_delete_by_coordinate(
-                f.community,
+                Scope::Home(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,
@@ -5029,8 +5045,7 @@ mod off_mode_precedence_tests {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             assert_eq!(
-                challenge,
-                "Nostr realm=\"buzz\", method=\"GET\"",
+                challenge, "Nostr realm=\"buzz\", method=\"GET\"",
                 "missing-auth 401 must carry exact WWW-Authenticate: Nostr realm=\"buzz\", method=\"GET\"; got {challenge:?}"
             );
         }
@@ -5679,11 +5694,11 @@ mod off_mode_precedence_tests {
                      → authorize_git_read denies → different status/body."
                     );
                     assert_eq!(
-                    body.as_ref(),
-                    b"authentication required\n",
-                    "{route}: MissingEvidence body must be exact 'authentication required\\n'. \
+                        body.as_ref(),
+                        b"authentication required\n",
+                        "{route}: MissingEvidence body must be exact 'authentication required\\n'. \
                      [FI-TRACE-DENIAL-ORACLE]"
-                );
+                    );
                     let ct = headers
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
@@ -5778,9 +5793,9 @@ mod off_mode_precedence_tests {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     assert_eq!(
-                    inv_ct, "text/plain; charset=utf-8",
-                    "{route}: invalid assertion 403 content-type must be 'text/plain; charset=utf-8'"
-                );
+                        inv_ct, "text/plain; charset=utf-8",
+                        "{route}: invalid assertion 403 content-type must be 'text/plain; charset=utf-8'"
+                    );
                     assert!(
                         inv_headers.get("www-authenticate").is_none(),
                         "{route}: invalid assertion 403 MUST NOT carry WWW-Authenticate \
@@ -5814,11 +5829,11 @@ mod off_mode_precedence_tests {
                      Falsifying mutation: skip NIP-98 when assertion present → handler reached."
                     );
                     assert_eq!(
-                    miss_proof_body.as_ref(),
-                    b"authentication required\n",
-                    "{route}: missing-proof 401 body must be exact 'authentication required\\n'. \
+                        miss_proof_body.as_ref(),
+                        b"authentication required\n",
+                        "{route}: missing-proof 401 body must be exact 'authentication required\\n'. \
                      [FI-TRACE-DENIAL-ORACLE]"
-                );
+                    );
 
                     // ── Case 6: malformed proof + valid assertion → 403 EvidenceRejected ─
                     //
@@ -5841,12 +5856,12 @@ mod off_mode_precedence_tests {
                     )
                     .await;
                     assert_eq!(
-                    mal_proof_status,
-                    axum::http::StatusCode::FORBIDDEN,
-                    "{route}: malformed proof + valid assertion MUST deny 403 EvidenceRejected. \
+                        mal_proof_status,
+                        axum::http::StatusCode::FORBIDDEN,
+                        "{route}: malformed proof + valid assertion MUST deny 403 EvidenceRejected. \
                      Falsifying mutation: skip NIP-98 validation when assertion present → \
                      admission bypassed → not 403."
-                );
+                    );
                     assert_eq!(
                         mal_proof_body.as_ref(),
                         b"evidence rejected\n",
@@ -6074,10 +6089,10 @@ mod off_mode_precedence_tests {
                             "info/refs: missing assertion MUST deny 401. Body: {b:?}"
                         );
                         assert_eq!(
-                        b.as_ref(),
-                        b"authentication required\n",
-                        "info/refs: missing assertion 401 body must be 'authentication required\\n'."
-                    );
+                            b.as_ref(),
+                            b"authentication required\n",
+                            "info/refs: missing assertion 401 body must be 'authentication required\\n'."
+                        );
 
                         // ── info/refs Case 5: missing proof + valid assertion → 401 ─
                         let (s5, _, b5) = {
@@ -6100,15 +6115,15 @@ mod off_mode_precedence_tests {
                             (st, (), bd)
                         };
                         assert_eq!(
-                        s5,
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        "info/refs: missing proof + valid assertion MUST deny 401. Body: {b5:?}"
-                    );
+                            s5,
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            "info/refs: missing proof + valid assertion MUST deny 401. Body: {b5:?}"
+                        );
                         assert_eq!(
-                        b5.as_ref(),
-                        b"authentication required\n",
-                        "info/refs: missing-proof 401 body must be 'authentication required\\n'."
-                    );
+                            b5.as_ref(),
+                            b"authentication required\n",
+                            "info/refs: missing-proof 401 body must be 'authentication required\\n'."
+                        );
 
                         // ── info/refs Cases 6/7: malformed / duplicate proof +
                         //    valid same-key assertion → 403 `evidence rejected\n` ─
@@ -6189,11 +6204,11 @@ mod off_mode_precedence_tests {
                          404 (repo not found). Body: {b4:?}"
                         );
                         assert_eq!(
-                        b4.as_ref(),
-                        b"repository not found",
-                        "info/refs: same-key admitted 404 body must be 'repository not found'. \
+                            b4.as_ref(),
+                            b"repository not found",
+                            "info/refs: same-key admitted 404 body must be 'repository not found'. \
                          Falsifying mutation: key pairing always-deny → 403 body."
-                    );
+                        );
                     }
                 }
             } // closes same-key outer block (test_keys_outer / same_key_assertion)

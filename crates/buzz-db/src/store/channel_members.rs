@@ -579,7 +579,7 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -874,7 +874,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::Scope::Home(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2232,9 +2232,13 @@ pub async fn get_accessible_channels(
     );
 
     let sql = if visibility_filter.is_some() {
-        format!("{base}  AND c.visibility::text = $3\n        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
+        format!(
+            "{base}  AND c.visibility::text = $3\n        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000"
+        )
     } else {
-        format!("{base}        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
+        format!(
+            "{base}        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000"
+        )
     };
 
     let query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -2597,7 +2601,7 @@ impl Db {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            crate::Scope::Home(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2661,13 +2665,13 @@ impl Db {
             MemberRole::Admin if agent_owner.as_deref() != Some(actor.as_slice()) => {
                 return Err(denied(
                     "only an agent's owner may grant it Admin in a Solo chat",
-                ))
+                ));
             }
             MemberRole::Member if agent_owner.is_some() => MemberRole::Bot,
             MemberRole::Member if change.expected_role == MemberRole::Guest => {
                 return Err(denied(
                     "only a verified agent may move from Viewing only to Participating",
-                ))
+                ));
             }
             role => role,
         };
@@ -2758,7 +2762,7 @@ impl Db {
                 .await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            crate::Scope::Home(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3087,6 +3091,7 @@ mod postgres_tests {
     use crate::migration;
     use crate::test_support::ScratchDb;
     use crate::user::{ensure_user, set_agent_owner};
+    use crate::Scope;
     use nostr::Keys;
     use sqlx::postgres::PgPoolOptions;
 
@@ -5604,7 +5609,7 @@ mod postgres_tests {
                 .sign_with_keys(&keys)
                 .expect("sign case");
             let app = db
-                .replace_addressable_event(community, &event, Some(channel.id))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &event)
                 .await
                 .map(|(_, inserted)| inserted)
                 .map_err(|error| match error {
@@ -5640,14 +5645,18 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         for result in [
-            db.insert_event(community, &stale, Some(channel.id)).await,
-            db.insert_event_with_thread_metadata(community, &stale, Some(channel.id), None)
+            db.insert_event(Scope::Channel(community, channel.id), &stale)
                 .await,
+            db.insert_event_with_thread_metadata(
+                Scope::Channel(community, channel.id),
+                &stale,
+                None,
+            )
+            .await,
             db.replace_parameterized_event(
-                community,
+                Scope::Channel(community, channel.id),
                 &stale,
                 &channel.id.to_string(),
-                Some(channel.id),
             )
             .await,
         ] {
@@ -5700,7 +5709,7 @@ mod postgres_tests {
         let old_id = old.id.as_bytes().to_vec();
         let writer = tokio::spawn(async move {
             Db::from_pool(writer_pool)
-                .replace_addressable_event(community, &old, Some(channel.id))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &old)
                 .await
         });
         // A waiting advisory lock proves the old publication has reached the

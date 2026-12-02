@@ -55,6 +55,16 @@ impl Scope {
         }
     }
 
+    /// [`Scope::Channel`] for a row in a channel, [`Scope::Home`] for a row
+    /// with no channel. For callers that hold an optional channel id, such as
+    /// an event write.
+    pub fn channel_or_home(community: CommunityId, channel: Option<Uuid>) -> Self {
+        match channel {
+            Some(channel) => Self::Channel(community, channel),
+            None => Self::Home(community),
+        }
+    }
+
     /// The community of any scope except [`Scope::Fleet`].
     ///
     /// For calls that find rows by an id that already fixes their place,
@@ -141,6 +151,20 @@ mod tests {
     }
 
     #[test]
+    fn channel_or_home_picks_the_scope_from_the_optional_channel() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        assert_eq!(
+            Scope::channel_or_home(community, Some(channel)),
+            Scope::Channel(community, channel)
+        );
+        assert_eq!(
+            Scope::channel_or_home(community, None),
+            Scope::Home(community)
+        );
+    }
+
+    #[test]
     fn each_key_accepts_only_its_scopes() {
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let channel = Uuid::new_v4();
@@ -151,7 +175,10 @@ mod tests {
         let list = Scope::Channels(community, vec![channel]);
 
         assert_eq!(ch.channel_key().unwrap(), (community, channel));
-        assert_eq!(ch.channel_or_home_key().unwrap(), (community, Some(channel)));
+        assert_eq!(
+            ch.channel_or_home_key().unwrap(),
+            (community, Some(channel))
+        );
         assert_eq!(home.channel_or_home_key().unwrap(), (community, None));
         assert_eq!(user.user_key().unwrap(), (community, pubkey));
         assert_eq!(home.home_key().unwrap(), community);

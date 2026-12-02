@@ -1,6 +1,7 @@
 //! Postgres-backed tests for starting a channel with its members: a kind:9007
 //! that adds its `p` tags as members, and a creator's retry of it.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -101,11 +102,14 @@ async fn create_adds_its_p_tags_as_members() {
 
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("system messages");
     let joined = notices
@@ -234,11 +238,14 @@ async fn resending_a_create_confirms_it() {
     assert_eq!(roles(&state, &tenant, channel_id).await, before);
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("system messages");
     assert!(

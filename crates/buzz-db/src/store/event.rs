@@ -18,7 +18,7 @@ use buzz_datastore_tracing::datastore_span;
 
 use crate::error::{DbError, Result};
 use crate::store::recent_pass::Range;
-use crate::{CommunityTx, Db};
+use crate::{CommunityTx, Db, Scope};
 
 // Compatibility exports preserve the pre-extraction public event-store paths.
 pub use crate::reminder::{
@@ -448,7 +448,7 @@ pub async fn insert_event(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        Scope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2249,7 +2249,7 @@ pub async fn insert_event_with_thread_metadata(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        Scope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2356,7 +2356,7 @@ pub async fn insert_canvas_head_checked(
 
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        Scope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2431,18 +2431,33 @@ pub async fn insert_canvas_head_checked(
     Ok((stored, ChannelHeadWriteStatus::Inserted))
 }
 
+/// Reject a query whose scope names another community than the query does.
+fn check_query_scope(scope: &Scope, q: &EventQuery) -> Result<()> {
+    let community = scope.community_key()?;
+    if community != q.community_id {
+        return Err(DbError::InvalidData(format!(
+            "query is for community {}, but its scope is {scope:?}",
+            q.community_id.as_uuid()
+        )));
+    }
+    Ok(())
+}
+
 impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
+    /// event with no channel.
     #[datastore_span(name = "insert_event", system = "postgresql")]
     pub async fn insert_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            scope,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2462,8 +2477,15 @@ impl Db {
     /// callers that tolerate bounded staleness should use
     /// [`Db::query_events_routed`] instead — converting a caller is an
     /// explicit, per-callsite decision, never a change to this method.
+    ///
+    /// Scope: [`Scope::Channel`] for a query with one `h` channel,
+    /// [`Scope::Channels`] for several `h` channels or the viewer's readable
+    /// channels. A query with neither passes [`Scope::Home`]; that is a
+    /// remaining cross-scope read. Any community scope is accepted, and its
+    /// community must equal [`EventQuery::community_id`].
     #[datastore_span(name = "query_events", system = "postgresql")]
-    pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events(&self, scope: Scope, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
@@ -2474,8 +2496,15 @@ impl Db {
 
     /// Query authoritative event state that directly controls a durable event
     /// mutation or its post-commit side effects.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_for_event_write", system = "postgresql")]
-    pub async fn query_events_for_event_write(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events_for_event_write(
+        &self,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
@@ -2485,8 +2514,15 @@ impl Db {
     }
 
     /// Query authoritative event state for background reconciliation or repair.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_for_maintenance", system = "postgresql")]
-    pub async fn query_events_for_maintenance(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events_for_maintenance(
+        &self,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
@@ -2513,12 +2549,16 @@ impl Db {
     /// failure fails closed to the writer, except a statement-timeout cancel
     /// (57014), which is surfaced rather than re-run, and a busy reader,
     /// which rejects the read as retryable (see [`Db::route_read`]).
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_routed", system = "postgresql")]
     pub async fn query_events_routed(
         &self,
+        scope: Scope,
         path: &'static str,
         q: &EventQuery,
     ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
@@ -2581,12 +2621,16 @@ impl Db {
     /// display page absorbs that per-row; a number derived from the rows
     /// does not. Same classification-table requirement as
     /// [`Db::query_events_routed`].
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_routed_bounded", system = "postgresql")]
     pub async fn query_events_routed_bounded(
         &self,
+        scope: Scope,
         path: &'static str,
         q: &EventQuery,
     ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
@@ -2642,8 +2686,11 @@ impl Db {
     ///
     /// Always reads from the WRITER pool — see [`Db::query_events`] for the
     /// writer-vs-routed rule.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "count_events", system = "postgresql")]
-    pub async fn count_events(&self, q: &EventQuery) -> Result<i64> {
+    pub async fn count_events(&self, scope: Scope, q: &EventQuery) -> Result<i64> {
+        check_query_scope(&scope, q)?;
         crate::event::count_events(&self.pool, q).await
     }
 
@@ -2657,8 +2704,16 @@ impl Db {
     /// inflated number for up to `FENCE_STALENESS` is a different product
     /// statement than a page briefly showing a deleted row. `Bounded` ties
     /// the error to the accepted budget `B`.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "count_events_routed", system = "postgresql")]
-    pub async fn count_events_routed(&self, path: &'static str, q: &EventQuery) -> Result<i64> {
+    pub async fn count_events_routed(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        q: &EventQuery,
+    ) -> Result<i64> {
+        check_query_scope(&scope, q)?;
         match self
             .route_read(
                 path,
@@ -2696,13 +2751,15 @@ impl Db {
     }
 
     /// Resolve creator-signed huddle-start links for bounded parent/session sets.
+    ///
+    /// Scope: [`Scope::Channels`] listing the parent channels.
     #[datastore_span(name = "huddle_started_links", system = "postgresql")]
     pub async fn huddle_started_links(
         &self,
-        community_id: CommunityId,
-        parent_channel_ids: &[Uuid],
+        scope: Scope,
         ephemeral_channel_ids: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, Vec<u8>)>> {
+        let (community_id, parent_channel_ids) = scope.channels_key()?;
         crate::event::huddle_started_links(
             &self.pool,
             community_id,
@@ -2714,14 +2771,16 @@ impl Db {
 
     /// Return whether a creator-signed huddle-start event links a parent
     /// channel to the requested ephemeral huddle channel.
+    ///
+    /// Scope: [`Scope::Channel`] of the parent channel.
     #[datastore_span(name = "huddle_started_link_exists", system = "postgresql")]
     pub async fn huddle_started_link_exists(
         &self,
-        community_id: CommunityId,
-        parent_channel_id: Uuid,
+        scope: Scope,
         ephemeral_channel_id: Uuid,
         creator_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, parent_channel_id) = scope.channel_key()?;
         crate::event::huddle_started_link_exists(
             &self.pool,
             community_id,
@@ -2733,17 +2792,19 @@ impl Db {
     }
 
     /// Validate a huddle link while admitting a huddle event for persistence.
+    ///
+    /// Scope: [`Scope::Channel`] of the parent channel.
     #[datastore_span(
         name = "huddle_started_link_exists_for_event_write",
         system = "postgresql"
     )]
     pub async fn huddle_started_link_exists_for_event_write(
         &self,
-        community_id: CommunityId,
-        parent_channel_id: Uuid,
+        scope: Scope,
         ephemeral_channel_id: Uuid,
         creator_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, parent_channel_id) = scope.channel_key()?;
         crate::event::huddle_started_link_exists_with_operation(
             &self.pool,
             community_id,
@@ -2760,13 +2821,16 @@ impl Db {
     /// Uses canonical NIP-16 ordering: `created_at DESC, id ASC`.
     /// This matches the write path in [`replace_addressable_event`] and handles
     /// historical duplicate survivors correctly.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_latest_global_replaceable", system = "postgresql")]
     pub async fn get_latest_global_replaceable(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         kind: i32,
         pubkey_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.home_key()?;
         crate::event::get_latest_global_replaceable(&self.pool, community_id, kind, pubkey_bytes)
             .await
     }
@@ -2774,23 +2838,30 @@ impl Db {
     /// Fetches a single non-deleted event by its raw ID bytes.
     ///
     /// Returns `None` if the event does not exist or has been soft-deleted.
+    ///
+    /// Scope: any community scope (lookup by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_event_by_id", system = "postgresql")]
     pub async fn get_event_by_id(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id(&self.pool, community_id, id_bytes).await
     }
 
     /// Fetch an event as a prerequisite of an event write or durable
     /// post-write side effect.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(name = "get_event_by_id_for_event_write", system = "postgresql")]
     pub async fn get_event_by_id_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_with_operation(
             &self.pool,
             community_id,
@@ -2801,26 +2872,32 @@ impl Db {
     }
 
     /// Fetches a single event by its raw ID bytes, **including soft-deleted rows**.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(name = "get_event_by_id_including_deleted", system = "postgresql")]
     pub async fn get_event_by_id_including_deleted(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_including_deleted(&self.pool, community_id, id_bytes).await
     }
 
     /// Fetch an event including tombstones as a prerequisite of an event
     /// write or durable post-write side effect.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(
         name = "get_event_by_id_including_deleted_for_event_write",
         system = "postgresql"
     )]
     pub async fn get_event_by_id_including_deleted_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_including_deleted_with_operation(
             &self.pool,
             community_id,
@@ -2834,15 +2911,19 @@ impl Db {
     /// when it is not newer than the deletion request.
     /// Used by NIP-09 a-tag deletion for parameterized-replaceable kinds;
     /// `deletion_created_at_secs` is the deletion event's `created_at`.
+    ///
+    /// Scope: any community scope (delete by coordinate). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "soft_delete_by_coordinate", system = "postgresql")]
     pub async fn soft_delete_by_coordinate(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         kind: i32,
         pubkey: &[u8],
         d_tag: &str,
         deletion_created_at_secs: i64,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::event::soft_delete_by_coordinate(
             &self.pool,
             community_id,
@@ -2855,14 +2936,18 @@ impl Db {
     }
 
     /// Atomically soft-delete an event and decrement thread reply counters.
+    ///
+    /// Scope: any community scope (delete by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "soft_delete_event_and_update_thread", system = "postgresql")]
     pub async fn soft_delete_event_and_update_thread(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         parent_event_id: Option<&[u8]>,
         root_event_id: Option<&[u8]>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::event::soft_delete_event_and_update_thread(
             &self.pool,
             community_id,
@@ -2874,32 +2959,32 @@ impl Db {
     }
 
     /// Returns the most recent `created_at` for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_last_message_at", system = "postgresql")]
-    pub async fn get_last_message_at(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>> {
+    pub async fn get_last_message_at(&self, scope: Scope) -> Result<Option<DateTime<Utc>>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::event::get_last_message_at(&self.pool, community_id, channel_id).await
     }
 
     /// Bulk-fetch the most recent `created_at` for a set of channel IDs.
+    ///
+    /// Scope: [`Scope::Channels`] listing the channels to read.
     #[datastore_span(name = "get_last_message_at_bulk", system = "postgresql")]
     pub async fn get_last_message_at_bulk(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
     ) -> Result<std::collections::HashMap<Uuid, DateTime<Utc>>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         crate::event::get_last_message_at_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Batch-fetch non-deleted events by their raw IDs.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(name = "get_events_by_ids", system = "postgresql")]
-    pub async fn get_events_by_ids(
-        &self,
-        community_id: CommunityId,
-        ids: &[&[u8]],
-    ) -> Result<Vec<StoredEvent>> {
+    pub async fn get_events_by_ids(&self, scope: Scope, ids: &[&[u8]]) -> Result<Vec<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_events_by_ids_with_operation(
             &self.pool,
             community_id,
@@ -2910,17 +2995,20 @@ impl Db {
     }
 
     /// Atomically insert an event AND its thread metadata in a single transaction.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
+    /// event with no channel.
     #[datastore_span(name = "insert_event_with_thread_metadata", system = "postgresql")]
     pub async fn insert_event_with_thread_metadata(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(StoredEvent, bool)> {
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            scope,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2950,19 +3038,23 @@ impl Db {
     /// Returns `(StoredEvent, was_inserted, deleted, pin_lists)`, where
     /// `deleted[i]` tells whether `targets[i]` was soft-deleted by this call
     /// and `pin_lists` holds each pin list this call rewrote.
+    ///
+    /// Scope: [`Scope::Channel`] for a deletion event in a channel,
+    /// [`Scope::Home`] for one with no channel. The targets may live in other
+    /// channels of the community, so this is a remaining cross-scope write.
     #[datastore_span(name = "insert_deletion_event", system = "postgresql")]
     pub async fn insert_deletion_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
         targets: &[crate::event::DeletionTarget<'_>],
         relay_signer: &nostr::Keys,
     ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            scope,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2999,16 +3091,18 @@ impl Db {
     }
 
     /// Soft-delete NIP-29 discovery events for a channel created by a specific relay pubkey.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_discovery_events", system = "postgresql")]
     pub async fn soft_delete_discovery_events(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         relay_pubkey: &[u8],
     ) -> Result<u64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            scope,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3033,14 +3127,16 @@ impl Db {
     ///
     /// Always uses the writer pool — the precondition check and the insert must
     /// be serialized on the writer to prevent TOCTOU races.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "insert_canvas_head_checked", system = "postgresql")]
     pub async fn insert_canvas_head_checked(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Uuid,
         precondition: ChannelHeadPrecondition<'_>,
     ) -> Result<(StoredEvent, ChannelHeadWriteStatus)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         insert_canvas_head_checked(&self.pool, community_id, event, channel_id, precondition).await
     }
 }
@@ -3402,6 +3498,46 @@ mod e_tag_filter_shape_tests {
 }
 
 #[cfg(test)]
+mod scope_rejection_tests {
+    use super::*;
+
+    fn lazy_db() -> Db {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&crate::test_support::database_url())
+            .expect("construct lazy pool");
+        Db::from_pool(pool)
+    }
+
+    /// A scope of the wrong kind or community is refused before any statement
+    /// runs, so no database is needed to pin it.
+    #[tokio::test]
+    async fn event_reads_reject_a_scope_that_does_not_fit() {
+        let db = lazy_db();
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let other = CommunityId::from_uuid(Uuid::new_v4());
+        let query = EventQuery::for_community(community);
+
+        let err = db
+            .query_events(Scope::Home(other), &query)
+            .await
+            .expect_err("community mismatch");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .count_events(Scope::Fleet, &query)
+            .await
+            .expect_err("fleet scope has no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .get_event_by_id(Scope::Fleet, &[0u8; 32])
+            .await
+            .expect_err("fleet scope has no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
 mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
@@ -3599,19 +3735,22 @@ mod postgres_tests {
         let mut in_channel = Vec::new();
         for (i, channel) in channels.iter().enumerate() {
             let event = mention(format!("in channel {i}"));
-            db.insert_event(community, &event, Some(*channel))
+            db.insert_event(Scope::Channel(community, *channel), &event)
                 .await
                 .expect("insert channel mention");
             in_channel.push(event.id);
         }
         let global = mention("global".into());
-        db.insert_event(community, &global, None)
+        db.insert_event(Scope::Home(community), &global)
             .await
             .expect("insert global mention");
         let outside_channel = make_test_channel(&pool, community_uuid, None).await;
-        db.insert_event(community, &mention("outside".into()), Some(outside_channel))
-            .await
-            .expect("insert out-of-scope mention");
+        db.insert_event(
+            Scope::Channel(community, outside_channel),
+            &mention("outside".into()),
+        )
+        .await
+        .expect("insert out-of-scope mention");
 
         for n in 0..=channels.len() {
             for include_global in [true, false] {
@@ -4404,9 +4543,8 @@ mod postgres_tests {
         for (i, kind) in [9, 40002, 9, 9, 9].into_iter().enumerate() {
             let ev = reply(kind, None, now + 1 + i as u64);
             db.insert_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &ev,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: ev.id.as_bytes(),
                     event_created_at: ts(&ev),
@@ -4427,9 +4565,8 @@ mod postgres_tests {
         let first = first.unwrap();
         let nested = reply(9, Some(&first), now + 10);
         db.insert_event_with_thread_metadata(
-            community,
+            Scope::Channel(community, channel),
             &nested,
-            Some(channel),
             Some(ThreadMetadataParams {
                 event_id: nested.id.as_bytes(),
                 event_created_at: ts(&nested),
@@ -4447,9 +4584,8 @@ mod postgres_tests {
         expected.push(nested.id);
         let deleted = reply(9, None, now + 11);
         db.insert_event_with_thread_metadata(
-            community,
+            Scope::Channel(community, channel),
             &deleted,
-            Some(channel),
             Some(ThreadMetadataParams {
                 event_id: deleted.id.as_bytes(),
                 event_created_at: ts(&deleted),
@@ -4555,9 +4691,8 @@ mod postgres_tests {
             .unwrap();
         let d = reply(9, Some(&legacy), now + 15);
         db.insert_event_with_thread_metadata(
-            community,
+            Scope::Channel(community, channel),
             &d,
-            Some(channel),
             Some(ThreadMetadataParams {
                 event_id: d.id.as_bytes(),
                 event_created_at: ts(&d),
@@ -5140,7 +5275,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            community,
+            Scope::Home(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -5334,7 +5469,7 @@ mod postgres_tests {
         for i in 0..N {
             let mut tx = crate::begin_community_event_write_transaction(
                 &pool,
-                community,
+                Scope::Home(community),
                 crate::observability::WriterOperation::EventWrite,
             )
             .await
@@ -5747,17 +5882,27 @@ mod postgres_tests {
 
         for (content, offset) in [("v1", 0), ("v2", 100)] {
             assert!(
-                db.replace_parameterized_event(community, &version(content, offset), d_tag, None)
-                    .await
-                    .expect("store project version")
-                    .1
+                db.replace_parameterized_event(
+                    Scope::Home(community),
+                    &version(content, offset),
+                    d_tag
+                )
+                .await
+                .expect("store project version")
+                .1
             );
         }
 
         // Tombstone timestamped between V1 and V2: it authorizes deleting V1,
         // never the newer head that replaced it.
         let stale_deleted = db
-            .soft_delete_by_coordinate(community, kind, &pubkey, d_tag, (base + 50) as i64)
+            .soft_delete_by_coordinate(
+                Scope::Home(community),
+                kind,
+                &pubkey,
+                d_tag,
+                (base + 50) as i64,
+            )
             .await
             .expect("stale coordinate delete");
         assert!(
@@ -5784,7 +5929,13 @@ mod postgres_tests {
 
         // A tombstone at or after the head's own timestamp still deletes it.
         let current_deleted = db
-            .soft_delete_by_coordinate(community, kind, &pubkey, d_tag, (base + 100) as i64)
+            .soft_delete_by_coordinate(
+                Scope::Home(community),
+                kind,
+                &pubkey,
+                d_tag,
+                (base + 100) as i64,
+            )
             .await
             .expect("current coordinate delete");
         assert!(
@@ -5833,7 +5984,7 @@ mod postgres_tests {
         let db = Db::from_pool(pool);
         let links = {
             let _guard = metrics::set_default_local_recorder(&recorder);
-            db.huddle_started_links(community, &[parent], &[session])
+            db.huddle_started_links(Scope::Channels(community, vec![parent]), &[session])
                 .await
         }
         .expect("batch huddle links");
@@ -5866,10 +6017,7 @@ mod postgres_tests {
         assert_eq!(
             counters,
             [
-                (
-                    ("buzz_db_pool_acquire_started_total".to_owned(), None),
-                    1,
-                ),
+                (("buzz_db_pool_acquire_started_total".to_owned(), None), 1,),
                 (
                     (
                         "buzz_db_pool_acquire_attempts_total".to_owned(),
@@ -5969,7 +6117,7 @@ mod postgres_tests {
         // Open the join transaction and acquire FOR SHARE.
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            community_id,
+            Scope::Home(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -6899,7 +7047,7 @@ mod postgres_tests {
 
         let event = make_canvas_event_at(canvas_base, "# Untagged", 1000);
         let write_task = tokio::spawn(async move {
-            db.insert_event_with_thread_metadata(community, &event, Some(channel), None)
+            db.insert_event_with_thread_metadata(Scope::Channel(community, channel), &event, None)
                 .await
         });
 
@@ -7052,7 +7200,7 @@ mod postgres_tests {
         let event = make_mentioning_event(&mentioned.public_key().to_hex());
 
         let error = db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect_err("mention-indexing failure must fail the whole event insert");
         assert!(
@@ -7083,7 +7231,7 @@ mod postgres_tests {
         let event = make_mentioning_event(&mentioned.public_key().to_hex());
 
         let (stored, was_inserted) = db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert event with mention");
         assert!(was_inserted);
@@ -7125,9 +7273,8 @@ mod postgres_tests {
 
         let error = db
             .insert_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &event,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: event.id.as_bytes(),
                     event_created_at: event_ts,
@@ -7212,7 +7359,7 @@ mod postgres_tests {
         let channel = make_test_channel(&pool, community_uuid, None).await;
 
         let reaction = make_event_with_kind_and_tags(7, vec![]);
-        db.insert_event(community, &reaction, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &reaction)
             .await
             .expect("insert reaction");
         let deletion = deletion_of(&reaction);
@@ -7243,9 +7390,8 @@ mod postgres_tests {
 
         let error = db
             .insert_deletion_event(
-                community,
+                Scope::Channel(community, channel),
                 &deletion,
-                Some(channel),
                 None,
                 &targets,
                 &nostr::Keys::generate(),
@@ -7274,9 +7420,8 @@ mod postgres_tests {
             .expect("remove failure injection");
         let (_, inserted, deleted, _) = db
             .insert_deletion_event(
-                community,
+                Scope::Channel(community, channel),
                 &deletion,
-                Some(channel),
                 None,
                 &targets,
                 &nostr::Keys::generate(),
@@ -7302,12 +7447,12 @@ mod postgres_tests {
         let channel = make_test_channel(&pool, community_uuid, None).await;
 
         let reaction = make_event_with_kind_and_tags(7, vec![]);
-        db.insert_event(community, &reaction, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &reaction)
             .await
             .expect("insert reaction");
         // A deletion stored by a write that never soft-deleted its target.
         let deletion = deletion_of(&reaction);
-        db.insert_event(community, &deletion, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &deletion)
             .await
             .expect("insert torn deletion");
         let targets = [DeletionTarget {
@@ -7320,9 +7465,8 @@ mod postgres_tests {
 
         let (_, inserted, deleted, _) = db
             .insert_deletion_event(
-                community,
+                Scope::Channel(community, channel),
                 &deletion,
-                Some(channel),
                 None,
                 &targets,
                 &nostr::Keys::generate(),
@@ -7343,9 +7487,8 @@ mod postgres_tests {
 
         let (_, inserted, deleted, _) = db
             .insert_deletion_event(
-                community,
+                Scope::Channel(community, channel),
                 &deletion,
-                Some(channel),
                 None,
                 &targets,
                 &nostr::Keys::generate(),
@@ -7372,9 +7515,8 @@ mod postgres_tests {
 
         let (stored, was_inserted) = db
             .insert_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &event,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: event.id.as_bytes(),
                     event_created_at: event_ts,

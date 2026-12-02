@@ -1,6 +1,7 @@
 // Exercises the production HTTP router and ingest gates for artifacts.
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
+use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -162,7 +163,11 @@ async fn project_filter_survives_artifact_query_hook() {
         // Newer, unbound: `buzz-channel` and the wanted id sit in an unrelated tag.
         let decoy = event(&["x", "buzz-channel", &home], now);
         for e in [&bound, &decoy] {
-            f.state.db.insert_event(f.community, e, None).await.unwrap();
+            f.state
+                .db
+                .insert_event(Scope::Home(f.community), e)
+                .await
+                .unwrap();
         }
         let filter = json!([{"kinds":[kind],"#buzz-channel":[f.home],"limit":1}]);
         let (status, body) = f.request("/query", filter.clone()).await;
@@ -192,7 +197,7 @@ async fn count_honors_buzz_channel_filter() {
             .unwrap();
         f.state
             .db
-            .insert_event(f.community, &event, Some(f.home))
+            .insert_event(Scope::Channel(f.community, f.home), &event)
             .await
             .unwrap();
     }
@@ -276,7 +281,12 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
         f.community,
     )
     .await;
-    let replay = f.state.db.query_events(&query).await.unwrap();
+    let replay = f
+        .state
+        .db
+        .query_events(Scope::Home(query.community_id), &query)
+        .await
+        .unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].event.id, delete.id);
     for path in ["/query", "/count"] {

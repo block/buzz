@@ -208,7 +208,7 @@ pub async fn accept_lease_event(
     let author = event.pubkey.as_bytes();
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        community,
+        crate::Scope::Home(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1658,6 +1658,7 @@ mod delivery_postgres_tests;
 mod postgres_tests {
     use super::*;
     use crate::migration;
+    use crate::Scope;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1690,7 +1691,9 @@ mod postgres_tests {
         })
         .await
         .expect("connect application writer");
-        let result = db.insert_event(community, event, channel).await;
+        let result = db
+            .insert_event(Scope::channel_or_home(community, channel), event)
+            .await;
         db.push_enqueue
             .as_ref()
             .expect("enabled producer")

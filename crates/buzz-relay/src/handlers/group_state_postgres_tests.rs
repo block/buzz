@@ -83,12 +83,15 @@ pub(crate) async fn group_state_tags(
 ) -> Vec<Vec<String>> {
     let events = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query group state");
     let event = events
@@ -571,12 +574,15 @@ async fn racing_creates_resolve_to_the_same_oldest_channel() {
     for id in [first, second] {
         let stored = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(id.to_string()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                buzz_db::Scope::Home(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(id.to_string()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .expect("query 39000");
         let event = stored.into_iter().next().expect("39000").event;
@@ -691,12 +697,15 @@ pub(crate) async fn metadata_event_id(
 ) -> String {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![39000]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![39000]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query 39000")
         .first()
@@ -923,7 +932,10 @@ async fn create_without_h_tag_is_refused_before_it_is_stored() {
     assert!(
         state
             .db
-            .get_event_by_id(tenant.community(), event_id.as_bytes())
+            .get_event_by_id(
+                buzz_db::Scope::Home(tenant.community()),
+                event_id.as_bytes()
+            )
             .await
             .unwrap()
             .is_none(),
@@ -1152,7 +1164,10 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     assert!(
         state
             .db
-            .replace_addressable_event(tenant.community(), &pinned, Some(channel_id))
+            .replace_addressable_event(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &pinned
+            )
             .await
             .expect("store pinned kind:39000")
             .1

@@ -41,6 +41,7 @@
 //! | pubkey | ban, timeout, dismiss, escalate |
 //! | blob   | dismiss, escalate |
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -841,7 +842,7 @@ async fn run_atomic_mutation(
                 .ok_or_else(|| anyhow::anyhow!("delete requires target_event_id"))?;
             let meta = state
                 .db
-                .get_thread_metadata_by_event(ctx.community_id, target)
+                .get_thread_metadata_by_event(Scope::Home(ctx.community_id), target)
                 .await
                 .map_err(|e| anyhow::anyhow!("thread metadata lookup failed: {e}"))?;
             let parent_id = meta.as_ref().and_then(|m| m.parent_event_id.clone());

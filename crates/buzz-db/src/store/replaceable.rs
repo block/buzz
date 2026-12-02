@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::observability::{self, LockType, TransactionOperation};
 use crate::CommunityTx;
-use crate::{Db, DbError, Result};
+use crate::{Db, DbError, Result, Scope};
 
 /// Result category for a parameterized-replaceable event write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -611,16 +611,19 @@ impl Db {
     /// Same-second ties are broken by lowest event `id` (NIP-16 deterministic ordering).
     /// Returns `(event, false)` for stale writes and duplicate IDs — callers should
     /// skip fan-out/dispatch when `was_inserted` is false.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel coordinate, [`Scope::Home`] for
+    /// a coordinate with no channel.
     #[datastore_span(name = "replace_addressable_event", system = "postgresql")]
     pub async fn replace_addressable_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            community_id,
+            scope,
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -656,18 +659,21 @@ impl Db {
     /// of one coordinate each see the previous writer's event and can stamp
     /// theirs strictly later. The built event must be signed by `pubkey` and
     /// have `kind`. Otherwise as [`Db::replace_addressable_event`].
+    ///
+    /// Scope: [`Scope::Channel`] for a channel coordinate, [`Scope::Home`] for
+    /// a coordinate with no channel.
     #[datastore_span(name = "replace_addressable_event_after_head", system = "postgresql")]
     pub async fn replace_addressable_event_after_head(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         kind: i32,
         pubkey: &[u8],
-        channel_id: Option<Uuid>,
         build: impl FnOnce(Option<u64>) -> Result<nostr::Event> + Send,
     ) -> Result<(StoredEvent, bool)> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            community_id,
+            scope,
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -722,14 +728,23 @@ impl Db {
     /// savepoint and the caller's transaction stays usable. This future is not
     /// cancel-safe: if it is dropped before completing, drop the transaction
     /// too rather than continuing to write on it.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel coordinate, [`Scope::Home`] for
+    /// a coordinate with no channel. Its community must be the transaction's.
     pub async fn replace_parameterized_event_in_transaction(
         &self,
+        scope: Scope,
         tx: &mut CommunityTx,
         event: &nostr::Event,
         d_tag: &str,
-        channel_id: Option<Uuid>,
         precondition: ParameterizedReplacePrecondition<'_>,
     ) -> Result<ParameterizedReplaceResult> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
+        if community_id != tx.community() {
+            return Err(DbError::InvalidData(format!(
+                "transaction is for another community than its scope {scope:?}"
+            )));
+        }
         replace_parameterized_event_in_transaction_impl(tx, event, d_tag, channel_id, precondition)
             .await
     }
@@ -738,17 +753,20 @@ impl Db {
     ///
     /// Replacement keys on `(kind, pubkey, d_tag)` across channels. The
     /// highest timestamp wins; same-second ties use the lowest event ID.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
+    /// event with no channel. The key spans channels, so this is a remaining
+    /// cross-scope write.
     #[datastore_span(name = "replace_parameterized_event", system = "postgresql")]
     pub async fn replace_parameterized_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
         d_tag: &str,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            community_id,
+            scope.clone(),
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -759,10 +777,10 @@ impl Db {
             .observe(async {
                 let result = self
                     .replace_parameterized_event_in_transaction(
+                        scope.clone(),
                         &mut tx,
                         event,
                         d_tag,
-                        channel_id,
                         ParameterizedReplacePrecondition::Unconditional,
                     )
                     .await?;
@@ -890,7 +908,7 @@ mod postgres_tests {
             .custom_created_at(Timestamp::from(base))
             .sign_with_keys(&keys)
             .expect("sign old");
-        db.replace_addressable_event(community, &old, Some(channel))
+        db.replace_addressable_event(Scope::Channel(community, channel), &old)
             .await
             .expect("insert old roster");
 
@@ -916,7 +934,7 @@ mod postgres_tests {
             .sign_with_keys(&keys)
             .expect("sign new");
         let error = db
-            .replace_addressable_event(community, &new, Some(channel))
+            .replace_addressable_event(Scope::Channel(community, channel), &new)
             .await
             .expect_err("mention failure must fail replacement");
         assert!(error.to_string().contains("injected mention failure"));
@@ -1004,7 +1022,7 @@ mod postgres_tests {
             (&in_b, Some(channel_b)),
         ] {
             assert!(
-                db.replace_addressable_event(community, event, channel)
+                db.replace_addressable_event(Scope::channel_or_home(community, channel), event)
                     .await
                     .expect("insert head")
                     .1,
@@ -1014,7 +1032,7 @@ mod postgres_tests {
         assert!(live(&global).await && live(&in_a).await && live(&in_b).await);
 
         let newer_a = version(3, "a2");
-        db.replace_addressable_event(community, &newer_a, Some(channel_a))
+        db.replace_addressable_event(Scope::Channel(community, channel_a), &newer_a)
             .await
             .expect("replace in channel a");
         assert!(!live(&in_a).await, "channel a's old head is superseded");
@@ -1026,7 +1044,7 @@ mod postgres_tests {
         // b's newest head (offset 2) must not make this channel-less write stale.
         let newer_global = version(1, "global2");
         assert!(
-            db.replace_addressable_event(community, &newer_global, None)
+            db.replace_addressable_event(Scope::Home(community), &newer_global)
                 .await
                 .expect("replace global")
                 .1,
@@ -1361,14 +1379,17 @@ mod postgres_tests {
                             inserted
                         }
                         Path::Addressable(channel_id) => {
-                            db.replace_addressable_event(community, &event, *channel_id)
-                                .await
-                                .expect("replace addressable")
-                                .1
+                            db.replace_addressable_event(
+                                Scope::channel_or_home(community, *channel_id),
+                                &event,
+                            )
+                            .await
+                            .expect("replace addressable")
+                            .1
                         }
                         Path::Parameterized => {
                             let d_tag = d_tag.expect("parameterized d tag");
-                            db.replace_parameterized_event(community, &event, &d_tag, None)
+                            db.replace_parameterized_event(Scope::Home(community), &event, &d_tag)
                                 .await
                                 .expect("replace parameterized")
                                 .1
@@ -1440,13 +1461,13 @@ mod postgres_tests {
             .expect("sign new");
 
         assert!(
-            db.replace_parameterized_event(community, &old, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                 .await
                 .expect("insert old")
                 .1
         );
         assert!(
-            db.replace_parameterized_event(community, &new, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &new, &d_tag)
                 .await
                 .expect("replace with new")
                 .1
@@ -1481,7 +1502,7 @@ mod postgres_tests {
         // may come back: the watermark holds the deleted head's (created_at, id).
         for (label, replay) in [("old", &old), ("deleted head", &new)] {
             assert!(
-                !db.replace_parameterized_event(community, replay, &d_tag, None)
+                !db.replace_parameterized_event(Scope::Home(community), replay, &d_tag)
                     .await
                     .expect("replay")
                     .1,
@@ -1550,7 +1571,7 @@ mod postgres_tests {
             let (old, new) = (version(0, "old"), version(1, "new"));
             for ev in [&old, &new] {
                 assert!(
-                    db.replace_parameterized_event(community, ev, &d_tag, None)
+                    db.replace_parameterized_event(Scope::Home(community), ev, &d_tag)
                         .await
                         .expect("publish")
                         .1
@@ -1562,7 +1583,7 @@ mod postgres_tests {
                 "{t}: only a conforming replaced record is purged"
             );
             assert!(
-                !db.replace_parameterized_event(community, &old, &d_tag, None)
+                !db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                     .await
                     .expect("stale replay")
                     .1,
@@ -1655,7 +1676,7 @@ mod postgres_tests {
             .sign_with_keys(&keys)
             .expect("sign addressable event");
         let addressable_error = db
-            .replace_addressable_event(community, &addressable, None)
+            .replace_addressable_event(Scope::Home(community), &addressable)
             .await
             .expect_err("fenced community must reject addressable replacement");
         assert!(
@@ -1673,7 +1694,7 @@ mod postgres_tests {
         .sign_with_keys(&keys)
         .expect("sign parameterized event");
         let parameterized_error = db
-            .replace_parameterized_event(community, &parameterized, &d_tag, None)
+            .replace_parameterized_event(Scope::Home(community), &parameterized, &d_tag)
             .await
             .expect_err("fenced community must reject parameterized replacement");
         assert!(
@@ -1703,22 +1724,22 @@ mod postgres_tests {
         let new = event("new", base + 1);
 
         assert!(
-            db.replace_parameterized_event(community, &old, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                 .await
                 .expect("insert old head")
                 .1
         );
 
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin replacement tx");
         let outcome = db
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &new,
                 &d_tag,
-                None,
                 replaceable::ParameterizedReplacePrecondition::ExpectedRevision(
                     old.id.as_bytes().as_slice(),
                 ),
@@ -1745,15 +1766,15 @@ mod postgres_tests {
         assert_eq!(live_id, old.id.as_bytes().to_vec());
 
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin stale revision tx");
         let mismatch = db
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &new,
                 &d_tag,
-                None,
                 replaceable::ParameterizedReplacePrecondition::ExpectedRevision(
                     [0x42; 32].as_slice(),
                 ),
@@ -1778,15 +1799,15 @@ mod postgres_tests {
         .sign_with_keys(&keys)
         .expect("sign missing project");
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin missing revision tx");
         let missing_result = db
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &missing,
                 &missing_d_tag,
-                None,
                 replaceable::ParameterizedReplacePrecondition::ExpectedRevision(
                     [0x24; 32].as_slice(),
                 ),
@@ -1831,7 +1852,7 @@ mod postgres_tests {
             .expect("sign new project");
 
         assert!(
-            db.replace_parameterized_event(community, &old, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                 .await
                 .expect("insert old project")
                 .1
@@ -1853,15 +1874,15 @@ mod postgres_tests {
         .expect("install failure injection");
 
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin caller transaction");
         let error = db
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &new,
                 &d_tag,
-                None,
                 replaceable::ParameterizedReplacePrecondition::Unconditional,
             )
             .await
@@ -1918,7 +1939,7 @@ mod postgres_tests {
         let duplicate = event("soft-deleted-duplicate", base + 1);
 
         assert!(
-            db.replace_parameterized_event(community, &duplicate, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &duplicate, &d_tag)
                 .await
                 .expect("insert future duplicate")
                 .1
@@ -1931,7 +1952,7 @@ mod postgres_tests {
             .expect("soft-delete duplicate row");
 
         let mut seed_tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin seed transaction");
         let (_, was_inserted) = event::insert_event_in_transaction(&mut seed_tx, &old, None)
@@ -1941,15 +1962,15 @@ mod postgres_tests {
         seed_tx.commit().await.expect("commit older live head");
 
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(Scope::Home(community))
             .await
             .expect("begin caller transaction");
         let result = db
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &duplicate,
                 &d_tag,
-                None,
                 replaceable::ParameterizedReplacePrecondition::Unconditional,
             )
             .await
@@ -2000,8 +2021,8 @@ mod postgres_tests {
         };
 
         let (first_result, second_result) = tokio::join!(
-            db.replace_parameterized_event(community, &first, &d_tag, None),
-            db.replace_parameterized_event(community, &second, &d_tag, None),
+            db.replace_parameterized_event(Scope::Home(community), &first, &d_tag),
+            db.replace_parameterized_event(Scope::Home(community), &second, &d_tag),
         );
         let first_inserted = first_result.expect("first concurrent writer").1;
         let second_inserted = second_result.expect("second concurrent writer").1;
@@ -2024,7 +2045,7 @@ mod postgres_tests {
         assert_eq!(live_ids, vec![expected.id.as_bytes().to_vec()]);
 
         assert!(
-            !db.replace_parameterized_event(community, expected, &d_tag, None)
+            !db.replace_parameterized_event(Scope::Home(community), expected, &d_tag)
                 .await
                 .expect("replay winning event")
                 .1,
@@ -2032,7 +2053,7 @@ mod postgres_tests {
         );
         let stale = event("stale", created_at.saturating_sub(1));
         assert!(
-            !db.replace_parameterized_event(community, &stale, &d_tag, None)
+            !db.replace_parameterized_event(Scope::Home(community), &stale, &d_tag)
                 .await
                 .expect("submit stale event")
                 .1,
@@ -2064,7 +2085,7 @@ mod postgres_tests {
             .sign_with_keys(&keys)
             .expect("sign mesh status");
             assert!(
-                db.replace_parameterized_event(community, &event, d_tag, None)
+                db.replace_parameterized_event(Scope::Home(community), &event, d_tag)
                     .await
                     .expect("replace mesh status")
                     .1
@@ -2140,13 +2161,13 @@ mod postgres_tests {
             .expect("sign new event");
 
             assert!(
-                db.replace_parameterized_event(community, &old, &d_tag, None)
+                db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                     .await
                     .expect("insert old event")
                     .1
             );
             assert!(
-                db.replace_parameterized_event(community, &new, &d_tag, None)
+                db.replace_parameterized_event(Scope::Home(community), &new, &d_tag)
                     .await
                     .expect("replace with new event")
                     .1
@@ -2236,7 +2257,7 @@ mod postgres_tests {
             let new = sign("new", new_tags(&d_tag), base + 1);
 
             assert!(
-                db.replace_parameterized_event(community, &old, &d_tag, None)
+                db.replace_parameterized_event(Scope::Home(community), &old, &d_tag)
                     .await
                     .expect("insert old")
                     .1,
@@ -2255,7 +2276,7 @@ mod postgres_tests {
             .await
             .expect("index mention");
             assert!(
-                db.replace_parameterized_event(community, &new, &d_tag, None)
+                db.replace_parameterized_event(Scope::Home(community), &new, &d_tag)
                     .await
                     .expect("replace")
                     .1,
@@ -2515,7 +2536,7 @@ mod postgres_tests {
                     .sign_with_keys(&keys)
                     .expect("sign event");
                 assert!(
-                    db.replace_parameterized_event(community, &event, &d_tag, None)
+                    db.replace_parameterized_event(Scope::Home(community), &event, &d_tag)
                         .await
                         .expect("store event")
                         .1,
@@ -2586,7 +2607,7 @@ mod postgres_tests {
                 let delete = || async {
                     match mode {
                         Delete::Replace => {
-                            db.replace_parameterized_event(community, &newer, &d_tag, None)
+                            db.replace_parameterized_event(Scope::Home(community), &newer, &d_tag)
                                 .await
                                 .expect("replace")
                                 .1
@@ -2690,7 +2711,7 @@ mod postgres_tests {
         .sign_with_keys(&keys)
         .expect("sign old head");
         assert!(
-            db.replace_parameterized_event(community, &old_head, &d_tag, None)
+            db.replace_parameterized_event(Scope::Home(community), &old_head, &d_tag)
                 .await
                 .expect("store old head")
                 .1

@@ -1,5 +1,6 @@
 //! A removal's receipt, membership write and publication must agree.
 
+use buzz_db::Scope;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,7 +129,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     );
     assert!(state
         .db
-        .get_event_by_id(community, &removal.id.to_bytes())
+        .get_event_by_id(Scope::Home(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_none());
@@ -162,7 +163,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         .is_none());
     assert!(state
         .db
-        .get_event_by_id(community, &removal.id.to_bytes())
+        .get_event_by_id(Scope::Home(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_some());

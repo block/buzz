@@ -28,7 +28,9 @@ fn request(filters: &[Value]) -> Result<(Uuid, EventId), &'static str> {
             json!({"kinds":buzz_core::media::EDIT_GOVERNED_KINDS, "ids":[target.to_hex()], "#h":[channel.to_string()], "effective_edit":1, "consistency":"strong"}),
         ]
     {
-        return Err("effective_edit requires one exact version-1 original-message filter with strong consistency");
+        return Err(
+            "effective_edit requires one exact version-1 original-message filter with strong consistency",
+        );
     }
     Ok((channel, target))
 }

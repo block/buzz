@@ -1,6 +1,7 @@
 //! Postgres-backed tests for kind 5 / 9005 deletions of `e` targets: the
 //! deletion and its target's soft-delete commit together, or not at all.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -156,7 +157,7 @@ async fn resent_deletion_repairs_a_live_target() {
         let deletion = deletion(kind, &owner, channel_id, &target);
         state
             .db
-            .insert_event(tenant.community(), &deletion, Some(channel_id))
+            .insert_event(Scope::Channel(tenant.community(), channel_id), &deletion)
             .await
             .expect("store a torn deletion");
         assert_eq!(row_state(&state, &tenant, &target).await, (true, false));

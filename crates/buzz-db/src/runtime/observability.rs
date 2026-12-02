@@ -655,6 +655,7 @@ mod tests {
         refresh_pool_waiters, LockType, Outcome, PoolAcquireAttempt, PoolOperation,
         ReaderOperation, TransactionOperation, TransactionTimer, WriterOperation,
     };
+    use crate::Scope;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Barrier};
@@ -1609,9 +1610,11 @@ mod tests {
             .get_agent_channel_policy(test_scope, &[15; 32])
             .await;
         let _ = writer_db
-            .get_thread_metadata_by_event(test_scope, &[10; 32])
+            .get_thread_metadata_by_event(Scope::Home(test_scope), &[10; 32])
             .await;
-        let _ = writer_db.get_thread_summary(test_scope, &[16; 32]).await;
+        let _ = writer_db
+            .get_thread_summary(Scope::Home(test_scope), &[16; 32])
+            .await;
         let _ = writer_db
             .get_channel_for_event_write(test_scope, Uuid::new_v4())
             .await;
@@ -1623,22 +1626,31 @@ mod tests {
             .await;
         let _ = writer_db
             .huddle_started_link_exists_for_event_write(
-                test_scope,
-                Uuid::new_v4(),
+                Scope::Channel(test_scope, Uuid::new_v4()),
                 Uuid::new_v4(),
                 &[12; 32],
             )
             .await;
         let _ = writer_db
-            .huddle_started_link_exists(test_scope, Uuid::new_v4(), Uuid::new_v4(), &[13; 32])
+            .huddle_started_link_exists(
+                Scope::Channel(test_scope, Uuid::new_v4()),
+                Uuid::new_v4(),
+                &[13; 32],
+            )
             .await;
         let _ = writer_db.list_archived(test_scope).await;
         let _ = writer_db
-            .query_events_routed("pool_operation_matrix_writer", &query)
+            .query_events_routed(
+                Scope::Home(query.community_id),
+                "pool_operation_matrix_writer",
+                &query,
+            )
             .await;
         // The scope is not a live community, so admission rejects it after the
         // writer acquisition has been attributed to `event_write`.
-        let _ = writer_db.begin_event_write_transaction(test_scope).await;
+        let _ = writer_db
+            .begin_event_write_transaction(Scope::Home(test_scope))
+            .await;
         let _ = writer_db
             .with_inactive_community_fence(test_scope, |_| ())
             .await;
@@ -1648,7 +1660,11 @@ mod tests {
         let _ = deletion_store.serving_lease_stats().await;
         let _ = routed_db.is_relay_member(test_scope, &"a".repeat(64)).await;
         let _ = routed_db
-            .query_events_routed("pool_operation_matrix_reader", &query)
+            .query_events_routed(
+                Scope::Home(query.community_id),
+                "pool_operation_matrix_reader",
+                &query,
+            )
             .await;
         routed_db.refresh_pool_waiter_metrics();
 
