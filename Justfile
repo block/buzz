@@ -457,6 +457,10 @@ test-unit:
         # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
         cargo nextest run -p buzz-feature-flags --features launchdarkly
         cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
+        # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
+        # feature; keep checking `buzz-workflow` without `reqwest` so its
+        # `#[cfg(not(feature = "reqwest"))]` arms stay compiled in CI.
+        cargo check -p buzz-workflow --lib --tests
         # nextest does not run doctests; keep sealed-authority / AdmittedTx
         # compile_fail doctests covered here.
         cargo test -p buzz-auth --doc
