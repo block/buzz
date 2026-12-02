@@ -1229,6 +1229,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
         None => {
             let (parent_root, root_created, depth) = derive_ancestry_from_parent_tags(
                 community_id,
+                channel_id,
                 &parent_event.event,
                 &parent_bytes,
                 parent_created,
@@ -1279,6 +1280,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
 /// diverge. Returns `(root_event_id, root_event_created_at, depth)`.
 async fn derive_ancestry_from_parent_tags(
     community_id: CommunityId,
+    channel_id: Uuid,
     parent_event: &Event,
     parent_bytes: &[u8],
     parent_created: chrono::DateTime<Utc>,
@@ -1298,7 +1300,10 @@ async fn derive_ancestry_from_parent_tags(
     } else {
         let root_created = if let Ok(Some(root_ev)) = state
             .db
-            .get_event_by_id_for_event_write(buzz_db::Scope::Home(community_id), &parent_root)
+            .get_event_by_id_for_event_write(
+                buzz_db::Scope::Channel(community_id, channel_id),
+                &parent_root,
+            )
             .await
         {
             chrono::DateTime::from_timestamp(root_ev.event.created_at.as_secs() as i64, 0)
@@ -1422,6 +1427,7 @@ pub(crate) async fn resolve_relay_reply_thread_meta(
         None => {
             derive_ancestry_from_parent_tags(
                 community_id,
+                channel_id,
                 &parent_event.event,
                 &parent_bytes,
                 parent_created,
@@ -2684,12 +2690,13 @@ async fn ingest_event_inner(
     }
     let event = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
 
+    let artifact_channel = extract_channel_id(&event);
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT
         && event.pubkey == *auth.pubkey()
         && state
             .db
             .artifact_accepted(
-                buzz_db::Scope::Home(tenant.community()),
+                buzz_db::Scope::channel_or_home(tenant.community(), artifact_channel),
                 event.id.as_bytes(),
             )
             .await
@@ -2700,7 +2707,7 @@ async fn ingest_event_inner(
             TraceAction::WriteDuplicate {
                 msg_id: msg_id_label(event.id.as_bytes()),
                 channel: channel_label(
-                    extract_channel_id(&event)
+                    artifact_channel
                         .ok_or_else(|| IngestError::Rejected("invalid: missing home".into()))?,
                 ),
                 claimed_community: claimed_community_from_event(&event),
