@@ -12,7 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 
 
@@ -26,6 +25,8 @@ members = ["buzz-db", "buzz-push-gateway", "app"]
 [workspace.dependencies]
 sqlx = { version = "0.9" }
 db_driver = { package = "sqlx", version = "0.9" }
+buzz-db = { path = "buzz-db" }
+buzz-db-test = { package = "buzz-db", path = "buzz-db", features = ["test-support"] }
 """
 
 
@@ -48,7 +49,10 @@ class SqlxBoundaryTests(unittest.TestCase):
         an `app` crate whose dependency sections are `app`. `extra` maps more
         crate directories to their manifests."""
         crates = {
-            "buzz-db": manifest("buzz-db", "[dependencies]\nsqlx = { workspace = true }"),
+            "buzz-db": manifest(
+                "buzz-db",
+                "[dependencies]\nsqlx = { workspace = true }\n\n[features]\ntest-support = []",
+            ),
             "buzz-push-gateway": manifest(
                 "buzz-push-gateway", "[dependencies]\nsqlx = { workspace = true }"
             ),
@@ -136,9 +140,39 @@ class SqlxBoundaryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("hidden [dependencies] sqlx", result.stderr)
 
+    def test_buzz_db_test_support_outside_dev_dependencies_fails(self):
+        cases = [
+            (
+                "direct",
+                '[dependencies]\nbuzz-db = { workspace = true, features = ["test-support"] }',
+                "[dependencies] buzz-db (test-support feature)",
+            ),
+            (
+                "inherited",
+                "[dependencies]\nbuzz-db-test = { workspace = true }",
+                "[dependencies] buzz-db-test (test-support feature)",
+            ),
+            (
+                "build dependency",
+                '[build-dependencies]\nbuzz-db = { workspace = true, features = ["test-support"] }',
+                "[build-dependencies] buzz-db (test-support feature)",
+            ),
+        ]
+        for name, sections, diagnostic in cases:
+            with self.subTest(name=name):
+                result = self.workspace(sections)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"app {diagnostic}", result.stderr)
+
     def test_dev_dependency_passes(self):
-        result = self.workspace("[dev-dependencies]\nsqlx = { workspace = true }")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for sections in [
+            "[dev-dependencies]\nsqlx = { workspace = true }",
+            '[dependencies]\nbuzz-db = { workspace = true }\n\n'
+            '[dev-dependencies]\nbuzz-db = { workspace = true, features = ["test-support"] }',
+        ]:
+            with self.subTest(sections=sections):
+                result = self.workspace(sections)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

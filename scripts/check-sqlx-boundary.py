@@ -2,7 +2,9 @@
 """Fail when a workspace crate other than buzz-db depends on SQLx.
 
 Every crate reaches Postgres only through `buzz-db` (see ARCHITECTURE.md), so
-only `buzz-db` may depend on SQLx in its normal or build dependencies.
+only `buzz-db` may depend on SQLx in its normal or build dependencies. For the
+same reason, no crate may turn on the `buzz-db` `test-support` feature, which
+exposes the raw pool, outside `[dev-dependencies]`.
 
 Cargo resolves the workspace (`cargo metadata --no-deps`), so the check sees
 what Cargo builds: implicit members (path dependencies inside the workspace),
@@ -56,13 +58,19 @@ def violations(packages: list[dict]) -> list[str]:
         for dependency in package["dependencies"]:
             # `name` is the package Cargo builds; `rename` is the key the
             # manifest uses for it.
-            if dependency["kind"] not in SECTIONS or not is_sqlx(dependency["name"]):
+            if dependency["kind"] not in SECTIONS:
+                continue
+            if is_sqlx(dependency["name"]):
+                problem = ""
+            elif dependency["name"] == "buzz-db" and "test-support" in dependency["features"]:
+                problem = " (test-support feature)"
+            else:
                 continue
             section = SECTIONS[dependency["kind"]]
             if dependency["target"]:
                 section = f"target.{dependency['target']}.{section}"
             key = dependency["rename"] or dependency["name"]
-            found.append(f"{package['name']} [{section}] {key}")
+            found.append(f"{package['name']} [{section}] {key}{problem}")
     return found
 
 
@@ -74,7 +82,11 @@ if __name__ == "__main__":
         sys.exit(f"SQLx boundary check could not read the workspace:\n{error.stderr}")
     if found:
         sys.exit(
-            "SQLx boundary check failed: only buzz-db may depend on sqlx outside "
-            "[dev-dependencies]. Add a buzz-db method instead.\n  " + "\n  ".join(found)
+            "SQLx boundary check failed: only buzz-db may depend on sqlx, and no crate "
+            "may turn on buzz-db's test-support feature, outside [dev-dependencies]. "
+            "Add a buzz-db method instead.\n  " + "\n  ".join(found)
         )
-    print("Only buzz-db (and the separate push gateway) depend on SQLx outside tests")
+    print(
+        "Only buzz-db (and the separate push gateway) depend on SQLx, and no crate "
+        "turns on buzz-db test-support, outside tests"
+    )
