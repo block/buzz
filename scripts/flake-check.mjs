@@ -109,6 +109,7 @@ export const infraTest = (binaryName, name) =>
 // `#[cfg(feature = …)]` is listed only in its graph, and one listed in several
 // can compile differently in each (`#[cfg(not(feature = …))]` arms).
 export const rustFeatureGraphs = {
+  "buzz-core": [{ features: [] }, { features: ["http-client"] }],
   "buzz-feature-flags": [{ features: ["launchdarkly"] }],
   "buzz-push-gateway": [
     { features: [] },

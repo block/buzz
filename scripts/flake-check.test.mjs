@@ -454,6 +454,7 @@ test("Rust files build only the targets they can be part of, merged per package 
       "crates/buzz-feature-flags/src/launchdarkly.rs::tests::a",
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
+      "crates/buzz-audit/src/lib.rs::tests::c",
       "desktop/src-tauri/src/lib.rs::tests::d",
       "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::e",
     ].map((entry) => graphs([entry])),
@@ -463,7 +464,11 @@ test("Rust files build only the targets they can be part of, merged per package 
         "-p buzz-push-gateway --lib --bins",
         "-p buzz-push-gateway --lib --bins --features personal-dev-app-attest",
       ],
-      ["-p buzz-core --lib --bins"],
+      [
+        "-p buzz-core --lib --bins",
+        "-p buzz-core --lib --bins --features http-client",
+      ],
+      ["-p buzz-audit --lib --bins"],
       [
         "-p buzz-desktop --lib --bins",
         "-p buzz-desktop --lib --features mesh-llm",

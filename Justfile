@@ -455,6 +455,7 @@ test-unit:
         # Feature-gated suites that --workspace default features do not cover.
         # buzz-feature-flags is excluded from unit-ci because --workspace
         # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
+        cargo nextest run -p buzz-core --features http-client
         cargo nextest run -p buzz-feature-flags --features launchdarkly
         cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
         # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
