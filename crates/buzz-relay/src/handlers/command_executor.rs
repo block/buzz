@@ -161,6 +161,12 @@ impl buzz_db::error::DatastoreSpanError for PersistError {
     }
 }
 
+/// The channel a command event is written to: the caller's override, else
+/// the event's `h` tag. `None` writes the event to the community's home.
+fn command_channel_id(event: &Event, channel_id_override: Option<Uuid>) -> Option<Uuid> {
+    channel_id_override.or_else(|| extract_channel_id(event))
+}
+
 #[datastore_span(name = "persist_command_event", system = "postgresql")]
 async fn persist_command_event_traced(
     db: &buzz_db::Db,
@@ -170,9 +176,9 @@ async fn persist_command_event_traced(
 ) -> Result<PersistResult, PersistError> {
     use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
 
-    let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
+    let channel_id = command_channel_id(event, channel_id_override);
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(tenant.community()))
+        .begin_event_write_transaction(Scope::channel_or_home(tenant.community(), channel_id))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -1727,6 +1733,46 @@ pub(crate) async fn resume_workflow_after_approval(
     engine
         .finalize_run(community_id, run_id, result, existing_trace)
         .await;
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    /// A channel override writes in that channel; a command with no channel
+    /// writes to the community's home.
+    #[test]
+    fn command_write_scope_follows_the_override_then_the_h_tag() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(Uuid::new_v4());
+        let keys = Keys::generate();
+        let tagged_channel = Uuid::new_v4();
+        let override_channel = Uuid::new_v4();
+        let tagged = EventBuilder::new(Kind::Custom(41010), "")
+            .tags([Tag::parse(["h", &tagged_channel.to_string()]).expect("h tag")])
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let untagged = EventBuilder::new(Kind::Custom(41010), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let scope = |event: &Event, over: Option<Uuid>| {
+            Scope::channel_or_home(community, command_channel_id(event, over))
+        };
+
+        assert_eq!(
+            scope(&untagged, Some(override_channel)),
+            Scope::Channel(community, override_channel)
+        );
+        assert_eq!(
+            scope(&tagged, Some(override_channel)),
+            Scope::Channel(community, override_channel)
+        );
+        assert_eq!(
+            scope(&tagged, None),
+            Scope::Channel(community, tagged_channel)
+        );
+        assert_eq!(scope(&untagged, None), Scope::Home(community));
+    }
 }
 
 #[cfg(test)]

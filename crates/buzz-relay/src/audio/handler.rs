@@ -3542,9 +3542,13 @@ async fn commit_participant_join(
 
     // 2. Begin a caller-owned DB transaction admitted for this community,
     //    before any channel-row or huddle-link lock below.
+    //    The join writes the 48101 to the parent and locks both channels.
     let mut tx = state
         .db
-        .begin_event_write_transaction(Scope::Home(tenant.community()))
+        .begin_event_write_transaction(Scope::Channels(
+            tenant.community(),
+            vec![parent_channel_id, channel_id],
+        ))
         .await?;
 
     // 3. Lock order. Every writer that takes more than one of a channel's

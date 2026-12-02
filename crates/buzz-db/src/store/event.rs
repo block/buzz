@@ -3535,6 +3535,34 @@ mod scope_rejection_tests {
             .expect_err("fleet scope has no community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
+
+    /// Writes refuse a scope that cannot own a row before they wait for a
+    /// connection.
+    #[tokio::test]
+    async fn event_writes_reject_a_scope_that_does_not_fit() {
+        let db = lazy_db();
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+
+        let err = db
+            .begin_event_write_transaction(Scope::Fleet)
+            .await
+            .expect_err("fleet scope has no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30023), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let err = db
+            .replace_parameterized_event(
+                Scope::User(community, keys.public_key()),
+                &event,
+                "d",
+            )
+            .await
+            .expect_err("a user scope cannot own a replaceable event");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
 }
 
 #[cfg(test)]

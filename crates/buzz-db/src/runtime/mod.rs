@@ -147,6 +147,8 @@ async fn begin_community_write_transaction_with_metric_population(
     operation: observability::WriterOperation,
     metric_population: CommunityEventWriteMetricPopulation,
 ) -> Result<CommunityTx> {
+    // Reject a scope with no community before waiting for a connection.
+    scope.community_key()?;
     let connection = match metric_population {
         CommunityEventWriteMetricPopulation::TypedOnly => {
             observability::acquire_writer(pool, operation).await?

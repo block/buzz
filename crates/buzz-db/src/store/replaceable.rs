@@ -764,6 +764,8 @@ impl Db {
         event: &nostr::Event,
         d_tag: &str,
     ) -> Result<(StoredEvent, bool)> {
+        // Reject a wrong scope kind before waiting for a connection.
+        scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
             scope.clone(),

@@ -1329,13 +1329,24 @@ const PAGE_LIMIT_MAX: u32 = buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32;
 /// The store scope of a history read, from the channel pins the query carries.
 ///
 /// One `h` channel reads [`buzz_db::Scope::Channel`]. Several `h` channels, or
-/// the viewer's readable channels, read [`buzz_db::Scope::Channels`]. A query
-/// with neither has no channel to name and reads [`buzz_db::Scope::Home`]; that
-/// is a remaining cross-scope read.
+/// the viewer's readable channels, read [`buzz_db::Scope::Channels`]. When the
+/// query also keeps channel-less rows, the list names them with
+/// [`buzz_db::HOME_CHANNEL_ID`].
+///
+/// A query with neither has no channel predicate, so it reads every channel in
+/// the community, not only channel-less rows. No scope names a whole
+/// community, so it passes [`buzz_db::Scope::Home`]. It is one of the listed
+/// cross-scope reads and moves to a narrower scope in later work.
 pub(crate) fn event_query_scope(query: &EventQuery) -> buzz_db::Scope {
     match (&query.channel_id, &query.channel_ids) {
         (Some(channel), _) => buzz_db::Scope::Channel(query.community_id, *channel),
-        (None, Some(channels)) => buzz_db::Scope::Channels(query.community_id, channels.clone()),
+        (None, Some(channels)) => {
+            let mut keys = channels.clone();
+            if query.channel_ids_include_global {
+                keys.push(buzz_db::HOME_CHANNEL_ID);
+            }
+            buzz_db::Scope::Channels(query.community_id, keys)
+        }
         (None, None) => buzz_db::Scope::Home(query.community_id),
     }
 }
@@ -2200,6 +2211,49 @@ pub(crate) fn author_only_filters_authorized(filters: &[Filter], authed_pubkey_h
 mod tests {
     use super::*;
     use nostr::{Alphabet, Filter, SingleLetterTag};
+
+    /// Each channel pin on a history query maps to the scope that names it.
+    #[test]
+    fn event_query_scope_names_every_key_the_query_reads() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let readable = uuid::Uuid::new_v4();
+        let unreadable = uuid::Uuid::new_v4();
+        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let scoped = |filter: &Filter, accessible: &[uuid::Uuid]| {
+            let mut query = EventQuery::for_community(community);
+            apply_channel_scope_to_query(&mut query, filter, None, accessible);
+            event_query_scope(&query)
+        };
+
+        // No #h, readable channels: those channels plus channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[readable]),
+            buzz_db::Scope::Channels(community, vec![readable, buzz_db::HOME_CHANNEL_ID]),
+        );
+        // No #h, nothing readable: only channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[]),
+            buzz_db::Scope::Channels(community, vec![buzz_db::HOME_CHANNEL_ID]),
+        );
+        // Explicit #h narrowed to nothing readable: no keys at all.
+        let only_unreadable = Filter::new().custom_tag(h, unreadable.to_string());
+        assert_eq!(
+            scoped(&only_unreadable, &[readable]),
+            buzz_db::Scope::Channels(community, Vec::new()),
+        );
+
+        // One pinned channel.
+        let mut query = EventQuery::for_community(community);
+        query.channel_id = Some(readable);
+        assert_eq!(
+            event_query_scope(&query),
+            buzz_db::Scope::Channel(community, readable)
+        );
+
+        // No pin at all: a listed cross-scope read, passed as Home.
+        let query = EventQuery::for_community(community);
+        assert_eq!(event_query_scope(&query), buzz_db::Scope::Home(community));
+    }
 
     fn lifecycle_conn() -> (
         ConnectionState,
