@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
     activity::{self, Cursor, Marker, Page, Row, RowKind, Select, DEFAULT_LIMIT, MAX_LIMIT},
-    personal_read::{ReadIntent, ReadTarget, MAX_INTENTS},
+    personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -54,13 +54,6 @@ fn parse_kinds(value: Option<&str>) -> Option<Vec<RowKind>> {
         .then(|| kinds.into_iter().collect())
 }
 
-fn event_id(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
-        return None;
-    }
-    hex::decode(value).ok()?.try_into().ok()
-}
-
 /// What a cursor is bound to: it continues only the listing that issued it.
 fn filter_tag(kinds: &[RowKind]) -> String {
     RowKind::ALL
@@ -86,7 +79,7 @@ fn decode_cursor(value: &str, filter: &str) -> Option<Cursor> {
         rank: parts.next()?.parse().ok()?,
         id: parts.next()?.to_owned(),
     };
-    let valid_id = Uuid::parse_str(&cursor.id).is_ok() || event_id(&cursor.id).is_some();
+    let valid_id = Uuid::parse_str(&cursor.id).is_ok() || parse_event_id(&cursor.id).is_some();
     (parts.next()? == filter && parts.next().is_none() && cursor.rank <= 2 && valid_id)
         .then_some(cursor)
 }
@@ -124,7 +117,10 @@ fn parse_mentions(query: MentionsQuery) -> Option<(activity::Query, &'static str
     let filter = if unread { "mu" } else { "m" };
     let (before, limit) = parse_page(query.before, query.limit, filter)?;
     // A mention's cursor names an event.
-    if before.as_ref().is_some_and(|c| event_id(&c.id).is_none()) {
+    if before
+        .as_ref()
+        .is_some_and(|c| parse_event_id(&c.id).is_none())
+    {
         return None;
     }
     let select = Select::Mentions {
@@ -266,22 +262,19 @@ async fn refreshed(
     let mut channels = BTreeSet::new();
     let mut roots = BTreeSet::new();
     for target in applied {
-        match target.root_id.as_deref().map(event_id) {
-            None => channels.insert(target.channel_id),
-            Some(Some(root)) => roots.insert(root),
-            Some(None) => false,
-        };
+        match target.root_id.as_deref() {
+            None => {
+                channels.insert(target.channel_id);
+            }
+            // An applied intent's root was valid.
+            Some(root) => roots.extend(parse_event_id(root)),
+        }
     }
     if channels.is_empty() && roots.is_empty() {
         return Ok(Vec::new());
     }
     let query = activity::Query {
-        kinds: vec![
-            RowKind::Channel,
-            RowKind::Dm,
-            RowKind::Solo,
-            RowKind::Thread,
-        ],
+        kinds: RowKind::LIST.to_vec(),
         select: Select::Ids {
             channels: channels.into_iter().collect(),
             roots: roots.into_iter().collect(),
