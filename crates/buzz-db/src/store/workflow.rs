@@ -1725,7 +1725,9 @@ impl Db {
     /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
     /// [`Scope::Home`] for a workflow with no channel.
     /// A cross-scope read: it also locks the owner's user row
-    /// ([`Scope::Home`]).
+    /// ([`Scope::Home`]), and it checks the workflow id across the whole
+    /// community. An id already stored in another channel, or for another
+    /// owner, returns `AccessDenied` and leaves that row unchanged.
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
     pub async fn upsert_workflow(
         &self,
