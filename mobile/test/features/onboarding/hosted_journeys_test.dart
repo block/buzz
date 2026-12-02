@@ -1266,11 +1266,9 @@ void main() {
 
   Future<AccountIdentityStore> rejectedSavedChoice(
     WidgetTester tester,
-    HostedJourneyFixture f, {
-    Future<void> Function()? beforeSignIn,
-  }) async {
+    HostedJourneyFixture f,
+  ) async {
     await f.initialize();
-    await beforeSignIn?.call();
     final original = f.store;
     await f.mount(tester);
     await f.container.read(builderlabAccountProvider).clearLocalSession();
@@ -1311,6 +1309,49 @@ void main() {
     },
   );
 
+  journey('the web connect link records a retired key', (tester, f) async {
+    await f.initialize();
+    f
+      ..bound = null
+      ..bindStatus = 409
+      ..rejectedBindings.add(f.keys.public);
+    await f.mount(tester);
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/url_launcher'),
+      (_) async => true,
+    );
+    f.container
+        .read(pendingDeepLinkProvider.notifier)
+        .open(
+          Uri(
+            scheme: 'buzz',
+            host: 'nostr-bind',
+            queryParameters: {
+              'challenge_id': '12345678-1234-1234-1234-123456789012',
+              'nonce': 'a' * 43,
+              'verification_code': '123456',
+              'audience': 'buzz:nostr-identity',
+              'action': 'bind_nostr_identity',
+              'protocol': 'buzz-nostr-identity',
+              'version': '1',
+              'origin': HostedEnvironment.origin.toString(),
+              'expires_at': '2099-01-01T00:00:00Z',
+              'return': 'browser_fragment_v1',
+              'callback_url': HostedEnvironment.origin
+                  .resolve('/buzz')
+                  .toString(),
+            },
+          ),
+        );
+    await f.settle(tester);
+    if (find.text('Back up and continue').evaluate().isNotEmpty) {
+      await f.tap(tester, 'Back up and continue');
+    }
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    expect(find.text('Choose a different identity'), findsOneWidget);
+    expect(await f.store.refusedKeys(), {f.keys.public});
+  });
+
   journey('a key refused by another account is not offered again', (
     tester,
     f,
@@ -1324,6 +1365,20 @@ void main() {
     expect(saved.pubkey, isNot(f.keys.public));
     expect(f.bound, saved.pubkey);
     expect((await original.read())!.pubkey, f.keys.public);
+  });
+
+  journey('an already-bound key gets its own message and stays saved', (
+    tester,
+    f,
+  ) async {
+    f
+      ..bindStatus = 409
+      ..bindReason = 'pubkey_already_bound';
+    await rejectedSavedChoice(tester, f);
+    expect(f.flow.problem, HostedFlowProblem.identityAlreadyBound);
+    expect(find.text('Choose a different identity'), findsOneWidget);
+    expect(await f.store.refusedKeys(), isEmpty);
+    expect((await f.store.read())!.pubkey, f.keys.public);
   });
 
   for (final reason in ['identity_already_bound', 'challenge_consumed', '']) {
@@ -1341,23 +1396,24 @@ void main() {
     });
   }
 
-  journey('a refusal that cannot be recorded keeps the generic rejection', (
+  journey('an unreadable refusal list stops setup and keeps the key', (
     tester,
     f,
   ) async {
     final refusedKey =
         '${AccountIdentityStore.refusedStorageKey}_${base64Url.encode(utf8.encode('new-owner'))}';
-    f.bindStatus = 409;
-    await rejectedSavedChoice(
-      tester,
-      f,
-      beforeSignIn: () =>
-          const FlutterSecureStorage().write(key: refusedKey, value: 'garbled'),
-    );
-    expect(f.flow.problem, HostedFlowProblem.requestRejected);
-    expect(find.text('Choose a different identity'), findsOneWidget);
+    await f.initialize();
+    await const FlutterSecureStorage().write(key: refusedKey, value: 'garbled');
+    await f.mount(tester);
+    await f.container.read(builderlabAccountProvider).clearLocalSession();
+    f
+      ..subject = 'new-owner'
+      ..bound = null;
+    await f.flow.signInAccount();
+    await f.settle(tester);
+    expect(f.flow.problem, HostedFlowProblem.identityUnreadable);
     expect(await const FlutterSecureStorage().read(key: refusedKey), 'garbled');
-    expect((await f.store.read())!.pubkey, f.keys.public);
+    expect(f.sent('/verify'), isEmpty);
   });
 
   journey('a release outlived by leaving cannot reopen the flow', (

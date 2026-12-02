@@ -71,7 +71,7 @@ class HostedJourneyFixture {
   int bindStatus = 422;
 
   /// The error code a rejected binding's body carries.
-  String bindReason = 'pubkey_already_bound';
+  String bindReason = 'pubkey_retired';
   int? challengeStatus;
   int starterFailures = 0;
   final policyResponses = <http.Response>[];

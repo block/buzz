@@ -6,14 +6,16 @@ const _verifyPath = '/v1/buzz/nostr-identities/verify';
 /// the attempt that observed it.
 typedef _RejectedBinding = ({String subject, String pubkey, int generation});
 
-/// Verify refused to bind the chosen key to this account (409
-/// `pubkey_already_bound`), such as a key unpaired on the web, which retires it
-/// for good.
-enum _BindingFailure { refused }
+/// Verify refused the chosen key: for good (409 `pubkey_retired`, such as a
+/// key unpaired on the web), or for now (409 `pubkey_already_bound`).
+enum _BindingFailure { refused, alreadyBound }
 
-/// The only verify conflict that is evidence against the submitted key. Others
-/// (another key bound first, a consumed challenge) say nothing about it.
-const _refusedKeyReason = 'pubkey_already_bound';
+/// A conflict that may clear later: a key bound to another account, an insert
+/// race or a recovery that is not eligible yet. It sets nothing aside.
+const _alreadyBoundReason = 'pubkey_already_bound';
+
+/// The only verify conflict that retires the submitted key for good.
+const _refusedKeyReason = 'pubkey_retired';
 
 /// Recovery when binding the chosen key was definitively rejected.
 extension HostedFlowIdentityRecovery on HostedFlow {
@@ -23,7 +25,8 @@ extension HostedFlowIdentityRecovery on HostedFlow {
     return _pairedPubkey == null &&
         stage == HostedFlowStage.blocked &&
         (problem == HostedFlowProblem.requestRejected ||
-            problem == HostedFlowProblem.identityRefused) &&
+            problem == HostedFlowProblem.identityRefused ||
+            problem == HostedFlowProblem.identityAlreadyBound) &&
         rejected != null &&
         rejected.generation == _generation &&
         rejected.subject == account.account?.subject;
@@ -66,15 +69,15 @@ extension HostedFlowIdentityRecovery on HostedFlow {
 
   /// Run [bind], recording only a definitive 4xx on verify for this attempt,
   /// account and key as evidence against it.
-  Future<void> _observeBinding(
+  Future<T> _observeBinding<T>(
     String subject,
     String pubkey,
     int generation,
-    Future<void> Function() bind,
+    Future<T> Function() bind,
   ) async {
     account.lastRejectedRequest = null;
     try {
-      await bind();
+      return await bind();
     } on AccountFailure catch (failure, stackTrace) {
       if (failure == AccountFailure.rejected &&
           account.lastRejectedRequest?.path == _verifyPath &&
@@ -86,8 +89,13 @@ extension HostedFlowIdentityRecovery on HostedFlow {
         );
         // A paired transfer pins its key and has no other identity to offer,
         // so it keeps the generic rejection.
-        if (_pairedPubkey == null &&
-            account.lastRejectedRequest?.status == 409 &&
+        final conflict =
+            _pairedPubkey == null && account.lastRejectedRequest?.status == 409;
+        if (conflict &&
+            account.lastRejectedRequest?.reason == _alreadyBoundReason) {
+          throw _BindingFailure.alreadyBound;
+        }
+        if (conflict &&
             account.lastRejectedRequest?.reason == _refusedKeyReason) {
           // Persisted before any release, so a restart after a replacement
           // key is saved still sets the refused key aside. An unrecorded

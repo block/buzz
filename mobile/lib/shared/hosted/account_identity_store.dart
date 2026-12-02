@@ -325,7 +325,7 @@ class AccountIdentityStore implements BackupIdentity {
     }
     // An unreadable list fails the append rather than erase earlier entries.
     final raw = jsonEncode(
-      <String>{...await _readRefused(strict: true), pubkey}.toList()..sort(),
+      <String>{...await _readRefused(), pubkey}.toList()..sort(),
     );
     try {
       await _storage.write(key: _refusedKey, value: raw);
@@ -377,7 +377,10 @@ class AccountIdentityStore implements BackupIdentity {
         return operation(keysForHex(_nsecHex(record.nsec)));
       });
 
-  Future<Set<String>> _readRefused({bool strict = false}) async {
+  /// Throws [AccountIdentityFailure.unreadable] for an unreadable list, as an
+  /// unreadable identity slot does: forgetting refusals would offer a refused
+  /// key again, and verify would never run to record it.
+  Future<Set<String>> _readRefused() async {
     try {
       final raw = await _storage.read(key: _refusedKey);
       if (raw == null) return <String>{};
@@ -387,9 +390,7 @@ class AccountIdentityStore implements BackupIdentity {
             pubkey,
       };
     } catch (_) {
-      if (strict) throw AccountIdentityFailure.unreadable;
-      // An unreadable list only forgets refusals; the next 409 records again.
-      return <String>{};
+      throw AccountIdentityFailure.unreadable;
     }
   }
 
