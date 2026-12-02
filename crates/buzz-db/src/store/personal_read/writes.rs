@@ -323,6 +323,31 @@ async fn read_mention(
         > 0)
 }
 
+/// Whether the person's list shows this thread: they muted, flagged or
+/// followed it, or were part of it within the horizon. The same test as the
+/// list's and `since`'s removed threads.
+async fn thread_listed(
+    tx: &mut CommunityTx,
+    community: CommunityId,
+    actor: &[u8],
+    target: &ReadTarget,
+    root: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM personal_read_frontiers f
+            WHERE f.community_id=$1 AND f.actor=$2 AND f.channel_id=$3 AND f.root_id=$4
+               AND (f.state<>'default' OR f.marked_unread
+                    OR COALESCE(f.engaged_at >= now() - make_interval(secs => $5), false)))",
+    )
+    .bind(community.as_uuid())
+    .bind(actor)
+    .bind(target.channel_id)
+    .bind(root)
+    .bind(crate::store::activity::HORIZON_SECONDS as f64)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
 /// An eligible message of the target's context: a channel's timeline
 /// message, or a thread's root or reply.
 async fn anchor(
@@ -429,6 +454,18 @@ async fn apply_one(
         }
         (ReadIntent::MarkRead { .. }, Some(msg)) => {
             if !read_mention(tx, community, actor, msg).await? {
+                return Ok(IntentOutcome::Applied);
+            }
+            if !root.is_empty() && !thread_listed(tx, community, actor, target, root).await? {
+                // A thread the person's list does not show: stamp the
+                // conversation instead, which is always listed, so `since`
+                // reports the change and never a thread it did not list as
+                // removed.
+                let channel = ReadTarget {
+                    channel_id: target.channel_id,
+                    root_id: None,
+                };
+                write(tx, community, actor, &channel, &[], seq, Change::Touch).await?;
                 return Ok(IntentOutcome::Applied);
             }
             Change::Touch
