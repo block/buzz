@@ -1574,7 +1574,8 @@ impl Db {
 
     /// Exclusively claim due wake jobs for one community.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope read: it joins each wake's
+    /// source event, which can be in any channel, and returns its channel.
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
@@ -1588,7 +1589,8 @@ impl Db {
 
     /// Revalidate a wake's claim, source event, and current lease before send.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope read: it rereads the wake's
+    /// source event, which can be in any channel.
     #[datastore_span(name = "revalidate_push_wake", system = "postgresql")]
     pub async fn revalidate_push_wake(
         &self,
@@ -1602,7 +1604,9 @@ impl Db {
 
     /// Whether a lease author still passes the relay's connection gate.
     ///
-    /// Scope: [`Scope::User`], the lease author.
+    /// Scope: [`Scope::User`], the lease author. A cross-scope read: it also
+    /// reads the community's ban, member and allowlist rows for the author's
+    /// agent owner.
     #[datastore_span(name = "push_author_admitted", system = "postgresql")]
     pub async fn push_author_admitted(
         &self,
@@ -1670,7 +1674,8 @@ impl Db {
     /// Atomically persist a validated kind:30350 event and its effective lease.
     ///
     /// Scope: [`Scope::User`], the lease author. The author must be the
-    /// event's pubkey; the lease is written under the event's author.
+    /// event's pubkey; the lease is written under the event's author. It also
+    /// replaces the author's channel-less kind:30350 event, a home row.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "accept_push_lease_event", system = "postgresql")]
     pub async fn accept_push_lease_event(

@@ -567,7 +567,9 @@ impl Db {
     /// Atomically insert a kind:7 reaction event and its reaction row.
     ///
     /// Scope: [`Scope::Channel`] with the reaction event's channel, or
-    /// [`Scope::Home`] when it has none.
+    /// [`Scope::Home`] when it has none. The event is written in that channel.
+    /// A cross-scope read: the target event is looked up by id, and
+    /// `thread_meta` names its own parent rows, in whatever channel they are.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(
         name = "insert_reaction_event_with_thread_metadata",
@@ -598,9 +600,10 @@ impl Db {
 
     /// Add (or re-activate) a reaction.
     ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none. Reaction rows carry no channel id
-    /// yet, so the channel is checked but not used to narrow the query.
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// Reaction rows carry no channel id, so no channel narrows the query.
+    /// Pass the target event's [`Scope::Channel`], or [`Scope::Home`] when
+    /// it has none.
     #[datastore_span(name = "add_reaction", system = "postgresql")]
     pub async fn add_reaction(
         &self,
@@ -611,7 +614,7 @@ impl Db {
         emoji: &str,
         reaction_event_id: Option<&[u8]>,
     ) -> Result<bool> {
-        let (community, _) = scope.channel_or_home_key()?;
+        let community = scope.community_key()?;
         crate::reaction::add_reaction(
             &self.pool,
             community,
@@ -626,8 +629,10 @@ impl Db {
 
     /// Soft-delete a reaction.
     ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none.
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// Reaction rows carry no channel id, so no channel narrows the query.
+    /// Pass the target event's [`Scope::Channel`], or [`Scope::Home`] when
+    /// it has none.
     #[datastore_span(name = "remove_reaction", system = "postgresql")]
     pub async fn remove_reaction(
         &self,
@@ -637,7 +642,7 @@ impl Db {
         pubkey: &[u8],
         emoji: &str,
     ) -> Result<bool> {
-        let (community, _) = scope.channel_or_home_key()?;
+        let community = scope.community_key()?;
         crate::reaction::remove_reaction(
             &self.pool,
             community,
@@ -670,8 +675,10 @@ impl Db {
 
     /// Look up the active reaction row for one actor + emoji + target tuple.
     ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none.
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// Reaction rows carry no channel id, so no channel narrows the query.
+    /// Pass the target event's [`Scope::Channel`], or [`Scope::Home`] when
+    /// it has none.
     #[datastore_span(name = "get_active_reaction_record", system = "postgresql")]
     pub async fn get_active_reaction_record(
         &self,
@@ -681,7 +688,7 @@ impl Db {
         pubkey: &[u8],
         emoji: &str,
     ) -> Result<Option<crate::reaction::ActiveReactionRecord>> {
-        let (community, _) = scope.channel_or_home_key()?;
+        let community = scope.community_key()?;
         crate::reaction::get_active_reaction_record(
             &self.pool,
             community,
@@ -695,8 +702,10 @@ impl Db {
 
     /// Backfill the source event ID on an active reaction row.
     ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none.
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// Reaction rows carry no channel id, so no channel narrows the query.
+    /// Pass the target event's [`Scope::Channel`], or [`Scope::Home`] when
+    /// it has none.
     #[datastore_span(name = "set_reaction_event_id", system = "postgresql")]
     pub async fn set_reaction_event_id(
         &self,
@@ -707,7 +716,7 @@ impl Db {
         emoji: &str,
         reaction_event_id: &[u8],
     ) -> Result<bool> {
-        let (community, _) = scope.channel_or_home_key()?;
+        let community = scope.community_key()?;
         crate::reaction::set_reaction_event_id(
             &self.pool,
             community,
@@ -722,8 +731,10 @@ impl Db {
 
     /// Get all active reactions for an event, grouped by emoji.
     ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none.
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// Reaction rows carry no channel id, so no channel narrows the query.
+    /// Pass the target event's [`Scope::Channel`], or [`Scope::Home`] when
+    /// it has none.
     #[datastore_span(name = "get_reactions", system = "postgresql")]
     pub async fn get_reactions(
         &self,
@@ -733,7 +744,7 @@ impl Db {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Vec<crate::reaction::ReactionGroup>> {
-        let (community, _) = scope.channel_or_home_key()?;
+        let community = scope.community_key()?;
         crate::reaction::get_reactions(
             &self.pool,
             community,
@@ -1711,12 +1722,21 @@ mod scope_tests {
         let err = db
             .get_reactions(Scope::Fleet, &event_id, now, 10, None)
             .await
-            .expect_err("fleet scope is not a channel or home");
+            .expect_err("fleet scope names no community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
         let user = Scope::User(community, nostr::Keys::generate().public_key());
         let err = db
-            .add_reaction(user.clone(), &event_id, now, &[2u8; 32], "+", None)
+            .insert_reaction_event_with_thread_metadata(
+                user.clone(),
+                &nostr::EventBuilder::new(nostr::Kind::Reaction, "+")
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("sign"),
+                None,
+                &event_id,
+                &[2u8; 32],
+                "+",
+            )
             .await
             .expect_err("user scope is not a channel or home");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
