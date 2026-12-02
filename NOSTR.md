@@ -220,7 +220,8 @@ setting is `admin_adds` on the channel, off by default.
 - It stacks on top of the other rules: `visibility`, `join_role` and each
   agent's `channel_add_policy` still apply to an owner's or admin's add.
 - A non-member cannot post or join a huddle in such a channel, since they
-  could not join it.
+  could not join it. A private ephemeral huddle with it on does not
+  auto-add members of its parent channel either.
 - Such a channel cannot be a [default channel](#default-channels): a
   kind:9002 that would leave both `auto_join` and `admin_adds` on is refused.
   Turning `admin_adds` on in a default channel is allowed and keeps the
