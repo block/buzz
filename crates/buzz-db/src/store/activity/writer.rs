@@ -541,52 +541,65 @@ async fn drain(draining: Draining) {
         let mut requeued = false;
         for (community_id, (pool, mut channels)) in communities {
             let community = CommunityId::from_uuid(community_id);
-            let (failed, deferred) = write_community(&pool, community, &channels).await;
-            if failed.is_empty() && deferred.is_empty() {
-                continue;
-            }
-            // Try again next interval, merged with whatever arrived since,
-            // so a later write cannot move `seen_at` past a missed message.
-            // After the last attempt the rows are left to the next read.
-            let mut again = BTreeMap::new();
-            for channel in deferred {
-                if let Some(staged) = channels.remove(&channel) {
-                    again.insert(channel, staged);
-                }
-            }
-            for (channel, people_unwritten) in failed {
-                let Some(mut staged) = channels.remove(&channel) else {
-                    continue;
-                };
-                staged.attempts += 1;
-                if staged.attempts < WRITE_ATTEMPTS {
-                    again.insert(channel, staged);
-                } else {
-                    metrics::counter!(SHARED_DROPPED).increment(1);
-                    if people_unwritten && staged.has_people() {
-                        metrics::counter!(PEOPLE_DROPPED).increment(1);
-                    }
-                    distrusts
-                        .entry(community_id)
-                        .or_insert_with(|| (pool.clone(), Distrust::default()))
-                        .1
-                        .add(channel, &staged);
-                }
-            }
-            requeued |= !again.is_empty();
-            enqueue(&mut lock_pending(writer), &pool, community_id, again);
-        }
-        for (community_id, (pool, rows)) in distrusts {
-            let community = CommunityId::from_uuid(community_id);
-            if let Err(error) = distrust(pool, community, rows).await {
-                tracing::warn!(error_kind = %error.kind(), %community, "activity rows not marked unverified");
+            let again = write_round(&pool, community, &mut channels, &mut distrusts).await;
+            if !again.is_empty() {
+                requeued = true;
+                enqueue(&mut lock_pending(writer), &pool, community_id, again);
             }
         }
+        distrust_all(distrusts).await;
         // Hand-offs are done only once no part of them waits for a retry. A
         // later round that takes the retry off the queue reports them, after
         // its own write, so a flush never sees one in flight as finished.
         if !requeued {
             writer.applied.send_replace(submitted);
+        }
+    }
+}
+
+/// Writes one community's channels and returns those to try again next
+/// interval, merged then with whatever arrived since, so a later write cannot
+/// move `seen_at` past a missed message. After the last attempt a channel's
+/// rows are marked for the next read to rebuild.
+async fn write_round(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channels: &mut BTreeMap<Uuid, Staged>,
+    distrusts: &mut BTreeMap<Uuid, (sqlx::PgPool, Distrust)>,
+) -> BTreeMap<Uuid, Staged> {
+    let (failed, deferred) = write_community(pool, community, channels).await;
+    let mut again: BTreeMap<Uuid, Staged> = deferred
+        .into_iter()
+        .filter_map(|channel| channels.remove(&channel).map(|staged| (channel, staged)))
+        .collect();
+    for (channel, people_unwritten) in failed {
+        let Some(mut staged) = channels.remove(&channel) else {
+            continue;
+        };
+        staged.attempts += 1;
+        if staged.attempts < WRITE_ATTEMPTS {
+            again.insert(channel, staged);
+            continue;
+        }
+        metrics::counter!(SHARED_DROPPED).increment(1);
+        if people_unwritten && staged.has_people() {
+            metrics::counter!(PEOPLE_DROPPED).increment(1);
+        }
+        distrusts
+            .entry(*community.as_uuid())
+            .or_insert_with(|| (pool.clone(), Distrust::default()))
+            .1
+            .add(channel, &staged);
+    }
+    again
+}
+
+/// Marks the rows of the given-up channels for the next read to rebuild.
+async fn distrust_all(distrusts: BTreeMap<Uuid, (sqlx::PgPool, Distrust)>) {
+    for (community_id, (pool, rows)) in distrusts {
+        let community = CommunityId::from_uuid(community_id);
+        if let Err(error) = distrust(pool, community, rows).await {
+            tracing::warn!(error_kind = %error.kind(), %community, "activity rows not marked unverified");
         }
     }
 }
