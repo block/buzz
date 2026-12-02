@@ -10,7 +10,7 @@ use crate::{observability, CommunityTx, Db, Result, Scope};
 /// closed. Each one is a scope that NIP-RS showed unread and the relay does
 /// not: a client that let another intent ahead of its carryover, a late
 /// retry, or a second device upgrading after the first.
-const CARRY_AFTER_CLOSE: &str = "buzz_db_carry_unread_after_close_total";
+const CARRY_AFTER_CLOSE: &str = "buzz_db_activity_carry_unread_after_close_total";
 
 /// An intent's ids, decoded before any database work: a malformed one is
 /// `invalid`, never `blocked`, and takes no lock.

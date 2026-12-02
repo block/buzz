@@ -2347,7 +2347,7 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
             .snapshot()
             .into_vec()
             .into_iter()
-            .find(|(key, ..)| key.key().name() == "buzz_db_carry_unread_after_close_total")
+            .find(|(key, ..)| key.key().name() == "buzz_db_activity_carry_unread_after_close_total")
             .map(|(.., value)| match value {
                 metrics_util::debugging::DebugValue::Counter(count) => count,
                 other => panic!("not a counter: {other:?}"),

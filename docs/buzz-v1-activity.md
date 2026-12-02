@@ -445,7 +445,7 @@ stay at zero in normal running:
 | `buzz_db_activity_people_writes_dropped_total` | writes of people's own rows given up on. Nothing rebuilds these (first limit below). |
 | `buzz_db_activity_unwritten_at_shutdown_total` | channels still unwritten when the shutdown wait ran out. |
 
-`buzz_db_carry_unread_after_close_total` counts `carry_unread` intents
+`buzz_db_activity_carry_unread_after_close_total` counts `carry_unread` intents
 applied after the person's carryover closed, which change nothing (Moving over
 from NIP-RS). During the controlled rollout it shows whether clients let
 other intents ahead of the carryover; a late retry or a second device adds a
