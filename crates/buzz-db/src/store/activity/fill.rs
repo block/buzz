@@ -76,7 +76,9 @@ fn channel_wanting() -> String {
         WHERE n.received_at > COALESCE(h.head_received_at, '-infinity')
             AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
             AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(n.tags) AS tag
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(n.tags) = 'array' THEN n.tags ELSE '[]'::jsonb END
+                ) AS tag
                 WHERE tag->>0 = 'audience' AND tag->>1 = 'agents'))
     OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
@@ -527,7 +529,8 @@ async fn fill_channels(
                 WHERE recent.kind = ANY($3) AND recent.deleted_at IS NULL
                     AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
                     AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(recent.tags) AS tag
+                        SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(recent.tags)
+                            = 'array' THEN recent.tags ELSE '[]'::jsonb END) AS tag
                         WHERE tag->>0 = 'audience' AND tag->>1 = 'agents')
                 ORDER BY recent.received_at DESC, recent.id LIMIT 1
             ) t ON true
