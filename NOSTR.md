@@ -332,8 +332,11 @@ relay always keeps three rules for it:
   refuses a kind:9007 group create from an agent or naming an agent in a `p`
   tag, and refuses each person a kind:9000 names who is an agent or asks for
   the `bot` role, with `a group's members must be people, not agents`. An
-  agent here is a pubkey with a recorded NIP-OA owner, which the relay
-  records when the agent authenticates with its owner attestation.
+  agent here is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
+  which the relay records when the agent authenticates with a NIP-OA owner
+  attestation or a NIP-FI agent token. The check runs when someone is added,
+  so a key added before its owner is first recorded counts as a person and
+  stays in the group.
 
 Anyone can create a group and becomes its owner. A group is a list, not a
 chat: clients do not show it as one. The relay still accepts messages from

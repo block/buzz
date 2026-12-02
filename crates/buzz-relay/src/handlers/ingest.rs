@@ -3342,21 +3342,8 @@ async fn ingest_event_inner(
 
         // Validate visibility/channel_type for ALL kind:9007 events (with or without h-tag).
         // This runs pre-storage so invalid enums are rejected before the event is persisted.
-        let channel_type_str = event
-            .tags
-            .iter()
-            .find_map(|t| {
-                if t.kind().to_string() == "channel_type" {
-                    t.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "stream".to_string());
-        let channel_type: buzz_db::channel::ChannelType =
-            channel_type_str.parse().map_err(|_| {
-                IngestError::Rejected(format!("invalid channel_type: {channel_type_str}"))
-            })?;
+        let channel_type = super::side_effects::create_channel_type(&event)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let visibility: buzz_db::channel::ChannelVisibility =
             match event.tags.iter().find_map(|t| {
                 if t.kind().to_string() == "visibility" {
@@ -3378,9 +3365,8 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        let admin_adds =
-            super::groups::create_admin_adds(channel_type, visibility, &event, admin_adds)
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)
