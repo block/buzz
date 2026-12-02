@@ -215,6 +215,10 @@ pub struct AcpClient {
     /// outside of a goose-native turn — the read loop's steer arm is
     /// disabled in that case.
     steer_rx: Option<tokio::sync::mpsc::Receiver<crate::pool::SteerRequest>>,
+    /// `tool_call` updates seen since the current `session/prompt` began.
+    /// Reset when a prompt starts; read with
+    /// [`turn_tool_calls`](Self::turn_tool_calls).
+    turn_tool_calls: u32,
     /// Usage tracker for goose/buzz-agent's cumulative notification format.
     goose_usage: UsageTracker,
     /// Per-turn prompt-response usage and Claude's optional cumulative cost.
@@ -630,6 +634,7 @@ impl AcpClient {
             active_run_id: None,
             steering_supported: false,
             steer_rx: None,
+            turn_tool_calls: 0,
             goose_usage: UsageTracker::default(),
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
@@ -876,6 +881,7 @@ impl AcpClient {
         // misattributed to this turn.
         self.goose_usage.begin_turn(session_id);
         self.standard_usage.begin_turn(session_id);
+        self.turn_tool_calls = 0;
 
         self.last_prompt_id = Some(self.next_id);
         let id = self.next_id;
@@ -965,6 +971,14 @@ impl AcpClient {
     /// for the supervisor's post-initialize log line.
     pub fn steering_supported(&self) -> bool {
         self.steering_supported
+    }
+
+    /// Tool calls the agent started during the most recent `session/prompt`.
+    ///
+    /// An agent can publish to Buzz only through a tool, so zero means the
+    /// turn published nothing itself.
+    pub fn turn_tool_calls(&self) -> u32 {
+        self.turn_tool_calls
     }
 
     /// Consume per-turn usage for NIP-AM publishing. Goose/buzz-agent is an
@@ -1853,6 +1867,7 @@ impl AcpClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
                 tracing::info!(target: "acp::tool", "tool_call: {title} ({kind})");
+                self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
                 true
             }
             "tool_call_update" => {

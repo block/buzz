@@ -118,6 +118,15 @@ fn make_prompt_context(
         agent_owner_pubkey: resolve_agent_owner(config)
             .as_deref()
             .and_then(|hex| nostr::PublicKey::from_hex(hex).ok()),
+        reply_fallback_policy: crate::reply_fallback::FallbackPolicy::new(
+            config.respond_to.clone(),
+            resolve_agent_owner(config).map(|hex| hex.to_ascii_lowercase()),
+            &config.respond_to_allowlist,
+            // No configured team keys here; agents are still excluded
+            // by role, profile and the event's auth tag.
+            &std::collections::HashSet::new(),
+        ),
+        reply_fallback_claims: crate::reply_fallback::FallbackClaims::in_home(),
         memory_enabled: config.memory_enabled,
         harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
         relay_url: config.relay_url.clone(),

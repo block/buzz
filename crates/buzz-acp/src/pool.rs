@@ -934,6 +934,12 @@ pub struct PromptContext {
     /// Owner pubkey (hex), if resolved at startup. When unset, NIP-AE core
     /// injection is skipped entirely (no owner = no `(agent, owner)` pair).
     pub agent_owner_pubkey: Option<nostr::PublicKey>,
+    /// Who a silent turn can owe the fixed fallback reply; `None` owes no one.
+    /// See [`crate::reply_fallback`].
+    pub reply_fallback_policy: Option<crate::reply_fallback::FallbackPolicy>,
+    /// Durable record of requests already given a fallback. Fallbacks are off
+    /// when the policy or this is `None`.
+    pub reply_fallback_claims: Option<crate::reply_fallback::FallbackClaims>,
     /// Whether NIP-AE agent core memory injection is enabled. When false,
     /// the per-session core engram fetch is skipped and `core_sections`
     /// remains empty for every channel, so `format_prompt` renders no
@@ -2428,7 +2434,7 @@ fn send_prompt_result(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_prompt_task(
     mut agent: OwnedAgent,
-    batch: Option<FlushBatch>,
+    mut batch: Option<FlushBatch>,
     prompt_text: Option<String>,
     ctx: Arc<PromptContext>,
     result_tx: mpsc::UnboundedSender<PromptResult>,
@@ -3283,6 +3289,11 @@ pub async fn run_prompt_task(
                             Ok(stop_reason) => {
                                 log_stop_reason(&source, &stop_reason);
                                 agent.state.invalidate(&source);
+                                exempt_carried_requests(
+                                    &ctx,
+                                    agent.acp.turn_tool_calls(),
+                                    batch.as_mut(),
+                                );
                                 let retry_batch =
                                     requeue_cancelled_batch(&ctx, control_signal, batch);
 
@@ -3307,6 +3318,11 @@ pub async fn run_prompt_task(
                                 return;
                             }
                             Err(error) => {
+                                exempt_carried_requests(
+                                    &ctx,
+                                    agent.acp.turn_tool_calls(),
+                                    batch.as_mut(),
+                                );
                                 // Single production arm: classify the error→outcome
                                 // and outcome→batch-fate boundary once via the seam
                                 // shared with tests, then invalidate/publish/send once.
@@ -3388,6 +3404,13 @@ pub async fn run_prompt_task(
                             &source,
                             &control_signal,
                         );
+                        spawn_reply_fallbacks(
+                            &ctx,
+                            &StopReason::EndTurn,
+                            agent.acp.turn_tool_calls(),
+                            batch.as_ref(),
+                            prompt_is_dm,
+                        );
                         let usage = agent.acp.take_turn_usage();
                         publish_agent_turn_metric(
                             &ctx,
@@ -3412,6 +3435,12 @@ pub async fn run_prompt_task(
             }
         }
     };
+
+    // A failed prompt's batch may be retried; requests a tool may already
+    // have answered must not get a fallback in the retry.
+    if prompt_result.is_err() {
+        exempt_carried_requests(&ctx, agent.acp.turn_tool_calls(), batch.as_mut());
+    }
 
     match prompt_result {
         Ok(stop_reason) => {
@@ -3461,6 +3490,14 @@ pub async fn run_prompt_task(
                 );
                 agent.state.invalidate(&source);
             }
+
+            spawn_reply_fallbacks(
+                &ctx,
+                &stop_reason,
+                agent.acp.turn_tool_calls(),
+                batch.as_ref(),
+                prompt_is_dm,
+            );
 
             let core_stop = acp_stop_to_core(&stop_reason);
             let usage = agent.acp.take_turn_usage();
@@ -5515,6 +5552,51 @@ pub(crate) async fn reaction_add(rest: &crate::relay::RestClient, event_id: &str
     }
 }
 
+/// After a turn that ended without starting any tool call, post the fixed
+/// fallback for each person it left unanswered. See [`crate::reply_fallback`].
+///
+/// Runs in the background so the agent is handed back at once; a turn that
+/// owes nothing spawns nothing.
+fn spawn_reply_fallbacks(
+    ctx: &PromptContext,
+    stop_reason: &StopReason,
+    tool_calls: u32,
+    batch: Option<&FlushBatch>,
+    is_dm: bool,
+) -> Option<tokio::task::JoinHandle<Vec<crate::reply_fallback::FallbackOutcome>>> {
+    if !crate::reply_fallback::turn_is_silent(stop_reason, tool_calls) {
+        return None;
+    }
+    let policy = ctx.reply_fallback_policy.clone()?;
+    let claims = ctx.reply_fallback_claims.clone()?;
+    let batch = batch?;
+    let agent_pubkey = ctx.rest_client.keys.public_key().to_hex();
+    let owed = crate::reply_fallback::owed_replies(batch, &policy, &agent_pubkey, is_dm);
+    if owed.is_empty() {
+        return None;
+    }
+    let rest = ctx.rest_client.clone();
+    let channel_id = batch.channel_id;
+    Some(tokio::spawn(async move {
+        crate::reply_fallback::deliver_fallbacks(&rest, &claims, &policy, channel_id, owed, is_dm)
+            .await
+    }))
+}
+
+/// Before a batch whose prompt already invoked a tool is carried into another
+/// turn (steer, interrupt, or a retry after an error), mark its requests as not
+/// owed a fallback: the tool may have been the reply or the reaction. Requests
+/// from a tool-free prompt keep their eligibility, and messages that arrive
+/// later (the steering message itself) are not in this batch.
+fn exempt_carried_requests(ctx: &PromptContext, tool_calls: u32, batch: Option<&mut FlushBatch>) {
+    if tool_calls == 0 || ctx.reply_fallback_policy.is_none() {
+        return;
+    }
+    if let Some(batch) = batch {
+        crate::reply_fallback::exempt_requests(ctx.reply_fallback_claims.as_ref(), batch);
+    }
+}
+
 /// Best-effort: post a visible failure notice (kind:9) to a channel after a
 /// batch is dead-lettered. Replies into the thread of `thread_tags` when the
 /// triggering event was threaded. Errors are logged and swallowed — the
@@ -5712,6 +5794,504 @@ pub(crate) mod tests {
             command: "buzz-dev-mcp".into(),
             args: vec![],
             env: vec![],
+        }
+    }
+
+    /// The production turn path, end to end: a real `run_prompt_task` against
+    /// a scripted ACP agent and an in-process relay.
+    mod reply_fallback_turns {
+        use super::*;
+        use crate::reply_fallback::fake_relay::FakeRelay;
+        use crate::reply_fallback::{FALLBACK_TAG, FALLBACK_TEXT};
+
+        /// How the scripted agent ends each prompt.
+        #[derive(Clone, Copy)]
+        enum Ending {
+            /// Text only (with a private detail), then `end_turn`.
+            SilentWithPrivateText,
+            /// One tool call, then `end_turn`.
+            ToolCall,
+            /// A provider error.
+            ProviderError,
+            /// `end_turn` after a cancellation.
+            Cancelled,
+        }
+
+        const PRIVATE: &str = "PRIVATE-owner-salary-42";
+
+        fn script(ending: Ending) -> String {
+            let update = |u: &str| {
+                format!(
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"live-session","update":{u}}}}}'"#
+                )
+            };
+            let body = match ending {
+                Ending::SilentWithPrivateText => format!(
+                    "{}\n  printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{{\\\"stopReason\\\":\\\"end_turn\\\"}}}}\"",
+                    update(&format!(
+                        r#"{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Answer: {PRIVATE}"}}}}"#
+                    ))
+                ),
+                Ending::ToolCall => format!(
+                    "{}\n  printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{{\\\"stopReason\\\":\\\"end_turn\\\"}}}}\"",
+                    update(r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"dev__shell","kind":"other","status":"pending"}"#)
+                ),
+                Ending::ProviderError => "printf '%s\\n' \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"error\\\":{\\\"code\\\":-32000,\\\"message\\\":\\\"provider 503\\\"}}\"".into(),
+                Ending::Cancelled => "printf '%s\\n' \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{\\\"stopReason\\\":\\\"cancelled\\\"}}\"".into(),
+            };
+            format!("count=0\nwhile IFS= read -r line; do\n  {body}\n  count=$((count + 1))\ndone")
+        }
+
+        fn mention(
+            person: &Keys,
+            channel_id: Uuid,
+            agent_hex: &str,
+            text: &str,
+        ) -> crate::queue::BatchEvent {
+            crate::queue::BatchEvent {
+                fallback_exempt: false,
+                edit: None,
+                event: EventBuilder::new(Kind::Custom(9), text)
+                    .tags([
+                        Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+                        Tag::parse(["p", agent_hex]).unwrap(),
+                    ])
+                    .sign_with_keys(person)
+                    .unwrap(),
+                prompt_tag: "@mention".into(),
+                received_at: std::time::Instant::now(),
+            }
+        }
+
+        /// A context whose fallback policy answers `people` (the first is the
+        /// owner), seeded on `relay` as human channel members.
+        fn ctx_for(
+            channel_id: Uuid,
+            url: &str,
+            relay: &FakeRelay,
+            people: &[&Keys],
+        ) -> PromptContext {
+            let mut ctx = make_prompt_context_no_owner();
+            ctx.rest_client.base_url = url.to_string();
+            ctx.channel_info = ChannelInfoResolver::new(
+                HashMap::from([(
+                    channel_id,
+                    crate::relay::ChannelInfo {
+                        name: "general".into(),
+                        channel_type: "stream".into(),
+                        description: None,
+                    },
+                )]),
+                ctx.rest_client.clone(),
+            );
+            let hex: Vec<String> = people.iter().map(|k| k.public_key().to_hex()).collect();
+            let roster: Vec<(&str, &str)> = hex.iter().map(|h| (h.as_str(), "member")).collect();
+            relay.seed_members(channel_id, &roster);
+            for h in &hex {
+                relay.seed_profile(h, serde_json::json!([]), "{}");
+            }
+            ctx.reply_fallback_policy = crate::reply_fallback::FallbackPolicy::new(
+                crate::config::RespondTo::Allowlist,
+                hex.first().cloned(),
+                &hex.iter().skip(1).cloned().collect(),
+                &HashSet::new(),
+            );
+            ctx.reply_fallback_claims = Some(crate::reply_fallback::FallbackClaims::new(
+                std::env::temp_dir().join(format!("buzz-fallback-claims-{}", Uuid::new_v4())),
+            ));
+            ctx
+        }
+
+        async fn turn(
+            ctx: Arc<PromptContext>,
+            ending: Ending,
+            event: crate::queue::BatchEvent,
+        ) -> PromptOutcome {
+            let batch = FlushBatch {
+                channel_id: channel_of(&event),
+                scope: conv(channel_of(&event)),
+                events: vec![event],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            run_turn(ctx, script(ending), batch, None).await.outcome
+        }
+
+        fn channel_of(event: &crate::queue::BatchEvent) -> Uuid {
+            Uuid::parse_str(
+                event
+                    .event
+                    .tags
+                    .iter()
+                    .find(|t| t.as_slice()[0] == "h")
+                    .unwrap()
+                    .as_slice()[1]
+                    .as_str(),
+            )
+            .unwrap()
+        }
+
+        /// Run one prompt for `batch` against a scripted ACP. With `control`,
+        /// the signal is sent once the prompt has been working for a moment.
+        async fn run_turn(
+            ctx: Arc<PromptContext>,
+            script: String,
+            batch: FlushBatch,
+            control: Option<ControlSignal>,
+        ) -> PromptResult {
+            let channel_id = batch.channel_id;
+            let acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+                .await
+                .expect("spawn scripted ACP");
+            let mut agent = OwnedAgent {
+                index: 0,
+                acp,
+                state: SessionState::default(),
+                model_capabilities: None,
+                desired_model: None,
+                model_overridden: false,
+                desired_model_request_id: None,
+                desired_model_pending_ack: false,
+                startup_effort: None,
+                agent_name: "fallback-test-agent".into(),
+                goose_system_prompt_supported: None,
+                protocol_version: 1,
+            };
+            agent
+                .state
+                .sessions
+                .insert(conv(channel_id), "live-session".into());
+            agent
+                .state
+                .deliveries
+                .insert(conv(channel_id), ChannelDeliveryState::default());
+            let (control_tx, control_rx) = match control {
+                Some(_) => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    (Some(tx), Some(rx))
+                }
+                None => (None, None),
+            };
+            let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(run_prompt_task(
+                agent,
+                Some(batch),
+                None,
+                ctx,
+                result_tx,
+                control_rx,
+                "t".into(),
+                Default::default(),
+            ));
+            if let (Some(tx), Some(signal)) = (control_tx, control) {
+                // Let the prompt's first update land before steering.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = tx.send(signal);
+            }
+            task.await.expect("prompt task");
+            let mut result = result_rx.recv().await.expect("prompt result");
+            result.agent.acp.shutdown().await;
+            result
+        }
+
+        /// An agent that starts work on the prompt (a tool call when
+        /// `tool_call`, otherwise text only) and stops only when cancelled.
+        fn steered_script(tool_call: bool) -> String {
+            let update = if tool_call {
+                r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"buzz__send","kind":"other","status":"pending"}"#.to_string()
+            } else {
+                format!(
+                    r#"{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Thinking {PRIVATE}"}}}}"#
+                )
+            };
+            format!(
+                r#"id=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"live-session","update":{update}}}}}'
+      ;;
+    *'"session/cancel"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"cancelled\"}}}}"
+      ;;
+  esac
+done"#
+            )
+        }
+
+        /// B arrives while A's prompt runs and steers it; the merged turn
+        /// carries A and adds B, then ends silent.
+        /// With `claims_unwritable`, claim writes fail until the steered
+        /// prompt has ended, then work again for the merged turn.
+        async fn steer_then_silent(
+            ctx: Arc<PromptContext>,
+            first_used_a_tool: bool,
+            claims_unwritable: bool,
+            a: crate::queue::BatchEvent,
+            b: crate::queue::BatchEvent,
+        ) {
+            let claims_dir = ctx
+                .reply_fallback_claims
+                .as_ref()
+                .expect("claims")
+                .dir()
+                .to_path_buf();
+            if claims_unwritable {
+                // A plain file where the claim directory belongs.
+                std::fs::write(&claims_dir, b"").unwrap();
+            }
+            let channel_id = channel_of(&a);
+            let first = FlushBatch {
+                channel_id,
+                scope: conv(channel_id),
+                events: vec![a.clone()],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            let steered = run_turn(
+                Arc::clone(&ctx),
+                steered_script(first_used_a_tool),
+                first,
+                Some(ControlSignal::Steer),
+            )
+            .await;
+            assert!(matches!(steered.outcome, PromptOutcome::Cancelled));
+            if claims_unwritable {
+                assert!(
+                    std::fs::read_dir(&claims_dir).is_err(),
+                    "the steered prompt's claim must have failed"
+                );
+                // Writes recover, and no record of A exists outside its
+                // queued event: nothing in a cache or on disk to evict.
+                std::fs::remove_file(&claims_dir).unwrap();
+            }
+            let carried = steered.batch.expect("steer requeues the batch");
+            assert_eq!(carried.cancel_reason, Some(CancelReason::Steer));
+            // Requeue and merge through the real queue, as the pool does: a
+            // retry round trip first, then the steer carry-over with fresh B.
+            let mut queue = crate::queue::EventQueue::new(DedupMode::Queue);
+            queue.requeue_preserve_timestamps(carried);
+            let retried = queue.flush_next().expect("retried batch");
+            queue.mark_complete(retried.scope.clone());
+            queue.requeue_as_cancelled(retried, CancelReason::Steer);
+            queue.push(crate::queue::QueuedEvent {
+                channel_id,
+                scope: conv(channel_id),
+                event: b.event,
+                received_at: b.received_at,
+                prompt_tag: b.prompt_tag,
+                edit: None,
+                fallback_exempt: false,
+            });
+            let merged = queue.flush_next().expect("merged batch");
+            assert_eq!(merged.cancelled_events.len(), 1);
+            assert_eq!(merged.events.len(), 1);
+            let outcome = run_turn(ctx, script(Ending::SilentWithPrivateText), merged, None)
+                .await
+                .outcome;
+            assert!(matches!(outcome, PromptOutcome::Ok(StopReason::EndTurn)));
+        }
+
+        fn answered_ids(relay: &FakeRelay) -> Vec<String> {
+            let mut ids: Vec<String> = fallbacks(relay)
+                .iter()
+                .flat_map(|e| {
+                    e["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|t| t[0] == FALLBACK_TAG)
+                        .filter_map(|t| t[1].as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        fn fallbacks(relay: &FakeRelay) -> Vec<serde_json::Value> {
+            relay
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|t| t[0] == FALLBACK_TAG))
+                })
+                .collect()
+        }
+
+        /// Wait until the background fallback for this turn has had its
+        /// chance to post.
+        async fn settle(relay: &FakeRelay, expected: usize) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while fallbacks(relay).len() < expected && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Long enough for an unexpected extra post to land.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        #[tokio::test]
+        async fn silent_turn_posts_only_the_fixed_sentence_once() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let person = Keys::generate();
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&person]));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let request = mention(&person, channel_id, &agent_hex, "@agent what's my salary?");
+
+            let outcome = turn(
+                Arc::clone(&ctx),
+                Ending::SilentWithPrivateText,
+                request.clone(),
+            )
+            .await;
+            assert!(matches!(outcome, PromptOutcome::Ok(StopReason::EndTurn)));
+            settle(&relay, 1).await;
+
+            let posted = fallbacks(&relay);
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0]["content"], FALLBACK_TEXT);
+            let all = serde_json::to_string(&relay.events()).unwrap();
+            assert!(
+                !all.contains(PRIVATE),
+                "unsent model text must never be published"
+            );
+
+            // The same request delivered again and left silent again is
+            // still answered once.
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, request).await;
+            settle(&relay, 1).await;
+            assert_eq!(fallbacks(&relay).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn overlapping_requests_are_answered_per_turn() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let (alice, bob) = (Keys::generate(), Keys::generate());
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&alice, &bob]));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let answered = mention(&alice, channel_id, &agent_hex, "@agent A");
+            let silent = mention(&bob, channel_id, &agent_hex, "@agent B");
+
+            // Two turns in the same channel at once: one replies through a
+            // tool, the other ends silent.
+            let (a, b) = tokio::join!(
+                turn(Arc::clone(&ctx), Ending::ToolCall, answered.clone()),
+                turn(
+                    Arc::clone(&ctx),
+                    Ending::SilentWithPrivateText,
+                    silent.clone()
+                ),
+            );
+            assert!(matches!(a, PromptOutcome::Ok(StopReason::EndTurn)));
+            assert!(matches!(b, PromptOutcome::Ok(StopReason::EndTurn)));
+            settle(&relay, 1).await;
+
+            let posted = fallbacks(&relay);
+            assert_eq!(posted.len(), 1);
+            let answers: Vec<&str> = posted[0]["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t[0] == FALLBACK_TAG)
+                .filter_map(|t| t[1].as_str())
+                .collect();
+            assert_eq!(answers, [silent.event.id.to_hex()]);
+        }
+
+        #[tokio::test]
+        async fn tool_call_error_and_cancelled_turns_post_nothing() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let owner = Keys::generate();
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&owner]));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            // A reply, or a reaction as the deliberate skip, is a tool call.
+            for ending in [Ending::ToolCall, Ending::ProviderError, Ending::Cancelled] {
+                let request = mention(&owner, channel_id, &agent_hex, "@agent");
+                turn(Arc::clone(&ctx), ending, request).await;
+            }
+            // Chatter that never addressed the agent, and a mention from
+            // someone the agent does not answer to.
+            let ambient = crate::queue::BatchEvent {
+                event: EventBuilder::new(Kind::Custom(9), "lunch?")
+                    .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+                    .sign_with_keys(&owner)
+                    .unwrap(),
+                ..mention(&owner, channel_id, &agent_hex, "")
+            };
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, ambient).await;
+            let stranger = mention(&Keys::generate(), channel_id, &agent_hex, "@agent hi");
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, stranger).await;
+            settle(&relay, 0).await;
+            assert!(fallbacks(&relay).is_empty());
+            // The lifecycle reactions are the only events the harness sent.
+            assert!(relay.events().iter().all(|e| e["kind"] != 9));
+        }
+
+        #[tokio::test]
+        async fn a_request_answered_before_a_steer_gets_no_fallback() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let (alice, bob) = (Keys::generate(), Keys::generate());
+            let mut ctx = ctx_for(channel_id, &url, &relay, &[&alice, &bob]);
+            ctx.dedup_mode = DedupMode::Queue;
+            let ctx = Arc::new(ctx);
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let a = mention(&alice, channel_id, &agent_hex, "@agent A");
+            let b = mention(&bob, channel_id, &agent_hex, "@agent B");
+
+            // A's prompt replies or reacts (a tool call), then B steers in and
+            // the merged turn ends silent: only B is owed the sentence.
+            steer_then_silent(Arc::clone(&ctx), true, false, a, b.clone()).await;
+            settle(&relay, 1).await;
+            assert_eq!(answered_ids(&relay), [b.event.id.to_hex()]);
+        }
+
+        #[tokio::test]
+        async fn an_answered_request_stays_exempt_when_its_claim_write_fails() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let (alice, bob) = (Keys::generate(), Keys::generate());
+            let mut ctx = ctx_for(channel_id, &url, &relay, &[&alice, &bob]);
+            ctx.dedup_mode = DedupMode::Queue;
+            let ctx = Arc::new(ctx);
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let a = mention(&alice, channel_id, &agent_hex, "@agent A");
+            let b = mention(&bob, channel_id, &agent_hex, "@agent B");
+
+            // A is answered, but storage refuses A's claim; writes are back
+            // before the merged silent turn delivers. Only B is owed.
+            steer_then_silent(Arc::clone(&ctx), true, true, a, b.clone()).await;
+            settle(&relay, 1).await;
+            assert_eq!(answered_ids(&relay), [b.event.id.to_hex()]);
+        }
+
+        #[tokio::test]
+        async fn a_request_carried_from_a_tool_free_prompt_stays_owed() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let (alice, bob) = (Keys::generate(), Keys::generate());
+            let mut ctx = ctx_for(channel_id, &url, &relay, &[&alice, &bob]);
+            ctx.dedup_mode = DedupMode::Queue;
+            let ctx = Arc::new(ctx);
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let a = mention(&alice, channel_id, &agent_hex, "@agent A");
+            let b = mention(&bob, channel_id, &agent_hex, "@agent B");
+
+            // A's prompt only thought before B steered in; the merged turn
+            // ends silent, so both are owed the sentence.
+            steer_then_silent(Arc::clone(&ctx), false, false, a.clone(), b.clone()).await;
+            settle(&relay, 2).await;
+            let mut expected = vec![a.event.id.to_hex(), b.event.id.to_hex()];
+            expected.sort();
+            assert_eq!(answered_ids(&relay), expected);
+            let all = serde_json::to_string(&relay.events()).unwrap();
+            assert!(!all.contains(PRIVATE));
         }
     }
 
@@ -6998,6 +7578,7 @@ pub(crate) mod tests {
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -7371,6 +7952,7 @@ done"#
                 channel_id,
                 scope: SessionScope::Conversation { channel_id },
                 events: vec![crate::queue::BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event,
                     prompt_tag: "test".into(),
@@ -7572,6 +8154,7 @@ done"#
             channel_id,
             scope: scope.clone(),
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: root,
                 prompt_tag: "@mention".into(),
@@ -7584,6 +8167,7 @@ done"#
             channel_id,
             scope: scope.clone(),
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: trigger,
                 prompt_tag: "@mention".into(),
@@ -7677,12 +8261,14 @@ done"#
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: new_event.clone(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
             }],
             cancelled_events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: carry_over.clone(),
                 prompt_tag: "test".into(),
@@ -7694,6 +8280,7 @@ done"#
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: next_event,
                 prompt_tag: "test".into(),
@@ -7852,6 +8439,7 @@ done"#
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: trigger,
                 prompt_tag: "test".into(),
@@ -8136,6 +8724,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 root_event_id: root_id,
             },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: trigger,
                 prompt_tag: "@mention".into(),
@@ -8190,6 +8779,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: trigger,
                 prompt_tag: "@mention".into(),
@@ -8431,6 +9021,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             channel_id: scope.channel_id(),
             scope,
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -8514,6 +9105,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         ]);
         let mut batch = batch_with_scope(conv(channel), current);
         batch.cancelled_events.push(crate::queue::BatchEvent {
+            fallback_exempt: false,
             edit: None,
             event: cancelled,
             prompt_tag: "cancelled".into(),
@@ -9197,6 +9789,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             channel_id,
             scope: SessionScope::Conversation { channel_id },
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -10494,6 +11087,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             permission_mode: PermissionMode::Default,
             agent_keys: agent_keys.clone(),
             agent_owner_pubkey: owner_pubkey,
+            reply_fallback_policy: None,
+            reply_fallback_claims: None,
             memory_enabled: false,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
@@ -11137,6 +11732,7 @@ done"#
             channel_id,
             scope: conv(channel_id),
             events: vec![crate::queue::BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
