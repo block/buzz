@@ -271,6 +271,12 @@ const scenarios = [
   ["desktop", ["desktop/src/main.tsx"], ["desktop"]],
   ["Tauri", ["desktop/src-tauri/src/main.rs"], ["desktop", "desktop-rust"]],
   ["relay", ["crates/buzz-relay/src/main.rs"], ["rust"]],
+  [
+    "workspace member outside crates",
+    ["examples/countdown-bot/Cargo.toml"],
+    ["rust"],
+  ],
+  ["SQLx boundary guard", ["scripts/check-sqlx-boundary.py"], ["rust"]],
   ["migration", ["migrations/123.sql"], ["rust"]],
   [
     "shared workflow",
