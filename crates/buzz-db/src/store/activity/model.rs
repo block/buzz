@@ -8,8 +8,9 @@ pub const PREVIEW_CHARS: usize = 256;
 pub const DEFAULT_LIMIT: usize = 100;
 /// Most rows in one page.
 pub const MAX_LIMIT: usize = 500;
-/// Most changed rows a `since` read returns per kind group. Past it the
-/// read answers `reset` and the caller starts over from a snapshot.
+/// Most changed rows a `since` read returns, channels and threads counted
+/// together. Past it the read answers `reset` and the caller starts over from
+/// a snapshot.
 pub const MAX_SINCE_ROWS: usize = 1000;
 /// Largest unread mention total reported.
 pub const MAX_MENTIONS: u32 = 99;
