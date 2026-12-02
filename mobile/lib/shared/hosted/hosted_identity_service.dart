@@ -61,7 +61,6 @@ class HostedIdentityService {
     Set<String> offered = const {},
     String? importNsec,
     bool Function(String pubkey)? canAdopt,
-    Set<String> refused = const {},
   }) => _resolve(
     isCurrent,
     selectedPubkey,
@@ -69,7 +68,6 @@ class HostedIdentityService {
     offered,
     importNsec,
     canAdopt,
-    refused,
   );
 
   Future<HostedIdentityResult> _resolve(
@@ -79,7 +77,6 @@ class HostedIdentityService {
     Set<String> offered,
     String? importNsec,
     bool Function(String pubkey)? canAdopt,
-    Set<String> refused,
   ) async {
     void checkCurrent() {
       if (isCurrent != null && !isCurrent()) throw AccountFailure.unavailable;
@@ -90,6 +87,7 @@ class HostedIdentityService {
     if (subject == null) throw AccountFailure.signedOut;
     final store = this.store.forSubject(subject);
     final local = await store.read();
+    final refused = await store.refusedKeys();
     final response = await account.currentIdentity();
     _sameAccount(subject);
     if (response['error'] != null) throw AccountFailure.invalidResponse;
@@ -335,16 +333,22 @@ class HostedIdentityService {
     return _result(saved, bound, subject);
   }
 
+  /// Durably record that the account service refused to bind [pubkey] to
+  /// [subject], before any release acts on that refusal.
+  Future<void> recordRefused(String pubkey, {required String subject}) async {
+    _sameAccount(subject);
+    await store.forSubject(subject).recordRefused(pubkey);
+  }
+
   /// After a definitive binding rejection of [pubkey], release this account's
   /// copy so the user can choose again. Rechecks that the account is still
-  /// unbound, that every backup it lists is [refused], and that the key
+  /// unbound, that every backup it lists was refused, and that the key
   /// survives elsewhere: on this device, or in this account's own backup when
-  /// the key was [refused]. Returns false and keeps the slot otherwise.
+  /// the key was refused. Returns false and keeps the slot otherwise.
   Future<bool> releaseRejected(
     String pubkey, {
     required String subject,
     bool Function()? isCurrent,
-    Set<String> refused = const {},
   }) async {
     void checkCurrent() {
       if (isCurrent != null && !isCurrent()) throw AccountFailure.unavailable;
@@ -355,6 +359,7 @@ class HostedIdentityService {
     final store = this.store.forSubject(subject);
     final local = await store.read();
     if (local == null) return true;
+    final refused = await store.refusedKeys();
     if (local.pubkey != pubkey) return false;
     final backedUp = local.backup != null;
     if (backedUp &&

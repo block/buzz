@@ -1461,10 +1461,22 @@ void main() {
       await f.flow.signInAccount();
       await f.settle(tester);
       expect(f.flow.problem, HostedFlowProblem.identityRefused);
-      // With no other identity to offer, a new one is created and bound.
+      // With no other identity to offer, a new one is created. Its first
+      // binding fails, and the app restarts before it is bound.
+      f.challengeStatus = 503;
       await f.tap(tester, 'Choose a different identity');
+      final replacement = (await f.store.read())!.pubkey;
+      expect(replacement, isNot(f.keys.public));
+      expect(f.bound, isNull);
+      f.challengeStatus = null;
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      // The refused key stays set aside, so the replacement is offered again.
+      await f.tap(tester, 'Back up and continue');
       expect(f.flow.problem, isNull);
       final saved = (await f.store.read())!;
+      expect(saved.pubkey, replacement);
       expect(saved.pubkey, isNot(f.keys.public));
       expect(f.bound, saved.pubkey);
       expect(saved.backup!.subject, 'journey-owner');

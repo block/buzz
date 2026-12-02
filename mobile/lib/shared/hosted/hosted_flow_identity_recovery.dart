@@ -6,11 +6,8 @@ const _verifyPath = '/v1/buzz/nostr-identities/verify';
 /// the attempt that observed it.
 typedef _RejectedBinding = ({String subject, String pubkey, int generation});
 
-/// Keys the account service refused to bind to an account (409 on verify),
-/// such as a key unpaired on the web, which retires it for good.
-typedef _RefusedKeys = ({String subject, Set<String> pubkeys});
-
-/// Verify refused to bind the chosen key to this account.
+/// Verify refused to bind the chosen key to this account (409), such as a key
+/// unpaired on the web, which retires it for good.
 enum _BindingFailure { refused }
 
 /// Recovery when binding the chosen key was definitively rejected.
@@ -42,7 +39,6 @@ extension HostedFlowIdentityRecovery on HostedFlow {
           rejected.pubkey,
           subject: rejected.subject,
           isCurrent: _isCurrent(generation),
-          refused: _refusedFor(rejected.subject),
         );
       } catch (_) {
         if (_disposed ||
@@ -61,14 +57,6 @@ extension HostedFlowIdentityRecovery on HostedFlow {
       );
       _set(HostedFlowStage.blocked, shown);
     });
-  }
-
-  /// Keys refused for [subject] during this flow; other accounts' are not.
-  Set<String> _refusedFor(String subject) {
-    final refused = _refusedKeys;
-    return refused != null && refused.subject == subject
-        ? refused.pubkeys
-        : const {};
   }
 
   /// Run [bind], recording only a definitive 4xx on verify for this attempt,
@@ -92,10 +80,9 @@ extension HostedFlowIdentityRecovery on HostedFlow {
           generation: generation,
         );
         if (account.lastRejectedRequest?.status == 409) {
-          _refusedKeys = (
-            subject: subject,
-            pubkeys: {..._refusedFor(subject), pubkey},
-          );
+          // Persisted before any release, so a restart after a replacement
+          // key is saved still sets the refused key aside.
+          await identity.recordRefused(pubkey, subject: subject);
           throw _BindingFailure.refused;
         }
       }

@@ -125,6 +125,15 @@ class AccountIdentityStore implements BackupIdentity {
       ? storageKey
       : '${storageKey}_subject_${base64Url.encode(utf8.encode(_subject))}';
 
+  // Outside the identity-slot prefix, so slot inventory never reads it.
+  String get _refusedKey {
+    final subject = _subject;
+    if (subject == null) throw AccountIdentityFailure.mismatch;
+    return '${refusedStorageKey}_${base64Url.encode(utf8.encode(subject))}';
+  }
+
+  static final refusedStorageKey =
+      'buzz_account_refused_${HostedEnvironment.origin.host.replaceAll('.', '_')}_v1';
   static final storageKey =
       'buzz_account_identity_${HostedEnvironment.origin.host.replaceAll('.', '_')}_v1';
   static final _queue = SerialQueue();
@@ -286,6 +295,29 @@ class AccountIdentityStore implements BackupIdentity {
     return true;
   });
 
+  /// Keys the account service refused to bind to this account. Kept apart
+  /// from identity slots, and recorded before any slot is released, so a
+  /// restart cannot see a replacement key without the refusal behind it.
+  Future<Set<String>> refusedKeys() => _serialized(_readRefused);
+
+  /// Durably record that binding [pubkey] to this account was refused.
+  Future<void> recordRefused(String pubkey) => _serialized(() async {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(pubkey)) {
+      throw AccountIdentityFailure.invalidKey;
+    }
+    final raw = jsonEncode(
+      <String>{...await _readRefused(), pubkey}.toList()..sort(),
+    );
+    try {
+      await _storage.write(key: _refusedKey, value: raw);
+      if (await _storage.read(key: _refusedKey) != raw) {
+        throw AccountIdentityFailure.unreadable;
+      }
+    } catch (_) {
+      throw AccountIdentityFailure.unreadable;
+    }
+  });
+
   /// Copy a chosen saved account key without deleting its original owner.
   Future<AccountIdentitySnapshot> adoptSaved(
     String pubkey, {
@@ -325,6 +357,21 @@ class AccountIdentityStore implements BackupIdentity {
         if (record == null) throw AccountIdentityFailure.absent;
         return operation(keysForHex(_nsecHex(record.nsec)));
       });
+
+  Future<Set<String>> _readRefused() async {
+    try {
+      final raw = await _storage.read(key: _refusedKey);
+      if (raw == null) return <String>{};
+      return {
+        for (final pubkey in jsonDecode(raw) as List)
+          if (pubkey is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pubkey))
+            pubkey,
+      };
+    } catch (_) {
+      // An unreadable list only forgets refusals; the next 409 records again.
+      return <String>{};
+    }
+  }
 
   Future<_Record?> _read() async {
     try {
