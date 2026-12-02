@@ -1736,6 +1736,42 @@ mod scope_tests {
             .expect_err("home scope is not a user");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
+
+    /// A push lease is written under its event's author, so a user scope for
+    /// anyone else is refused.
+    #[tokio::test]
+    async fn push_lease_rejects_a_user_scope_that_is_not_the_author() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let author = nostr::Keys::generate();
+        let other = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30350), "")
+            .sign_with_keys(&author)
+            .expect("sign");
+        let version = LeaseVersion {
+            source_event_id: event.id.as_bytes(),
+            source_created_at: 1,
+            generation: 1,
+            expires_at: 2,
+        };
+
+        let err = db
+            .accept_push_lease_event(
+                Scope::User(community, other.public_key()),
+                &event,
+                "install",
+                version,
+                None,
+                1,
+            )
+            .await
+            .expect_err("the scope user is not the author");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
 }
 
 #[cfg(test)]
