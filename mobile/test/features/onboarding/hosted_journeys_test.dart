@@ -1352,10 +1352,7 @@ void main() {
     expect(await f.store.refusedKeys(), {f.keys.public});
   });
 
-  journey('a key refused by another account is not offered again', (
-    tester,
-    f,
-  ) async {
+  journey('a retired saved key is not offered again', (tester, f) async {
     f.bindStatus = 409;
     final original = await rejectedSavedChoice(tester, f);
     expect(f.flow.problem, HostedFlowProblem.identityRefused);
