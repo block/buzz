@@ -156,7 +156,6 @@ struct Configure {
     message_expr: String,
     channel_expr: Option<String>,
     message_data_expr: Option<String>,
-    #[serde(alias = "group_id_expr")]
     group_key_expr: Option<String>,
     #[serde(default)]
     group_key_action: Option<GroupKeyAction>,
@@ -262,7 +261,6 @@ async fn configure(
         Err(err) => return err.into_response(),
     };
     if request.revision <= 0
-        || crate::providers::adapter(request.provider).is_none()
         || (request.group_key_action.is_some() && request.group_key_expr.is_none())
     {
         return invalid();

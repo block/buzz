@@ -57,7 +57,7 @@ pub trait MessageSigner: Send + Sync {
     ) -> Result<Arc<dyn NostrSigner>, SignerError>;
 }
 
-/// Selects remote custody for managed agents and the configured local key for legacy registrations.
+/// Selects remote custody for bound agents and the configured local key for unbound integrations.
 pub struct GatewayKeySigner {
     signer: Option<Arc<dyn NostrSigner>>,
     remote: Option<crate::remote_signer::RemoteSigner>,

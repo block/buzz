@@ -10,35 +10,28 @@ impl Sender {
     ) -> ForwardOutcome {
         let started = std::time::Instant::now();
         let url = self.scheme.origin(&message.community_host, true);
-        let stale = (self.now)() - message.signed_at >= RESTAMP_AFTER;
-        // A pre-upgrade worker may have sent the locally constructed event and lost
-        // its acknowledgement. Do not cross signing formats until that ID is absent.
-        if stale || (message.attempts > 1 && message.signed_event.is_none()) {
+        // The relay would refuse an event this old, so look for an earlier send first.
+        if (self.now)() - message.signed_at >= RESTAMP_AFTER {
             let ids = recovery_ids(agent, message);
             let filter = serde_json::json!({
                 "authors": [agent], "ids": ids, "kinds": [9, 40003],
                 "#h": [message.channel_id], "limit": 1
             });
-            match remote.query(&url, agent, filter).await {
-                Ok(Some(event)) if ids.contains(&event.id.to_hex()) => {
-                    return self.submitted(
-                        message,
-                        event.id.to_hex(),
-                        SubmitResult::Accepted,
-                        started.elapsed().as_secs_f64(),
-                    );
-                }
-                Ok(None) if !stale => {}
-                Ok(None) => return self.restamp(message),
-                _ => {
-                    return self.retry_or_fail(
-                        message,
-                        None,
-                        "could not check for an earlier send".into(),
-                        None,
-                    )
-                }
-            }
+            return match remote.query(&url, agent, filter).await {
+                Ok(Some(event)) if ids.contains(&event.id.to_hex()) => self.submitted(
+                    message,
+                    event.id.to_hex(),
+                    SubmitResult::Accepted,
+                    started.elapsed().as_secs_f64(),
+                ),
+                Ok(None) => self.restamp(message),
+                _ => self.retry_or_fail(
+                    message,
+                    None,
+                    "could not check for an earlier send".into(),
+                    None,
+                ),
+            };
         }
         let event = match &message.signed_event {
             Some(event) => event.clone(),
