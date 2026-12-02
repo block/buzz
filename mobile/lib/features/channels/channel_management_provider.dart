@@ -426,7 +426,7 @@ ChannelDetails channelDetailsFromEvent(NostrEvent event) {
     description: data.description,
     topic: data.topic,
     createdBy: data.creator ?? event.pubkey,
-    createdAt: eventTime,
+    createdAt: data.createdAt,
     memberCount: 0,
     // Same archival-timestamp convention as `_channelFromMeta` — the event's
     // `createdAt` is when the relay republished the metadata. Without this,

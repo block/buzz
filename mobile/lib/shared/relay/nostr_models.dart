@@ -299,6 +299,12 @@ class ChannelData {
   final List<String> participantPubkeys;
   final int? ttlSeconds;
   final DateTime? ttlDeadline;
+
+  /// When the channel was created, from the relay's NIP-CL `created_at` tag.
+  /// Unlike the event's own `created_at`, it stays put when the relay
+  /// republishes the metadata. Falls back to the event time for an event
+  /// without a valid tag (one an older relay published).
+  final DateTime createdAt;
   final bool isArchived;
 
   /// The relay's bare `["unlisted"]` flag: an unlisted channel is left out of
@@ -322,6 +328,7 @@ class ChannelData {
     this.participantPubkeys = const [],
     this.ttlSeconds,
     this.ttlDeadline,
+    required this.createdAt,
     this.isArchived = false,
     this.isUnlisted = false,
     this.joinsAsGuest = false,
@@ -356,6 +363,12 @@ class ChannelData {
     final ttlDeadline = ttlDeadlineRaw != null
         ? DateTime.tryParse(ttlDeadlineRaw)
         : null;
+    final createdAtSeconds =
+        int.tryParse(event.getTagValue('created_at') ?? '') ?? event.createdAt;
+    final createdAt = DateTime.fromMillisecondsSinceEpoch(
+      createdAtSeconds * 1000,
+      isUtc: true,
+    );
     // Relay republishes kind:39000 with `["archived", "true"]` when a channel
     // is archived (including the auto-archive emitted by the TTL reaper). The
     // tag value "false" is also accepted server-side, so only treat "true" as
@@ -387,6 +400,7 @@ class ChannelData {
       participantPubkeys: participants,
       ttlSeconds: ttlSeconds,
       ttlDeadline: ttlDeadline,
+      createdAt: createdAt,
       isArchived: isArchived,
       isUnlisted: event.tags.any((t) => t.isNotEmpty && t[0] == 'unlisted'),
       joinsAsGuest: joinsAsGuest,

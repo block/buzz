@@ -249,6 +249,38 @@ void main() {
   );
 
   test(
+    'a channel is as old as its created_at tag, not its latest metadata',
+    () async {
+      // The relay republishes kind:39000 on every edit, membership change and
+      // repair; its event time is only a fallback for events without the tag.
+      final container = _buildContainer(
+        session: _FakeRelaySession(
+          memberships: [
+            _membership(_channelA, myPk),
+            _membership(_channelB, myPk),
+          ],
+          metadata: [
+            _meta(
+              id: _channelA,
+              name: 'edited',
+              createdAt: 500,
+              createdTag: 100,
+            ),
+            _meta(id: _channelB, name: 'untagged', createdAt: 200),
+          ],
+        ),
+      );
+      addTearDown(container.dispose);
+
+      final channels = await container.read(channelsProvider.future);
+      DateTime createdAt(String id) =>
+          channels.firstWhere((channel) => channel.id == id).createdAt;
+      expect(createdAt(_channelA), DateTime.utc(1970, 1, 1, 0, 1, 40));
+      expect(createdAt(_channelB), DateTime.utc(1970, 1, 1, 0, 3, 20));
+    },
+  );
+
+  test(
     'the saved directory serves readers across launches and stays current',
     () async {
       final root = await Directory.systemTemp.createTemp('saved-directory');
@@ -4819,6 +4851,7 @@ NostrEvent _meta({
   String channelType = 'stream',
   String visibility = 'open',
   int createdAt = 1,
+  int? createdTag,
   int? ttlSeconds,
   String? creator,
   String? description,
@@ -4834,6 +4867,7 @@ NostrEvent _meta({
     ['d', id],
     ['name', name],
     if (creator != null) ['P', creator],
+    if (createdTag != null) ['created_at', '$createdTag'],
     if (description != null) ['about', description],
     ['t', channelType],
     [visibility == 'private' ? 'private' : 'public'],
