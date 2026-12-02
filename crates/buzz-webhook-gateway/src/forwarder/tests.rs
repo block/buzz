@@ -1,8 +1,8 @@
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::store::{
-    DeliveryState, Evaluated, FanoutOutcome, GroupKeyAction, IntegrationConfig, MemoryStore,
-    MessageKey, Mutation, NewDelivery, NewMessage, Operation, Provider, SubscriptionStore,
+    DeliveryState, FanoutOutcome, GroupKeyAction, IntegrationConfig, MemoryStore, MessageKey,
+    Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
@@ -273,9 +273,8 @@ async fn seed_message(
             integration_id,
             "d-1",
             claim[0].attempts,
-            FanoutOutcome::Fanned {
+            FanoutOutcome::FannedFromRelay {
                 messages: vec![message],
-                evaluated: Vec::<Evaluated>::new(),
             },
             t0(),
         )

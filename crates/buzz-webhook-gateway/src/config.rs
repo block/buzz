@@ -38,8 +38,6 @@ pub struct Config {
     pub relay_pubkeys: Vec<PublicKey>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
-    /// Use channel-owned relay artifacts for subscription fan-out.
-    pub channel_subscriptions: bool,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
@@ -191,14 +189,6 @@ impl Config {
             secret_keyring,
             relay_pubkeys,
             relay_scheme,
-            channel_subscriptions: match env
-                .get("BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS")
-                .map(String::as_str)
-            {
-                None | Some("false") => false,
-                Some("true") => true,
-                Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS")),
-            },
             public_scheme,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
@@ -329,7 +319,6 @@ mod tests {
         assert_eq!(c.listen_addr.port(), 8080);
         assert_eq!(c.private_addr.port(), 8081);
         assert_eq!(c.relay_scheme, RelayScheme::Https);
-        assert!(!c.channel_subscriptions);
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.max_body_bytes, 1 << 20);
         assert_eq!(c.timestamp_tolerance_seconds, 300);

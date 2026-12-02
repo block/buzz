@@ -16,7 +16,6 @@
 //! `revision` it produces, so a relay can retry blindly: a replay returns the
 //! original response and an out-of-date relay learns the current revision.
 mod cel_validator;
-mod subscriptions;
 pub mod user;
 
 use cel_validator::refuse_config;
@@ -64,7 +63,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/integrations/{id}/enable", post(enable))
         .route("/v1/integrations/{id}/deliveries", get(list_deliveries))
         .route("/v1/operations/{operation_id}", get(get_operation))
-        .merge(subscriptions::routes())
 }
 
 /// Verify a NIP-98 header against the request method, path, and body, and

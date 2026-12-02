@@ -4,16 +4,14 @@
 pub(crate) mod grouping_tests;
 mod integration_config;
 mod memory;
-mod subscriptions;
+mod outbox;
 
 pub use integration_config::{DeliveryMode, GroupKeyAction, IntegrationConfig};
 
 pub use memory::{MemoryStore, StoredDelivery, StoredMessage};
-pub(crate) use subscriptions::initial_state as initial_message_state;
-pub use subscriptions::{
-    storable, write_transition, ClaimedMessage, Evaluated, FanoutCommit, FanoutOutcome, MessageKey,
-    NewMessage, Subscription, SubscriptionChange, SubscriptionStore, SubscriptionView,
-    SubscriptionWrite, WriteOutcome, MAX_SUBSCRIPTIONS_PER_INTEGRATION,
+pub(crate) use outbox::initial_state as initial_message_state;
+pub use outbox::{
+    storable, ClaimedMessage, FanoutCommit, FanoutOutcome, MessageKey, NewMessage, OutboxStore,
 };
 
 use crate::config::RelayScheme;
@@ -412,9 +410,9 @@ impl IntegrationView {
 }
 
 /// Integrations, secrets, idempotent operations and stored deliveries. The
-/// subscription and message outbox half lives in [`SubscriptionStore`].
+/// message outbox half lives in [`OutboxStore`].
 #[async_trait]
-pub trait Store: SubscriptionStore + Send + Sync {
+pub trait Store: OutboxStore + Send + Sync {
     /// Readiness must fail closed when durable state cannot participate.
     async fn ready(&self) -> Result<(), StoreError>;
     /// Claim one verified NIP-98 proof across gateway replicas while it can be accepted.
@@ -588,6 +586,8 @@ pub fn transition(
 /// this attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedDelivery {
+    /// Relay hosting the integration and its channel subscriptions.
+    pub community_host: String,
     /// Source-agent bound by an owner registration.
     pub source_agent: Option<nostr::PublicKey>,
     /// Routing and rendering settings in the same snapshot as the claim.

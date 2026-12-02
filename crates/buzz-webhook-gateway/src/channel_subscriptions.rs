@@ -185,8 +185,21 @@ impl ChannelSubscriptions {
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+}
 
-    pub(crate) async fn snapshot(
+#[async_trait::async_trait]
+pub(crate) trait SubscriptionSource: Send + Sync + 'static {
+    async fn snapshot(
+        &self,
+        host: &str,
+        integration: Uuid,
+        bound_agent: Option<PublicKey>,
+    ) -> Result<Snapshot, SignerError>;
+}
+
+#[async_trait::async_trait]
+impl SubscriptionSource for ChannelSubscriptions {
+    async fn snapshot(
         &self,
         host: &str,
         integration: Uuid,
@@ -540,7 +553,74 @@ async fn read_snapshot(
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    #[derive(Default)]
+    pub(crate) struct TestSubscriptions(HashMap<Uuid, RuleSet>);
+
+    impl TestSubscriptions {
+        pub(crate) async fn add(
+            &mut self,
+            integration: Uuid,
+            agent: PublicKey,
+            channel: Uuid,
+            filter: &str,
+        ) -> Uuid {
+            let rules = self.0.entry(integration).or_default();
+            assert!(rules
+                .apply(
+                    test_head(channel, agent, filter),
+                    &BTreeSet::from([channel]),
+                    agent
+                )
+                .await
+                .unwrap());
+            subscription_artifact::id(channel, agent)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SubscriptionSource for TestSubscriptions {
+        async fn snapshot(
+            &self,
+            _: &str,
+            integration: Uuid,
+            _: Option<PublicKey>,
+        ) -> Result<Snapshot, SignerError> {
+            let rules = Arc::new(
+                self.0
+                    .get(&integration)
+                    .expect("unexpected relay subscription lookup")
+                    .clone(),
+            );
+            let (_, receiver) = watch::channel(Some(rules.clone()));
+            Ok(Snapshot { rules, receiver })
+        }
+    }
+
+    pub(super) fn test_head(channel: Uuid, agent: PublicKey, filter: &str) -> Box<Event> {
+        Box::new(
+            EventBuilder::new(
+                Kind::Custom(subscription_artifact::KIND),
+                json!({"version": 1, "filter": filter}).to_string(),
+            )
+            .tags([
+                Tag::parse(["d", &subscription_artifact::id(channel, agent).to_string()]).unwrap(),
+                Tag::parse(["h", &channel.to_string()]).unwrap(),
+                Tag::parse(["type", subscription_artifact::RECORD_TYPE]).unwrap(),
+                Tag::parse(["p", &agent.to_hex()]).unwrap(),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .unwrap(),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fixtures::test_head;
     use super::*;
     use crate::{fanout::BUDGET, filter::Delivery};
     use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -620,23 +700,6 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(rules.rules().count(), 0);
-    }
-
-    fn test_head(channel: Uuid, agent: PublicKey, filter: &str) -> Box<Event> {
-        Box::new(
-            EventBuilder::new(
-                Kind::Custom(subscription_artifact::KIND),
-                json!({"version": 1, "filter": filter}).to_string(),
-            )
-            .tags([
-                Tag::parse(["d", &subscription_artifact::id(channel, agent).to_string()]).unwrap(),
-                Tag::parse(["h", &channel.to_string()]).unwrap(),
-                Tag::parse(["type", subscription_artifact::RECORD_TYPE]).unwrap(),
-                Tag::parse(["p", &agent.to_hex()]).unwrap(),
-            ])
-            .sign_with_keys(&Keys::generate())
-            .unwrap(),
-        )
     }
 
     #[tokio::test]

@@ -1,158 +1,16 @@
-//! Postgres half of [`SubscriptionStore`]: subscription writes, atomic
-//! fan-out, and the message outbox.
+//! PostgreSQL implementation of [`OutboxStore`] for atomic fan-out and message delivery.
 use super::PostgresStore;
 use crate::store::{
-    initial_message_state, storable, write_transition, ClaimedMessage, DeliveryState, Evaluated,
-    FanoutCommit, FanoutOutcome, ForwardOutcome, MessageKey, StoreError, Subscription,
-    SubscriptionChange, SubscriptionStore, SubscriptionWrite, WriteOutcome,
+    initial_message_state, storable, ClaimedMessage, DeliveryState, FanoutCommit, FanoutOutcome,
+    ForwardOutcome, MessageKey, OutboxStore, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{postgres::PgRow, Row};
+use sqlx::Row;
 use uuid::Uuid;
 
-const SUBSCRIPTION_COLUMNS: &str =
-    "id, integration_id, channel_id, filter, revision, deleted_at, created_at, updated_at";
-
-fn subscription_from_row(row: PgRow) -> Result<Subscription, StoreError> {
-    Ok(Subscription {
-        id: row.try_get("id")?,
-        integration_id: row.try_get("integration_id")?,
-        channel_id: row.try_get("channel_id")?,
-        filter: row.try_get("filter")?,
-        revision: row.try_get("revision")?,
-        deleted_at: row.try_get("deleted_at")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-    })
-}
-
 #[async_trait]
-impl SubscriptionStore for PostgresStore {
-    async fn write_subscription(
-        &self,
-        write: SubscriptionWrite,
-        now: DateTime<Utc>,
-    ) -> Result<WriteOutcome, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        // The integration row lock serializes every subscription write of one
-        // integration, so the live count below cannot race past the cap.
-        let integration_exists =
-            sqlx::query("SELECT 1 FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE")
-                .bind(write.integration_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some();
-        if !integration_exists {
-            tx.rollback().await?;
-            return Ok(WriteOutcome::NotFound);
-        }
-        let current = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
-             WHERE id = $1 FOR UPDATE"
-        )))
-        .bind(write.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(subscription_from_row)
-        .transpose()?;
-        let live: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM webhook_gateway_subscriptions
-             WHERE integration_id = $1 AND deleted_at IS NULL",
-        )
-        .bind(write.integration_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let live = usize::try_from(live).unwrap_or(usize::MAX);
-        let next = match write_transition(current, &write, live, now) {
-            WriteOutcome::Applied(next) => next,
-            outcome => {
-                tx.rollback().await?;
-                return Ok(outcome);
-            }
-        };
-        // A concurrent first write of this id under another integration is
-        // not serialized by the integration lock; the guarded upsert refuses
-        // to move the row instead.
-        let written = sqlx::query(
-            "INSERT INTO webhook_gateway_subscriptions
-                 (id, integration_id, channel_id, filter, revision, deleted_at, created_at,
-                  updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET
-                 channel_id = EXCLUDED.channel_id,
-                 filter = EXCLUDED.filter,
-                 revision = EXCLUDED.revision,
-                 deleted_at = EXCLUDED.deleted_at,
-                 created_at = EXCLUDED.created_at,
-                 updated_at = EXCLUDED.updated_at
-             WHERE webhook_gateway_subscriptions.integration_id = EXCLUDED.integration_id",
-        )
-        .bind(next.id)
-        .bind(next.integration_id)
-        .bind(next.channel_id)
-        .bind(&next.filter)
-        .bind(next.revision)
-        .bind(next.deleted_at)
-        .bind(next.created_at)
-        .bind(next.updated_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if written == 0 {
-            tx.rollback().await?;
-            return Ok(WriteOutcome::WrongIntegration);
-        }
-        if matches!(write.change, SubscriptionChange::Delete) {
-            sqlx::query(
-                "UPDATE webhook_gateway_messages
-                 SET state = 'failed', completed_at = $2, next_attempt_at = NULL,
-                     last_error = 'subscription deleted'
-                 WHERE subscription_id = $1 AND state = 'queued' AND source_agent IS NULL",
-            )
-            .bind(next.id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(WriteOutcome::Applied(next))
-    }
-
-    async fn subscription(
-        &self,
-        integration_id: Uuid,
-        id: Uuid,
-    ) -> Result<Option<Subscription>, StoreError> {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
-             WHERE id = $1 AND integration_id = $2"
-        )))
-        .bind(id)
-        .bind(integration_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .map(subscription_from_row)
-        .transpose()
-    }
-
-    async fn live_subscriptions(
-        &self,
-        integration_id: Uuid,
-    ) -> Result<Vec<Subscription>, StoreError> {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM webhook_gateway_subscriptions
-             WHERE integration_id = $1 AND deleted_at IS NULL
-             ORDER BY created_at, id"
-        )))
-        .bind(integration_id)
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(subscription_from_row)
-        .collect()
-    }
-
+impl OutboxStore for PostgresStore {
     async fn complete_fanout(
         &self,
         integration_id: Uuid,
@@ -163,51 +21,6 @@ impl SubscriptionStore for PostgresStore {
     ) -> Result<FanoutCommit, StoreError> {
         let mut tx = self.pool.begin().await?;
         let (state, error, messages, author) = match outcome {
-            FanoutOutcome::Fanned {
-                messages,
-                evaluated,
-            } => {
-                // A share lock on the integration row holds off subscription
-                // writes, which take it for update, until this commits.
-                sqlx::query("SELECT 1 FROM webhook_gateway_integrations WHERE id = $1 FOR SHARE")
-                    .bind(integration_id)
-                    .execute(&mut *tx)
-                    .await?;
-                let live: Vec<(Uuid, i64)> = sqlx::query_as(
-                    "SELECT id, revision FROM webhook_gateway_subscriptions
-                     WHERE integration_id = $1 AND deleted_at IS NULL
-",
-                )
-                .bind(integration_id)
-                .fetch_all(&mut *tx)
-                .await?;
-                let mut live: Vec<_> = live
-                    .into_iter()
-                    .map(|(id, revision)| Evaluated { id, revision })
-                    .collect();
-                live.sort();
-                if live != evaluated {
-                    let due = sqlx::query(
-                        "UPDATE webhook_gateway_deliveries SET next_attempt_at = $4
-                         WHERE integration_id = $1 AND delivery_id = $2
-                           AND state = 'queued' AND attempts = $3",
-                    )
-                    .bind(integration_id)
-                    .bind(delivery_id)
-                    .bind(attempts)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    tx.commit().await?;
-                    return Ok(if due == 0 {
-                        FanoutCommit::Lost
-                    } else {
-                        FanoutCommit::Stale
-                    });
-                }
-                (DeliveryState::Accepted, None, messages, None)
-            }
             FanoutOutcome::FannedFromRelay { messages } => {
                 (DeliveryState::Accepted, None, messages, None)
             }
@@ -536,29 +349,11 @@ mod postgres_tests {
         .unwrap()
     }
 
-    fn put_sub(
-        id: Uuid,
-        integration_id: Uuid,
-        revision: i64,
-        channel: Uuid,
-        filter: Option<&str>,
-    ) -> SubscriptionWrite {
-        SubscriptionWrite {
-            id,
-            integration_id,
-            revision,
-            change: SubscriptionChange::Put {
-                channel_id: channel,
-                filter: filter.map(str::to_owned),
-            },
-        }
-    }
-
     /// Runs against a dedicated, disposable database: it applies the gateway
     /// migrations and claims every due row in it.
     #[tokio::test]
     #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
-    async fn postgres_store_fans_out_sends_and_cancels_messages() {
+    async fn postgres_store_fans_out_and_sends_messages() {
         let url = std::env::var("BUZZ_TEST_DATABASE_URL")
             .expect("BUZZ_TEST_DATABASE_URL names a scratch database");
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -600,56 +395,22 @@ mod postgres_tests {
         let stored = store.integration(other_integration).await.unwrap().unwrap();
         assert_eq!(stored.config, configured, "every config column round-trips");
 
-        let (all, closed, channel) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let write = put_sub(all, integration_id, 1, channel, None);
-        assert!(matches!(
-            store.write_subscription(write.clone(), now).await.unwrap(),
-            WriteOutcome::Applied(_)
-        ));
-        assert!(matches!(
-            store.write_subscription(write, now).await.unwrap(),
-            WriteOutcome::Unchanged(_)
-        ));
-        assert_eq!(
-            store
-                .write_subscription(put_sub(all, integration_id, 1, Uuid::new_v4(), None), now)
-                .await
-                .unwrap(),
-            WriteOutcome::StaleRevision { current: 1 }
-        );
-        assert_eq!(
-            store
-                .write_subscription(put_sub(all, other_integration, 2, channel, None), now)
-                .await
-                .unwrap(),
-            WriteOutcome::WrongIntegration
-        );
-        assert_eq!(
-            store
-                .write_subscription(
-                    put_sub(Uuid::new_v4(), Uuid::new_v4(), 1, channel, None),
-                    now
-                )
-                .await
-                .unwrap(),
-            WriteOutcome::NotFound
-        );
-        let filtered = put_sub(
-            closed,
-            integration_id,
-            1,
-            channel,
-            Some(r#"payload.action == "closed""#),
-        );
-        store.write_subscription(filtered, now).await.unwrap();
-        assert_eq!(
-            store
-                .live_subscriptions(integration_id)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        let channel = Uuid::new_v4();
+        let agent = Keys::generate().public_key();
+        let mut subscriptions =
+            crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+        let all = subscriptions
+            .add(integration_id, agent, channel, "true")
+            .await;
+        let closed = subscriptions
+            .add(
+                integration_id,
+                agent,
+                Uuid::new_v4(),
+                r#"payload.action == "closed""#,
+            )
+            .await;
+        let subscriptions = Arc::new(subscriptions);
 
         for (delivery_id, received) in [
             ("d-1", now - Duration::seconds(10)),
@@ -672,7 +433,7 @@ mod postgres_tests {
             retry_max_age: Duration::hours(1),
             now: Utc::now,
         };
-        while fanout.run_once().await.unwrap() > 0 {}
+        while fanout.run_once(&subscriptions).await.unwrap() > 0 {}
         let key = |delivery_id: &str, subscription_id| MessageKey {
             integration_id,
             delivery_id: delivery_id.to_owned(),
@@ -711,8 +472,7 @@ mod postgres_tests {
         .unwrap();
         assert_eq!((delivery_state.as_str(), body_len), ("accepted", 0));
 
-        // Send the oldest message, then delete the subscription before the
-        // other one goes.
+        // Forward the oldest message first.
         let relay = Arc::new(AcceptingRelay(Mutex::default()));
         let forwarder = Forwarder {
             store: store.clone(),
@@ -755,8 +515,7 @@ mod postgres_tests {
             .collect();
         assert_eq!(counts, [("d-2", 1, 0), ("d-1", 0, 1)]);
 
-        // A fan-out that evaluated a set of subscriptions that has changed
-        // since, or whose claim was taken over, stores nothing.
+        // A superseded worker cannot commit any outbox rows.
         let late = NewDelivery {
             integration_id,
             delivery_id: "d-3".to_owned(),
@@ -772,8 +531,7 @@ mod postgres_tests {
             .await
             .unwrap()
             .remove(0);
-        let live = Evaluated::of(&store.live_subscriptions(integration_id).await.unwrap());
-        let fanned = |evaluated: Vec<Evaluated>| FanoutOutcome::Fanned {
+        let fanned = || FanoutOutcome::FannedFromRelay {
             messages: vec![crate::store::NewMessage {
                 group: None,
                 subscription_id: all,
@@ -781,20 +539,14 @@ mod postgres_tests {
                 content: Ok("late".to_owned()),
                 data: None,
             }],
-            evaluated,
         };
-        for (evaluated, attempts, commit) in [
-            (live[..1].to_vec(), claim.attempts, FanoutCommit::Stale),
-            (live.clone(), claim.attempts - 1, FanoutCommit::Lost),
-        ] {
-            assert_eq!(
-                store
-                    .complete_fanout(integration_id, "d-3", attempts, fanned(evaluated), now)
-                    .await
-                    .unwrap(),
-                commit
-            );
-        }
+        assert_eq!(
+            store
+                .complete_fanout(integration_id, "d-3", claim.attempts - 1, fanned(), now)
+                .await
+                .unwrap(),
+            FanoutCommit::Lost
+        );
         let stored: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM webhook_gateway_messages WHERE delivery_id = 'd-3'",
         )
@@ -804,51 +556,18 @@ mod postgres_tests {
         assert_eq!(stored, 0);
         assert_eq!(
             store
-                .complete_fanout(integration_id, "d-3", claim.attempts, fanned(live), now)
+                .complete_fanout(integration_id, "d-3", claim.attempts, fanned(), now)
                 .await
                 .unwrap(),
             FanoutCommit::Settled
         );
 
-        let delete = SubscriptionWrite {
-            id: all,
-            integration_id,
-            revision: 2,
-            change: SubscriptionChange::Delete,
-        };
-        assert!(
-            matches!(store.write_subscription(delete, Utc::now()).await.unwrap(), WriteOutcome::Applied(s) if !s.is_live())
-        );
-        let (state, _, error, _) = message_row(&store, &key("d-2", all)).await;
-        assert_eq!(
-            (state.as_str(), error.as_deref()),
-            ("failed", Some("subscription deleted"))
-        );
-        assert_eq!(
-            store
-                .write_subscription(put_sub(all, integration_id, 2, channel, None), now)
-                .await
-                .unwrap(),
-            WriteOutcome::StaleRevision { current: 2 }
-        );
-        assert!(store
-            .subscription(integration_id, all)
-            .await
-            .unwrap()
-            .is_some_and(|s| !s.is_live()));
-
+        assert_eq!(forwarder.run_once().await.unwrap(), 1);
+        assert_eq!(forwarder.run_once().await.unwrap(), 1);
         store
             .reap_expired(Utc::now() + Duration::days(30), 14)
             .await
             .unwrap();
-        assert!(
-            store
-                .subscription(integration_id, all)
-                .await
-                .unwrap()
-                .is_none(),
-            "tombstone reaped"
-        );
         let left: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM webhook_gateway_messages WHERE integration_id = $1",
         )

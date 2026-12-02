@@ -23,6 +23,8 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     ];
     let channels = [Uuid::new_v4(), Uuid::new_v4()];
     let now = Utc::now().with_nanosecond(0).unwrap();
+    let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+    let agent = Keys::generate().public_key();
     for (id, action) in actions {
         let config = IntegrationConfig {
             group_key_expr: Some("payload.incident".into()),
@@ -42,21 +44,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         };
         store.apply(op, now).await.unwrap();
         for channel_id in channels {
-            store
-                .write_subscription(
-                    SubscriptionWrite {
-                        id: Uuid::new_v4(),
-                        integration_id: id,
-                        revision: 1,
-                        change: SubscriptionChange::Put {
-                            channel_id,
-                            filter: None,
-                        },
-                    },
-                    now,
-                )
-                .await
-                .unwrap();
+            subscriptions.add(id, agent, channel_id, "true").await;
         }
         for (index, stage) in ["triggered", "resolved"].into_iter().enumerate() {
             store
@@ -74,13 +62,14 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         }
     }
 
+    let subscriptions = Arc::new(subscriptions);
     let fanout = Fanout {
         store: store.clone(),
         concurrency: 32,
         retry_max_age: TimeDelta::hours(1),
         now: Utc::now,
     };
-    while fanout.run_once().await.unwrap() > 0 {}
+    while fanout.run_once(&subscriptions).await.unwrap() > 0 {}
     let lease = TimeDelta::milliseconds(100);
     let claim = |at| store.claim_due_messages(at, lease, 32);
     let (a, b) = tokio::join!(claim(now), claim(now));
