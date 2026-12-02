@@ -43,8 +43,10 @@ ALTER TABLE personal_read_accounts ADD COLUMN seq BIGINT NOT NULL DEFAULT 0;
 -- A NULL read position means "never read": the account's start is the floor.
 ALTER TABLE personal_read_frontiers
     ALTER COLUMN through_timestamp DROP NOT NULL,
-    ADD COLUMN state TEXT NOT NULL DEFAULT 'default'
-        CHECK (state IN ('default', 'muted')),
+    -- 'default' or 'muted'. No CHECK: adding one validates every existing row
+    -- under the ACCESS EXCLUSIVE lock (docs/database.md Rule 6). The writes
+    -- only ever store those two values.
+    ADD COLUMN state TEXT NOT NULL DEFAULT 'default',
     ADD COLUMN marked_unread BOOLEAN NOT NULL DEFAULT false,
     ADD COLUMN seq BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN engaged_at TIMESTAMPTZ;
