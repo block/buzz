@@ -48,7 +48,7 @@ pub struct SearchStore {
 }
 
 impl SearchStore {
-    /// Build the search pool from [`pool_options`]: on the reader when
+    /// Build the search pool from `pool_options`: on the reader when
     /// `config` has one, else the writer, with the writer's acquire timeout,
     /// so a dead reader fails a search within the same bound. The pool
     /// connects lazily: this never dials.

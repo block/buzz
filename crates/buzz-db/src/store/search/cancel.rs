@@ -17,7 +17,7 @@
 //! connection instead. The abandoned connection stays checked out until the
 //! task is done, so its backend cannot start another caller's statement
 //! before the signal lands. A cancel that cannot reach the backend leaves the
-//! statement to the pool's statement timeout ([`super::pool_options`]).
+//! statement to the pool's statement timeout ([`super::SearchStore::connect`]).
 
 use std::time::Duration;
 
