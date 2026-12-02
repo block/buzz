@@ -12,6 +12,8 @@
 //! platform's temp-dir environment variables, so nothing here touches the
 //! real system temp directory.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
