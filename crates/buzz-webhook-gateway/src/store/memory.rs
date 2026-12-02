@@ -1,10 +1,9 @@
 //! In-memory reference store: the semantics the Postgres store must match.
 use super::{
-    initial_message_state, storable, transition, write_transition, AppliedOperation, ApplyOutcome,
-    ClaimedDelivery, ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, Evaluated,
-    FanoutCommit, FanoutOutcome, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret,
-    IntegrationView, MessageCounts, MessageKey, NewDelivery, Operation, Store, StoreError,
-    Subscription, SubscriptionChange, SubscriptionStore, SubscriptionWrite, WriteOutcome,
+    initial_message_state, storable, transition, AppliedOperation, ApplyOutcome, ClaimedDelivery,
+    ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
+    ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView, MessageCounts,
+    MessageKey, NewDelivery, Operation, OutboxStore, Store, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -77,7 +76,6 @@ struct MemoryState {
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
     deliveries: HashMap<(Uuid, String), StoredDelivery>,
-    subscriptions: HashMap<Uuid, Subscription>,
     messages: HashMap<MessageKey, StoredMessage>,
 }
 
@@ -86,13 +84,6 @@ impl MemoryState {
         self.bindings
             .iter()
             .find_map(|(agent, id)| (*id == integration_id).then_some(*agent))
-    }
-
-    fn live_count(&self, integration_id: Uuid) -> usize {
-        self.subscriptions
-            .values()
-            .filter(|s| s.integration_id == integration_id && s.is_live())
-            .count()
     }
 
     fn message_counts(&self, integration_id: Uuid, delivery_id: &str) -> MessageCounts {
@@ -344,6 +335,7 @@ impl Store for MemoryStore {
             row.attempts += 1;
             row.next_attempt_at = Some(now + lease);
             claimed.push(ClaimedDelivery {
+                community_host: integration.community_host,
                 source_agent,
                 integration_id: key.0,
                 delivery_id: key.1.clone(),
@@ -360,67 +352,7 @@ impl Store for MemoryStore {
 }
 
 #[async_trait]
-impl SubscriptionStore for MemoryStore {
-    async fn write_subscription(
-        &self,
-        write: SubscriptionWrite,
-        now: DateTime<Utc>,
-    ) -> Result<WriteOutcome, StoreError> {
-        let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if matches!(write.change, SubscriptionChange::Put { .. })
-            && !s.integrations.contains_key(&write.integration_id)
-        {
-            return Ok(WriteOutcome::NotFound);
-        }
-        let current = s.subscriptions.get(&write.id).cloned();
-        let live = s.live_count(write.integration_id);
-        let next = match write_transition(current, &write, live, now) {
-            WriteOutcome::Applied(next) => next,
-            outcome => return Ok(outcome),
-        };
-        if !next.is_live() {
-            for (_, message) in s.messages.iter_mut().filter(|(k, m)| {
-                m.required_author.is_none()
-                    && k.subscription_id == next.id
-                    && m.state == DeliveryState::Queued
-            }) {
-                message.state = DeliveryState::Failed;
-                message.next_attempt_at = None;
-                message.completed_at = Some(now);
-                message.last_error = Some("subscription deleted".to_owned());
-            }
-        }
-        s.subscriptions.insert(next.id, next.clone());
-        Ok(WriteOutcome::Applied(next))
-    }
-
-    async fn subscription(
-        &self,
-        integration_id: Uuid,
-        id: Uuid,
-    ) -> Result<Option<Subscription>, StoreError> {
-        let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        Ok(s.subscriptions
-            .get(&id)
-            .filter(|sub| sub.integration_id == integration_id)
-            .cloned())
-    }
-
-    async fn live_subscriptions(
-        &self,
-        integration_id: Uuid,
-    ) -> Result<Vec<Subscription>, StoreError> {
-        let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        let mut live: Vec<_> = s
-            .subscriptions
-            .values()
-            .filter(|sub| sub.integration_id == integration_id && sub.is_live())
-            .cloned()
-            .collect();
-        live.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        Ok(live)
-    }
-
+impl OutboxStore for MemoryStore {
     async fn complete_fanout(
         &self,
         integration_id: Uuid,
@@ -430,17 +362,6 @@ impl SubscriptionStore for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<FanoutCommit, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        let stale = if let FanoutOutcome::Fanned { evaluated, .. } = &outcome {
-            let live: Vec<_> = s
-                .subscriptions
-                .values()
-                .filter(|sub| sub.integration_id == integration_id && sub.is_live())
-                .cloned()
-                .collect();
-            *evaluated != Evaluated::of(&live)
-        } else {
-            false
-        };
         let Some(row) = s
             .deliveries
             .get_mut(&(integration_id, delivery_id.to_owned()))
@@ -456,12 +377,7 @@ impl SubscriptionStore for MemoryStore {
                 row.last_error = Some(storable(&error));
                 return Ok(FanoutCommit::Settled);
             }
-            FanoutOutcome::Fanned { .. } if stale => {
-                row.next_attempt_at = Some(now);
-                return Ok(FanoutCommit::Stale);
-            }
-            FanoutOutcome::Fanned { messages, .. }
-            | FanoutOutcome::FannedFromRelay { messages } => (messages, None),
+            FanoutOutcome::FannedFromRelay { messages } => (messages, None),
             FanoutOutcome::Directed { message, author } => (vec![message], Some(author)),
         };
         row.state = DeliveryState::Accepted;

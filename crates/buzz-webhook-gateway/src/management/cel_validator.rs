@@ -8,16 +8,6 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 
-/// A subscription's filter, checked to return a bool.
-pub(super) async fn refuse_filter(source: Option<String>) -> Option<Response> {
-    refuse(
-        source
-            .map(|s| vec![("filter", s, Returns::Bool)])
-            .unwrap_or_default(),
-    )
-    .await
-}
-
 /// An integration's expressions. Caller-selected delivery needs a
 /// `channel_expr`, since nothing else names the destination channel.
 pub(super) async fn refuse_config(config: &IntegrationConfig) -> Option<Response> {

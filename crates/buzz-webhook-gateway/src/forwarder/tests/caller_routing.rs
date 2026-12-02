@@ -3,7 +3,6 @@ use crate::fanout::Fanout;
 use crate::postgres::PostgresStore;
 use crate::store::{
     ApplyOutcome, DeliveryMode, DeliveryPage, InsertOutcome, MessageCounts, Registration,
-    SubscriptionChange, SubscriptionWrite, WriteOutcome,
 };
 use serde_json::{json, Value};
 
@@ -66,6 +65,8 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
         store.apply(op, t0()).await.unwrap(),
         ApplyOutcome::Applied(_)
     ));
+    let subscriptions =
+        Arc::new(crate::channel_subscriptions::fixtures::TestSubscriptions::default());
     let fanout = Fanout {
         store: store.clone(),
         concurrency: 10,
@@ -96,7 +97,7 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
             .bind(integration_id).fetch_one(pool).await.unwrap();
         assert!(!eligible);
     }
-    assert_eq!(fanout.run_once().await.unwrap(), 1); // no subscriptions
+    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1); // no subscriptions
     if let Some(pool) = pool {
         let legacy_eligible: bool = sqlx::query_scalar("SELECT next_attempt_at IS NOT NULL FROM webhook_gateway_messages WHERE integration_id = $1")
             .bind(integration_id).fetch_one(pool).await.unwrap();
@@ -113,23 +114,6 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
         store.insert_delivery(a).await.unwrap(),
         InsertOutcome::Duplicate
     );
-    let subscription = |change, revision| SubscriptionWrite {
-        id: first, // same UUID as the first delivery's outbox slot
-        integration_id,
-        revision,
-        change,
-    };
-    let put = subscription(
-        SubscriptionChange::Put {
-            channel_id: Uuid::new_v4(),
-            filter: None,
-        },
-        1,
-    );
-    assert!(matches!(
-        store.write_subscription(put, t0()).await.unwrap(),
-        WriteOutcome::Applied(_)
-    ));
     for (id, body) in [
         ("second", payload(second)),
         ("nil", payload(Uuid::nil())),
@@ -149,14 +133,8 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
     ] {
         store.insert_delivery(delivery(id, body)).await.unwrap();
     }
-    assert_eq!(fanout.run_once().await.unwrap(), 6);
-    assert_eq!(fanout.run_once().await.unwrap(), 0);
-    let del = subscription(SubscriptionChange::Delete, 2);
-    assert!(matches!(
-        store.write_subscription(del, t0()).await.unwrap(),
-        WriteOutcome::Applied(_)
-    ));
-
+    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 6);
+    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 0);
     let relay = FakeRelay::new(vec![SubmitResult::Accepted, SubmitResult::Accepted]);
     let mut sender = Forwarder {
         store: store.clone(),
@@ -190,7 +168,7 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
         .insert_delivery(delivery("wrong-signer", payload(first)))
         .await
         .unwrap();
-    assert_eq!(fanout.run_once().await.unwrap(), 1);
+    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
     assert_eq!(relay.seen.lock().unwrap().len(), 2);
@@ -198,7 +176,7 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
     store.insert_delivery(unbound_delivery).await.unwrap();
-    assert_eq!(fanout.run_once().await.unwrap(), 1);
+    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1);
     assert_eq!(sender.run_once().await.unwrap(), 0);
     let unbound_rows = store
         .list_deliveries(
@@ -239,6 +217,15 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
 // Build the same tables from the desired-state files, then compare the
 // columns, constraints and indexes PostgreSQL actually created.
 async fn verify_schema(pool: &sqlx::PgPool) {
+    let relay_only: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.webhook_gateway_subscriptions') IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        relay_only,
+        "a fresh gateway must not create a subscription table"
+    );
     let mut tx = pool.begin().await.unwrap();
     sqlx::raw_sql("CREATE SCHEMA desired; SET LOCAL search_path TO desired")
         .execute(&mut *tx)
