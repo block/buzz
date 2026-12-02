@@ -464,7 +464,7 @@ pub async fn reap_expired_relay_invites(pool: &PgPool, cutoff: DateTime<Utc>) ->
            (SELECT invite.community_id, invite.id, invite.revoked_at AS eligible_at \
             FROM relay_invites invite \
             JOIN communities community ON community.id = invite.community_id \
-            WHERE invite.revoked_at < $1 AND community.deletion_state = 'active' \
+            WHERE invite.revoked_at IS NOT NULL AND invite.revoked_at < $1 AND community.deletion_state = 'active' \
               AND community.deleted_at IS NULL \
             ORDER BY invite.revoked_at LIMIT $2)\
          ) candidate \
@@ -1080,7 +1080,7 @@ mod postgres_tests {
             .id;
         quiesce(&db, &host, community).await;
 
-        let error = crate::test_support::mint_issued_invite(
+        let error = mint_relay_invite(
             &pool,
             community,
             &test_pubkey(),

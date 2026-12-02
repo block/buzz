@@ -184,7 +184,7 @@ async fn relay_invite_writers_require_application_admission() {
     let (db, communities) = fixture().await;
     for community in &communities[1..] {
         assert_fenced(
-            crate::test_support::mint_issued_invite(
+            super::relay_invite::mint_relay_invite(
                 &db.pool,
                 *community,
                 &"e".repeat(64),
