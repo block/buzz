@@ -57,7 +57,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .payload(Sha256Hash::hash(body.as_bytes()))
         .to_authorization(&keys)
         .await?;
-    let response = reqwest::Client::new()
+    // The NIP-98 proof names this URL, so a redirect target would refuse it.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = client
         .post(url)
         .header("authorization", auth)
         .header("content-type", "application/json")
