@@ -1,4 +1,6 @@
 #![deny(unsafe_code)]
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 pub mod connection;
 pub mod error;

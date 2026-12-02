@@ -654,6 +654,10 @@ const REDIS_BOOTSTRAP_DRIVER_TIMEOUT: std::time::Duration =
 /// handshake, and PING together.
 pub async fn verify_redis_command_path(redis_url: &str) -> anyhow::Result<()> {
     let ping = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one-shot startup PING with its own driver timeouts, kept off the serving connection"
+        )]
         let client = redis::Client::open(redis_url)
             .map_err(|error| anyhow::anyhow!("{REDIS_BOOTSTRAP_FAILURE}: {error}"))?;
         let config = redis::AsyncConnectionConfig::new()
@@ -1680,6 +1684,9 @@ pub struct AppState {
     pub tenant_host_cache: Arc<crate::host_cache::HostCache>,
     /// Lets concurrent misses on [`Self::tenant_host_cache`] share one read.
     pub(crate) tenant_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
+    /// Lets concurrent identical author lookups on the bridge `/query` path
+    /// share one read (see [`crate::shared_lookups`]).
+    pub(crate) shared_lookups: Arc<crate::shared_lookups::SharedLookups>,
 
     /// Runtime conformance tracer. Production binds [`crate::conformance::NoopTracer`]
     /// (zero cost). Conformance tests bind [`crate::conformance::JsonlTracer`] to
@@ -1984,6 +1991,7 @@ impl AppState {
                 10_000,
                 shared_read_wait,
             )),
+            shared_lookups: Arc::new(crate::shared_lookups::SharedLookups::new(shared_read_wait)),
             // Default to NoopTracer: production builds pay zero cost.
             // Conformance tests overwrite this with a JsonlTracer after
             // construction (see test helpers in

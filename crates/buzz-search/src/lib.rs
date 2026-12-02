@@ -30,6 +30,9 @@
 //! filters on the community first. A query bound to community
 //! A cannot return events stored under community B, by construction.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod aws_credentials;
 /// Choosing the relay's search backend, and shadow comparisons.
 pub mod backend;

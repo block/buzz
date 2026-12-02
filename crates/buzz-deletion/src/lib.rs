@@ -2,6 +2,9 @@
 #![warn(missing_docs)]
 //! Shared durable whole-community deletion engine and store adapters.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Synthetic user-deletion request intake.
 pub mod user;
 
@@ -753,7 +756,7 @@ async fn build_inventory(
     request: &DeletionRequest,
     heartbeat_lost: Option<&CancellationToken>,
 ) -> Result<FrozenInventory> {
-    let schema = store.inventory_schema(request.community_id).await?;
+    let schema = store.inventory_request_schema(request).await?;
     let storage = enumerate_tenant_prefixes(store, media, request, heartbeat_lost, None).await?;
     Ok(FrozenInventory { schema, storage })
 }
@@ -1469,12 +1472,12 @@ fn validate_approved_schema(
     live: &buzz_db::deletion::SchemaManifest,
     frozen: &FrozenInventory,
 ) -> Result<()> {
-    // The approved catalog binds exactly, with two bounded exceptions. An
-    // expand migration between approval and execution may add a table listed
-    // in APPROVAL_FORWARD_TABLES, which this binary purges and verifies. A
-    // contract migration may drop a table listed in RETIRING_SCOPED_TABLES, which
-    // this binary purges and verifies only while it exists. The frozen manifest
-    // and its digest are never rewritten.
+    // The approved catalog binds exactly, with two bounded exceptions. A table
+    // may join the catalog after approval if this binary purges and verifies
+    // it: a migration added it, or an older release that did not list it froze
+    // the approval. A contract migration may drop a table listed in
+    // RETIRING_SCOPED_TABLES, which this binary purges and verifies only while
+    // it exists. The frozen manifest and its digest are never rewritten.
     let frozen_tables = frozen
         .schema
         .scoped_tables
@@ -1487,9 +1490,12 @@ fn validate_approved_schema(
     let removed = frozen_tables
         .difference(&live_tables)
         .any(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
-    let unlisted_addition = live_tables
-        .difference(&frozen_tables)
-        .any(|table| !buzz_db::deletion::APPROVAL_FORWARD_TABLES.contains(&table.as_str()));
+    let unlisted_addition = live_tables.difference(&frozen_tables).any(|table| {
+        !buzz_db::deletion::EXPECTED_SCOPED_TABLES
+            .iter()
+            .chain(buzz_db::deletion::PENDING_SCOPED_TABLES)
+            .any(|purged| purged == table)
+    });
     if removed || unlisted_addition {
         return Err(permanent(
             "approved structural catalog drifted before fencing",
@@ -2210,7 +2216,8 @@ mod postgres_tests {
 
     /// An approved catalog tolerates a retiring table vanishing before
     /// execution, and nothing else: any other frozen table that is gone, or a
-    /// table added after approval and not forward-listed, is still drift.
+    /// table added after approval that this binary does not purge, is still
+    /// drift.
     #[test]
     fn approved_schema_tolerates_only_retiring_tables_vanishing() {
         use buzz_db::deletion::{SchemaManifest, EXPECTED_SCOPED_TABLES, RETIRING_SCOPED_TABLES};
@@ -2340,6 +2347,17 @@ mod postgres_tests {
     }
 
     async fn claimed_test_deletion_in(db: Db, prefix: &str) -> (Db, Services, ClaimedDeletion) {
+        claimed_test_deletion_with(db, prefix, |_| {}).await
+    }
+
+    /// [`claimed_test_deletion_in`], with `freeze` editing the inventory
+    /// before it is frozen and approved, for example to model an inventory
+    /// an older release built.
+    async fn claimed_test_deletion_with(
+        db: Db,
+        prefix: &str,
+        freeze: impl FnOnce(&mut FrozenInventory),
+    ) -> (Db, Services, ClaimedDeletion) {
         let store = db.deletion_store();
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let community = db
@@ -2350,13 +2368,14 @@ mod postgres_tests {
             .submit(Some(&host), "test", None, None)
             .await
             .expect("submit deletion request");
-        let inventory = FrozenInventory {
+        let mut inventory = FrozenInventory {
             schema: store
                 .inventory_schema(community.id)
                 .await
                 .expect("inventory schema"),
             storage: empty_storage_manifest(community.id),
         };
+        freeze(&mut inventory);
         store
             .freeze_inventory(request.id, &inventory)
             .await
@@ -2911,25 +2930,21 @@ mod postgres_tests {
         validate_approved_schema(&dropped, &decoded)
             .expect("a dropped retiring table is not drift");
 
-        // Only a listed forward table may appear after approval. A required
-        // table the approval lacks is drift, and so is a removed frozen table.
-        let forward = buzz_db::deletion::APPROVAL_FORWARD_TABLES[0];
-        let mut expanded = live.clone();
-        expanded.scoped_tables.retain(|table| table != forward);
-        expanded.scoped_tables.push(forward.to_owned());
-        let mut approved_before_expand = decoded.clone();
-        approved_before_expand
-            .schema
-            .scoped_tables
-            .retain(|table| table != forward);
-        validate_approved_schema(&expanded, &approved_before_expand)
-            .expect("a listed forward table added after approval is not drift");
-        let mut lacks_required = decoded.clone();
-        lacks_required
-            .schema
-            .scoped_tables
-            .retain(|table| table != "workflows");
-        assert!(validate_approved_schema(&live, &lacks_required).is_err());
+        // A table this binary purges may appear after approval: an expand
+        // migration added it, or the approving release did not list it. A
+        // removed frozen table is drift.
+        for added in ["workflows", buzz_db::deletion::PENDING_SCOPED_TABLES[0]] {
+            let mut expanded = live.clone();
+            expanded.scoped_tables.retain(|table| table != added);
+            expanded.scoped_tables.push(added.to_owned());
+            let mut approved_before = decoded.clone();
+            approved_before
+                .schema
+                .scoped_tables
+                .retain(|table| table != added);
+            validate_approved_schema(&expanded, &approved_before)
+                .expect("a purged table added after approval is not drift");
+        }
         let mut removed = live.clone();
         removed.scoped_tables.retain(|table| table != "workflows");
         assert!(validate_approved_schema(&removed, &decoded).is_err());
@@ -3240,11 +3255,13 @@ mod postgres_tests {
             .expect("empty tenant prefixes verify clean");
     }
 
-    /// A request approved before an expand migration adds the forward tables
+    /// A request approved before an expand migration adds the pending tables
     /// runs to completion through the executor: the target's rows in the added
-    /// tables are purged and verified and a bystander's survive. A table added
-    /// after approval that is not listed still stops the request before fencing.
-    /// A retiring table dropped after approval does not stop it.
+    /// tables are purged and verified and a bystander's survive. So does a
+    /// request whose inventory an older release froze without a table this
+    /// release requires. A table no list names is skipped and its rows stay.
+    /// A frozen table that is gone stops the request before fencing, unless it
+    /// is a retiring table.
     async fn approval_before_an_expand_migration_completes() {
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
@@ -3258,39 +3275,79 @@ mod postgres_tests {
         // Each step changes the catalog, which a shared database would see.
         let (scratch, scratch_name) = scratch_test_db("deletion_expand").await;
 
-        // An unlisted addition fails before fencing.
+        // A table no list names does not stop the request, and its rows stay.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-unlisted").await;
         let services = services_with_infra(services);
-        let request_id = claim.request.id;
+        let target = *claim.request.community_id.as_uuid();
         sqlx::query("CREATE TABLE deletion_unlisted_scoped (community_id UUID NOT NULL)")
             .execute(db.pool())
             .await
             .expect("create unlisted table");
+        sqlx::query("INSERT INTO deletion_unlisted_scoped (community_id) VALUES ($1)")
+            .bind(target)
+            .execute(db.pool())
+            .await
+            .expect("seed unlisted table");
         let outcome =
             execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new()).await;
+        let unlisted_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM deletion_unlisted_scoped")
+                .fetch_one(db.pool())
+                .await
+                .expect("count unlisted rows");
         sqlx::query("DROP TABLE deletion_unlisted_scoped")
             .execute(db.pool())
             .await
             .expect("drop unlisted table");
-        // The catalog check blocks it before the approval comparison runs.
-        let output = outcome.expect("run records the failure");
-        assert_eq!(output.stage, DeletionStage::Approved);
-        let blocked = output
-            .blocked_reason
-            .expect("an unlisted addition blocks the request");
-        assert!(
-            blocked.contains("unknown=deletion_unlisted_scoped"),
-            "{blocked}"
+        let output = outcome.expect("execute deletion");
+        assert_eq!(
+            output.stage,
+            DeletionStage::RetentionPending,
+            "{:?}",
+            output.blocked_reason.or(output.last_error)
+        );
+        assert_eq!(
+            unlisted_rows, 1,
+            "deletion does not touch an unlisted table"
+        );
+
+        // An older release froze the inventory without a table this release
+        // requires. This release purges that table, so the request runs on
+        // its original digest.
+        let (db, services, claim) =
+            claimed_test_deletion_with(scratch.clone(), "deletion-older", |inventory| {
+                inventory
+                    .schema
+                    .scoped_tables
+                    .retain(|table| table != "workflows");
+                inventory.schema.row_counts.remove("workflows");
+            })
+            .await;
+        let services = services_with_infra(services);
+        let request_id = claim.request.id;
+        let approved_digest = claim
+            .request
+            .inventory_digest
+            .clone()
+            .expect("approval froze an inventory digest");
+        let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
+            .await
+            .expect("execute deletion");
+        assert_eq!(
+            output.stage,
+            DeletionStage::RetentionPending,
+            "{:?}",
+            output.blocked_reason.or(output.last_error)
         );
         let request = db
             .deletion_store()
             .get(request_id)
             .await
             .expect("load request");
-        assert!(request.fence_generation.is_none());
+        assert_eq!(request.inventory_digest.as_deref(), Some(&*approved_digest));
 
-        // The forward tables appear after approval, with rows for the target
+        // The pending tables appear after approval, with rows for the target
         // and for a bystander.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-straddle").await;
@@ -3311,7 +3368,7 @@ mod postgres_tests {
             )))
             .execute(db.pool())
             .await
-            .expect("create forward table");
+            .expect("create pending table");
             for community in [target, bystander] {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {table} (community_id) VALUES ($1)"
@@ -3319,7 +3376,7 @@ mod postgres_tests {
                 .bind(community)
                 .execute(db.pool())
                 .await
-                .expect("seed forward table");
+                .expect("seed pending table");
             }
         }
         let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
@@ -3339,12 +3396,12 @@ mod postgres_tests {
                 .bind(community)
                 .fetch_one(db.pool())
                 .await
-                .expect("count forward rows");
+                .expect("count pending rows");
                 assert_eq!(rows, expected, "{table} {community}");
             }
         }
 
-        // An approval that froze the forward tables fails before fencing
+        // An approval that froze the pending tables fails before fencing
         // once they are gone.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-removed").await;
@@ -3354,7 +3411,7 @@ mod postgres_tests {
             sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(db.pool())
                 .await
-                .expect("drop forward table");
+                .expect("drop pending table");
         }
         let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
             .await
