@@ -154,7 +154,15 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("async fn reader_aurora_capability_on(")
         .expect("routed-reader checkout must precede capability probing")
         .0;
-    assert!(routed_reader.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
+    assert!(routed_reader.contains("Self::checkout_reader(read_pool, operation)"));
+    let reader_checkout = runtime
+        .split_once("async fn checkout_reader(")
+        .expect("runtime must expose the instrumented reader checkout")
+        .1
+        .split_once("async fn proved_reader(")
+        .expect("reader checkout must precede the routed-reader checkout")
+        .0;
+    assert!(reader_checkout.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
     let event_write_transaction = runtime
         .split_once("pub async fn begin_event_write_transaction(")
         .expect("runtime must expose the public event-write transaction seam")
@@ -206,7 +214,9 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .0;
     assert!(dm_snapshot.contains("tx: &mut buzz_db::AdmittedTx"));
     assert!(dm_snapshot.contains("buzz_db::dm::lock_dm_visibility(tx,"));
-    assert!(side_effects.contains("query_events_for_bootstrap"));
+    let group_discovery = include_str!("../src/store/group_discovery.rs");
+    assert!(group_discovery
+        .contains("acquire_writer(pool, observability::WriterOperation::Maintenance)"));
     assert!(side_effects.contains(".list_channels_for_bootstrap("));
 
     let deletion = include_str!("../src/store/deletion.rs");
@@ -4300,4 +4310,101 @@ fn every_production_event_change_queues_the_search_outbox() {
             "stale exemption, no longer an events writer: {exempt}"
         );
     }
+}
+
+/// Store log lines name an error by its fixed kind (`error_kind = %e.kind()`),
+/// never by its text: a Postgres message can repeat a bound value
+/// (`invalid input syntax for type uuid: "<value>"`), and domain errors carry
+/// tenant data such as a channel name.
+///
+/// A source scan, so it catches the usual spellings, not every one: it reads
+/// `trace!` through `error!` calls, with or without the `tracing::` prefix,
+/// in non-test `src/store` files, and flags an error variable named `e`,
+/// `err` or `error` formatted as a `%`/`?` field, inline in the format
+/// string, or as a positional argument. An error bound to another name, or
+/// formatted into a string before the call, is not caught.
+#[test]
+fn store_logs_never_format_error_text() {
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read store dir") {
+            let path = entry.expect("store entry").path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+    let mut files = Vec::new();
+    rust_sources(&store, &mut files);
+    let forbidden = [
+        "%e,",
+        "%e)",
+        "?e,",
+        "?e)",
+        "%err,",
+        "%err)",
+        "%error,",
+        "%error)",
+        "?error,",
+        "?error)",
+        "{e}",
+        "{e:?}",
+        "{err}",
+        "{err:?}",
+        "{error}",
+        "{error:?}",
+        // Positional arguments to a `{}` / `{:?}` placeholder.
+        ",e)",
+        ",e,",
+        ",err)",
+        ",err,",
+        ",error)",
+        ",error,",
+    ];
+    let is_test_path = |path: &std::path::Path| {
+        path.strip_prefix(&store)
+            .unwrap_or(path)
+            .with_extension("")
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with("tests"))
+    };
+    let mut violations = Vec::new();
+    let mut scanned_calls = 0;
+    for file in files {
+        if is_test_path(&file) {
+            continue;
+        }
+        let name = file.display().to_string();
+        let source = std::fs::read_to_string(&file).expect("read store source");
+        let source = source.split("\n#[cfg(test)]").next().unwrap_or_default();
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let call_start = format!("{level}!(");
+            for (start, _) in source.match_indices(&call_start) {
+                // `tracing::warn!(` and a bare `warn!(` both count; skip
+                // identifiers that only end in a level name (`prewarn!(`).
+                let preceding = source[..start].chars().next_back();
+                if preceding.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let call = &source[start..];
+                // Keep the closing paren, so `%e)` and `,e)` match a final
+                // argument.
+                let end = call.find(");").map_or(call.len(), |i| i + 1);
+                let invocation = call[..end].replace(char::is_whitespace, "");
+                scanned_calls += 1;
+                if let Some(pattern) = forbidden.iter().find(|p| invocation.contains(*p)) {
+                    violations.push(format!("{name}: `{pattern}` in {invocation}"));
+                }
+            }
+        }
+    }
+    assert!(scanned_calls > 0, "the scan stopped seeing store log calls");
+    assert!(
+        violations.is_empty(),
+        "store logs format error text:\n{}",
+        violations.join("\n")
+    );
 }

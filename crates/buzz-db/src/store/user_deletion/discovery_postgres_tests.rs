@@ -39,14 +39,55 @@ async fn owner_is_frozen_in_ordinary_and_read_only_submissions() {
         .bind(agent_only).bind(&agent).bind(PUBKEY).execute(&pool).await.unwrap();
     let preview = store.generate_inventory(PUBKEY).await.unwrap();
     assert_eq!(saved.inventory_manifest.as_ref().unwrap(), &preview);
-    let read_only = store
-        .submit_for_mode(PUBKEY, "operator", None, true)
+    // New membership changes live discovery after submission. Both previews
+    // must still use the original inventory, even when requested concurrently.
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(agent_only)
+        .bind(PUBKEY)
+        .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        read_only.inventory_manifest.unwrap()["communities"],
-        preview["communities"]
-    );
+    assert_ne!(store.generate_inventory(PUBKEY).await.unwrap(), preview);
+    let (first, second) = tokio::try_join!(
+        store.create_preview(saved.id),
+        store.create_preview(saved.id)
+    )
+    .unwrap();
+    assert_ne!(first.id, second.id);
+    let leases = Db::from_pool(pool.clone()).entity_deletion_store();
+    let ttl = std::time::Duration::from_secs(60);
+    let error = leases
+        .claim_for_mode(first.id, "worker", ttl, ExecutionMode::Delete)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("execution mode differs"));
+    let receipt = store
+        .approve(
+            first.id,
+            "approver",
+            saved.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(receipt
+        .to_string()
+        .contains(&format!("approve original request {}", saved.id)));
+    let inspection = leases.inspect(first.id).await.unwrap();
+    assert!(inspection.approvals.is_empty());
+    assert_eq!(inspection.execution.lease_generation, 0);
+    assert!(leases
+        .claim_for_mode(saved.id, "worker", ttl, ExecutionMode::ReadOnly)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("execution mode differs"));
+    for copy in [first, second] {
+        assert_ne!(copy.id, saved.id);
+        assert_eq!(copy.status, "inventoried");
+        assert_eq!(copy.inventory_manifest, saved.inventory_manifest);
+        assert_eq!(copy.inventory_digest, saved.inventory_digest);
+        assert!(store.create_preview(copy.id).await.is_err());
+    }
     store
         .approve(
             saved.id,

@@ -81,6 +81,36 @@ spec:
                       name: {{ include "buzz.envSecretName" $root }}
                       key: BUZZ_S3_SECRET_KEY
                       optional: true
+                - name: BUZZ_OPENSEARCH_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "buzz.envSecretName" $root }}
+                      key: BUZZ_OPENSEARCH_URL
+                      optional: true
+                - name: BUZZ_OPENSEARCH_USERNAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "buzz.envSecretName" $root }}
+                      key: BUZZ_OPENSEARCH_USERNAME
+                      optional: true
+                - name: BUZZ_OPENSEARCH_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "buzz.envSecretName" $root }}
+                      key: BUZZ_OPENSEARCH_PASSWORD
+                      optional: true
+                - name: BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "buzz.envSecretName" $root }}
+                      key: BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE
+                      optional: true
+                - name: BUZZ_OPENSEARCH_AWS_REGION
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "buzz.envSecretName" $root }}
+                      key: BUZZ_OPENSEARCH_AWS_REGION
+                      optional: true
               resources:
                 {{- toYaml $job.resources | nindent 16 }}
 {{- else -}}

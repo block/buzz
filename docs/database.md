@@ -109,12 +109,13 @@ of a tenant table goes through admission.
 **New tenant-owned tables use application admission.** Startup and deletion validation
 no longer require a fence on any table; they pass with every universal fence
 object dropped (`migration_schema_fence_objects_are_optional_for_serving_and_deletion`
-in `crates/buzz-db/src/store/deletion.rs`). Deletion's catalog check is an
-exact set: a `community_id` table missing from `EXPECTED_SCOPED_TABLES` fails it
-(`community deletion catalog drift (missing=…, unknown=…)`), and deletion fails
-closed for every community, not only the new table's. Listing the table passes
-once its release is deployed; a relay deployed before the migration needs the
-table in `PENDING_SCOPED_TABLES` (see the checklist).
+in `crates/buzz-db/src/store/deletion.rs`). Deletion deletes the tables it
+lists and skips a `community_id` table that no list names, so a migration can
+add a table before the release that writes it. A CI test,
+`deletion_catalog_lists_every_tenant_table` (and its `migration_schema_`
+twin) in the same file, fails a PR whose schema has a `community_id` table
+that the deletion lists do not name. Deletion fails only when a listed table
+is missing (`community deletion catalog drift (missing=…, unknown=…)`).
 
 A feature may add a tenant-owned `community_id` table when it follows the
 checklist below. Do not add a trigger, or an entry in `EXCLUDED_SCOPED_TABLES`
@@ -122,15 +123,8 @@ checklist below. Do not add a trigger, or an entry in `EXCLUDED_SCOPED_TABLES`
 
 #### Checklist: adding a tenant-owned `community_id` table
 
-First, ship a release that lists the table in `PENDING_SCOPED_TABLES` and
-`APPROVAL_FORWARD_TABLES`, and deploy it to every relay, deletion executor and
-operator CLI before the migration runs. Deletion then keeps working across the
-migration, a mixed fleet and a rollback (see *What breaks the old relay*).
+All in the PR that adds the table:
 
-Then, all in the same PR:
-
-- [ ] The table moved from `PENDING_SCOPED_TABLES` to the required catalog
-      below, and kept in `APPROVAL_FORWARD_TABLES`.
 - [ ] Every writer of the table goes through community admission
       (`begin_community_write_transaction` or another constructor that returns
       `AdmittedTx`). Nothing writes the table outside it.
@@ -138,7 +132,8 @@ Then, all in the same PR:
 - [ ] The table in `EXPECTED_SCOPED_TABLES` (`crates/buzz-db/src/store/deletion.rs`).
 - [ ] The table in `PURGE_SCOPED_TABLES` in the same file, ordered child
       before parent. A table missing here keeps its rows after the purge, and
-      deletion verification fails closed.
+      deletion verification fails closed. `purge_list_matches_expected_tables`
+      checks the two lists match.
 - [ ] The migration count in `embedded_migrator_contains_consolidated_initial_schema`.
 - [ ] A Postgres-gated test showing that a write to the table is refused once
       deletion of its community has started, and that the purge removes its
@@ -147,16 +142,32 @@ Then, all in the same PR:
       [crates/buzz-db/TESTING.md](../crates/buzz-db/TESTING.md)). Most tests
       use desired state, which builds the catalog differently.
 
+Roll out in this order. A deletion executor that runs an older release skips
+the table and leaves its rows, and a release before skip support blocks every
+request until it is upgraded.
+
+1. Apply the migration before or with the release that lists the table.
+2. Before any writer of the table ships, run a release that lists the table on
+   every deletion executor that can run, including a drain job pinned to its
+   own image. Or suspend the executors and wait until no run is in flight.
+3. Then ship the writers.
+4. Check it: write one row with the new writer, complete a deletion of that
+   community with the upgraded executor, and confirm the row is gone.
+
+The same rule applies on rollback while the table has rows: every executor
+that can run must list the table. To keep a rollback target able to delete
+the rows, first ship a release that lists the table in
+`PENDING_SCOPED_TABLES`; that release purges the table when it exists.
+
 An approved deletion binds the structural catalog frozen in its inventory. The
 executor refuses, before fencing, an approval whose frozen tables are no longer
-all live, or whose live catalog gained a table the approval did not freeze.
-`APPROVAL_FORWARD_TABLES` is the one bounded exception: a live table outside
-the frozen set is accepted only if it is on that list, which names only tables
-the binary purges and verifies. The frozen manifest and digest are never
-rewritten. An approval made before the expand migration therefore still
-executes after it, and still purges the new table's rows. A table that is not
-on the list is not covered by an older approval, even when it is in
-`EXPECTED_SCOPED_TABLES`.
+all live (except `RETIRING_SCOPED_TABLES`, below). A table that joins the
+catalog after approval is accepted when the executor's binary purges and
+verifies it (`EXPECTED_SCOPED_TABLES` or `PENDING_SCOPED_TABLES`), so an
+approval made before a migration, or by a release that did not list the
+table, still executes and purges the new table's rows. A table no list names
+is not in the live catalog, so it is skipped, not drift. The frozen manifest
+and digest are never rewritten.
 
 #### Retiring a tenant-owned table
 
@@ -194,9 +205,11 @@ PR follows this checklist. All in the same PR:
       `community_id NOT NULL` and key-leads-with-`community_id` lints fail.
 - [ ] Choose and implement its community-deletion disposition in
       `crates/buzz-db/src/store/deletion.rs`:
-  - **sever:** set the provenance column to `NULL` in the `purge_postgres`
-    transaction, as `product_feedback` and `rate_limit_violations` are;
-  - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a row source,
+  - **sever:** add the table, its provenance column and the `SET` clause
+    that clears it to `PROVENANCE_TABLES`, so `purge_postgres` sets that
+    column to `NULL` and checks that no row still names the community, as it
+    does for `product_feedback` and `rate_limit_violations`;
+  - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a predicate,
     as the `relay_admin_*` tables are; or
   - **retain on purpose:** add no deletion code, and state the reason in a
     comment beside the table's migration and in the PR, as
@@ -278,6 +291,18 @@ holding a write-blocking lock. Scans that do not block writes, such as
   relay reads (today only `replica_heartbeat`) MUST also be converged and
   asserted in `scripts/reconcile-schema-after-pgschema.sql`. Rows read only by
   the static lint, such as `_operator_global_tables`, do not go there.
+
+**Enforcement.** `migrations_after_last_data_write_write_no_rows` in
+`crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
+after `0055` contains `UPDATE … SET` (including `ON CONFLICT DO UPDATE`),
+`DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not a
+`VALUES` list of constants or `DEFAULT VALUES`, `CREATE TABLE … AS`, a
+top-level `SELECT … INTO`, or `CREATE MATERIALIZED VIEW`. It names the file
+and line, and reads SQL the way the Rule 1 check does. Constant seed rows
+(`INSERT … VALUES`) and PL/pgSQL `SELECT … INTO` a variable in a `DO` block
+pass. Community
+deletion relies on this rule: it skips a tenant table its release does not
+list, because only application code can fill a new table.
 
 ### 4. Change every schema location
 
@@ -394,7 +419,7 @@ before the contract have already committed, so an old pod that restarts hits
 | Add `CHECK`, `UNIQUE`, or a narrower index | Old writes violate it, or an old `ON CONFLICT` target no longer matches an index | Deploy writers that satisfy it, backfill, then add it. Add a `CHECK` as `NOT VALID`, then `VALIDATE CONSTRAINT` in a later step. Keep every index an old `ON CONFLICT` names until no deployed code uses it |
 | Add an enum value that new code writes | Old code fails to decode the unknown variant | Deploy readers that accept the value, then deploy writers that produce it |
 | Drop a column, table, index, trigger, function, or FK | Old code reads it or relies on its side effect | Contract step only, after the release that stops relying on it is fully deployed |
-| Add a table with a `community_id` column | The old relay's exact-set deletion catalog check (`EXPECTED_SCOPED_TABLES`) sees an unknown table, so community deletion fails closed for every community until the new release deploys, and again after any rollback to it. Serving is unaffected, apart from the auto-migration restart case in Rule 5 | First ship a release that lists the table in `PENDING_SCOPED_TABLES` and deploy it everywhere; that release deletes communities with the table absent or present. Then migrate, then deploy the release that moves the table to `EXPECTED_SCOPED_TABLES`. The pending release becomes the rollback floor once the migration runs. For a tenant-owned table, only after the desired-state change in Rule 1 |
+| Add a table with a `community_id` column | With a release that skips unlisted tables, nothing breaks: the old relay and deletion executor skip the table and do not delete its rows, so follow the rollout order above before any writer ships. An older release that checks the catalog exactly blocks every deletion request until it is upgraded | Add the table to `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` in the PR that adds the migration (CI fails otherwise). To keep a rollback target able to delete its rows, first ship a release that lists it in `PENDING_SCOPED_TABLES`. For a tenant-owned table, only after the desired-state change in Rule 1 |
 | `SELECT *` or `RETURNING *` decoded by position | Column order differs between desired-state and migrated databases and changes when columns are added | Select named columns |
 
 #### Adding `NOT NULL` to a populated table
