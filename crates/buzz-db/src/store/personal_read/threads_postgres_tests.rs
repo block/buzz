@@ -1,6 +1,5 @@
 //! Thread summaries, anchor validation and targeted refresh.
 use super::{postgres_tests::fixture, *};
-use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,

@@ -1,5 +1,4 @@
 use super::*;
-use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,

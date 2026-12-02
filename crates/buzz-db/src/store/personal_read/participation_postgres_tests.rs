@@ -1,7 +1,6 @@
 //! Which replies count: the direct-parent conversation rule, its deletion and
 //! channel edges, and the bounds on the membership lookup.
 use super::*;
-use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,

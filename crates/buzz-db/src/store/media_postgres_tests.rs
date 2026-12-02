@@ -1,5 +1,4 @@
 use super::media::MediaAccess;
-use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,

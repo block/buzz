@@ -1,7 +1,6 @@
 //! App-floor regressions with no enabled floor-trigger clone in the
 //! nextest-provided per-test database, so the DB backstop cannot mask a bypass.
 
-use crate::Scope;
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
