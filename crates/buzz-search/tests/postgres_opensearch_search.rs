@@ -2770,5 +2770,35 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     search(&service(2), community, "registryword")
         .await
         .expect_err("OpenSearch cannot be served without the registry");
+
+    // A registry whose connections hang: concurrent searches share one wait
+    // and all fail within the read timeout, not one timeout after another.
+    let hanging = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(60))
+        .connect_lazy("postgres://buzz@127.0.0.1:1/none")
+        .expect("lazy pool");
+    let shared = SearchService::with_opensearch_switch(
+        db.pool().clone(),
+        index.clone(),
+        std::sync::Arc::new(BackendFlag(2)),
+    )
+    .with_index_registry(hanging);
+    let started = std::time::Instant::now();
+    let mut searches = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let shared = shared.clone();
+        searches.spawn(async move { search(&shared, community, "registryword").await.is_err() });
+    }
+    while let Some(failed) = searches.join_next().await {
+        assert!(
+            failed.expect("search task"),
+            "a search succeeded without the registry"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "8 searches waited {:?} for a hanging registry",
+        started.elapsed()
+    );
     index.delete().await.expect("delete index");
 }

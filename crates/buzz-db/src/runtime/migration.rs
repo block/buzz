@@ -3771,6 +3771,7 @@ mod postgres_tests {
             "push_gateway_installations",
             "search_outbox",
             "search_backfill",
+            "search_index_generations",
         ] {
             assert_eq!(
                 columns(&desired, table).await,

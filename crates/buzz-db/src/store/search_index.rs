@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 
 use crate::Result;
 
@@ -95,10 +95,10 @@ fn parse(row: &sqlx::postgres::PgRow) -> Result<IndexGeneration> {
 }
 
 /// The generation searches read, if one is recorded.
-pub async fn active(pool: &PgPool) -> Result<Option<IndexGeneration>> {
+pub async fn active<'e>(executor: impl PgExecutor<'e>) -> Result<Option<IndexGeneration>> {
     let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE state = 'active'");
     sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?
         .as_ref()
         .map(parse)

@@ -88,6 +88,7 @@ pub mod reminder;
 pub mod replaceable;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
+/// The deployment's search index generations: which index searches read.
 pub mod search_index;
 /// The durable queue between event admission and the search index.
 pub mod search_outbox;
