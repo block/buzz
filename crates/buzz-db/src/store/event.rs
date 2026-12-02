@@ -3554,11 +3554,7 @@ mod scope_rejection_tests {
             .sign_with_keys(&keys)
             .expect("sign");
         let err = db
-            .replace_parameterized_event(
-                Scope::User(community, keys.public_key()),
-                &event,
-                "d",
-            )
+            .replace_parameterized_event(Scope::User(community, keys.public_key()), &event, "d")
             .await
             .expect_err("a user scope cannot own a replaceable event");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
