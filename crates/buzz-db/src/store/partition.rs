@@ -567,10 +567,10 @@ fn is_concurrent_drop(error: &DbError) -> bool {
     match error {
         DbError::PartitionDroppedMidAudit(_) => true,
         // `relation_contains_rows` names a leaf that no longer exists.
-        DbError::Sqlx(sqlx::Error::Database(database)) => {
-            database.code().as_deref() == Some("42P01")
-        }
-        _ => false,
+        _ => matches!(
+            error.driver(),
+            Some(sqlx::Error::Database(database)) if database.code().as_deref() == Some("42P01")
+        ),
     }
 }
 
@@ -1648,7 +1648,7 @@ mod tests {
         assert!(!is_concurrent_drop(&DbError::InvalidData(
             "bound".to_string()
         )));
-        assert!(!is_concurrent_drop(&DbError::Sqlx(
+        assert!(!is_concurrent_drop(&DbError::from(
             sqlx::Error::PoolTimedOut
         )));
     }

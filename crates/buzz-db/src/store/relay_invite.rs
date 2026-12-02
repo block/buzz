@@ -1385,7 +1385,7 @@ mod postgres_tests {
         .await
         .map(|write| write.outcome)
         .expect_err("policy CHECK must reject an invalid version");
-        assert!(matches!(error, crate::DbError::Sqlx(_)), "{error:?}");
+        assert!(error.driver().is_some(), "{error:?}");
         assert!(!is_relay_member(&pool, community, &pubkey)
             .await
             .expect("membership after rollback"));

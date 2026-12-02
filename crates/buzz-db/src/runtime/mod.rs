@@ -2246,7 +2246,7 @@ impl Db {
     /// retryable error.
     fn reject_history_read(path: &'static str, reason: &'static str) -> DbError {
         Self::record_route(path, "rejected", reason);
-        DbError::Sqlx(sqlx::Error::PoolTimedOut)
+        DbError::from(sqlx::Error::PoolTimedOut)
     }
 }
 
@@ -2713,7 +2713,10 @@ mod span_route_tests {
 
         // The client still gets the retryable pool timeout.
         assert!(
-            matches!(result, Err(crate::DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+            matches!(
+                result.as_ref().err().and_then(crate::DbError::driver),
+                Some(sqlx::Error::PoolTimedOut)
+            ),
             "{result:?}"
         );
         let span = "history_admission_test";

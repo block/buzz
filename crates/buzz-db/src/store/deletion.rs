@@ -6820,15 +6820,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             let abort_result = abort_join
                 .expect("abort must not hang")
                 .expect("join abort");
-            if matches!(
-                &convergence_result,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ) || matches!(
-                &abort_result,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ) {
+            if matches!(&convergence_result, Err(DbError::Deadlock(_)))
+                || matches!(&abort_result, Err(DbError::Deadlock(_)))
+            {
                 deadlocks.push(format!(
                     "{stage}: convergence={convergence_result:?}, abort={abort_result:?}"
                 ));
@@ -8415,19 +8409,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("forward task");
 
         assert!(
-            !matches!(
-                &aborted,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&aborted, Err(DbError::Deadlock(_))),
             "abort must not report a PostgreSQL deadlock"
         );
         assert!(
-            !matches!(
-                &forwarding,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&forwarding, Err(DbError::Deadlock(_))),
             "serialization must not report a PostgreSQL deadlock"
         );
 
@@ -8511,10 +8497,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("fence task")
             .expect_err("post-lock lease verification rejects aborted request");
         assert!(
-            !matches!(
-                &forward_error,
-                DbError::Sqlx(sqlx::Error::Database(error)) if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&forward_error, DbError::Deadlock(_)),
             "serialization must not report a PostgreSQL deadlock"
         );
     }
@@ -8965,7 +8948,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "client bound must fire first"
         );
         assert!(
-            matches!(&error, DbError::Sqlx(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+            matches!(error.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
             "unexpected error: {error:?}"
         );
         let stalled_pid = stalled_pid.lock().unwrap().expect("operation ran");
@@ -9001,15 +8984,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             })
             .await
             .expect_err("slow statement must be cancelled");
-        let DbError::Sqlx(sqlx_error) = &error else {
-            panic!("unexpected error: {error:?}");
-        };
-        assert_eq!(
-            sqlx_error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref(),
-            Some("57014"),
+        assert!(
+            matches!(error, DbError::Cancelled(_)),
             "unexpected error: {error:?}"
         );
     }
@@ -9188,15 +9164,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         )
         .await
         .expect_err("a purge batch stays under the writer cap");
-        let DbError::Sqlx(sqlx_error) = &error else {
-            panic!("unexpected error: {error:?}");
-        };
-        assert_eq!(
-            sqlx_error
-                .as_database_error()
-                .and_then(|e| e.code())
-                .as_deref(),
-            Some("57014"),
+        assert!(
+            matches!(error, DbError::Cancelled(_)),
             "unexpected error: {error:?}"
         );
         let completed: BTreeSet<String> = sqlx::query_scalar(

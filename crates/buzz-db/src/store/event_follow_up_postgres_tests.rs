@@ -173,7 +173,7 @@ async fn begin_caller_owned_event_transaction(db: &Db, community: CommunityId) -
 }
 
 fn assert_sqlstate(error: &DbError, expected: &str) {
-    let DbError::Sqlx(sqlx::Error::Database(database_error)) = error else {
+    let Some(sqlx::Error::Database(database_error)) = error.driver() else {
         panic!("expected a Postgres database error, got {error:?}");
     };
     assert_eq!(database_error.code().as_deref(), Some(expected));

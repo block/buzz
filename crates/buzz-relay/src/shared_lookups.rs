@@ -526,7 +526,7 @@ mod tests {
                         .read(key(), || async move {
                             started.fetch_add(1, Ordering::SeqCst);
                             failed.await.ok();
-                            Err(DbError::Sqlx(sqlx::Error::PoolTimedOut))
+                            Err(DbError::from(sqlx::Error::PoolTimedOut))
                         })
                         .await
                 })
@@ -566,7 +566,7 @@ mod tests {
             if let Leader::Fails = case {
                 let own = leader.await.expect("join");
                 assert!(
-                    matches!(own, Err(DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+                    matches!(own, Err(DbError::Unavailable(_))),
                     "the leader keeps its error"
                 );
                 assert_eq!(lookups.in_flight(), 0, "a failed read leaves no key");

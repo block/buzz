@@ -70,9 +70,9 @@ impl buzz_db::error::DatastoreSpanError for AuditError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    fn span_db_error(&self) -> Option<&buzz_db::DbError> {
         match self {
-            Self::Database(e) | Self::Admission(e) => e.span_sqlx_error(),
+            Self::Database(e) | Self::Admission(e) => Some(e),
             _ => None,
         }
     }
@@ -86,7 +86,7 @@ mod tests {
     /// prefix, so chain-query failures keep their diagnostics.
     #[test]
     fn database_error_text_has_one_prefix() {
-        let error = AuditError::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let error = AuditError::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         let text = error.to_string();
         assert_eq!(text.matches("database error").count(), 1, "{text:?}");
         assert!(text.contains("pool timed out"), "{text:?}");
@@ -123,7 +123,7 @@ mod tests {
             ))),
             // A failed admission query: its database text names the
             // `communities` table and must not reach the log line.
-            AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Protocol(format!(
+            AuditError::Admission(buzz_db::DbError::from(sqlx::Error::Protocol(format!(
                 "permission denied for table communities (community_id {community})"
             )))),
         ];

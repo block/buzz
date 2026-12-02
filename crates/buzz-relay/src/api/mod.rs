@@ -839,7 +839,7 @@ mod db_read_error_tests {
             sqlx::Error::PoolClosed,
             sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         ] {
-            let (status, body) = db_read_error("ctx", &buzz_db::DbError::Sqlx(error));
+            let (status, body) = db_read_error("ctx", &buzz_db::DbError::from(error));
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body.0["error"], DATABASE_UNAVAILABLE);
         }
@@ -849,7 +849,7 @@ mod db_read_error_tests {
     fn non_cancel_search_error_stays_generic_500() {
         let (status, body) = search_read_error(
             "ctx",
-            &buzz_search::SearchError::Db(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+            &buzz_search::SearchError::Db(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)),
         );
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0["error"], "internal server error");

@@ -1779,7 +1779,7 @@ mod tests {
             serving_write_error(fenced),
             MediaError::CommunityWriteFenced
         ));
-        let backend = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let backend = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(matches!(
             serving_write_error(backend),
             MediaError::ServiceUnavailable

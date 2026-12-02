@@ -1472,10 +1472,7 @@ mod tests {
             )
             .await
             .expect_err("saturated deletion catalog checkout must time out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
         db.validate_deletion_serving_catalog_for_readiness(
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -1777,10 +1774,7 @@ mod tests {
             .is_serving_active(test_scope)
             .await
             .expect_err("saturated serving-write gate times out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
 
         assert!(store

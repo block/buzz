@@ -56,15 +56,15 @@ fn database_error(context: &str, error: buzz_db::DbError) -> Error {
     if let buzz_db::DbError::ThreadWindowBudgetExceeded(_) = &error {
         return unavailable(&format!("{error}; reduce window work before retrying"));
     }
-    // Pool acquisition and PostgreSQL's statement/lock budgets may expire
-    // before the outer HTTP deadline. They are retryable, not internal faults.
-    let timed_out = match &error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => true,
-        buzz_db::DbError::Sqlx(sqlx::Error::Database(error)) => {
-            matches!(error.code().as_deref(), Some("57014" | "55P03"))
-        }
-        _ => false,
-    };
+    // An unreachable database and PostgreSQL's statement/lock budgets may
+    // expire before the outer HTTP deadline. They are retryable, not internal
+    // faults.
+    let timed_out = matches!(
+        error,
+        buzz_db::DbError::Unavailable(_)
+            | buzz_db::DbError::Cancelled(_)
+            | buzz_db::DbError::LockTimeout(_)
+    );
     if timed_out {
         tracing::warn!(%error, context, "thread window database timeout");
         unavailable("thread database timeout; retry window")

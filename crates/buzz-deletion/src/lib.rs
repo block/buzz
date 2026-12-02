@@ -3143,7 +3143,7 @@ mod postgres_tests {
         let db_permanent = anyhow::Error::from(buzz_db::DbError::DeletionSafety(
             "typed catalog drift".to_string(),
         ));
-        let db_transient = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let db_transient = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(is_permanent_error(&permanent_error));
         assert!(is_permanent_error(&nested));
         assert!(is_permanent_error(&db_permanent));

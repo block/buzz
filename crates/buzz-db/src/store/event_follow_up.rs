@@ -156,8 +156,8 @@ async fn refresh_channel_ttl(
 }
 
 fn sqlstate(error: &DbError) -> Option<String> {
-    match error {
-        DbError::Sqlx(sqlx::Error::Database(database_error)) => {
+    match error.driver() {
+        Some(sqlx::Error::Database(database_error)) => {
             database_error.code().map(|code| code.into_owned())
         }
         _ => None,

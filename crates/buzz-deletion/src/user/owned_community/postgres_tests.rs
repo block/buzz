@@ -809,7 +809,7 @@ async fn database_failure_is_not_hidden_by_an_existing_child() {
     .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<buzz_db::DbError>(),
-        Some(buzz_db::DbError::Sqlx(_))
+        Some(buzz_db::DbError::LockTimeout(_))
     ));
     lock.rollback().await.unwrap();
 }

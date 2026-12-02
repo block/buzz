@@ -156,8 +156,8 @@ impl buzz_db::error::DatastoreSpanError for PersistError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        self.cause.as_ref()?.span_sqlx_error()
+    fn span_db_error(&self) -> Option<&buzz_db::DbError> {
+        self.cause.as_ref()
     }
 }
 
