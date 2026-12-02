@@ -353,3 +353,22 @@ List<TimelineMessage> _provisionalThreadMessages(
   }
   return null;
 }
+
+/// Wires the ordinary Send callback to the same nested reply destination
+/// supplied to the composer for scheduled delivery.
+ComposeBarOnSend _threadReplySender(
+  SendMessage sender, {
+  required String channelId,
+  required Channel? channel,
+  required String parentId,
+  required String rootId,
+}) =>
+    (content, mentionPubkeys, {mediaTags = const []}) => sender(
+      channelId: channelId,
+      content: content,
+      mentionPubkeys: mentionPubkeys,
+      channel: channel,
+      parentEventId: parentId,
+      rootEventId: rootId,
+      mediaTags: mediaTags,
+    );

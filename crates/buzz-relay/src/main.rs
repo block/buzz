@@ -1612,6 +1612,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
+    // Wait for the ordinary ingest dependencies, including the workflow action
+    // sink, before a worker can publish work left by an earlier relay.
+    if state.config.scheduled_messages_enabled {
+        tokio::spawn(buzz_relay::api::scheduled_messages::run(Arc::clone(&state)));
+    }
+
     serve(
         router,
         health_router,

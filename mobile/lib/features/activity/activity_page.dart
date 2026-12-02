@@ -30,6 +30,7 @@ import '../../shared/widgets/avatar_image.dart';
 import '../../shared/widgets/anchored_popover_menu.dart';
 import '../../shared/widgets/bee_refresh_indicator.dart';
 import '../../shared/widgets/buzz_loading_indicator.dart';
+import '../../shared/widgets/buzz_toast.dart' show showBuzzToast;
 import '../../shared/widgets/duo_toolbar.dart';
 import '../../shared/widgets/frosted_app_bar.dart';
 import '../../shared/widgets/message_author_meta.dart';
@@ -54,6 +55,10 @@ import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import 'activity_provider.dart';
 import '../../shared/drafts/compose_drafts_provider.dart';
+import '../../shared/scheduled/scheduled_presentation.dart';
+import '../../shared/scheduled/scheduled_queue.dart';
+import '../../shared/scheduled/scheduled_relay.dart';
+import '../../shared/widgets/bottom_up_page_route.dart';
 import 'dm_resurface.dart';
 import 'feed_item.dart';
 import 'inbox_item.dart';
@@ -65,6 +70,7 @@ part 'activity_page/header_actions.dart';
 part 'activity_page/inbox_row.dart';
 part 'activity_page/lists.dart';
 part 'activity_page/status_views.dart';
+part 'activity_page/scheduled_list.dart';
 
 EdgeInsets _activityScrollPadding(
   BuildContext context, {
@@ -93,10 +99,30 @@ const _activityTypeOptions = {
   InboxFilter.dm: 'DMs',
   InboxFilter.reminders: 'Reminders',
   InboxFilter.drafts: 'Drafts',
+  InboxFilter.scheduled: 'Scheduled',
 };
 
+/// Opens the same Activity filter from any eligible composer.
+void openScheduledActivity(BuildContext context) {
+  Navigator.of(context, rootNavigator: true).push(
+    BottomUpPageRoute<void>(
+      builder: (_) => const AdaptiveConversationDestination(
+        listToolbarSlots: 1,
+        child: ActivityPage(initialFilter: InboxFilter.scheduled),
+      ),
+      reducedMotion: MediaQuery.disableAnimationsOf(context),
+    ),
+  );
+}
+
 class ActivityPage extends HookConsumerWidget {
-  const ActivityPage({this.tabReselection, super.key});
+  const ActivityPage({
+    this.tabReselection,
+    this.initialFilter = InboxFilter.all,
+    super.key,
+  });
+
+  final InboxFilter initialFilter;
 
   /// Notifies this page when its already-selected tab is tapped again.
   final ValueListenable<int>? tabReselection;
@@ -105,7 +131,7 @@ class ActivityPage extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final feedAsync = ref.watch(activityProvider);
     final channelsAsync = ref.watch(channelsProvider);
-    final filter = useState(InboxFilter.all);
+    final filter = useState(initialFilter);
     final unreadOnly = useState(false);
     final sender = useState('Anyone');
     final agents = ref.watch(knownAgentPubkeysProvider);
@@ -522,7 +548,26 @@ class ActivityPage extends HookConsumerWidget {
     }
 
     late final Widget body;
-    if (filter.value == InboxFilter.reminders) {
+    if (filter.value == InboxFilter.scheduled) {
+      body = _ScheduledList(
+        scrollController: scrollController,
+        channelById: channelById,
+        onOpenDraft: openDraft,
+        onOpenSent: (row) {
+          final channel = channelById[row.channelId];
+          if (channel == null) return;
+          openConversationPane(
+            context,
+            row.event.id,
+            (_) => ChannelDetailPage(
+              channel: channel,
+              initialMessageId: row.event.id,
+              initialThreadRootId: parseThreadReference(row.event.tags).rootId,
+            ),
+          );
+        },
+      );
+    } else if (filter.value == InboxFilter.reminders) {
       body = _RemindersList(
         scrollController: scrollController,
         onOpen: openReminder,

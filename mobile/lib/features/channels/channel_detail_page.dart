@@ -96,6 +96,7 @@ import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'unread_badge/observed_unread_event.dart';
 import 'compose_bar.dart';
+import 'composer_send_origin.dart';
 import 'composer_dock_size_reporter.dart';
 import 'date_formatters.dart';
 import 'day_divider.dart';
@@ -749,6 +750,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         ref.invalidate(meGroupsProvider);
         throw StateError('Reconnect to verify this chat before sending.');
       }
+      final preparedTags = ComposerSendOrigin.preparedTags;
       var recipients = mentionPubkeys;
       if (personalChat) {
         if (!resolvedChannel.isPersonalChat(
@@ -757,24 +759,34 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         )) {
           throw StateError('Refresh Solo before sending to this chat.');
         }
-        recipients = await meRecipients(
-          ref,
-          channel.id,
-          assistant.selected,
-          mentionPubkeys,
-        );
+        if (preparedTags == null || mentionPubkeys.isNotEmpty) {
+          recipients = await meRecipients(
+            ref,
+            channel.id,
+            assistant.selected,
+            mentionPubkeys,
+          );
+        }
       }
       final donate = activeShareSuggestionDonor(ref);
       final displayName = resolvedChannel.displayLabel(
         currentPubkey: ref.read(myPubkeyProvider),
       );
-      await sendMessage.call(
-        channelId: channel.id,
-        content: content,
-        mentionPubkeys: recipients,
-        channel: resolvedChannel,
-        mediaTags: mediaTags,
-      );
+      if (preparedTags != null) {
+        await sendMessage.publishPrepared(
+          channelId: channel.id,
+          content: content,
+          tags: preparedTags,
+        );
+      } else {
+        await sendMessage.call(
+          channelId: channel.id,
+          content: content,
+          mentionPubkeys: recipients,
+          channel: resolvedChannel,
+          mediaTags: mediaTags,
+        );
+      }
       donate(
         channelId: channel.id,
         displayName: displayName,
@@ -791,6 +803,15 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       ValueChanged<String>? onEditChanged,
       VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
+      schedulingChannel: placementKnown && !personalChat
+          ? resolvedChannel
+          : null,
+      soloChannel: personalChat ? resolvedChannel : null,
+      queuedPreparedDraft: editText == null
+          ? null
+          : PreparedComposerDraft.fromJson(
+              ref.read(soloQueueStore(queueScope)).editing?['prepared'],
+            ),
       onQueuedEditChanged: onEditChanged,
       removeEmptyEdit: removeEmptyEdit,
       queuedEditText: editText,

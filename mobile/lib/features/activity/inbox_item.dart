@@ -15,6 +15,7 @@ enum InboxFilter {
   agentActivity,
   reminders,
   drafts,
+  scheduled,
 }
 
 /// Category ordering used to pick the label for a grouped conversation.
@@ -175,7 +176,9 @@ bool matchesInboxFilter(InboxItem item, InboxFilter filter) {
     InboxFilter.needsAction => item.categories.contains('needs_action'),
     InboxFilter.activity => item.categories.contains('activity'),
     InboxFilter.agentActivity => item.categories.contains('agent_activity'),
-    InboxFilter.reminders || InboxFilter.drafts => false,
+    InboxFilter.reminders ||
+    InboxFilter.drafts ||
+    InboxFilter.scheduled => false,
   };
 }
 

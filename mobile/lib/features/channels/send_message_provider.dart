@@ -1,7 +1,6 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show listEquals;
-import 'queued_event_journal.dart';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/mentions/mention_tags.dart';
@@ -15,6 +14,7 @@ import 'me/me_messages_provider.dart';
 import 'channel_messages_provider.dart';
 import 'message_mention_pubkeys.dart';
 import 'local_message_send_animation_provider.dart';
+import 'queued_event_journal.dart';
 
 /// Sends messages by signing an event with the user's nsec and publishing it
 /// over the relay's NIP-42-authenticated WebSocket session.
@@ -73,124 +73,23 @@ class SendMessage {
     void Function()? validateDelivery,
     Future<bool> Function()? mayPublish,
   }) async {
-    _ensureDeliveryValid();
-    // Use explicitly passed pubkeys, or resolve @mentions against
-    // channel members to avoid matching the wrong user.
-    final explicitMentions =
-        mentionPubkeys ?? await _resolveMentions(content, channelId);
-    final authorPubkey = _signedEventRelay.pubkey;
-    final dmRecipientPubkeys = channel?.isDm == true
-        ? await _fetchDmRecipientPubkeys(channelId, channel!, authorPubkey)
-        : null;
-    final resolvedMentions = dmRecipientPubkeys != null
-        ? messageMentionPubkeys(
-            channel: channel!,
-            senderPubkey: authorPubkey,
-            explicitMentions: explicitMentions,
-            dmRecipientPubkeys: dmRecipientPubkeys,
-          )
-        : explicitMentions;
-
-    // Normalize mentions: lowercase, deduplicate, exclude self (matching
-    // the desktop's normalizeMentionPubkeys).
-    final selfLower = authorPubkey?.toLowerCase();
-    final seenMentions = <String>{?selfLower};
-    final normalizedMentions = <String>[
-      for (final pk in resolvedMentions)
-        if (seenMentions.add(pk.toLowerCase())) pk,
-    ];
-
-    // Two-field `mention` tags are references; they go through the same
-    // writer as recipients so a bad key rejects the message.
-    bool isReference(List<String> tag) =>
-        tag.length == 2 && tag[0] == 'mention';
-    final references = [
-      for (final tag in mediaTags)
-        if (isReference(tag)) tag[1],
-    ];
-    final mentionTags = writeMentionTags(
-      recipients: normalizedMentions,
-      references: references,
-      members: normalizedMentions.isEmpty
-          ? const {}
-          : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
+    final tags = await prepareTags(
+      channelId: channelId,
+      content: content,
+      parentEventId: parentEventId,
+      rootEventId: rootEventId,
+      mentionPubkeys: mentionPubkeys,
+      channel: channel,
+      mediaTags: mediaTags,
     );
-
-    final tags = <List<String>>[
-      ['h', channelId],
-      if (parentEventId != null) ..._buildReplyTags(parentEventId, rootEventId),
-      ...mentionTags,
-      for (final tag in mediaTags)
-        if (!isReference(tag)) tag,
-    ];
-
-    _ensureDeliveryValid();
-    NostrEvent? localMessage;
-    try {
-      final journal = QueuedEventJournal.current;
-      final saved = journal?.event;
-      Future<void> insert(NostrEvent event) async {
-        await beforePublish?.call(event);
-        _ensureDeliveryValid();
-        validateDelivery?.call();
-        localMessage = event;
-        _markLocalMessageForAnimation(channelId, event.id);
-        _addLocalMessage(channelId, event);
-        ComposerSendOrigin.didInsertLocalMessage();
-      }
-
-      Future<void> signAndSend() async {
-        await _signedEventRelay.submit(
-          kind: EventKind.streamMessage,
-          content: content,
-          tags: tags,
-          onSigned: (event) async {
-            await journal?.persist(event);
-            await insert(event);
-          },
-          mayPublish: mayPublish,
-        );
-      }
-
-      if (saved == null) {
-        await signAndSend();
-      } else {
-        if (saved.pubkey != authorPubkey ||
-            saved.kind != EventKind.streamMessage ||
-            saved.content != content ||
-            saved.tags.length != tags.length ||
-            !Iterable<int>.generate(
-              tags.length,
-            ).every((i) => listEquals(saved.tags[i], tags[i]))) {
-          throw StateError(
-            'Queued message recipients or content have changed.',
-          );
-        }
-        await insert(saved);
-        try {
-          await _signedEventRelay.publishExisting(
-            saved,
-            mayPublish: mayPublish,
-          );
-        } catch (failure) {
-          if (!failure.toString().contains(
-            'invalid: event timestamp too far from server time',
-          )) {
-            rethrow;
-          }
-          _ensureDeliveryValid();
-          if (!await _signedEventRelay.containsEvent(saved)) {
-            throw QueuedDeliveryUnconfirmed();
-          }
-        }
-      }
-      final event = localMessage;
-      if (event != null) _completeLocalMessage(channelId, event.id);
-    } catch (_) {
-      final event = localMessage;
-      if (event != null) _removeLocalMessage(channelId, event.id);
-      rethrow;
-    }
+    await publishPrepared(
+      channelId: channelId,
+      content: content,
+      tags: tags,
+      beforePublish: beforePublish,
+      validateDelivery: validateDelivery,
+      mayPublish: mayPublish,
+    );
   }
 
   /// Resolve every identity that is actually a current member of this DM.
@@ -312,6 +211,154 @@ class SendMessage {
       ['e', root, '', 'root'],
       ['e', parentEventId, '', 'reply'],
     ];
+  }
+}
+
+/// Prepared delivery lets scheduling share tag construction without inserting
+/// any optimistic row into the ordinary conversation timeline.
+extension PreparedMessageSender on SendMessage {
+  /// Builds the same kind-9 tags for immediate and scheduled delivery.
+  Future<List<List<String>>> prepareTags({
+    required String channelId,
+    required String content,
+    String? parentEventId,
+    String? rootEventId,
+    List<String>? mentionPubkeys,
+    Channel? channel,
+    List<List<String>> mediaTags = const [],
+  }) async {
+    _ensureDeliveryValid();
+    // Use explicitly passed pubkeys, or resolve @mentions against
+    // channel members to avoid matching the wrong user.
+    final explicitMentions =
+        mentionPubkeys ?? await _resolveMentions(content, channelId);
+    final authorPubkey = _signedEventRelay.pubkey;
+    final dmRecipientPubkeys = channel?.isDm == true
+        ? await _fetchDmRecipientPubkeys(channelId, channel!, authorPubkey)
+        : null;
+    final resolvedMentions = dmRecipientPubkeys != null
+        ? messageMentionPubkeys(
+            channel: channel!,
+            senderPubkey: authorPubkey,
+            explicitMentions: explicitMentions,
+            dmRecipientPubkeys: dmRecipientPubkeys,
+          )
+        : explicitMentions;
+
+    // Normalize mentions: lowercase, deduplicate, exclude self (matching
+    // the desktop's normalizeMentionPubkeys).
+    final selfLower = authorPubkey?.toLowerCase();
+    final seenMentions = <String>{?selfLower};
+    final normalizedMentions = <String>[
+      for (final pk in resolvedMentions)
+        if (seenMentions.add(pk.toLowerCase())) pk,
+    ];
+
+    // Two-field `mention` tags are references; they go through the same
+    // writer as recipients so a bad key rejects the message.
+    bool isReference(List<String> tag) =>
+        tag.length == 2 && tag[0] == 'mention';
+    final references = [
+      for (final tag in mediaTags)
+        if (isReference(tag)) tag[1],
+    ];
+    final mentionTags = writeMentionTags(
+      recipients: normalizedMentions,
+      references: references,
+      members: normalizedMentions.isEmpty
+          ? const {}
+          : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
+    );
+
+    final tags = <List<String>>[
+      ['h', channelId],
+      if (parentEventId != null)
+        ...SendMessage._buildReplyTags(parentEventId, rootEventId),
+      ...mentionTags,
+      for (final tag in mediaTags)
+        if (!isReference(tag)) tag,
+    ];
+
+    _ensureDeliveryValid();
+    return tags;
+  }
+
+  /// Publishes the already prepared payload through ordinary optimistic send.
+  Future<void> publishPrepared({
+    required String channelId,
+    required String content,
+    required List<List<String>> tags,
+    FutureOr<void> Function(NostrEvent)? beforePublish,
+    void Function()? validateDelivery,
+    Future<bool> Function()? mayPublish,
+  }) async {
+    _ensureDeliveryValid();
+    NostrEvent? localMessage;
+    try {
+      final journal = QueuedEventJournal.current;
+      final saved = journal?.event;
+      Future<void> insert(NostrEvent event) async {
+        await beforePublish?.call(event);
+        _ensureDeliveryValid();
+        validateDelivery?.call();
+        localMessage = event;
+        _markLocalMessageForAnimation(channelId, event.id);
+        _addLocalMessage(channelId, event);
+        ComposerSendOrigin.didInsertLocalMessage();
+      }
+
+      Future<void> signAndSend() async {
+        await _signedEventRelay.submit(
+          kind: EventKind.streamMessage,
+          content: content,
+          tags: tags,
+          onSigned: (event) async {
+            await journal?.persist(event);
+            await insert(event);
+          },
+          mayPublish: mayPublish,
+        );
+      }
+
+      if (saved == null) {
+        await signAndSend();
+      } else {
+        if (saved.pubkey != _signedEventRelay.pubkey ||
+            saved.kind != EventKind.streamMessage ||
+            saved.content != content ||
+            saved.tags.length != tags.length ||
+            !Iterable<int>.generate(
+              tags.length,
+            ).every((i) => listEquals(saved.tags[i], tags[i]))) {
+          throw StateError(
+            'Queued message recipients or content have changed.',
+          );
+        }
+        await insert(saved);
+        try {
+          await _signedEventRelay.publishExisting(
+            saved,
+            mayPublish: mayPublish,
+          );
+        } catch (failure) {
+          if (!failure.toString().contains(
+            'invalid: event timestamp too far from server time',
+          )) {
+            rethrow;
+          }
+          _ensureDeliveryValid();
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
+          }
+        }
+      }
+      final event = localMessage;
+      if (event != null) _completeLocalMessage(channelId, event.id);
+    } catch (_) {
+      final event = localMessage;
+      if (event != null) _removeLocalMessage(channelId, event.id);
+      rethrow;
+    }
   }
 }
 

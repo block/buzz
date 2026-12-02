@@ -160,9 +160,17 @@ class _QueueView {
   Map<String, dynamic> draftFields(String content) {
     final draft = ComposerSendOrigin.draft;
     if (draft == null || !content.startsWith(draft.wireText)) return {};
+    final editorText = draft.text + content.substring(draft.wireText.length);
     return {
-      'editText': draft.text + content.substring(draft.wireText.length),
+      'editText': editorText,
       'bindings': draft.bindings,
+      if (ComposerSendOrigin.preparedTags case final tags?)
+        'prepared': {
+          'content': content,
+          'tags': tags,
+          'editorText': editorText,
+          'bindings': draft.bindings,
+        },
     };
   }
 
@@ -249,6 +257,14 @@ class _QueueView {
       if (mentions.isEmpty || mentions.contains(widget.agent)) {
         holdForActivity(typingGrace);
       }
+      final prepared = PreparedComposerDraft.fromJson(row['prepared']);
+      Future<void> send() => widget.send(
+        row['text'] as String,
+        mentions,
+        mediaTags: [
+          for (final tag in row['media'] as List) (tag as List).cast<String>(),
+        ],
+      );
       await ComposerSendOrigin.run(
         origin,
         () => ComposerSendOrigin.uponLocalInsertion(
@@ -256,14 +272,12 @@ class _QueueView {
             if (mounted) setState(() => inserted = true);
           },
           () => journal.run(
-            () => widget.send(
-              row['text'] as String,
-              mentions,
-              mediaTags: [
-                for (final tag in row['media'] as List)
-                  (tag as List).cast<String>(),
-              ],
-            ),
+            () => prepared == null
+                ? send()
+                : ComposerSendOrigin.withPreparedTags(
+                    prepared.message.tags,
+                    send,
+                  ),
           ),
         ),
       );

@@ -11,6 +11,13 @@ class ComposeBar extends HookConsumerWidget {
   final String channelName;
   final String? hintText;
   final ComposeBarOnSend onSend;
+  final Channel? schedulingChannel;
+
+  /// Routes a recovered Solo draft through [onSend] and the follow-up queue.
+  final Channel? soloChannel;
+
+  /// Exact recovered payload when editing a Solo follow-up.
+  final PreparedComposerDraft? queuedPreparedDraft;
 
   /// Temporarily freezes composition while its destination is being changed.
   final bool interactionLocked;
@@ -64,6 +71,9 @@ class ComposeBar extends HookConsumerWidget {
     this.prefillScopeMessages,
     this.textStyle,
     required this.onSend,
+    this.schedulingChannel,
+    this.soloChannel,
+    this.queuedPreparedDraft,
   });
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -184,6 +194,22 @@ class ComposeBar extends HookConsumerWidget {
       iosAttachmentPopover: iosAttachmentPopover,
       onDraftIdentityChanged: voiceNote.onDraftIdentityChanged,
     );
+    useEffect(() {
+      if (schedulingChannel == null) return null;
+      void protectCaptionAfterAttachmentChange() {
+        if (!context.mounted || _composerDraftIdentity(ref) != draftIdentity) {
+          return;
+        }
+        final drafts = ref.read(composeDraftsProvider.notifier);
+        if (drafts.draftFor(draftKey) case final draft?) {
+          unawaited(drafts.keepScheduledSource(draft));
+        }
+      }
+
+      attachments.addListener(protectCaptionAfterAttachmentChange);
+      return () =>
+          attachments.removeListener(protectCaptionAfterAttachmentChange);
+    }, [attachments, draftKey, draftIdentity, schedulingChannel != null]);
     final clipboardHasImage = useState(false);
     final hasAttachments = attachments.value.isNotEmpty;
     final customEmoji = ref.watch(customEmojiListProvider);
@@ -492,7 +518,7 @@ class ComposeBar extends HookConsumerWidget {
       attachmentSurface.value = _AttachmentSurface.closed;
       showFormatting.value = false;
       uploadError.value = null;
-      focusNode.requestFocus();
+      if (ModalRoute.isCurrentOf(context) ?? true) focusNode.requestFocus();
     }
 
     void removeAttachment(int id) {
@@ -506,262 +532,85 @@ class ComposeBar extends HookConsumerWidget {
         !isSending.value &&
         uploadingCount.value == 0;
 
-    Future<void> send() async {
+    final canSchedule =
+        schedulingChannel != null && ref.watch(canScheduleMessagesProvider);
+    List<ComposeDraftMention> editorBindings() => [
+      for (final mention in controller.bindings) mention.toDraft(),
+    ];
+    bool reservesEditor(ScheduledQueue queue) => queue.pending.values.any(
+      (op) => op.reservesComposer(draftKey, controller.text, editorBindings()),
+    );
+    final schedulePending =
+        schedulingChannel != null &&
+        ref.watch(scheduledQueueProvider.select(reservesEditor));
+    final openScheduled = ref.watch(openScheduledActivityProvider);
+    Future<void> send({int? scheduledAt}) async {
       if (!canSend()) return;
-      // A draft saved by an earlier Buzz yields to member names first.
-      controller.settleLegacyMentions(memberMentions, complete: false);
-      final draft = controller.text;
-      final mentions = controller.mentions;
-      final code = controller._styledCodeRanges(draft);
-      final submittedOrigin = ComposerSendOrigin.capture(sendSurfaceKey);
-      final bindings = [
-        for (final m in controller.bindings) m.toDraft().toJson(),
-      ];
-      late final String wireText;
-      Future<void> sendWithOrigin(
-        String content,
-        List<String> mentionPubkeys, {
-        List<List<String>> mediaTags = const [],
-      }) => ComposerSendOrigin.run(
-        submittedOrigin,
-        () => ComposerSendOrigin.withDraft(
-          draft,
-          bindings,
-          wireText,
-          () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+      if (schedulingChannel != null &&
+          reservesEditor(ref.read(scheduledQueueProvider))) {
+        openScheduled(context);
+        return;
+      }
+      await _submitComposer(
+        context: context,
+        ref: ref,
+        controller: controller,
+        draftIdentity: draftIdentity,
+        draftKey: draftKey,
+        draftRevision: draftRevision,
+        sendSurfaceKey: sendSurfaceKey,
+        memberMentions: memberMentions,
+        currentPubkey: currentPubkey,
+        restoredCandidates: (mentions) => buildMentionCandidates(
+          members: membersAsync.asData?.value ?? const [],
+          relayAgents: relayAgents ?? const [],
+          sharedChannelIds: {
+            for (final c in channels)
+              if (c.isMember && !c.isArchived) c.id,
+          },
+          userCache: userCache,
+          ownerByAgentPubkey: agentOwners ?? const {},
+          currentPubkey: currentPubkey,
+          ownedAgents: ownedAgents,
+          offerOwnedAgents:
+              composeChannel != null &&
+              (composeChannel.isStream || composeChannel.isForum),
+          // Reuse ordinary search-result classification, not membership as
+          // permission. Persisted keys/flags themselves prove no role.
+          searchResults: [
+            for (final m in mentions)
+              if (m.candidate.requiresRevalidation)
+                ?userCache[m.candidate.pubkey],
+          ],
         ),
+        attachments: attachments,
+        customEmoji: customEmoji,
+        isSending: isSending,
+        uploadError: uploadError,
+        uploadingCount: uploadingCount,
+        uploadProgress: uploadProgress,
+        uploadGeneration: uploadGeneration,
+        activeUploadCancellation: activeUploadCancellation,
+        focusNode: focusNode,
+        clearComposer: clearComposer,
+        retry: () => unawaited(send(scheduledAt: scheduledAt)),
+        scheduledAt: scheduledAt,
+        openScheduled: openScheduled,
       );
-      final submittedDraftRevision = draftRevision.value;
-      final cleanupStoredDraft = ref
-          .read(composeDraftsProvider.notifier)
-          .cleanupAfterSend(draftKey);
-      // Resolved before any await: see
-      // `_reportSendCancelledByCommunitySwitch`.
-      final messenger = ScaffoldMessenger.maybeOf(context);
+    }
 
-      // The recipients: every chip, then typed names the fallback resolves.
-      final List<MentionCandidate> selectedMentions;
-      final Map<int, int> nameEnds;
-      try {
-        (recipients: selectedMentions, :nameEnds) = _resolveComposerMentions(
-          draft,
-          mentions,
-          mentionsInvalid: controller.mentionsInvalid,
-          members: memberMentions(),
-          code: code,
-          restoredCandidates: buildMentionCandidates(
-            members: membersAsync.asData?.value ?? const [],
-            relayAgents: relayAgents ?? const [],
-            sharedChannelIds: {
-              for (final c in channels)
-                if (c.isMember && !c.isArchived) c.id,
-            },
-            userCache: userCache,
-            ownerByAgentPubkey: agentOwners ?? const {},
-            currentPubkey: currentPubkey,
-            ownedAgents: ownedAgents,
-            offerOwnedAgents:
-                composeChannel != null &&
-                (composeChannel.isStream || composeChannel.isForum),
-            // Reuse ordinary search-result classification, not membership as
-            // permission. Persisted keys/flags themselves prove no role.
-            searchResults: [
-              for (final m in mentions)
-                if (m.candidate.requiresRevalidation)
-                  ?userCache[m.candidate.pubkey],
-            ],
-          ),
-        );
-      } on FormatException catch (error) {
-        messenger?.showFeedbackSnackBar(
-          SnackBar(content: Text(error.message)),
-          kind: ToastKind.error,
-        );
-        return;
-      }
-      // Namesakes of different keys are told apart on the wire; the
-      // composer itself never showed the key.
-      final text = _qualifiedMentionContent(
-        draft,
-        mentions,
-        nameEnds: nameEnds,
-      ).trim();
-      wireText = text;
-      final outgoing = _OutgoingMentions(selectedMentions);
-      // Read before any await. These actions belong to this community and
-      // refuse to run after a switch, so an Invite answered after a switch
-      // cannot add people in the new community.
-      final channelActions = ref.read(channelActionsProvider);
-      final _NonMemberMentionScan scan;
-      try {
-        scan = draftMembers != null
-            ? _NonMemberMentionScan(
-                channelId: channelId,
-                outside: selectedMentions
-                    .where(
-                      (candidate) => !draftMembers!.any(
-                        (member) => member.pubkey == candidate.pubkey,
-                      ),
-                    )
-                    .toList(),
-                canAddMembers: false,
-                isDm: true,
-              )
-            : await _scanNonMemberMentions(
-                ref,
-                channelId: channelId,
-                selectedMentions: selectedMentions,
-                currentPubkey: currentPubkey,
-              );
-      } catch (_) {
-        // Nothing was sent and the draft is untouched, so Retry sends it again.
-        if (context.mounted) {
-          showBuzzToast(
-            context,
-            'Not sent. Couldn’t check members.',
-            kind: ToastKind.error,
-            onRetry: () => unawaited(send()),
-          );
-        }
-        return;
-      }
-
-      // Mentioning anyone outside the channel, person or agent, prompts
-      // "Invite" / "Do nothing" (portable mention rules, section 7). Nobody
-      // can be added to a DM, so a DM sends them as references without asking.
-      if (scan.outside.isNotEmpty && scan.isDm) {
-        outgoing.resolveOutsideChoice(
-          _NonMemberMentionChoice.sendWithoutInviting,
-          scan.outside,
-        );
-      } else if (scan.outside.isNotEmpty) {
-        if (!context.mounted) return;
-        final choice = await _promptNonMemberMention(
-          context,
-          names: [for (final candidate in scan.outside) candidate.label],
-          canInvite: scan.canAddMembers,
-        );
-        if (choice == null) return; // Dismissed — keep the draft, send nothing.
-        outgoing.resolveOutsideChoice(choice, scan.outside);
-      }
-
-      final queuedAttachments = List<_PendingAttachment>.of(attachments.value);
-
-      // An add that was refused doesn't block the message: it is reported and
-      // the un-added mentions are demoted to reference tags so the send lands.
-      Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
-        channelActions,
-        scan: scan,
-        messenger: messenger,
+    Future<void> chooseSendTime() async {
+      if (!canSend() || schedulePending) return;
+      final revision = draftRevision.value;
+      final when = await pickScheduledTime(
+        context,
+        now: ref.read(scheduledClockProvider),
       );
-
-      // Another submission may have finished the same asynchronous checks.
-      if (!context.mounted || isSending.value) return;
-      isSending.value = true;
-      try {
-        if (queuedAttachments.isEmpty) {
-          if (!context.mounted) return;
-          await _sendTextOnlyDraft(
-            context: context,
-            controller: controller,
-            draftRevision: draftRevision,
-            submittedDraftRevision: submittedDraftRevision,
-            cleanupStoredDraft: cleanupStoredDraft,
-            focusNode: focusNode,
-            clearComposer: clearComposer,
-            addMentionedNonMembers: addMentionedNonMembers,
-            payload: _ComposeDraftPayload.fromDraft(
-              text: text,
-              attachments: const [],
-              customEmoji: customEmoji,
-            ),
-            outgoing: outgoing,
-            onSend: sendWithOrigin,
-            messenger: messenger,
-          );
-          return;
-        }
-
-        final draftText = controller.value;
-        final draftAttachments = List<_PendingAttachment>.of(attachments.value);
-        final draftMentions = controller.bindings;
-        final draftMentionsInvalid = controller.mentionsInvalid;
-        if (queuedEditText == null) clearComposer();
-        final clearedDraftRevision = draftRevision.value;
-        uploadingCount.value += 1;
-        uploadProgress.value = 0;
-        isSending.value = false;
-        final queueGeneration = uploadGeneration.value;
-        final cancellation = UploadCancellationToken();
-        final uploadService = ref.read(mediaUploadServiceProvider);
-        activeUploadCancellation.value = cancellation;
-        unawaited(() async {
-          var retainedForRetry = false;
-          try {
-            final uploaded = <BlobDescriptor>[];
-            for (var index = 0; index < queuedAttachments.length; index++) {
-              final attachment = queuedAttachments[index];
-              if (attachment.gif != null) continue;
-              final descriptor = await _uploadPendingAttachment(
-                uploadService,
-                attachment,
-                onProgress: (progress) {
-                  if (context.mounted) {
-                    uploadProgress.value =
-                        (index + progress) / queuedAttachments.length;
-                  }
-                },
-                cancellationToken: cancellation,
-              );
-              if (queueGeneration != uploadGeneration.value) return;
-              uploaded.add(descriptor);
-              if (context.mounted) {
-                uploadProgress.value = (index + 1) / queuedAttachments.length;
-              }
-            }
-            final payload = _ComposeDraftPayload.fromDraft(
-              text: _withGifMarkdown(text, queuedAttachments),
-              attachments: uploaded,
-              customEmoji: customEmoji,
-            );
-            if (queueGeneration != uploadGeneration.value) return;
-            await addMentionedNonMembers();
-            if (queueGeneration != uploadGeneration.value) return;
-            await sendWithOrigin(
-              payload.content,
-              outgoing.pubkeys,
-              mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
-            );
-            _reportSentGifs(queuedAttachments);
-          } catch (error) {
-            if (cancellation.isCancelled) return;
-            if (context.mounted) uploadError.value = _formatUploadError(error);
-            if (context.mounted &&
-                queueGeneration == uploadGeneration.value &&
-                draftRevision.value == clearedDraftRevision) {
-              attachments.value = draftAttachments;
-              retainedForRetry = true;
-              controller.replaceDraft(
-                draftText,
-                mentions: draftMentions,
-                mentionsInvalid: draftMentionsInvalid,
-              );
-              focusNode.requestFocus();
-            }
-          } finally {
-            if (!retainedForRetry) {
-              await _deleteOwnedAttachments(queuedAttachments);
-            }
-            if (activeUploadCancellation.value == cancellation) {
-              activeUploadCancellation.value = null;
-            }
-            if (context.mounted && queueGeneration == uploadGeneration.value) {
-              uploadingCount.value = math.max(0, uploadingCount.value - 1);
-            }
-          }
-        }());
-      } finally {
-        if (context.mounted && isSending.value) isSending.value = false;
+      if (context.mounted &&
+          when != null &&
+          draftRevision.value == revision &&
+          _composerDraftIdentity(ref) == draftIdentity) {
+        await send(scheduledAt: when);
       }
     }
 
@@ -1078,6 +927,22 @@ class ComposeBar extends HookConsumerWidget {
       ),
     );
 
+    Widget withDeliveryMenu(Widget composer) {
+      if (!canSchedule && !schedulePending) return composer;
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Expanded(child: composer),
+          TextFieldTapRegion(
+            child: _ScheduledComposerMenu(
+              onSchedule: canSend() && !schedulePending ? chooseSendTime : null,
+              onView: () => openScheduled(context),
+            ),
+          ),
+        ],
+      );
+    }
+
     return _ComposerDockFrame(
       expansionAnimation: composerExpansionController,
       hasDraft: draftText.isNotEmpty,
@@ -1137,57 +1002,59 @@ class ComposeBar extends HookConsumerWidget {
               child: AbsorbPointer(
                 absorbing:
                     interactionLocked || (draftMembers != null && sending),
-                child: _ComposeBarLayout(
-                  surfaceKey: sendSurfaceKey,
-                  removeEmptyEdit: preparingAttachments.value == 0
-                      ? removeEmptyEdit
-                      : null,
-                  textStyle: textStyle ?? chatBodyTextStyle,
-                  voiceNoteRecorder: voiceNote.recorder,
-                  keyboardToolbar: _usesMobileComposer,
-                  onTextTap: () {
-                    inputTool.value = null;
-                    attachmentSurface.value = _AttachmentSurface.closed;
-                  },
-                  attachments: attachments.value,
-                  onRemoveAttachment: removeAttachment,
-                  uploadError: uploadError.value,
-                  isExpanded: isComposerExpanded.value,
-                  controller: controller,
-                  focusNode: focusNode,
-                  contextMenuBuilder: buildContextMenu,
-                  onContentInserted: uploadPastedImage,
-                  onSend: () => unawaited(send()),
-                  onKeyEvent: handleHardwareKey,
-                  resolvedHint: resolvedHint,
-                  attachmentSurface: attachmentSurface.value,
-                  onAttachmentTap: handleAttachmentTap,
-                  onExpand: expandComposer,
-                  expansionAnimation: composerExpansionController,
-                  formattingOpen: showFormatting.value,
-                  onCloseFormatting: () => showFormatting.value = false,
-                  motionDuration: motionDuration,
-                  resizeDuration: resizeDuration,
-                  onFormat: format,
-                  onMention: () {
-                    attachmentSurface.value = _AttachmentSurface.closed;
-                    triggerMention();
-                  },
-                  onChannel: () {
-                    attachmentSurface.value = _AttachmentSurface.closed;
-                    triggerChannel();
-                  },
-                  onVoiceNote: voiceNote.startTranscription,
-                  onEmoji: openEmoji,
-                  onOpenFormatting: () {
-                    attachmentSurface.value = _AttachmentSurface.closed;
-                    showFormatting.value = true;
-                  },
-                  hasPendingUploads: uploadingCount.value > 0,
-                  canSend: canSend(),
-                  isSending:
-                      isSending.value || (draftMembers != null && sending),
-                  readOnly: readOnly,
+                child: withDeliveryMenu(
+                  _ComposeBarLayout(
+                    surfaceKey: sendSurfaceKey,
+                    removeEmptyEdit: preparingAttachments.value == 0
+                        ? removeEmptyEdit
+                        : null,
+                    textStyle: textStyle ?? chatBodyTextStyle,
+                    voiceNoteRecorder: voiceNote.recorder,
+                    keyboardToolbar: _usesMobileComposer,
+                    onTextTap: () {
+                      inputTool.value = null;
+                      attachmentSurface.value = _AttachmentSurface.closed;
+                    },
+                    attachments: attachments.value,
+                    onRemoveAttachment: removeAttachment,
+                    uploadError: uploadError.value,
+                    isExpanded: isComposerExpanded.value,
+                    controller: controller,
+                    focusNode: focusNode,
+                    contextMenuBuilder: buildContextMenu,
+                    onContentInserted: uploadPastedImage,
+                    onSend: () => unawaited(send()),
+                    onKeyEvent: handleHardwareKey,
+                    resolvedHint: resolvedHint,
+                    attachmentSurface: attachmentSurface.value,
+                    onAttachmentTap: handleAttachmentTap,
+                    onExpand: expandComposer,
+                    expansionAnimation: composerExpansionController,
+                    formattingOpen: showFormatting.value,
+                    onCloseFormatting: () => showFormatting.value = false,
+                    motionDuration: motionDuration,
+                    resizeDuration: resizeDuration,
+                    onFormat: format,
+                    onMention: () {
+                      attachmentSurface.value = _AttachmentSurface.closed;
+                      triggerMention();
+                    },
+                    onChannel: () {
+                      attachmentSurface.value = _AttachmentSurface.closed;
+                      triggerChannel();
+                    },
+                    onVoiceNote: voiceNote.startTranscription,
+                    onEmoji: openEmoji,
+                    onOpenFormatting: () {
+                      attachmentSurface.value = _AttachmentSurface.closed;
+                      showFormatting.value = true;
+                    },
+                    hasPendingUploads: uploadingCount.value > 0,
+                    canSend: canSend(),
+                    isSending:
+                        isSending.value || (draftMembers != null && sending),
+                    readOnly: readOnly,
+                  ),
                 ),
               ),
             ),

@@ -210,8 +210,18 @@ void _useComposeDraftLifecycle({
       composeDraftsProvider.select(
         (drafts) => drafts.where((d) => d.key == draftKey).firstOrNull,
       ),
-      (_, saved) {
+      (previous, saved) {
         if (!identical(currentOwner.value, owner)) return;
+        if (saved == null &&
+            previous != null &&
+            previous.text == controller.text &&
+            listEquals(previous.mentions, lastBindings)) {
+          lastPersistedText = '';
+          lastBindings = const [];
+          lastInvalid = false;
+          controller.replaceDraft(TextEditingValue.empty, mentions: const []);
+          return;
+        }
         if (saved == null ||
             ((saved.text == lastPersistedText ||
                     saved.text == controller.text) &&

@@ -13,6 +13,10 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// The resolved reply parent vanished before the event could be persisted.
+    #[error("reply parent disappeared before persistence")]
+    ReplyParentMissing,
+
     /// A SQLx migration error.
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
@@ -254,6 +258,7 @@ impl DatastoreSpanError for DbError {
         match self {
             E::MediaAuthorizationCapacity => "media_authorization_capacity",
             E::Sqlx(e) => sqlx_error_type(e),
+            E::ReplyParentMissing => "reply_parent_missing",
             E::Migrate(_) => "migrate",
             E::AuthEventRejected => "auth_event_rejected",
             E::EphemeralEventRejected(_) => "ephemeral_event_rejected",
@@ -301,6 +306,7 @@ impl DbError {
             E::InvalidData(_) => "invalid_data",
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
+            E::ReplyParentMissing => "reply_parent_missing",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             _ => "other",
         };

@@ -979,10 +979,30 @@ pub(crate) async fn check_channel_membership(
     channel: Option<&buzz_db::channel::ChannelRecord>,
     write: ChannelWrite,
 ) -> Result<(), String> {
+    check_channel_membership_typed(community_id, state, ch_id, pubkey_bytes, channel, write)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ChannelMembershipError {
+    #[error("{0}")]
+    Denied(String),
+    #[error("error: database error: {0}")]
+    Lookup(#[from] buzz_db::DbError),
+}
+
+async fn check_channel_membership_typed(
+    community_id: CommunityId,
+    state: &AppState,
+    ch_id: Uuid,
+    pubkey_bytes: &[u8],
+    channel: Option<&buzz_db::channel::ChannelRecord>,
+    write: ChannelWrite,
+) -> Result<(), ChannelMembershipError> {
     let is_member = state
         .is_member_cached(community_id, ch_id, pubkey_bytes)
-        .await
-        .map_err(|e| format!("error: database error: {e}"))?;
+        .await?;
     if is_member && write == ChannelWrite::Membership {
         return Ok(());
     }
@@ -998,19 +1018,24 @@ pub(crate) async fn check_channel_membership(
                 fetched = ch;
                 &fetched
             }
-            Err(_) if !is_member => return Err(NOT_A_CHANNEL_MEMBER.to_string()),
-            Err(e) => return Err(format!("error: database error: {e}")),
+            Err(buzz_db::DbError::ChannelNotFound(_)) if !is_member => {
+                return Err(ChannelMembershipError::Denied(NOT_A_CHANNEL_MEMBER.into()));
+            }
+            Err(error @ buzz_db::DbError::ChannelNotFound(_)) => {
+                return Err(ChannelMembershipError::Denied(format!(
+                    "error: database error: {error}"
+                )));
+            }
+            Err(error) => return Err(error.into()),
         },
     };
     if !is_member && channel.visibility != "open" {
-        return Err(NOT_A_CHANNEL_MEMBER.to_string());
+        return Err(ChannelMembershipError::Denied(NOT_A_CHANNEL_MEMBER.into()));
     }
     if write == ChannelWrite::Post
-        && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
-            .await
-            .map_err(|e| format!("error: database error: {e}"))?
+        && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member).await?
     {
-        return Err(MEMBERS_ONLY_POSTING.to_string());
+        return Err(ChannelMembershipError::Denied(MEMBERS_ONLY_POSTING.into()));
     }
     Ok(())
 }
@@ -1164,7 +1189,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
     event: &Event,
     channel_id: Uuid,
     state: &AppState,
-) -> Result<Option<ThreadMetadataOwned>, String> {
+) -> Result<Option<ThreadMetadataOwned>, IngestError> {
     let markers = buzz_core::nip10::parse_thread_markers(&event.tags);
 
     let (root_hex, parent_hex) = match markers.resolve() {
@@ -1173,7 +1198,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
     };
 
     let parent_bytes =
-        hex::decode(&parent_hex).map_err(|_| "invalid parent event ID hex".to_string())?;
+        hex::decode(&parent_hex).map_err(|_| invalid_thread("invalid parent event ID hex"))?;
 
     let (parent_event_result, parent_meta_result) = tokio::join!(
         state
@@ -1186,30 +1211,30 @@ pub(crate) async fn resolve_nip10_thread_meta(
 
     let reader = effective_message_author(event, &state.relay_keypair.public_key());
     let parent_event = parent_event_result
-        .map_err(|e| format!("db error looking up parent: {e}"))?
+        .map_err(thread_lookup_failed)?
         .filter(|parent| target_readable_in_channel(parent, channel_id, &reader))
-        .ok_or_else(|| "reply parent not found".to_string())?;
+        .ok_or_else(|| invalid_thread("reply parent not found"))?;
 
     let parent_created =
         chrono::DateTime::from_timestamp(parent_event.event.created_at.as_secs() as i64, 0)
             .unwrap_or_else(Utc::now);
 
     let client_root_bytes =
-        hex::decode(&root_hex).map_err(|_| "invalid root event ID hex".to_string())?;
+        hex::decode(&root_hex).map_err(|_| invalid_thread("invalid root event ID hex"))?;
 
-    let parent_meta =
-        parent_meta_result.map_err(|e| format!("db error looking up thread metadata: {e}"))?;
+    let parent_meta = parent_meta_result.map_err(thread_lookup_failed)?;
 
     let (final_root_bytes, root_created, depth) = match parent_meta {
         Some(meta) => {
             let effective_root = meta.root_event_id.unwrap_or_else(|| parent_bytes.clone());
             if client_root_bytes != effective_root {
-                return Err("root tag does not match thread ancestry".to_string());
+                return Err(invalid_thread("root tag does not match thread ancestry"));
             }
-            let root_ts = if let Ok(Some(root_ev)) = state
+            let root_ts = if let Some(root_ev) = state
                 .db
                 .get_event_by_id_for_event_write(community_id, &effective_root)
                 .await
+                .map_err(thread_lookup_failed)?
             {
                 chrono::DateTime::from_timestamp(root_ev.event.created_at.as_secs() as i64, 0)
                     .unwrap_or(parent_created)
@@ -1218,7 +1243,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
             };
             let depth = meta.depth + 1;
             if depth > 100 {
-                return Err("thread depth limit exceeded".to_string());
+                return Err(invalid_thread("thread depth limit exceeded"));
             }
             (effective_root, root_ts, depth)
         }
@@ -1230,10 +1255,11 @@ pub(crate) async fn resolve_nip10_thread_meta(
                 parent_created,
                 state,
             )
-            .await;
+            .await
+            .map_err(thread_lookup_failed)?;
 
             if client_root_bytes != parent_root {
-                return Err("root tag does not match thread ancestry".to_string());
+                return Err(invalid_thread("root tag does not match thread ancestry"));
             }
             (parent_root, root_created, depth)
         }
@@ -1279,7 +1305,7 @@ async fn derive_ancestry_from_parent_tags(
     parent_bytes: &[u8],
     parent_created: chrono::DateTime<Utc>,
     state: &AppState,
-) -> (Vec<u8>, chrono::DateTime<Utc>, i32) {
+) -> buzz_db::Result<(Vec<u8>, chrono::DateTime<Utc>, i32)> {
     let marked_ancestor = |id_hex: &str| hex::decode(id_hex).ok().filter(|b| b.len() == 32);
     let markers = buzz_core::nip10::parse_thread_markers(&parent_event.tags);
     let parent_root = markers
@@ -1290,20 +1316,29 @@ async fn derive_ancestry_from_parent_tags(
         .unwrap_or_else(|| parent_bytes.to_vec());
 
     if parent_root.as_slice() == parent_bytes {
-        (parent_root, parent_created, 1)
+        Ok((parent_root, parent_created, 1))
     } else {
-        let root_created = if let Ok(Some(root_ev)) = state
+        let root_created = if let Some(root_ev) = state
             .db
             .get_event_by_id_for_event_write(community_id, &parent_root)
-            .await
+            .await?
         {
             chrono::DateTime::from_timestamp(root_ev.event.created_at.as_secs() as i64, 0)
                 .unwrap_or(parent_created)
         } else {
             parent_created
         };
-        (parent_root, root_created, 2)
+        Ok((parent_root, root_created, 2))
     }
+}
+
+fn invalid_thread(reason: &str) -> IngestError {
+    IngestError::Rejected(format!("invalid: {reason}"))
+}
+
+fn thread_lookup_failed(error: buzz_db::DbError) -> IngestError {
+    error!(error_kind = %error.kind(), "Thread ancestry lookup failed");
+    IngestError::Internal("error: thread ancestry temporarily unavailable".into())
 }
 
 /// Resolved thread ancestry for a relay-built reply (workflow path).
@@ -1410,16 +1445,15 @@ pub(crate) async fn resolve_relay_reply_thread_meta(
         // No metadata row ⇒ recover the parent's ancestry from its own NIP-10
         // tags. A marked (but not-yet-indexed) nested parent yields depth 2, not
         // a false top-level depth 1.
-        None => {
-            derive_ancestry_from_parent_tags(
-                community_id,
-                &parent_event.event,
-                &parent_bytes,
-                parent_created,
-                state,
-            )
-            .await
-        }
+        None => derive_ancestry_from_parent_tags(
+            community_id,
+            &parent_event.event,
+            &parent_bytes,
+            parent_created,
+            state,
+        )
+        .await
+        .map_err(|error| format!("db error looking up thread ancestry: {error}"))?,
     };
 
     if depth > 100 {
@@ -2490,6 +2524,35 @@ pub async fn ingest_event(
     event: Event,
     auth: IngestAuth,
 ) -> Result<IngestResult, IngestError> {
+    ingest_event_with_due_time(state, tenant, event, auth, None).await
+}
+
+/// Only a locked, admitted queue claim can authorize a late signed timestamp.
+/// Future timestamps and every other ingest/auth check remain unchanged.
+pub(crate) async fn ingest_scheduled(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    claim: &mut buzz_db::scheduled::ScheduledDispatch,
+    auth: IngestAuth,
+) -> Result<IngestResult, IngestError> {
+    let event: Event = serde_json::from_value(claim.message.event.clone())
+        .map_err(|_| IngestError::Rejected("invalid scheduled event".into()))?;
+    if claim.community() != tenant.community()
+        || event.kind.as_u16() != 9
+        || claim.message.send_at > chrono::Utc::now().timestamp()
+    {
+        return Err(IngestError::Rejected("invalid scheduled claim".into()));
+    }
+    ingest_event_with_due_time(state, tenant, event, auth, Some(claim)).await
+}
+
+async fn ingest_event_with_due_time(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    auth: IngestAuth,
+    scheduled: Option<&mut buzz_db::scheduled::ScheduledDispatch>,
+) -> Result<IngestResult, IngestError> {
     // Captured before `event` moves into the inner fn: the stored-events
     // counter below is emitted at this shared seam so WebSocket and HTTP
     // transports are counted identically.
@@ -2505,7 +2568,7 @@ pub async fn ingest_event(
         "ingest_event_exited_without_trace",
     );
 
-    let result = ingest_event_inner(state, &tracer, tenant, event, auth).await;
+    let result = ingest_event_inner(state, &tracer, tenant, event, auth, scheduled).await;
 
     // Fleet-wide stored counter: kind + author_type only, no community tag
     // (see the cardinality rationale on buzz_events_received_total —
@@ -2592,9 +2655,16 @@ async fn validate_event_imeta(
     if !imeta_tags.is_empty() {
         crate::api::validate_imeta_tags(&imeta_tags, tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
+        super::imeta::verify_imeta_blobs_typed(tenant, &imeta_tags, &state.media_storage)
             .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            .map_err(|error| match error {
+                super::imeta::ImetaBlobError::Invalid(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
+                super::imeta::ImetaBlobError::Storage(_) => {
+                    IngestError::Internal("error: media storage temporarily unavailable".into())
+                }
+            })?;
     }
     Ok(())
 }
@@ -2605,6 +2675,7 @@ async fn ingest_event_inner(
     tenant: &TenantContext,
     event: Event,
     auth: IngestAuth,
+    scheduled: Option<&mut buzz_db::scheduled::ScheduledDispatch>,
 ) -> Result<IngestResult, IngestError> {
     let event_id_hex = event.id.to_hex();
     let kind_u32 = event_kind_u32(&event);
@@ -2699,7 +2770,9 @@ async fn ingest_event_inner(
     const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900; // ±15 minutes
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
-    if (event_ts - now).abs() > MAX_TIMESTAMP_DRIFT_SECS {
+    if event_ts > now + MAX_TIMESTAMP_DRIFT_SECS
+        || (scheduled.is_none() && event_ts < now - MAX_TIMESTAMP_DRIFT_SECS)
+    {
         return Err(IngestError::Rejected(
             "invalid: event timestamp too far from server time".into(),
         ));
@@ -2979,7 +3052,7 @@ async fn ingest_event_inner(
             // at `check_channel_membership`'s `is_member_cached(tenant
             // .community(), …)` call (see crates/buzz-relay/src/handlers
             // /ingest.rs:424).
-            let auth_result = check_channel_membership(
+            let auth_result = check_channel_membership_typed(
                 tenant.community(),
                 state,
                 ch_id,
@@ -3003,9 +3076,14 @@ async fn ingest_event_inner(
                 },
                 state_for_request(tenant, auth.pubkey()),
             );
-            auth_result.map_err(|e| match target_denial {
+            auth_result.map_err(|error| match target_denial {
                 Some(reason) => target_denied(reason),
-                None => IngestError::Rejected(e),
+                None => match error {
+                    ChannelMembershipError::Denied(reason) => IngestError::Rejected(reason),
+                    error @ ChannelMembershipError::Lookup(_) => {
+                        IngestError::Internal(error.to_string())
+                    }
+                },
             })?;
         }
     }
@@ -3482,9 +3560,7 @@ async fn ingest_event_inner(
         && requires_h_channel_scope(kind_u32)
     {
         if let Some(ch_id) = channel_id {
-            resolve_nip10_thread_meta(tenant.community(), &event, ch_id, state)
-                .await
-                .map_err(|msg| IngestError::Rejected(format!("invalid: {msg}")))?
+            resolve_nip10_thread_meta(tenant.community(), &event, ch_id, state).await?
         } else {
             None
         }
@@ -3836,6 +3912,66 @@ async fn ingest_event_inner(
             buzz_db::ChannelHeadWriteStatus::Inserted => (stored_event, true),
             buzz_db::ChannelHeadWriteStatus::Duplicate => (stored_event, false),
         }
+    } else if let Some(claim) = scheduled {
+        let destination = channel_id.ok_or_else(|| {
+            IngestError::Rejected("invalid: scheduled conversation missing".into())
+        })?;
+        claim
+            .lock_access(destination, state.config.require_relay_membership)
+            .await
+            .map_err(|error| match error {
+                buzz_db::DbError::AccessDenied(_) => IngestError::Rejected(
+                    "restricted: scheduled conversation access was removed".into(),
+                ),
+                _ => IngestError::Internal(format!(
+                    "error: scheduled access check failed ({})",
+                    error.kind()
+                )),
+            })?;
+        #[cfg(test)]
+        crate::handlers::side_effects::notice_barrier::reached(destination, event.id.as_bytes())
+            .await;
+        let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        let (stored, inserted, snapshots) = claim
+            .persist_with(&event, destination, async |tx| {
+                if let Some(dm) = dm_message {
+                    return crate::handlers::side_effects::persist_dm_message_in_transaction(
+                        tx,
+                        state,
+                        &event,
+                        dm,
+                        thread_params,
+                    )
+                    .await;
+                }
+                let (stored, inserted) =
+                    buzz_db::event::insert_event_with_thread_metadata_in_transaction(
+                        tx,
+                        &event,
+                        channel_id,
+                        thread_params,
+                    )
+                    .await?;
+                Ok((stored, inserted, Vec::new()))
+            })
+            .await
+            .map_err(|e: anyhow::Error| {
+                match e.downcast_ref::<buzz_db::DbError>() {
+                    Some(buzz_db::DbError::ReplyParentMissing) => {
+                        return invalid_thread("reply parent not found")
+                    }
+                    Some(buzz_db::DbError::AccessDenied(_)) => {
+                        return IngestError::Rejected(
+                            "restricted: scheduled conversation access was removed".into(),
+                        )
+                    }
+                    _ => {}
+                }
+                error!(event_id = %event_id_hex, "Scheduled message write failed: {e}");
+                IngestError::Internal("error: scheduled persistence failed".into())
+            })?;
+        dm_snapshots = snapshots;
+        (stored, inserted)
     } else if let Some(dm) = dm_message {
         // One commit stores the message and resurfaces the DM, so a failure
         // stores neither and the client's resend is not a duplicate.
@@ -3852,6 +3988,9 @@ async fn ingest_event_inner(
             .map_err(|e| {
                 error!(event_id = %event_id_hex, "DM message write failed: {e}");
                 match e.downcast_ref::<buzz_db::DbError>() {
+                    Some(buzz_db::DbError::ReplyParentMissing) => {
+                        invalid_thread("reply parent not found")
+                    }
                     Some(db) => {
                         IngestError::Internal(format!("error: database error: {}", db.kind()))
                     }
@@ -3877,6 +4016,9 @@ async fn ingest_event_inner(
                 return Err(match e {
                     buzz_db::DbError::AuthEventRejected => {
                         IngestError::Rejected("invalid: AUTH events cannot be stored".into())
+                    }
+                    buzz_db::DbError::ReplyParentMissing => {
+                        invalid_thread("reply parent not found")
                     }
                     other => {
                         IngestError::Internal(format!("error: database error: {}", other.kind()))
@@ -6847,7 +6989,7 @@ mod postgres_tests {
         let tracer: Arc<dyn buzz_conformance::Tracer> = Arc::new(VecTracer::default());
 
         // ── Submit through the real ingest path ───────────────────────────────
-        let result = ingest_event_inner(&state, &tracer, &tenant, event, auth).await;
+        let result = ingest_event_inner(&state, &tracer, &tenant, event, auth, None).await;
 
         // The canvas-specific guard must fire before the h-tag check.
         // created_at = relay_now + 600 is 300 s above the canvas ceiling, so
@@ -7233,13 +7375,13 @@ mod postgres_tests {
                 .membership_cache
                 .seed_member(member_key.clone(), true);
             let control =
-                ingest_event_inner(&healthy, &tracer, &tenant, post("control"), auth()).await;
+                ingest_event_inner(&healthy, &tracer, &tenant, post("control"), auth(), None).await;
 
             // Only the channel lookup fails: the post must be denied and not stored.
             failing.membership_cache.seed_member(member_key, true);
             let event = post("lookup fails");
             let event_id = event.id.to_bytes().to_vec();
-            let denied = ingest_event_inner(&failing, &tracer, &tenant, event, auth()).await;
+            let denied = ingest_event_inner(&failing, &tracer, &tenant, event, auth(), None).await;
             let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id = $1")
                 .bind(&event_id)
                 .fetch_one(&admin)
@@ -7442,7 +7584,7 @@ mod postgres_tests {
             .expect("sign first canvas");
         let first_id_hex = first.id.to_hex();
 
-        ingest_event_inner(&state, &tracer, &tenant, first, make_auth(&author))
+        ingest_event_inner(&state, &tracer, &tenant, first, make_auth(&author), None)
             .await
             .expect("first canvas write must succeed");
 
@@ -7456,7 +7598,7 @@ mod postgres_tests {
             .sign_with_keys(&author)
             .expect("sign second canvas");
 
-        ingest_event_inner(&state, &tracer, &tenant, second, make_auth(&author))
+        ingest_event_inner(&state, &tracer, &tenant, second, make_auth(&author), None)
             .await
             .expect("second canvas write must succeed");
 
@@ -7475,7 +7617,9 @@ mod postgres_tests {
         let stale_id_bytes = stale.id.as_bytes().to_vec();
 
         let err =
-            match ingest_event_inner(&state, &tracer, &tenant, stale, make_auth(&author)).await {
+            match ingest_event_inner(&state, &tracer, &tenant, stale, make_auth(&author), None)
+                .await
+            {
                 Ok(_) => panic!("stale precondition must be rejected, but ingest returned Ok"),
                 Err(e) => e,
             };
@@ -7506,7 +7650,7 @@ mod postgres_tests {
                 .sign_with_keys(&author)
                 .expect("sign untagged canvas");
 
-        ingest_event_inner(&state, &tracer, &tenant, untagged, make_auth(&author))
+        ingest_event_inner(&state, &tracer, &tenant, untagged, make_auth(&author), None)
             .await
             .expect("untagged canvas write must append unconditionally");
     }
@@ -7580,7 +7724,7 @@ mod postgres_tests {
             global.clone(),
             in_scope.clone(),
         ] {
-            ingest_event_inner(&state, &tracer, &tenant, event, author_auth())
+            ingest_event_inner(&state, &tracer, &tenant, event, author_auth(), None)
                 .await
                 .expect("store message");
         }
@@ -7597,6 +7741,7 @@ mod postgres_tests {
             &tenant,
             delete(&deleted.id.to_hex(), &author),
             author_auth(),
+            None,
         )
         .await
         .expect("soft-delete message");
@@ -7617,8 +7762,15 @@ mod postgres_tests {
                 global.id.to_hex(),
             ] {
                 let auth = scoped_auth(keys, channels[1]);
-                match ingest_event_inner(&state, &tracer, &tenant, delete(&target, keys), auth)
-                    .await
+                match ingest_event_inner(
+                    &state,
+                    &tracer,
+                    &tenant,
+                    delete(&target, keys),
+                    auth,
+                    None,
+                )
+                .await
                 {
                     Err(IngestError::Rejected(msg)) => assert_eq!(
                         msg, "invalid: deletion target not found or not deletable by you",
@@ -7648,6 +7800,7 @@ mod postgres_tests {
                 &tenant,
                 redact(&target),
                 scoped_auth(&author, channels[1]),
+                None,
             )
             .await
             {
@@ -7666,14 +7819,22 @@ mod postgres_tests {
             &tenant,
             delete(&in_scope.id.to_hex(), &author),
             scoped_auth(&author, channels[0]),
+            None,
         )
         .await
         .expect("in-scope token deletes the author's message");
         // Re-deleting a soft-deleted message stores the deletion in its channel.
         let redeletion = delete(&deleted.id.to_hex(), &author);
-        ingest_event_inner(&state, &tracer, &tenant, redeletion.clone(), author_auth())
-            .await
-            .expect("author re-deletes a soft-deleted message");
+        ingest_event_inner(
+            &state,
+            &tracer,
+            &tenant,
+            redeletion.clone(),
+            author_auth(),
+            None,
+        )
+        .await
+        .expect("author re-deletes a soft-deleted message");
         let stored = state
             .db
             .get_event_by_id(community, redeletion.id.as_bytes())
@@ -7845,7 +8006,7 @@ mod postgres_tests {
                     scopes: vec![Scope::MessagesWrite],
                     auth_method: HttpAuthMethod::Nip98,
                 };
-                ingest_event_inner(&state, &tracer, &tenant, event, auth)
+                ingest_event_inner(&state, &tracer, &tenant, event, auth, None)
                     .await
                     .expect("store target");
             }
@@ -7884,7 +8045,7 @@ mod postgres_tests {
             event: Event,
             auth: IngestAuth,
         ) -> Result<IngestResult, IngestError> {
-            ingest_event_inner(&self.state, &self.tracer, &self.tenant, event, auth).await
+            ingest_event_inner(&self.state, &self.tracer, &self.tenant, event, auth, None).await
         }
     }
 
@@ -8083,7 +8244,7 @@ mod postgres_tests {
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
         };
-        ingest_event_inner(&f.state, &f.tracer, &f.tenant, hidden.clone(), auth)
+        ingest_event_inner(&f.state, &f.tracer, &f.tenant, hidden.clone(), auth, None)
             .await
             .expect("store private target");
         let hidden = hidden.id.to_hex();

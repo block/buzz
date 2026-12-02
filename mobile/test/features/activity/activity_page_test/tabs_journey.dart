@@ -142,6 +142,7 @@ void _activityTabJourneys(
       'DMs',
       'Reminders',
       'Drafts',
+      'Scheduled',
     ]);
     type.actions[1].onPressed!();
     await tester.pumpAndSettle();

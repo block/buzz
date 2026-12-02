@@ -107,6 +107,7 @@ pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
         Some("workflow_runs") => ("workflow_runs", "id=($2->>'id')::uuid"),
         Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
         Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
+        Some("scheduled_messages") => ("scheduled_messages", "id=($2->>'id')::uuid AND owner=decode($2->>'owner','hex')"),
         Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
         _ => return Err(invalid("unknown internal batch table")),
     })
