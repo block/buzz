@@ -106,15 +106,16 @@ impl MessageExpr {
 }
 
 impl MessageDataExpr {
-    /// The structured data this expression renders for `delivery`.
-    pub fn render(
-        &self,
-        delivery: &Delivery,
-        budget: &Budget,
-    ) -> Result<serde_json::Value, EvalError> {
-        evaluate(self.expression(), delivery, budget)?
+    /// The structured data this expression renders for `delivery`, as compact JSON.
+    pub fn render(&self, delivery: &Delivery, budget: &Budget) -> Result<String, EvalError> {
+        let json = evaluate(self.expression(), delivery, budget)?
             .json()
-            .map_err(|_| EvalError::WrongResult("a value that converts to JSON"))
+            .map_err(|_| EvalError::WrongResult("a value that converts to JSON"))?
+            .to_string();
+        if json.len() > budget.max_output_bytes {
+            return Err(EvalError::TooLarge(budget.max_output_bytes));
+        }
+        Ok(json)
     }
 }
 
@@ -320,9 +321,9 @@ mod tests {
         };
         assert_eq!(
             render(r#"{"number": payload.number, "labels": payload.labels.map(l, l.name)}"#),
-            Ok(json!({"number": 42, "labels": ["sev1"]}))
+            Ok(r#"{"labels":["sev1"],"number":42}"#.to_owned())
         );
-        assert_eq!(render("payload.title"), Ok(json!("Fix the build")));
+        assert_eq!(render("payload.title"), Ok(r#""Fix the build""#.to_owned()));
         assert!(matches!(
             render("payload.missing"),
             Err(EvalError::Failed(_))
