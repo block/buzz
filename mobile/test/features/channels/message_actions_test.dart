@@ -622,7 +622,7 @@ void main() {
       );
     });
 
-    testWidgets('own messages offer copy and reminder quick actions', (
+    testWidgets('own messages offer reply, copy and reminder quick actions', (
       tester,
     ) async {
       final message = _message(pubkey: 'self');
@@ -635,7 +635,7 @@ void main() {
       );
       expect(find.text('Mark unread'), findsNothing);
       expect(find.text('Mark read'), findsNothing);
-      expect(find.text('Reply'), findsNothing);
+      expect(find.text('Reply'), findsOneWidget);
       expect(find.text('Copy link'), findsOneWidget);
       expect(find.text('Remind me'), findsOneWidget);
     });
