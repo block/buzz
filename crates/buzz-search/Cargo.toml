@@ -25,6 +25,7 @@ chrono      = { workspace = true }
 rand        = { workspace = true }
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
 # Tests seed and inspect rows directly. Production code reaches the database
 # only through buzz-db.
 sqlx = { workspace = true }

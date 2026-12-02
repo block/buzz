@@ -8,14 +8,14 @@ use uuid::Uuid;
 /// Writer-database access to deletion workflow requests.
 #[derive(Clone)]
 pub struct EntityDeletionStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 impl Db {
     /// Use the writer pool for operator-global request intake and inspection.
     pub fn entity_deletion_store(&self) -> EntityDeletionStore {
         EntityDeletionStore {
-            pool: self.pool().clone(),
+            pool: self.pool.clone(),
         }
     }
 }

@@ -1501,10 +1501,12 @@ impl Db {
         Self::read_pool_boot_ping_once(read_pool, self.reader_aurora_identity.clone()).await;
     }
 
-    /// Creates a `Db` from an existing `PgPool` (useful in tests).
+    /// Creates a `Db` from an existing `PgPool`. Tests only: needs the
+    /// `test-support` feature outside this crate.
     ///
     /// Does not start a push producer or configure sessions. Serving writers
     /// that need push must use [`Db::new`] with `push_enabled` instead.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1521,13 +1523,14 @@ impl Db {
         }
     }
 
-    /// Creates a `Db` from distinct writer and read pools (useful in tests,
-    /// where a second database stands in for a lagged replica).
+    /// Creates a `Db` from distinct writer and read pools. Tests only: a
+    /// second database stands in for a lagged replica.
     ///
     /// The fence starts closed; tests that want cursor pages served by the
     /// fake replica must open it via
     /// [`replica_fence::ReplicaFence::force_open_for_tests`] (see
     /// [`Db::fence`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1547,7 +1550,7 @@ impl Db {
     }
 
     /// Test hook: set the head-fetch routing budget (Predicate A), which
-    /// [`Db::from_pools`] leaves disabled.
+    /// `Db::from_pools` leaves disabled.
     pub fn set_replica_read_max_age_for_tests(&mut self, budget: Option<Duration>) {
         self.replica_read_max_age = budget;
     }
@@ -1893,9 +1896,10 @@ impl Db {
 
     /// Return a reference to the writer pool.
     ///
-    /// Production code outside this crate must not use this: every
-    /// database operation goes through a named `Db` method. Tests use it to
-    /// seed and inspect rows directly.
+    /// Tests only (the `test-support` feature outside this crate): they use
+    /// it to seed and inspect rows directly. Production code goes through a
+    /// named `Db` method.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }

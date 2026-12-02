@@ -57,6 +57,7 @@ impl SearchStore {
     }
 
     /// Create a handle over an existing pool. For tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }

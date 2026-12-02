@@ -24,3 +24,6 @@ metrics     = { workspace = true }
 thiserror   = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
+
+[dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }

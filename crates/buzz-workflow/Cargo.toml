@@ -29,6 +29,7 @@ thiserror   = { workspace = true }
 reqwest     = { workspace = true, optional = true }
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
 sqlx = { workspace = true }
 tracing-subscriber = { workspace = true }
 
