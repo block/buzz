@@ -4,6 +4,8 @@ use buzz_core::CommunityId;
 use nostr::PublicKey;
 use uuid::Uuid;
 
+use crate::{DbError, Result};
+
 /// The channel id of a community's home: the rows that belong to the
 /// community but to no channel.
 ///
@@ -52,6 +54,70 @@ impl Scope {
             Self::Fleet => None,
         }
     }
+
+    /// The community of any scope except [`Scope::Fleet`].
+    ///
+    /// For calls that find rows by an id that already fixes their place,
+    /// such as an event id. The caller passes the most specific scope it
+    /// knows.
+    pub(crate) fn community_key(&self) -> Result<CommunityId> {
+        self.community().ok_or_else(|| self.wrong("a community"))
+    }
+
+    /// The community and channel of a [`Scope::Channel`].
+    pub(crate) fn channel_key(&self) -> Result<(CommunityId, Uuid)> {
+        match self {
+            Self::Channel(community, channel) => Ok((*community, *channel)),
+            _ => Err(self.wrong("a channel")),
+        }
+    }
+
+    /// The community and channel of a [`Scope::Channel`], or the community
+    /// and no channel of a [`Scope::Home`]. For rows that may have no
+    /// channel, such as events.
+    pub(crate) fn channel_or_home_key(&self) -> Result<(CommunityId, Option<Uuid>)> {
+        match self {
+            Self::Channel(community, channel) => Ok((*community, Some(*channel))),
+            Self::Home(community) => Ok((*community, None)),
+            _ => Err(self.wrong("a channel or home")),
+        }
+    }
+
+    /// The community and pubkey of a [`Scope::User`].
+    pub(crate) fn user_key(&self) -> Result<(CommunityId, PublicKey)> {
+        match self {
+            Self::User(community, pubkey) => Ok((*community, *pubkey)),
+            _ => Err(self.wrong("a user")),
+        }
+    }
+
+    /// The community of a [`Scope::Home`].
+    pub(crate) fn home_key(&self) -> Result<CommunityId> {
+        match self {
+            Self::Home(community) => Ok(*community),
+            _ => Err(self.wrong("a home")),
+        }
+    }
+
+    /// The community and channel list of a [`Scope::Channels`].
+    pub(crate) fn channels_key(&self) -> Result<(CommunityId, &[Uuid])> {
+        match self {
+            Self::Channels(community, channels) => Ok((*community, channels.as_slice())),
+            _ => Err(self.wrong("a channel list")),
+        }
+    }
+
+    /// Check that this is [`Scope::Fleet`].
+    pub(crate) fn fleet_key(&self) -> Result<()> {
+        match self {
+            Self::Fleet => Ok(()),
+            _ => Err(self.wrong("the fleet")),
+        }
+    }
+
+    fn wrong(&self, expected: &str) -> DbError {
+        DbError::InvalidData(format!("this call needs {expected} scope, not {self:?}"))
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +138,37 @@ mod tests {
             assert_eq!(scope.community(), Some(community), "{scope:?}");
         }
         assert_eq!(Scope::Fleet.community(), None);
+    }
+
+    #[test]
+    fn each_key_accepts_only_its_scopes() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let pubkey = nostr::Keys::generate().public_key();
+        let ch = Scope::Channel(community, channel);
+        let user = Scope::User(community, pubkey);
+        let home = Scope::Home(community);
+        let list = Scope::Channels(community, vec![channel]);
+
+        assert_eq!(ch.channel_key().unwrap(), (community, channel));
+        assert_eq!(ch.channel_or_home_key().unwrap(), (community, Some(channel)));
+        assert_eq!(home.channel_or_home_key().unwrap(), (community, None));
+        assert_eq!(user.user_key().unwrap(), (community, pubkey));
+        assert_eq!(home.home_key().unwrap(), community);
+        assert_eq!(list.channels_key().unwrap(), (community, &[channel][..]));
+        assert!(Scope::Fleet.fleet_key().is_ok());
+        for scope in [&ch, &user, &home, &list] {
+            assert_eq!(scope.community_key().unwrap(), community);
+        }
+
+        let wrong = |r: Result<()>| assert!(matches!(r, Err(DbError::InvalidData(_))));
+        wrong(home.channel_key().map(drop));
+        wrong(user.channel_or_home_key().map(drop));
+        wrong(ch.user_key().map(drop));
+        wrong(ch.home_key().map(drop));
+        wrong(ch.channels_key().map(drop));
+        wrong(home.fleet_key());
+        wrong(Scope::Fleet.community_key().map(drop));
     }
 
     #[test]
