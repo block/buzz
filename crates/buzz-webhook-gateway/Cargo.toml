@@ -15,6 +15,9 @@ path = "src/lib.rs"
 name = "buzz-webhook-gateway"
 path = "src/main.rs"
 
+[features]
+dev-extra-ca = ["dep:rustls-pemfile", "dep:webpki-roots"]
+
 [dependencies]
 aes-gcm = "0.10"
 async-trait = "0.1"
@@ -33,6 +36,8 @@ reqwest = { workspace = true }
 # reqwest and the WebSocket client compile in both ring and aws-lc-rs, so
 # rustls cannot pick a provider by itself; main() installs ring.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "1", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -45,6 +50,9 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true }

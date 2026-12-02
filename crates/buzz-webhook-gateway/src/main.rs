@@ -49,6 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let c = Config::from_env()?;
+    #[cfg(feature = "dev-extra-ca")]
+    if c.dev_extra_ca.is_some() {
+        tracing::warn!("dev-only extra CA trusted for relay WebSockets");
+    }
     let metrics_handle = buzz_webhook_gateway::metrics::install()?;
     let secrets = Arc::new(SecretKeyring::from_config(&c.secret_keyring)?);
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -85,10 +89,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.signing_keys.clone(),
         remote.clone(),
     ));
-    let subscriptions = Arc::new(ChannelSubscriptions::new(
-        c.relay_scheme,
-        Arc::clone(&signer),
-    ));
+    let subscriptions = ChannelSubscriptions::new(c.relay_scheme, Arc::clone(&signer));
+    #[cfg(feature = "dev-extra-ca")]
+    let subscriptions = if let Some(config) = c.dev_extra_ca.clone() {
+        subscriptions.with_connector(buzz_ws_client::Connector::Rustls(config))
+    } else {
+        subscriptions
+    };
+    let subscriptions = Arc::new(subscriptions);
     let fanout = Fanout::new(
         Arc::clone(&store) as Arc<dyn Store>,
         subscriptions,

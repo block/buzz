@@ -43,6 +43,26 @@ impl RelaySession {
         Ok(Self { connection })
     }
 
+    pub(crate) async fn connect_with_connector(
+        url: &str,
+        signer: &Arc<dyn NostrSigner>,
+        connector: Option<buzz_ws_client::Connector>,
+    ) -> Result<Self, WsClientError> {
+        let connection = timeout(CONNECT_TIMEOUT, async {
+            let mut conn = NostrWsConnection::connect_with_headers_and_connector(
+                url,
+                buzz_ws_client::HeaderMap::new(),
+                connector,
+            )
+            .await?;
+            conn.authenticate(signer, None).await?;
+            Ok::<_, WsClientError>(conn)
+        })
+        .await
+        .map_err(|_| WsClientError::Timeout)??;
+        Ok(Self { connection })
+    }
+
     /// Send a subscription with raw Nostr filter objects.
     pub async fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
         let mut request = vec![json!("REQ"), json!(id)];
