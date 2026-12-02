@@ -129,8 +129,8 @@ impl Fixture {
     ) -> Vec<crate::channel_members::ReadableNamedOnlyChannel> {
         self.db
             .get_readable_named_only_channels(
-                Scope::Channels(self.community, named.to_vec()),
-                &reader.public_key().to_bytes(),
+                Scope::User(self.community, reader.public_key()),
+                named,
             )
             .await
             .expect("readable named-only channels")
@@ -509,6 +509,16 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
         crate::channel_members::merge_channel_ids(&mut implicit, &open.implicit);
         assert_eq!(sorted(implicit), sorted(f.implicit(reader).await));
     }
+    // With no names, the read still returns listed system channels, and a
+    // member's joined ones, so no channel list bounds it. An unlisted system
+    // channel the reader has not joined stays out.
+    let ids = |rows: Vec<(Uuid, String)>| sorted(rows.into_iter().map(|(id, _)| id).collect());
+    assert_eq!(ids(f.named_only(&f.outsider, &[]).await), [system_listed]);
+    assert_eq!(
+        ids(f.named_only(&f.owner, &[]).await),
+        sorted(vec![system_private, system_listed, system_unlisted])
+    );
+
     // The owner is a member of every stream channel, listed or not.
     let owner =
         f.db.get_member_channels_read_at(Scope::User(f.community, f.owner.public_key()))

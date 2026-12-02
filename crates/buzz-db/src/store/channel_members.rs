@@ -579,7 +579,7 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::Scope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -874,7 +874,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::Scope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2612,7 +2612,7 @@ impl Db {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Home(community),
+            crate::Scope::Channel(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2777,7 +2777,7 @@ impl Db {
                 .await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Home(community_id),
+            crate::Scope::Channel(community_id, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2897,7 +2897,9 @@ impl Db {
 
     /// Get all channel IDs accessible to a pubkey.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: besides the user's
+    /// memberships, it reads the community's listed open channels (the
+    /// [`Scope::Home`] directory), so a non-member gets them too.
     #[datastore_span(name = "get_accessible_channel_ids", system = "postgresql")]
     pub async fn get_accessible_channel_ids(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, pubkey) = scope.user_key()?;
@@ -2923,7 +2925,9 @@ impl Db {
     /// [`Self::get_active_membership_ids_read_at`] for many pubkeys in one
     /// statement, as `(pubkey, channel_id)` rows, up to `limit` per pubkey.
     ///
-    /// Scope: [`Scope::Home`]: the call reads many users, so no single user scope fits.
+    /// Scope: [`Scope::Home`] as a placeholder for many [`Scope::User`] keys.
+    /// A cross-scope read: it reads each pubkey's memberships, not the
+    /// community's channel-less rows.
     #[datastore_span(name = "get_active_membership_ids_bulk", system = "postgresql")]
     pub async fn get_active_membership_ids_bulk_read_at(
         &self,
@@ -2963,19 +2967,24 @@ impl Db {
         get_listed_open_channels_read_at(&self.pool, community_id).await
     }
 
-    /// The channels of non-legacy types a pubkey can read (member, or open
-    /// and listed or among `named`), and the unlisted open channels among
+    /// The channels of non-legacy types the scope's user can read (member, or
+    /// open and listed or among `named`), and the unlisted open channels among
     /// `named`. See [`get_readable_named_only_channels`].
     ///
-    /// Scope: [`Scope::Channels`] naming the channels to resolve; `pubkey` is the reader.
+    /// Scope: [`Scope::User`], the reader. A cross-scope read: besides the
+    /// reader's memberships, it reads the community's listed open channels
+    /// whatever `named` holds, and `named` adds unlisted open channels by id.
+    /// No channel list bounds the result, so the call takes no
+    /// [`Scope::Channels`].
     #[datastore_span(name = "get_readable_named_only_channels", system = "postgresql")]
     pub async fn get_readable_named_only_channels(
         &self,
         scope: Scope,
-        pubkey: &[u8],
+        named: &[Uuid],
     ) -> Result<Vec<ReadableNamedOnlyChannel>> {
-        let (community_id, named) = scope.channels_key()?;
-        get_readable_named_only_channels(&self.pool, community_id, pubkey, named).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_readable_named_only_channels(&self.pool, community_id, &pubkey, named).await
     }
 
     /// The type of channel `channel_id`, deleted or not, or `None` when no
@@ -5458,6 +5467,11 @@ mod postgres_tests {
             lock_member_snapshot(&pool, community, channel.id, &keys.public_key().to_bytes())
                 .await
                 .expect("lock snapshot");
+        assert_eq!(
+            snapshot.tx.scope(),
+            &crate::Scope::Channel(community, channel.id),
+            "the snapshot transaction records the locked channel"
+        );
         let error = snapshot
             .replace_member_event(&stale)
             .await

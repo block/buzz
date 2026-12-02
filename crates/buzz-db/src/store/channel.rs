@@ -1100,7 +1100,7 @@ pub async fn lock_group_state_snapshot(
     // `Db::replace_addressable_event`, which stored these events before.
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        crate::Scope::Home(community_id),
+        crate::Scope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2300,7 +2300,9 @@ impl Db {
     /// been a member of, active or removed (see
     /// [`list_never_joined_auto_join_channels`]).
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: the auto-join channels come
+    /// from the community's directory (the [`Scope::Home`] keys), filtered by
+    /// the user's memberships.
     #[datastore_span(name = "list_never_joined_auto_join_channels", system = "postgresql")]
     pub async fn list_never_joined_auto_join_channels(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, pubkey) = scope.user_key()?;

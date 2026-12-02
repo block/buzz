@@ -706,8 +706,10 @@ impl AdmissionOutcome {
 
 /// The [`Scope::User`] for a pubkey held as bytes.
 ///
-/// Fails with `InvalidData` for bytes that are not a valid x-only key. Keys
-/// that passed authentication always are.
+/// Checks only that `pubkey` is 32 bytes and copies them unchanged, so the
+/// cache and database keys stay the same. It does not check that the bytes
+/// are a valid x-only key; authentication checks signatures before a caller
+/// gets here. Other lengths fail with `InvalidData`.
 pub(crate) fn user_scope(community: CommunityId, pubkey: &[u8]) -> Result<Scope, buzz_db::DbError> {
     nostr::PublicKey::from_slice(pubkey)
         .map(|pubkey| Scope::User(community, pubkey))
@@ -3170,6 +3172,26 @@ pub(crate) mod tests {
     use crate::connection::{AuthState, ConnectionState};
     use std::collections::HashMap;
     use tokio::sync::Mutex;
+
+    /// The cache key conversion keeps all 32 bytes and checks only length.
+    #[test]
+    fn user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths() {
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let bytes = keys.public_key().to_bytes();
+        match user_scope(community, &bytes).expect("32 bytes") {
+            Scope::User(got_community, pubkey) => {
+                assert_eq!(got_community, community);
+                assert_eq!(pubkey.to_bytes(), bytes);
+            }
+            other => panic!("expected a user scope, got {other:?}"),
+        }
+
+        for len in [0, 31, 33] {
+            let err = user_scope(community, &[1u8; 33][..len]).expect_err("wrong length");
+            assert!(matches!(err, buzz_db::DbError::InvalidData(_)), "{err:?}");
+        }
+    }
 
     #[test]
     fn fi_components_exist_only_in_evaluating_modes() {

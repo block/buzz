@@ -3,7 +3,6 @@
 //! Runs and approvals are relay-owned database rows, not Nostr events. These
 //! endpoints expose those read models without inventing synthetic events.
 
-use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -131,8 +130,11 @@ async fn authorize_workflow_read(
         || state
             .db
             .get_readable_named_only_channels(
-                Scope::Channels(tenant.community(), [channel_id].to_vec()),
-                &pubkey_bytes,
+                crate::state::user_scope(tenant.community(), &pubkey_bytes).map_err(|error| {
+                    internal_error(&format!("workflow channel access lookup: {error}"))
+                        .into_response()
+                })?,
+                &[channel_id],
             )
             .await
             .map_err(|error| {

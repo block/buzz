@@ -341,8 +341,8 @@ pub(crate) async fn readable_named_only_channels_for_filters(
             &state
                 .db
                 .get_readable_named_only_channels(
-                    Scope::Channels(community, named.to_vec()),
-                    pubkey,
+                    crate::state::user_scope(community, pubkey)?,
+                    &named,
                 )
                 .await?,
         )

@@ -112,8 +112,8 @@ async fn access_sets(
         state
             .db
             .get_readable_named_only_channels(
-                Scope::Channels(tenant.community(), named.to_vec()),
-                &reader.to_bytes(),
+                Scope::User(tenant.community(), *reader),
+                &named,
             )
             .await
             .map_err(|e| database_error(context, e))?
