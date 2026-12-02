@@ -62,7 +62,9 @@ pub enum ReadIntent {
     },
     /// Read one message without moving the context's read position. Only
     /// what the list draws per message changes: a mention of the person
-    /// stops being unread. A message that does not tag them changes nothing.
+    /// stops being unread. For a message that does not tag them the intent is
+    /// still applied: it changes nothing the list draws, but takes the next
+    /// counter value and, like any mark, closes the NIP-RS carryover.
     MarkRead {
         /// Channel or canonical thread the message belongs to.
         target: ReadTarget,

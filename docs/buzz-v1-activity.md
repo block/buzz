@@ -153,8 +153,9 @@ or seen twice. Page to fill a view; use `since` to stay current.
 The feed is read when a person opens it, and paged as they scroll. It has no
 `marker`, no `totals` and no `since`. A mention is a message, and a
 connected client already receives it as an event; whether it is unread changes
-only when a read position moves, which the client that moved it knows and
-other devices learn from their next `since` read. To refresh the feed, read
+only when a read position moves or a mention is read or unread on its own,
+which the client that did it knows and other devices learn from their next
+`since` read. To refresh the feed, read
 its first page again.
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
@@ -281,8 +282,10 @@ The two keep independent read positions.
   being unread on every device, and the rest of the scope stays as it was.
   This is what a client sends when a mention, or a reply that tags you, has
   been on screen long enough to count as read but the person has not reached
-  the bottom. A message that does not tag you has nothing of its own to read;
-  the intent is applied and changes nothing. To read a thread's replies up to
+  the bottom. A message that does not tag you has nothing of its own to read:
+  the intent is still applied, which changes nothing on screen but takes the
+  next value of your change counter and, like any mark, closes the NIP-RS
+  carryover (below). To read a thread's replies up to
   one the person saw, use `mark_through` on the thread: its replies are read
   in order.
 - **`mark_unread`** flags the scope unread until the next `mark_through`.
