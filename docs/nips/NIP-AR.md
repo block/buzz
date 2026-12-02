@@ -237,6 +237,8 @@ Clients validate content before interpreting it as a known type. Unknown types o
 
 Artifact text is untrusted. A type name, relationship tag, or payload cannot authorize a privileged action. Moving, deleting, or revoking access cannot erase copies already downloaded.
 
+Clients can use the `bodyContains` field in [Summary reads](#summary-reads) to search within a bounded collection they have already loaded.
+
 ## Summary reads
 
 Relays advertise this optional signed HTTP read as `"artifacts": {"summary": {"version": 1}}` in NIP-11. Send one filter to `POST /query`:
@@ -249,11 +251,11 @@ The wrapped filter has the ordinary current, head, or history query's predicates
 
 The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey), `createdAt` (event Unix seconds), `deleted`, `title`, `preview` and `previousRevision`. The last three fields are nullable. A row is a relay-asserted view of a revision. Fetch the original event through an ordinary read scoped to its channel and revision ID.
 
-History rows include an opaque `cursor` string supplied by the relay. After a full page, pass the last row's cursor as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries omit preview text and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
+Only history queries accept `cursor` and only history rows include it. After a full page, pass the last row's opaque `cursor` string as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries return `"preview": null` and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
 
 An artifact writer may include one `["preview", "<plain text>"]` annotation with 1 to 512 UTF-8 bytes of text. When a writer changes `content`, it MUST supply a preview for the new content or omit the annotation, even when it preserves other unfamiliar annotations. A missing, empty, ambiguous, oversized or malformed annotation produces a null preview. A deletion has null title and preview. The relay uses the same permission checks for summaries as for full bodies.
 
-For a bounded collection that is already loaded, clients may add a `bodyContains` field to the outer filter to match a case-insensitive literal substring in current bodies. This requires `#h` and at most 100 `#d` values in the wrapped filter. The literal takes at most 32 KiB of UTF-8. Deleted heads never match. Results still contain summary rows.
+Current and head summary queries accept a `bodyContains` field in the outer filter to match a case-insensitive literal substring in current bodies. The wrapped filter requires `#h` and 1 to 100 values in `#d`. The literal must be nonempty, contain no NUL bytes and take at most 32 KiB of UTF-8. Deleted heads never match. Results still contain summary rows.
 
 ## Incremental reads
 
