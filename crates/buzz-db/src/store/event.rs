@@ -3498,8 +3498,10 @@ mod e_tag_filter_shape_tests {
 }
 
 #[cfg(test)]
-mod scope_rejection_tests {
+mod postgres_tests {
     use super::*;
+    use crate::test_support::ScratchDb;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
 
     fn lazy_db() -> Db {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -3535,13 +3537,6 @@ mod scope_rejection_tests {
             .expect_err("fleet scope has no community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
-}
-
-#[cfg(test)]
-mod postgres_tests {
-    use super::*;
-    use crate::test_support::ScratchDb;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
 
     const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1
 
