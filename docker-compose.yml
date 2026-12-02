@@ -181,7 +181,9 @@ services:
     restart: unless-stopped
 
   relay:
-    build: .
+    build:
+      context: .
+      dockerfile: deploy/livekit/Dockerfile.relay
     profiles: ["huddles"]
     environment:
       BUZZ_BIND_ADDR: 0.0.0.0:3000
