@@ -71,7 +71,10 @@ fn encode_cursor(cursor: &Cursor, filter: &str) -> String {
     ))
 }
 
-fn decode_cursor(value: &str, filter: &str) -> Option<Cursor> {
+/// A cursor names a row its listing can hold, at or after 1970: a
+/// conversation (rank 0, a channel UUID) or a thread (rank 1, an event id) on
+/// the list, a mention (rank 2, an event id) on the feed.
+fn decode_cursor(value: &str, filter: &str, ranks: &[u8]) -> Option<Cursor> {
     let text = String::from_utf8(URL_SAFE_NO_PAD.decode(value).ok()?).ok()?;
     let mut parts = text.split('.');
     let cursor = Cursor {
@@ -79,14 +82,26 @@ fn decode_cursor(value: &str, filter: &str) -> Option<Cursor> {
         rank: parts.next()?.parse().ok()?,
         id: parts.next()?.to_owned(),
     };
-    let valid_id = Uuid::parse_str(&cursor.id).is_ok() || parse_event_id(&cursor.id).is_some();
-    (parts.next()? == filter && parts.next().is_none() && cursor.rank <= 2 && valid_id)
+    let valid_id = match cursor.rank {
+        0 => Uuid::parse_str(&cursor.id).is_ok(),
+        _ => parse_event_id(&cursor.id).is_some(),
+    };
+    (parts.next()? == filter
+        && parts.next().is_none()
+        && cursor.micros >= 0
+        && ranks.contains(&cursor.rank)
+        && valid_id)
         .then_some(cursor)
 }
 
-fn parse_page(before: Option<String>, limit: Option<usize>, filter: &str) -> Option<Paging> {
+fn parse_page(
+    before: Option<String>,
+    limit: Option<usize>,
+    filter: &str,
+    ranks: &[u8],
+) -> Option<Paging> {
     let before = match before {
-        Some(before) => Some(decode_cursor(&before, filter)?),
+        Some(before) => Some(decode_cursor(&before, filter, ranks)?),
         None => None,
     };
     let limit = limit.map_or(Some(DEFAULT_LIMIT), |limit| {
@@ -103,7 +118,7 @@ fn parse_query(query: ActivityQuery) -> Option<(activity::Query, String)> {
     let select = match (query.since, query.before) {
         (Some(since), None) if query.limit.is_none() => Select::Since(Marker::parse(&since)?),
         (None, before) => {
-            let (before, limit) = parse_page(before, query.limit, &filter)?;
+            let (before, limit) = parse_page(before, query.limit, &filter, &[0, 1])?;
             Select::Page { before, limit }
         }
         _ => return None,
@@ -115,14 +130,7 @@ fn parse_mentions(query: MentionsQuery) -> Option<(activity::Query, &'static str
     let unread = query.unread.unwrap_or(false);
     // An unread feed and a full one are different listings.
     let filter = if unread { "mu" } else { "m" };
-    let (before, limit) = parse_page(query.before, query.limit, filter)?;
-    // A mention's cursor names an event.
-    if before
-        .as_ref()
-        .is_some_and(|c| parse_event_id(&c.id).is_none())
-    {
-        return None;
-    }
+    let (before, limit) = parse_page(query.before, query.limit, filter, &[2])?;
     let select = Select::Mentions {
         before,
         limit,
@@ -403,6 +411,23 @@ mod tests {
         assert!(parse_query(query(Some("thread"), Some(wire.clone()))).is_none());
         assert!(parse_query(query(None, Some(wire.clone()))).is_none());
         assert!(parse_mentions(feed(Some(wire), false)).is_none());
+
+        // A cursor names a row the list can hold, at or after 1970: a
+        // conversation by UUID or a thread by event id, never a mention.
+        let (_, filter) = parse_query(query(None, None)).unwrap();
+        let accepts = |micros: i64, rank: u8, id: String| {
+            let wire = encode_cursor(&Cursor { micros, rank, id }, &filter);
+            parse_query(query(None, Some(wire))).is_some()
+        };
+        let (uuid, event) = (Uuid::nil().to_string(), "ab".repeat(32));
+        assert!(accepts(0, 0, uuid.clone()));
+        assert!(accepts(0, 1, event.clone()));
+        assert!(!accepts(-1, 0, uuid.clone()));
+        assert!(!accepts(i64::MIN, 1, event.clone()));
+        assert!(!accepts(0, 0, event.clone()));
+        assert!(!accepts(0, 1, uuid));
+        assert!(!accepts(0, 2, event.clone()));
+        assert!(!accepts(0, 3, event));
     }
 
     #[test]
@@ -440,9 +465,22 @@ mod tests {
         assert!(parse_mentions(feed(Some(wire), true)).is_none());
         let channel = Cursor {
             id: Uuid::nil().to_string(),
-            ..cursor
+            ..cursor.clone()
         };
         assert!(parse_mentions(feed(Some(encode_cursor(&channel, unread)), true)).is_none());
+        // Nor a thread's, nor one before 1970.
+        for forged in [
+            Cursor {
+                rank: 1,
+                ..cursor.clone()
+            },
+            Cursor {
+                micros: -1,
+                ..cursor
+            },
+        ] {
+            assert!(parse_mentions(feed(Some(encode_cursor(&forged, all)), false)).is_none());
+        }
     }
 
     #[test]
