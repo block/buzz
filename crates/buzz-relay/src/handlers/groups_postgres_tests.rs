@@ -186,7 +186,8 @@ async fn a_group_is_always_open_and_admin_adds() {
 /// the `bot` role. Only owners and admins add people, and nobody joins on
 /// their own.
 /// Mutation: drop `require_people` from the kind:9007 validation, or
-/// `put_error` from `validate_put_user` → RED.
+/// `put_error` from `validate_put_user`, or let `create_channel_type` take
+/// the first `channel_type` tag → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_group_holds_only_people_added_by_its_admins() {
@@ -206,6 +207,26 @@ async fn a_group_holds_only_people_added_by_its_admins() {
             .1,
         GROUP_PEOPLE_ONLY,
     );
+
+    // A bare or repeated `channel_type` tag cannot hide a group from the
+    // people-only check: the create is refused, whoever sends it.
+    let bare: &[&str] = &["channel_type"];
+    let group_type: &[&str] = &["channel_type", "group"];
+    let stream_type: &[&str] = &["channel_type", "stream"];
+    for (keys, channel_type_tags) in [
+        (&agent, [bare, group_type]),
+        (&owner, [group_type, stream_type]),
+    ] {
+        let h = Uuid::new_v4().to_string();
+        let name = format!("group-{}", Uuid::new_v4().simple());
+        let (h_tag, name_tag) = (["h", h.as_str()], ["name", name.as_str()]);
+        let mut tags: Vec<&[&str]> = vec![&h_tag, &name_tag];
+        tags.extend_from_slice(&channel_type_tags);
+        refused_with(
+            try_publish(&state, &tenant, keys, 9007, &tags).await,
+            "channel_type",
+        );
+    }
 
     let person_hex = person.public_key().to_hex();
     let (group, created) = try_create_group(&state, &tenant, &owner, &[&["p", &person_hex]]).await;
