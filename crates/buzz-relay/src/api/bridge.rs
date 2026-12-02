@@ -2096,7 +2096,8 @@ async fn query_member_events(
             &named_only,
         );
 
-        if let Some(ch_id) = extract_channel_from_filter(filter) {
+        let filter_channel = extract_channel_from_filter(filter);
+        if let Some(ch_id) = filter_channel {
             if !accessible_channels.contains(&ch_id) {
                 handled.insert(idx);
                 continue;
@@ -2108,7 +2109,7 @@ async fn query_member_events(
         let thread_replies = state
             .db
             .get_thread_replies(
-                Scope::Home(tenant.community()),
+                Scope::channel_or_home(tenant.community(), filter_channel),
                 &root_bytes,
                 Some(depth),
                 limit,

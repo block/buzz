@@ -999,7 +999,10 @@ pub async fn validate_admin_event(
             let denied = || anyhow::anyhow!(DELETION_TARGET_DENIED);
             let target_event = state
                 .db
-                .get_event_by_id_for_event_write(Scope::Home(tenant.community()), &target_id)
+                .get_event_by_id_for_event_write(
+                    Scope::Channel(tenant.community(), channel_id),
+                    &target_id,
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("db error looking up target: {e}"))?
                 .ok_or_else(denied)?;
@@ -2660,7 +2663,7 @@ async fn plan_group_deletion_target(
     let Some(target) = state
         .db
         .get_event_by_id_including_deleted_for_event_write(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &target_id,
         )
         .await
@@ -3516,7 +3519,10 @@ impl PlannedDeletionTarget {
     ) -> anyhow::Result<Self> {
         let meta = state
             .db
-            .get_thread_metadata_by_event(Scope::Home(tenant.community()), &id)
+            .get_thread_metadata_by_event(
+                Scope::channel_or_home(tenant.community(), target.channel_id),
+                &id,
+            )
             .await?;
         Ok(Self {
             parent_id: meta.as_ref().and_then(|m| m.parent_event_id.clone()),

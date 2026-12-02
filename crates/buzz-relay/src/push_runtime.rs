@@ -456,7 +456,7 @@ async fn channel_authorizes_wake(
     let author_hex = hex::encode(&wake.author);
     Ok(state
         .db
-        .get_event_by_id(Scope::Home(wake.community), &wake.event_id)
+        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
         .await?
         .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
