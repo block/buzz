@@ -1171,6 +1171,51 @@ async fn activity_overflow_marks_rows_unverified_once_per_round() {
     assert_eq!(writer::distrusts_for_test() - before, 1);
 }
 
+/// A batch is written in chunks, each in its own transaction: a chunk held
+/// up past the write's bound fails on its own, and the rest still land.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_write_chunk_held_up_leaves_the_others_written() {
+    let f = fixture().await;
+    let mut channels: Vec<Uuid> = (0..100).map(|_| Uuid::new_v4()).collect();
+    channels.sort();
+    // A reader holds the first chunk's rows: each waits out the write's lock
+    // timeout, so the chunk runs past its bound.
+    let held = &channels[..24];
+    sqlx::query(
+        "INSERT INTO channel_heads (community_id, channel_id, updated_at) \
+         SELECT $1, unnest($2::uuid[]), clock_timestamp()",
+    )
+    .bind(f.community.as_uuid())
+    .bind(held)
+    .execute(&f.pool)
+    .await
+    .expect("rows to hold");
+    let mut reader = f.pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT 1 FROM channel_heads WHERE community_id = $1 AND channel_id = ANY($2) FOR UPDATE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(held)
+    .execute(&mut *reader)
+    .await
+    .expect("hold rows");
+
+    let mut failed = writer::write_community_for_test(&f.pool, f.community, &channels).await;
+    reader.rollback().await.expect("release rows");
+    failed.sort();
+    assert_eq!(failed, channels[..64]);
+    let written: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_heads WHERE community_id = $1 AND channel_id = ANY($2)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&channels[64..])
+    .fetch_one(&f.pool)
+    .await
+    .expect("count written");
+    assert_eq!(written, 36);
+}
+
 /// A flush waits for a write that failed and is being retried, rather than
 /// counting it done when its retry leaves the queue.
 #[tokio::test]

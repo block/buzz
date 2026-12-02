@@ -22,8 +22,18 @@ const WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25)
 const WRITE_LOCK_TIMEOUT: &str = "250ms";
 /// Times a failed write is tried before shared rows are left to the next read.
 const WRITE_ATTEMPTS: u8 = 8;
-/// Bound on one community's background write.
+/// Bound on one background write transaction.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The server's bound on one statement of a write, inside [`WRITE_TIMEOUT`],
+/// so a slow statement fails on its own and leaves no work behind.
+const WRITE_STATEMENT_TIMEOUT: &str = "4s";
+/// Channels written per transaction, so one slow channel or a held row
+/// costs its own chunk, not the community's whole batch.
+const WRITE_CHUNK: usize = 64;
+/// Most time one community's round spends writing. Chunks not started by
+/// then wait for the next round without spending an attempt, so a community
+/// whose chunks all time out cannot hold up the others.
+const COMMUNITY_ROUND: std::time::Duration = std::time::Duration::from_secs(20);
 /// Most channels held in memory between writes. Past it, contributions are
 /// dropped and counted, and reads rebuild the shared rows.
 const PENDING_CHANNELS: usize = 8192;
@@ -528,29 +538,19 @@ async fn drain(draining: Draining) {
         let mut requeued = false;
         for (community_id, (pool, mut channels)) in communities {
             let community = CommunityId::from_uuid(community_id);
-            let write = tokio::time::timeout(WRITE_TIMEOUT, write(&pool, community, &channels));
-            // `(channel, whether its people's rows are unwritten)`.
-            let all = |channels: &BTreeMap<Uuid, Staged>| -> Vec<(Uuid, bool)> {
-                channels.keys().map(|channel| (*channel, true)).collect()
-            };
-            let failed: Vec<(Uuid, bool)> = match write.await {
-                Ok(Ok(failed)) => failed,
-                Ok(Err(error)) => {
-                    tracing::warn!(error_kind = %error.kind(), %community, "activity rows not written");
-                    all(&channels)
-                }
-                Err(_) => {
-                    tracing::warn!(%community, "activity rows not written: timed out");
-                    all(&channels)
-                }
-            };
-            if failed.is_empty() {
+            let (failed, deferred) = write_community(&pool, community, &channels).await;
+            if failed.is_empty() && deferred.is_empty() {
                 continue;
             }
             // Try again next interval, merged with whatever arrived since,
             // so a later write cannot move `seen_at` past a missed message.
             // After the last attempt the rows are left to the next read.
             let mut again = BTreeMap::new();
+            for channel in deferred {
+                if let Some(staged) = channels.remove(&channel) {
+                    again.insert(channel, staged);
+                }
+            }
             for (channel, people_unwritten) in failed {
                 let Some(mut staged) = channels.remove(&channel) else {
                     continue;
@@ -728,17 +728,51 @@ pub(super) async fn admitted_writes_for_test(
         rows.add(channel, &staged);
         rows
     };
-    let written = write(pool, community, &BTreeMap::from([(channel, staged)])).await;
+    let written = write(pool, community, &[(&channel, &staged)]).await;
     let distrusted = distrust(pool.clone(), community, distrusted_rows).await;
     (written, distrusted)
 }
 
-/// Returns the channels whose rows were not written, each with whether its
-/// people's rows are among them.
-async fn write(
+/// Write one community's batch, [`WRITE_CHUNK`] channels per transaction in
+/// channel order. Returns the channels whose rows were not written, each with
+/// whether its people's rows are among them, and the channels of chunks not
+/// started within [`COMMUNITY_ROUND`].
+async fn write_community(
     pool: &sqlx::PgPool,
     community: CommunityId,
     channels: &BTreeMap<Uuid, Staged>,
+) -> (Vec<(Uuid, bool)>, Vec<Uuid>) {
+    let deadline = tokio::time::Instant::now() + COMMUNITY_ROUND;
+    let entries: Vec<(&Uuid, &Staged)> = channels.iter().collect();
+    let (mut failed, mut deferred) = (Vec::new(), Vec::new());
+    for chunk in entries.chunks(WRITE_CHUNK) {
+        if tokio::time::Instant::now() >= deadline {
+            deferred.extend(chunk.iter().map(|(channel, _)| **channel));
+            continue;
+        }
+        let all = || chunk.iter().map(|(channel, _)| (**channel, true));
+        match tokio::time::timeout(WRITE_TIMEOUT, write(pool, community, chunk)).await {
+            Ok(Ok(chunk_failed)) => failed.extend(chunk_failed),
+            Ok(Err(error)) => {
+                tracing::warn!(error_kind = %error.kind(), %community, "activity rows not written");
+                failed.extend(all());
+            }
+            Err(_) => {
+                tracing::warn!(%community, "activity rows not written: timed out");
+                failed.extend(all());
+            }
+        }
+    }
+    (failed, deferred)
+}
+
+/// Write one chunk of a community's batch in one transaction. Returns the
+/// channels whose rows were not written, each with whether its people's rows
+/// are among them.
+async fn write(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channels: &[(&Uuid, &Staged)],
 ) -> Result<Vec<(Uuid, bool)>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -747,8 +781,9 @@ async fn write(
     )
     .await?;
     // A reader rebuilding a row holds it; do not queue the batch behind it.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL lock_timeout = '{WRITE_LOCK_TIMEOUT}'"
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{WRITE_LOCK_TIMEOUT}'; \
+         SET LOCAL statement_timeout = '{WRITE_STATEMENT_TIMEOUT}'"
     )))
     .execute(tx.conn())
     .await?;
@@ -758,15 +793,16 @@ async fn write(
 }
 
 /// Write every staged channel in sorted order, so two writers touching the
-/// same channels cannot deadlock. Each runs in its own savepoint: a failure
-/// is rolled back and returned, and the others still land.
+/// same channels cannot deadlock. Each runs in its own savepoint: a failure,
+/// a cancelled statement included, is rolled back and returned, and the
+/// others still land.
 async fn apply_staged(
     conn: &mut PgConnection,
     community: CommunityId,
-    staged: &BTreeMap<Uuid, Staged>,
+    staged: &[(&Uuid, &Staged)],
 ) -> Result<Vec<(Uuid, bool)>> {
     let mut failed = Vec::new();
-    for (&channel, staged) in staged {
+    for &(&channel, staged) in staged {
         // People's own rows first and on their own: nothing rebuilds them,
         // so a shared row held by a reader's rebuild must not cost them.
         let (mut ok, mut people_unwritten) = (true, false);
@@ -780,9 +816,6 @@ async fn apply_staged(
                 apply_one(conn, community, channel, staged).await
             };
             if let Err(error) = &applied {
-                if error.is_statement_cancelled() {
-                    return applied.map(|()| failed);
-                }
                 sqlx::query("ROLLBACK TO SAVEPOINT activity_rows")
                     .execute(&mut *conn)
                     .await?;
@@ -844,6 +877,29 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) ->
 /// Distrust runs so far, for the test that one round runs one per community.
 #[cfg(test)]
 static DISTRUSTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Write one community's batch as the drain does, a contribution to each of
+/// `channels`. Returns the channels not written.
+#[cfg(test)]
+pub(super) async fn write_community_for_test(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channels: &[Uuid],
+) -> Vec<Uuid> {
+    let staged = channels
+        .iter()
+        .map(|channel| {
+            let staged = Staged {
+                seen: Some(Utc::now() - chrono::Duration::seconds(1)),
+                ..Staged::default()
+            };
+            (*channel, staged)
+        })
+        .collect();
+    let (failed, deferred) = write_community(pool, community, &staged).await;
+    assert!(deferred.is_empty());
+    failed.into_iter().map(|(channel, _)| channel).collect()
+}
 
 /// Distrust runs so far in this process.
 #[cfg(test)]
