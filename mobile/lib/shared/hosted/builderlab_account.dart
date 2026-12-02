@@ -141,6 +141,14 @@ class BuilderlabAccountClient {
   /// Agent listings carry each agent's instructions (up to 20,000 characters
   /// apiece), so they get room for many full agents; every other route keeps
   /// the default bound.
+  /// Routes whose callers act on a conflict's error code. Every other 409
+  /// fails on its headers, so a slow error body never holds the queue.
+  static const _conflictReasonPaths = {'/v1/buzz/nostr-identities/verify'};
+
+  /// How long a conflict's body may take after its headers before the
+  /// conflict is reported without its reason.
+  static const conflictBodyTimeout = Duration(seconds: 2);
+
   static int _responseLimit(String path) =>
       path == '/v3/beekeeper/list-agents' ? 4 * 1024 * 1024 : 65536;
 
@@ -672,11 +680,15 @@ class BuilderlabAccountClient {
         }
       }
       // Classified from the headers, so a lost, slow or oversized error body
-      // never hides the status. Only a conflict's body is read, for its reason.
+      // never hides the status. Only a verify conflict's body is read, for its
+      // reason, and only for [conflictBodyTimeout] after its headers.
       var conflict = false;
+      final bodyDeadline = Completer<void>();
+      Timer? bodyTimer;
       final pending = boundedHttpResponse(
         _http,
         request,
+        cancel: bodyDeadline.future,
         maxBytes: _responseLimit(path),
         onHeaders: (headers) {
           final status = headers.statusCode;
@@ -700,7 +712,11 @@ class BuilderlabAccountClient {
           if (status == 403) throw AccountFailure.denied;
           if (status == 409) {
             lastRejectedRequest = (path: path, status: status, reason: null);
+            if (!_conflictReasonPaths.contains(path)) {
+              throw AccountFailure.rejected;
+            }
             conflict = true;
+            bodyTimer = Timer(conflictBodyTimeout, bodyDeadline.complete);
             return;
           }
           if (const {400, 404, 422}.contains(status)) {
@@ -710,10 +726,20 @@ class BuilderlabAccountClient {
           _unavailable(path, 'http$status');
         },
       );
-      final response = await pending.onError<Object>((error, stackTrace) {
+      final http.Response response;
+      try {
+        response = await Future.any([
+          pending,
+          bodyDeadline.future.then<http.Response>(
+            (_) => throw AccountFailure.rejected,
+          ),
+        ]);
+      } catch (error, stackTrace) {
         if (conflict) throw AccountFailure.rejected;
         Error.throwWithStackTrace(error, stackTrace);
-      });
+      } finally {
+        bodyTimer?.cancel();
+      }
       if (conflict) {
         lastRejectedRequest = (
           path: path,

@@ -271,6 +271,47 @@ void main() {
     expect((await retry).subject, 'account-1');
   });
 
+  // A stalled conflict body must not hold the account queue: only verify reads
+  // it, and only briefly.
+  for (final (suffix, wait) in [
+    ('communities', Duration.zero),
+    ('nostr-identities/verify', BuilderlabAccountClient.conflictBodyTimeout),
+  ]) {
+    testWidgets('a stalled 409 body on $suffix releases the queue', (
+      tester,
+    ) async {
+      final path = '/v1/buzz/$suffix';
+      final transport = _StalledConflict('/api/goose$path', expiry);
+      final client = BuilderlabAccountClient(httpClient: transport);
+      addTearDown(client.dispose);
+      final exchange = client.exchange(code: 'code', verifier: verifier);
+      await tester.pump();
+      await exchange;
+      Object? rejection;
+      unawaited(
+        client
+            .post(path, {})
+            .then<void>(
+              (_) => fail('a conflict must fail'),
+              onError: (Object error) => rejection = error,
+            ),
+      );
+      var queuedDone = false;
+      unawaited(client.currentIdentity().then((_) => queuedDone = true));
+      await tester.pump();
+      await tester.pump(wait);
+      await tester.pump();
+      expect(rejection, AccountFailure.rejected);
+      expect(client.lastRejectedRequest, (
+        path: path,
+        status: 409,
+        reason: null,
+      ));
+      expect(queuedDone, isTrue);
+      await tester.pump(const Duration(seconds: 30));
+    });
+  }
+
   for (final (name, body) in [
     ('a body that is not JSON', '{"oops"'),
     ('a body that is not an object', '[]'),
@@ -859,4 +900,29 @@ class _RecordingDiagnostics extends NoopDiagnosticReporter {
     StackTrace? stackTrace, {
     required DiagnosticOperation operation,
   }) => errors.add((error.runtimeType, operation));
+}
+
+class _StalledConflict extends http.BaseClient {
+  _StalledConflict(this.path, this.expiry);
+  final String path;
+  final String expiry;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    await request.finalize().drain<void>();
+    if (request.url.path == path) {
+      late final StreamController<List<int>> stalled;
+      stalled = StreamController<List<int>>(
+        onCancel: () => unawaited(stalled.close()),
+      );
+      return http.StreamedResponse(stalled.stream, 409, contentLength: 128);
+    }
+    final body = request.url.path.endsWith('/exchange')
+        ? {'session_credential': 'secret', 'expires_at': expiry}
+        : {'subject': 'account-1', 'expires_at': expiry};
+    return http.StreamedResponse(
+      Stream.value(utf8.encode(jsonEncode(body))),
+      200,
+    );
+  }
 }
