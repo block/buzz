@@ -276,32 +276,60 @@ async fn shadow(
     mut postgres: oneshot::Receiver<PostgresObservation>,
     permit: OwnedSemaphorePermit,
 ) {
+    enum ShadowStep {
+        SearchDone {
+            outcome: Result<Result<SearchResult, SearchError>, tokio::time::error::Elapsed>,
+            elapsed: Duration,
+        },
+        BothDone {
+            outcome: Result<Result<SearchResult, SearchError>, tokio::time::error::Elapsed>,
+            elapsed: Duration,
+            obs: PostgresObservation,
+        },
+        Cancelled,
+    }
+
     let started = Instant::now();
-    let mut search = std::pin::pin!(tokio::time::timeout(
-        deadline,
-        index.search(&query, deadline)
-    ));
-    let (outcome, elapsed, postgres_obs) = tokio::select! {
-        outcome = &mut search => {
-            let elapsed = started.elapsed();
-            // The slot bounds OpenSearch queries in flight, not Postgres: free
-            // it before waiting for Postgres' hits.
-            drop(permit);
+    let step = {
+        let mut search = std::pin::pin!(tokio::time::timeout(
+            deadline,
+            index.search(&query, deadline)
+        ));
+        tokio::select! {
+            outcome = &mut search => ShadowStep::SearchDone {
+                outcome,
+                elapsed: started.elapsed(),
+            },
+            received = &mut postgres => match received {
+                Ok(obs) => {
+                    let outcome = search.await;
+                    ShadowStep::BothDone {
+                        outcome,
+                        elapsed: started.elapsed(),
+                        obs,
+                    }
+                }
+                Err(_) => ShadowStep::Cancelled,
+            },
+        }
+    };
+    // Both `search` (including any timed-out inner OpenSearch request) and
+    // `permit` are dropped before waiting for Postgres.
+    drop(permit);
+
+    let (outcome, elapsed, postgres_obs) = match step {
+        ShadowStep::SearchDone { outcome, elapsed } => {
             let Ok(obs) = postgres.await else {
                 return;
             };
             (outcome, elapsed, obs)
         }
-        received = &mut postgres => {
-            let Ok(obs) = received else {
-                drop(permit);
-                return;
-            };
-            let outcome = search.await;
-            let elapsed = started.elapsed();
-            drop(permit);
-            (outcome, elapsed, obs)
-        }
+        ShadowStep::BothDone {
+            outcome,
+            elapsed,
+            obs,
+        } => (outcome, elapsed, obs),
+        ShadowStep::Cancelled => return,
     };
 
     let (opensearch_outcome, opensearch_page_ids, error_kind) = match outcome {
