@@ -342,12 +342,16 @@ switch would make everything that was unread under NIP-RS read.
 The client carries that unread state over once, with `carry_unread`:
 
 1. When a client first uses v1 for an account, it takes every channel and
-   thread its NIP-RS state shows as unread, manual unread overrides included,
-   and sends one `carry_unread` for each, 100 to a request. It retries a
-   request until every outcome is known.
+   thread it shows as unread under NIP-RS, manual unread overrides included,
+   and sends one `carry_unread` for each, 100 to a request. That is only what
+   the person sees as unread: the channels, and the threads the client lists.
+   NIP-RS counts a context with no stored state as unread; never carry one
+   that is unread only for that reason. It retries a request until every
+   outcome is known.
 2. Each flags its scope unread on the relay. The row stays unread until the
    person reads it with `mark_through`, on any device. A flag also keeps a
-   thread on the list after the 30-day window.
+   thread on the list after the 30-day window, which is why only threads the
+   client already lists are carried.
 3. The person's first applied mark or unread (any intent but `carry_unread`
    and `set_state`) closes the carryover for the account. A `set_state` leaves
    it open, so moving mutes over first is safe: a carried flag on a muted
