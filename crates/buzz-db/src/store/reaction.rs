@@ -1702,6 +1702,7 @@ mod scope_tests {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://localhost/unused")
             .expect("lazy pool");
+        pool.close().await;
         let db = Db::from_pool(pool);
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let event_id = [1u8; 32];
