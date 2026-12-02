@@ -7,8 +7,8 @@
 --
 -- A prebuilt index is skipped; otherwise it is built inline under the budgets
 -- below. Either way it is then verified (docs/database.md Rule 6).
-SET LOCAL lock_timeout = '5s';
-SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '1s';
+SET LOCAL statement_timeout = '5s';
 
 DO $$
 BEGIN
