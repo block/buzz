@@ -936,10 +936,12 @@ pub enum GroupsCmd {
         /// File with one pubkey per line (`-` reads stdin)
         #[arg(long)]
         pubkeys_file: Option<String>,
-        /// Make them admins, who can also add and remove people. Also
-        /// promotes people who are already members.
-        #[arg(long)]
-        admin: bool,
+        /// Role to give them: `member`, `admin` (can also add and remove
+        /// people) or `owner`. Also changes the role of people already in
+        /// the group. Without it, new people join as members and people
+        /// already in the group keep their role.
+        #[arg(long, value_enum)]
+        role: Option<GroupRoleArg>,
     },
     /// Remove a person from a group (owners and admins)
     Remove {
@@ -950,6 +952,26 @@ pub enum GroupsCmd {
         #[arg(long)]
         pubkey: String,
     },
+}
+
+/// A role `buzz groups add --role` gives. Groups hold people only, so the
+/// channel roles `guest` and `bot` are not offered.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum GroupRoleArg {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl GroupRoleArg {
+    /// The role as `channels add-member --role` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -2854,7 +2876,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
-        Cmd::Groups(sub) => commands::groups::dispatch(sub, &client).await,
+        Cmd::Groups(sub) => commands::groups::dispatch(sub, &client, &cli.format).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
         Cmd::Sidebar(sub) => commands::sidebar::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,

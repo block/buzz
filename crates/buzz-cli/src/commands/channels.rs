@@ -23,8 +23,8 @@ use crate::validate::{
 /// JSON object `channels list`, `get` and `search` print for each channel.
 #[derive(Debug, Default, serde::Serialize)]
 pub(crate) struct ChannelSummary {
-    channel_id: String,
-    name: Option<String>,
+    pub(crate) channel_id: String,
+    pub(crate) name: Option<String>,
     /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`,
     /// `group`).
     pub(crate) channel_type: Option<String>,
@@ -32,22 +32,22 @@ pub(crate) struct ChannelSummary {
     /// `["private"]` tag; the same values `--visibility` takes.
     visibility: Option<String>,
     /// Values of the `t` tags after the first, in event order.
-    labels: Vec<String>,
+    pub(crate) labels: Vec<String>,
     /// Whether the relay marked the channel `["archived", "true"]`.
     pub(crate) archived: bool,
     /// Whether only owners and admins may add people, from the bare
     /// `["admin_adds"]` flag.
     admin_adds: bool,
     /// The NIP-29 `about` tag.
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     topic: Option<String>,
     purpose: Option<String>,
     /// Seconds without a message before the channel archives, from `["ttl", ...]`.
     ttl_seconds: Option<i64>,
     /// When the channel was created, from the `created_at` tag (NIP-CL).
-    created_at: Option<u64>,
+    pub(crate) created_at: Option<u64>,
     /// When the channel metadata last changed: the event's own `created_at`.
-    updated_at: Option<u64>,
+    pub(crate) updated_at: Option<u64>,
 }
 
 impl ChannelSummary {
