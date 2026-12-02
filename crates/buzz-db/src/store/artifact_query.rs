@@ -115,6 +115,12 @@ fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)
     }
 }
 
+fn push_artifact_tag_value(qb: &mut QueryBuilder<Postgres>, name: &'static str) {
+    qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0=")
+        .push_bind(name)
+        .push(" LIMIT 1)");
+}
+
 /// Channel UUIDs named by `#h`; malformed values name no channel.
 fn named_channels(tags: &[(String, Vec<String>)]) -> Vec<Uuid> {
     tags.iter()
@@ -224,28 +230,30 @@ impl Db {
         let history = query.view == ArtifactView::History;
         let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
         if history {
+            push_artifact_tag_value(&mut qb, "d");
+            qb.push("::uuid AS artifact_id, e.channel_id, ");
+            push_artifact_tag_value(&mut qb, "type");
             // Match the ordered envelope tag. JSONB containment ignores array order.
-            qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='d' LIMIT 1)::uuid AS artifact_id, \
-                     e.channel_id, (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='type' LIMIT 1) AS artifact_type, \
+            qb.push(" AS artifact_type, \
                      EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"delete\"]'::jsonb) AS deleted, \
                      NULL::text AS preview, ");
         } else {
             // A carried-forward preview still names the earlier revision's prev.
             qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
-                     CASE WHEN NOT a.deleted THEN (SELECT CASE WHEN count(*)=1 THEN max( \
+                     (SELECT CASE WHEN count(*)=1 THEN max( \
                          CASE WHEN jsonb_array_length(tag)=3 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
-                         AND tag->>2=COALESCE((SELECT parent->>1 FROM jsonb_array_elements(e.tags) parent \
-                             WHERE parent->>0='prev' LIMIT 1), '') \
-                         THEN tag->>1 END) END FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='preview') \
-                     END AS preview, ");
+                         AND tag->>2=COALESCE(");
+            push_artifact_tag_value(&mut qb, "prev");
+            qb.push(
+                ", '') THEN tag->>1 END) END \
+                     FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='preview') AS preview, ",
+            );
         }
-        qb.push(
-            "e.received_at, \
-             e.id, e.pubkey, floor(EXTRACT(EPOCH FROM e.created_at))::bigint AS created_at, \
-             (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='title' LIMIT 1) AS title, \
-             (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='prev' LIMIT 1) AS previous_revision \
-             FROM events e ",
-        );
+        qb.push("e.received_at, e.id, e.pubkey, floor(EXTRACT(EPOCH FROM e.created_at))::bigint AS created_at, ");
+        push_artifact_tag_value(&mut qb, "title");
+        qb.push(" AS title, ");
+        push_artifact_tag_value(&mut qb, "prev");
+        qb.push(" AS previous_revision FROM events e ");
         predicates(&mut qb, community, reader, query);
         if let Some(term) = body_contains {
             qb.push(" AND NOT a.deleted AND strpos(lower(e.content), lower(")
@@ -285,7 +293,7 @@ impl Db {
                     editor: hex::encode(row.try_get::<Vec<u8>, _>("pubkey")?),
                     created_at: row.try_get("created_at")?,
                     deleted,
-                    title: if deleted { None } else { row.try_get("title")? },
+                    title: row.try_get("title")?,
                     preview: row.try_get("preview")?,
                     previous_revision: row.try_get("previous_revision")?,
                     cursor,
