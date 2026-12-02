@@ -16,7 +16,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use buzz_core::TenantContext;
-use buzz_db::Scope;
 
 use crate::{
     api::{api_error, bridge, internal_error, parse_query_or_400},
