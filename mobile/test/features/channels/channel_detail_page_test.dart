@@ -20,6 +20,8 @@ import 'package:buzz/features/channels/bestie_welcome.dart';
 import 'package:buzz/features/channels/bestie_welcome_storage.dart';
 import 'package:buzz/shared/me/default_agent.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/solo_follow_ups.dart';
+import 'package:buzz/features/channels/solo_queue_store.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/agent_reply_handoff.dart';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
@@ -8039,13 +8041,14 @@ void main() {
         );
         expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
       }
-      tester
+      void pressSend() => tester
           .widget<IosGlassNavigationButton>(
             find.byWidgetPredicate(
               (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Send',
             ),
           )
           .onPressed!();
+      pressSend();
       await tester.pumpAndSettle();
       final picker = find.byType(MeAssistantPickerSheet);
       expect(picker, findsOneWidget);
@@ -8061,6 +8064,29 @@ void main() {
       tester.view.viewInsets = FakeViewPadding.zero;
       await tester.pumpAndSettle();
       expect(tester.element(find.byType(FrostedAppBar)), same(header));
+
+      final queue = find.byType(SoloFollowUps);
+      final store = ProviderScope.containerOf(
+        tester.element(queue),
+      ).read(soloQueueStore(tester.widget<SoloFollowUps>(queue).scope));
+      store.rows.add({
+        'text': 'Queued follow-up',
+        'agent': 'departed-agent',
+        'mentions': <String>[],
+        'media': <List<String>>[],
+      });
+      store.changed();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Queued follow-up'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Revised follow-up');
+      await tester.pumpAndSettle();
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsNothing);
+      expect(store.editing, isNull);
+      expect(store.rows.single['text'], 'Revised follow-up');
+      expect(store.rows.single['agent'], 'departed-agent');
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     for (final (size, inset) in [

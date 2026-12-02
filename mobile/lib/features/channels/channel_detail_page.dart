@@ -792,7 +792,8 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       ValueChanged<String>? onEditChanged,
       VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
-      onMissingRecipient: personalChat && assistant.selected == null
+      onMissingRecipient:
+          editText == null && personalChat && assistant.selected == null
           ? () async => await assistant.openPicker?.call()
           : null,
       onQueuedEditChanged: onEditChanged,
