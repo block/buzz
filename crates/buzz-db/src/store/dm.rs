@@ -1410,7 +1410,8 @@ impl Db {
 
     /// List all DMs for a user.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_dms_for_user", system = "postgresql")]
     pub async fn list_dms_for_user(
         &self,
@@ -1521,7 +1522,8 @@ impl Db {
 
     /// List the channel IDs of all DMs the given user currently has hidden.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_hidden_dms", system = "postgresql")]
     pub async fn list_hidden_dms(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, pubkey) = scope.user_key()?;

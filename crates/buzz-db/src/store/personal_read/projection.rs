@@ -17,7 +17,9 @@ impl Db {
     /// channels, event evidence and read authority at a compatible MVCC cut.
     /// Callers must recheck admission/resource access before releasing this data.
     ///
-    /// Scope: [`Scope::User`] naming the actor.
+    /// Scope: [`Scope::User`] naming the actor. A cross-scope read: it reads
+    /// the actor's memberships, then the events and thread metadata of each
+    /// joined channel.
     pub async fn personal_read_sidebar(
         &self,
         scope: Scope,

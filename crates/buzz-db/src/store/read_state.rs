@@ -30,7 +30,8 @@ impl Db {
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
     ///
-    /// Scope: [`Scope::User`] naming the author.
+    /// Scope: [`Scope::User`] naming the author. A cross-scope read: it reads
+    /// the author's kind:30078 events in every channel and in Home.
     pub async fn read_state_snapshot(&self, scope: Scope) -> Result<ReadStateSnapshot> {
         let (community, author) = scope.user_key()?;
         let mut conn = observability::acquire_writer(

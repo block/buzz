@@ -2910,7 +2910,8 @@ impl Db {
     /// Bounded active memberships across every channel type for authorization.
     /// `limit` rows may be incomplete; request cap + 1 to detect oversized users.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// `channel_members` rows in every channel.
     #[datastore_span(name = "get_active_membership_ids", system = "postgresql")]
     pub async fn get_active_membership_ids_read_at(
         &self,
@@ -2944,7 +2945,8 @@ impl Db {
     /// The span keeps the name of the read it replaced, so dashboards keep
     /// their history.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// `channel_members` rows in every channel.
     #[datastore_span(name = "get_member_channel_ids", system = "postgresql")]
     pub async fn get_member_channels_read_at(&self, scope: Scope) -> Result<ReadAt<ChannelSet>> {
         let (community_id, pubkey) = scope.user_key()?;
@@ -2957,7 +2959,8 @@ impl Db {
     /// [`get_listed_open_channels_read_at`]. The span keeps the name of the
     /// read it replaced, so dashboards keep their history.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "get_listed_open_channel_ids", system = "postgresql")]
     pub async fn get_listed_open_channels_read_at(
         &self,
@@ -3060,7 +3063,8 @@ impl Db {
 
     /// Returns all bot-role members with their aggregated channel names in one community.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope read: it reads the bot
+    /// `channel_members` rows in every channel.
     #[datastore_span(name = "get_bot_members", system = "postgresql")]
     pub async fn get_bot_members(&self, scope: Scope) -> Result<Vec<BotMemberRecord>> {
         let community_id = scope.home_key()?;

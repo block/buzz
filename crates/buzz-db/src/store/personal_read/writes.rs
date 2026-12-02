@@ -226,7 +226,9 @@ impl Db {
     /// ambiguous commit is safe because only fixed max operands are used.
     ///
     /// Scope: [`Scope::User`] naming the actor. The intent's channel is part of
-    /// the intent, so the caller does not repeat it.
+    /// the intent, so the caller does not repeat it. A cross-scope read: it
+    /// also reads that channel's member, event and thread rows
+    /// ([`Scope::Channel`]).
     pub async fn apply_personal_read_intent(
         &self,
         scope: Scope,

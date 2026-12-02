@@ -84,7 +84,8 @@ impl Db {
     /// Hidden DMs are deliberately included; NIP-DV owns hiding separately.
     /// No full-roster or per-user projection cache is consulted or maintained.
     ///
-    /// Scope: [`Scope::User`] naming the viewer.
+    /// Scope: [`Scope::User`] naming the viewer. A cross-scope read: it reads
+    /// the viewer's `channel_members` rows in every channel.
     pub async fn membership_snapshot(
         &self,
         scope: Scope,
@@ -97,7 +98,8 @@ impl Db {
 
     /// Project a subject's listed open memberships at one primary statement cut.
     ///
-    /// Scope: [`Scope::User`] naming the subject.
+    /// Scope: [`Scope::User`] naming the subject. A cross-scope read: it reads
+    /// the subject's `channel_members` rows in every channel.
     pub async fn public_memberships(
         &self,
         scope: Scope,

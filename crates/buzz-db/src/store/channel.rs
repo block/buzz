@@ -2275,7 +2275,8 @@ impl Db {
 
     /// Lists channels, optionally filtered by visibility.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_channels", system = "postgresql")]
     pub async fn list_channels(
         &self,
@@ -2289,7 +2290,8 @@ impl Db {
     /// Lists the channels the relay joins new community members into:
     /// `auto_join` set, open, unarchived and not deleted; oldest first.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_auto_join_channels", system = "postgresql")]
     pub async fn list_auto_join_channels(&self, scope: Scope) -> Result<Vec<ChannelRecord>> {
         let community_id = scope.home_key()?;
@@ -2311,7 +2313,8 @@ impl Db {
 
     /// Lists channels during startup reconciliation.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_channels_for_bootstrap", system = "postgresql")]
     pub async fn list_channels_for_bootstrap(
         &self,
