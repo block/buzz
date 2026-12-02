@@ -319,7 +319,8 @@ async fn only_the_recorded_owner_grants_within_its_role() {
 }
 
 /// Under a floor, a grant must end within its cap; without one, a grant may
-/// be unbounded.
+/// be unbounded. The same stored unbounded grant counts until a floor is
+/// installed, and stops counting the moment it is.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn the_floor_caps_a_grant_at_issuance() {
@@ -329,6 +330,11 @@ async fn the_floor_caps_a_grant_at_issuance() {
     f.submit(&f.grant_event(&f.owner, &f.agent, &scope, GrantAction::Push, None))
         .await
         .expect("unbounded without a floor");
+    assert_eq!(
+        f.credited(f.channel, &f.repo).await,
+        Some(MemberRole::Member),
+        "an unbounded grant counts with no floor"
+    );
     community_admin(&f, &f.owner).await;
     let floor = buzz_core::governance::command_builder(
         *f.tenant.community().as_uuid(),
@@ -340,6 +346,11 @@ async fn the_floor_caps_a_grant_at_issuance() {
     .sign_with_keys(&f.owner)
     .unwrap();
     f.submit(&floor).await.expect("floor");
+    assert_eq!(
+        f.credited(f.channel, &f.repo).await,
+        None,
+        "the same unbounded grant stops counting under a floor"
+    );
     for (expires_in, ok) in [(None, false), (Some(601), false), (Some(590), true)] {
         let result = f
             .submit(&f.grant_event(&f.owner, &f.agent, &scope, GrantAction::Read, expires_in))
