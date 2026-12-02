@@ -2001,7 +2001,7 @@ mod postgres_tests {
         let host = format!("wf-legacy-cross-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")

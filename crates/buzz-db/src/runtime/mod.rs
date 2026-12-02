@@ -2043,7 +2043,14 @@ impl Db {
         lease: &deletion::ServingWriteLease,
         event: &nostr::Event,
     ) -> Result<(StoredEvent, bool)> {
-        let (_, channel_id) = scope.channel_or_home_key()?;
+        let (community, channel_id) = scope.channel_or_home_key()?;
+        // Reject a scope for another community before taking a connection,
+        // so the mismatch is reported even when the writer pool is busy.
+        if community != lease.community_id {
+            return Err(DbError::InvalidData(
+                "serving write scope is not the lease's community".into(),
+            ));
+        }
         let kind_u16 = event.kind.as_u16();
         let kind_u32 = u32::from(kind_u16);
         if kind_u32 == buzz_core::kind::KIND_AUTH {
@@ -2843,5 +2850,42 @@ mod span_route_tests {
             .collect::<Vec<_>>();
         // The child finishes first.
         assert_eq!(roles, ["reader", "writer"]);
+    }
+}
+
+#[cfg(test)]
+mod serving_write_guard_tests {
+    use super::*;
+
+    /// A scope for another community is refused before the writer checkout,
+    /// so a closed pool still returns `InvalidData`, not a pool error.
+    #[tokio::test]
+    async fn a_mismatched_lease_is_rejected_before_checkout() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&crate::test_support::database_url())
+            .expect("construct lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let lease = deletion::ServingWriteLease {
+            id: Uuid::new_v4(),
+            community_id: CommunityId::from_uuid(Uuid::new_v4()),
+            operation: "scope_test".into(),
+            owner: "serving-write-guard".into(),
+            generation: 1,
+            fence_generation: 1,
+            lease_until: chrono::Utc::now(),
+        };
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "mismatch")
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("sign event");
+        let other = CommunityId::from_uuid(Uuid::new_v4());
+        for scope in [Scope::Home(other), Scope::Channel(other, Uuid::new_v4())] {
+            let Err(DbError::InvalidData(_)) = db
+                .insert_event_with_serving_write_guard(scope, &lease, &event)
+                .await
+            else {
+                panic!("a scope for another community must fail before checkout");
+            };
+        }
     }
 }
