@@ -2038,7 +2038,15 @@ async fn query_member_events(
                 "activity" => state
                     .db
                     .query_feed_activity_routed(
-                        Scope::Channels(tenant.community(), accessible_channels.to_vec()),
+                        // The feed also reads rows with no channel.
+                        Scope::Channels(
+                            tenant.community(),
+                            accessible_channels
+                                .iter()
+                                .copied()
+                                .chain([buzz_db::HOME_CHANNEL_ID])
+                                .collect(),
+                        ),
                         "bridge_feed",
                         since,
                         remaining,
