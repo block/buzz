@@ -1103,7 +1103,7 @@ class ComposeBar extends HookConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ?aboveComposer,
+            if (aboveComposer != null) Flexible(child: aboveComposer!),
             _UploadProgressMotion(
               visible: uploadingCount.value > 0,
               progress: uploadProgress.value,

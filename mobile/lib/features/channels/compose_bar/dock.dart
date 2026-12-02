@@ -102,6 +102,7 @@ class _ComposerDockFrame extends HookWidget {
             bottom: MediaQuery.viewPaddingOf(context).bottom + Grid.xxs,
           ),
           child: Align(
+            heightFactor: 1,
             alignment: Alignment.bottomCenter,
             child: AnimatedBuilder(
               animation: Listenable.merge([

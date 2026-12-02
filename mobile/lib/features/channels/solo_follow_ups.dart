@@ -462,47 +462,52 @@ class _QueueView {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (rows.isEmpty && error != null) Text(error!),
-        Offstage(
-          offstage: editing != null,
-          child: widget.composer(
-            (content, mentions, {mediaTags = const []}) =>
-                submit(destination, content, mentions, mediaTags: mediaTags),
-            null,
-            editing == null ? queue : null,
+        Flexible(
+          flex: editing == null ? 1 : 0,
+          child: Offstage(
+            offstage: editing != null,
+            child: widget.composer(
+              (content, mentions, {mediaTags = const []}) =>
+                  submit(destination, content, mentions, mediaTags: mediaTags),
+              null,
+              editing == null ? queue : null,
+            ),
           ),
         ),
         if (editing case final row?
             when identical(store.views.lastOrNull, this))
-          widget.composer(
-            saveEdit,
-            row['text'] as String,
-            queue,
-            (value) {
-              if (identical(editing, row) && row['text'] != value) {
-                row['text'] = value;
-                unawaited(
-                  save().catchError((Object _) {
-                    store.error =
-                        'Couldn’t save this edit. Keep this chat open and retry.';
-                    store.changed();
-                  }),
-                );
-              }
-            },
-            () async {
-              if (!identical(editing, row) ||
-                  (row['text'] as String).trim().isNotEmpty) {
-                return;
-              }
-              editing = null;
-              try {
-                await save();
-              } catch (_) {
-                editing ??= row;
-                error = 'Couldn’t remove queued message. Try again.';
-                store.changed();
-              }
-            },
+          Flexible(
+            child: widget.composer(
+              saveEdit,
+              row['text'] as String,
+              queue,
+              (value) {
+                if (identical(editing, row) && row['text'] != value) {
+                  row['text'] = value;
+                  unawaited(
+                    save().catchError((Object _) {
+                      store.error =
+                          'Couldn’t save this edit. Keep this chat open and retry.';
+                      store.changed();
+                    }),
+                  );
+                }
+              },
+              () async {
+                if (!identical(editing, row) ||
+                    (row['text'] as String).trim().isNotEmpty) {
+                  return;
+                }
+                editing = null;
+                try {
+                  await save();
+                } catch (_) {
+                  editing ??= row;
+                  error = 'Couldn’t remove queued message. Try again.';
+                  store.changed();
+                }
+              },
+            ),
           ),
       ],
     );

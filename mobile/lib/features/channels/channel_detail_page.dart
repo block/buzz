@@ -1079,19 +1079,21 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                       BestieTranscriptionStatus(channelId: channel.id),
                       ?assistant.pendingNotice,
                       if (personalChat)
-                        SoloFollowUps(
-                          key: ValueKey(queueScope),
-                          scope: queueScope,
-                          agent: assistant.selected,
-                          busy: typingEntries.any(
-                            (entry) => entry.pubkey == assistant.selected,
+                        Flexible(
+                          child: SoloFollowUps(
+                            key: ValueKey(queueScope),
+                            scope: queueScope,
+                            agent: assistant.selected,
+                            busy: typingEntries.any(
+                              (entry) => entry.pubkey == assistant.selected,
+                            ),
+                            connected:
+                                placementKnown &&
+                                sessionStatus == SessionStatus.connected,
+                            channelId: channel.id,
+                            send: submit,
+                            composer: composer,
                           ),
-                          connected:
-                              placementKnown &&
-                              sessionStatus == SessionStatus.connected,
-                          channelId: channel.id,
-                          send: submit,
-                          composer: composer,
                         )
                       else
                         composer(submit),
