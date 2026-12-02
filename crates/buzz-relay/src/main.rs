@@ -7,7 +7,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, prelude::*};
 
 fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
-    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info"))
+    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info,buzz_search=info"))
 }
 
 use buzz_audit::AuditService;
@@ -1883,6 +1883,31 @@ mod env_filter_tests {
             });
             assert!(
                 logs.contains("withheld") && !logs.contains("workflow-noise"),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn buzz_search_logs_info_under_default_filters() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example"))
+                .unwrap();
+        let example = example
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap()
+            .to_owned();
+        for filter in [log_filter(None), log_filter(Some(&example))] {
+            let logs = logged(filter, || {
+                tracing::info!(target: "buzz_search::backend", "shadow-info");
+                tracing::warn!(target: "buzz_search::indexer", "indexer-warn");
+                tracing::debug!(target: "buzz_search::indexer", "indexer-debug");
+            });
+            assert!(
+                logs.contains("shadow-info")
+                    && logs.contains("indexer-warn")
+                    && !logs.contains("indexer-debug"),
                 "{logs}"
             );
         }

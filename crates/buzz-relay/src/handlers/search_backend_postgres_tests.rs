@@ -518,10 +518,12 @@ async fn shadow_serves_postgres_and_records_both_backends() {
     f.set_backend(1);
 
     let shared = word("shadowshared");
+    let pg_only = word("shadowpg");
     let os_only = word("shadowos");
     let missing = word("shadownone");
     let both = f.post(&c, c.private, &shared).await;
     f.index_as(&c, &both, &shared, c.private).await;
+    let pg_only_msg = f.post(&c, c.private, &pg_only).await;
     let indexed_only = f.post(&c, c.private, "unrelated words").await;
     f.index_as(&c, &indexed_only, &os_only, c.private).await;
 
@@ -533,12 +535,16 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         Ok(vec![both.id.to_hex()])
     );
     assert_eq!(
+        f.search(&c, &c.owner, &pg_only).await,
+        Ok(vec![pg_only_msg.id.to_hex()])
+    );
+    assert_eq!(
         f.search(&c, &c.owner, &os_only).await,
         Ok(vec![]),
         "Postgres serves in shadow mode"
     );
     assert_eq!(f.search(&c, &c.owner, &missing).await, Ok(vec![]));
-    recorded.wait_for_shadows(3).await;
+    recorded.wait_for_shadows(4).await;
 
     for backend in ["postgres", "opensearch"] {
         let role = if backend == "postgres" {
@@ -553,20 +559,38 @@ async fn shadow_serves_postgres_and_records_both_backends() {
                     &[("backend", backend), ("role", role)]
                 )
                 .len(),
-            3,
+            4,
             "{backend} latency"
         );
     }
-    assert_eq!(recorded.requests("postgres", "primary", "hits"), 1);
+    assert_eq!(recorded.requests("postgres", "primary", "hits"), 2);
     assert_eq!(recorded.requests("postgres", "primary", "zero_results"), 2);
     assert_eq!(recorded.requests("opensearch", "shadow", "hits"), 2);
-    assert_eq!(recorded.requests("opensearch", "shadow", "zero_results"), 1);
-    let mut overlaps = recorded.samples("buzz_search_shadow_overlap_ratio", &[]);
+    assert_eq!(recorded.requests("opensearch", "shadow", "zero_results"), 2);
+
+    for outcome in ["both_hits", "pg_only", "os_only", "both_empty"] {
+        assert_eq!(
+            recorded.counter(
+                "buzz_search_shadow_comparison_total",
+                &[
+                    ("outcome", outcome),
+                    ("mode", "fulltext"),
+                    ("sort", "relevance"),
+                ],
+            ),
+            1,
+            "comparison outcome {outcome}"
+        );
+    }
+    let mut overlaps = recorded.samples(
+        "buzz_search_shadow_overlap_ratio",
+        &[("mode", "fulltext"), ("sort", "relevance")],
+    );
     overlaps.sort_by(f64::total_cmp);
     assert_eq!(
         overlaps,
-        vec![0.0, 1.0],
-        "shared word, then OpenSearch-only"
+        vec![0.0, 0.0, 1.0],
+        "pg_only, os_only, then shared word"
     );
 
     let raw = logs.raw();
@@ -575,11 +599,29 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         .map(|line| serde_json::from_str::<Value>(line).expect("JSON log line"))
         .filter(|line| line["message"] == "search shadow comparison")
         .collect();
-    assert_eq!(comparisons.len(), 3, "one line per comparison: {raw}");
+    assert_eq!(comparisons.len(), 4, "one line per comparison: {raw}");
     assert!(comparisons
         .iter()
-        .all(|line| line["community"] == c.tenant.community().to_string()));
-    for text in [&shared, &os_only, &missing] {
+        .all(|line| line["community"] == c.tenant.community().to_string()
+            && line["mode"] == "fulltext"
+            && line["sort"] == "relevance"
+            && line["word_count"] == 1
+            && line["postgres_ms"].is_u64()
+            && line["channel_scope_count"].is_u64()));
+    let pg_only_log = comparisons
+        .iter()
+        .find(|line| line["outcome"] == "pg_only")
+        .expect("pg_only comparison log");
+    assert_eq!(pg_only_log["pg_only_ids"], pg_only_msg.id.to_hex());
+    assert!(pg_only_log["min_pg_only_age_secs"].is_i64());
+    assert_eq!(pg_only_log["recall_at_page"], 0.0);
+    let both_hits_log = comparisons
+        .iter()
+        .find(|line| line["outcome"] == "both_hits")
+        .expect("both_hits comparison log");
+    assert_eq!(both_hits_log["recall_at_page"], 1.0);
+    assert!(both_hits_log["pg_only_ids"].is_null());
+    for text in [&shared, &pg_only, &os_only, &missing] {
         assert!(!raw.contains(text.as_str()), "query text logged: {raw}");
     }
     f.delete().await;

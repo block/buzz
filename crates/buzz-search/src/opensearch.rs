@@ -1126,12 +1126,40 @@ fn rejects(status: u64) -> bool {
     matches!(status, 400 | 413)
 }
 
-/// The response body, or an error naming the status.
+/// Extract OpenSearch's fixed `error.type` (or first `root_cause` type) when
+/// it looks like a short identifier, so arbitrary upstream text is never
+/// echoed into `SearchError` or logs.
+fn extract_error_type(body: &Value) -> Option<String> {
+    let raw = body["error"]["type"]
+        .as_str()
+        .or_else(|| body["error"]["root_cause"][0]["type"].as_str())?;
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// The response body, or an error naming the status and safe OpenSearch error type.
 async fn checked(response: Response) -> Result<Value, SearchError> {
     let status = response.status_code();
     if !status.is_success() {
-        let description = format!("HTTP {}", status.as_u16());
-        return Err(if rejects(u64::from(status.as_u16())) {
+        let code = status.as_u16();
+        let error_type = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|body| extract_error_type(&body));
+        let description = match error_type {
+            Some(kind) => format!("HTTP {code}: {kind}"),
+            None => format!("HTTP {code}"),
+        };
+        return Err(if rejects(u64::from(code)) {
             SearchError::Rejected(description)
         } else {
             SearchError::Engine(description)
@@ -1142,9 +1170,38 @@ async fn checked(response: Response) -> Result<Value, SearchError> {
 
 fn transport_error(error: opensearch::Error) -> SearchError {
     if error.is_timeout() {
-        SearchError::Timeout("request timed out")
+        return SearchError::Timeout("request timed out");
+    }
+    if error.is_json() {
+        return SearchError::Engine("invalid JSON response".into());
+    }
+    if let Some(status) = error.status_code() {
+        return SearchError::Engine(format!("HTTP {}", status.as_u16()));
+    }
+    let category = classify_transport_message(&error.to_string());
+    SearchError::Engine(category.into())
+}
+
+/// Map a transport error's display text to a fixed static category so raw
+/// upstream messages or URLs never reach logs.
+fn classify_transport_message(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+        "dns lookup failed"
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        "tls error"
+    } else if lower.contains("connect") || lower.contains("connection refused") {
+        "connect failed"
+    } else if lower.contains("sigv4") || lower.contains("credential") || lower.contains("signing") {
+        "signing failed"
+    } else if lower.contains("body") || lower.contains("decode") {
+        "response decode failed"
     } else {
-        SearchError::Engine("request failed".into())
+        "request failed"
     }
 }
 
@@ -1246,6 +1303,58 @@ mod tests {
         assert_eq!(
             request_ranges([4, 4, 4, 9, 1].into_iter(), 8),
             [0..2, 2..3, 3..4, 4..5]
+        );
+    }
+
+    #[test]
+    fn extract_error_type_keeps_only_safe_identifiers() {
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "too_many_clauses" } })),
+            Some("too_many_clauses".into())
+        );
+        assert_eq!(
+            extract_error_type(&json!({
+                "error": { "root_cause": [{ "type": "index_not_found_exception" }] }
+            })),
+            Some("index_not_found_exception".into())
+        );
+        // Arbitrary text with spaces or query content is rejected.
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "bad query: secret text" } })),
+            None
+        );
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "a".repeat(65) } })),
+            None
+        );
+        assert_eq!(extract_error_type(&json!({})), None);
+    }
+
+    #[test]
+    fn classify_transport_message_returns_fixed_categories() {
+        assert_eq!(
+            classify_transport_message("dns error: failed to lookup address"),
+            "dns lookup failed"
+        );
+        assert_eq!(
+            classify_transport_message("invalid peer certificate: UnknownIssuer"),
+            "tls error"
+        );
+        assert_eq!(
+            classify_transport_message("tcp connect error: Connection refused"),
+            "connect failed"
+        );
+        assert_eq!(
+            classify_transport_message("failed to sign SigV4 request"),
+            "signing failed"
+        );
+        assert_eq!(
+            classify_transport_message("error decoding response body"),
+            "response decode failed"
+        );
+        assert_eq!(
+            classify_transport_message("something unexpected with https://secret.example"),
+            "request failed"
         );
     }
 }

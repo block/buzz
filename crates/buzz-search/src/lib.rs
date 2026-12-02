@@ -158,9 +158,14 @@ impl SearchService {
                 .await
             }
             Route::Shadow(compare) => {
+                let started = std::time::Instant::now();
                 let result = postgres().await;
-                // Fails only if the shadow task panicked; the result stands.
-                let _ = compare.send(result.as_ref().ok().map(backend::top_ids));
+                let observation = backend::PostgresObservation {
+                    hits: result.as_ref().ok().map(backend::top_hits),
+                    elapsed: started.elapsed(),
+                };
+                // Fails only if the shadow task finished early or panicked; the result stands.
+                let _ = compare.send(observation);
                 result
             }
         }
