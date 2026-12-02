@@ -737,6 +737,7 @@ impl SearchIndex {
                 outcome.reason = Some(
                     result["error"]["type"]
                         .as_str()
+                        .map(classify_opensearch_error_type)
                         .unwrap_or("unknown")
                         .to_string(),
                 );
@@ -1126,20 +1127,57 @@ fn rejects(status: u64) -> bool {
     matches!(status, 400 | 413)
 }
 
-/// Extract OpenSearch's fixed `error.type` (or first `root_cause` type) when
-/// it looks like a short identifier, so arbitrary upstream text is never
-/// echoed into `SearchError` or logs.
-fn extract_error_type(body: &Value) -> Option<String> {
-    let raw = body["error"]["type"]
-        .as_str()
-        .or_else(|| body["error"]["root_cause"][0]["type"].as_str())?;
-    if !raw.is_empty()
-        && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        Some(raw.to_string())
+/// Map recognized OpenSearch `error.type` values to fixed static strings so
+/// arbitrary upstream text — even short identifier-shaped strings — can never
+/// pass through into `SearchError` or logs.
+fn classify_opensearch_error_type(raw: &str) -> &'static str {
+    match raw {
+        "index_not_found_exception" => "index_not_found_exception",
+        "resource_already_exists_exception" => "resource_already_exists_exception",
+        "search_phase_execution_exception" => "search_phase_execution_exception",
+        "query_shard_exception" => "query_shard_exception",
+        "parsing_exception" => "parsing_exception",
+        "illegal_argument_exception" => "illegal_argument_exception",
+        "mapper_parsing_exception" => "mapper_parsing_exception",
+        "strict_dynamic_mapping_exception" => "strict_dynamic_mapping_exception",
+        "document_parsing_exception" => "document_parsing_exception",
+        "version_conflict_engine_exception" => "version_conflict_engine_exception",
+        "too_many_clauses" => "too_many_clauses",
+        "es_rejected_execution_exception" => "es_rejected_execution_exception",
+        "circuit_breaking_exception" => "circuit_breaking_exception",
+        "cluster_block_exception" => "cluster_block_exception",
+        "unavailable_shards_exception" => "unavailable_shards_exception",
+        "no_shard_available_action_exception" => "no_shard_available_action_exception",
+        "timeout_exception" => "timeout_exception",
+        "security_exception" => "security_exception",
+        "authorization_exception" => "authorization_exception",
+        "authentication_exception" => "authentication_exception",
+        "status_exception" => "status_exception",
+        "content_too_long_exception" => "content_too_long_exception",
+        _ => "unknown",
+    }
+}
+
+/// Extract a recognized OpenSearch `error.type` (or first `root_cause` type)
+/// as a fixed static string. Unrecognized values map to `"unknown"` so no
+/// upstream-supplied text can pass through into `SearchError` or logs.
+fn extract_error_type(body: &Value) -> Option<&'static str> {
+    let top = body["error"]["type"].as_str();
+    let root = body["error"]["root_cause"][0]["type"].as_str();
+    if let Some(raw) = top {
+        let classified = classify_opensearch_error_type(raw);
+        if classified != "unknown" {
+            return Some(classified);
+        }
+    }
+    if let Some(raw) = root {
+        let classified = classify_opensearch_error_type(raw);
+        if classified != "unknown" {
+            return Some(classified);
+        }
+    }
+    if top.is_some() || root.is_some() {
+        Some("unknown")
     } else {
         None
     }
@@ -1178,30 +1216,110 @@ fn transport_error(error: opensearch::Error) -> SearchError {
     if let Some(status) = error.status_code() {
         return SearchError::Engine(format!("HTTP {}", status.as_u16()));
     }
-    let category = classify_transport_message(&error.to_string());
-    SearchError::Engine(category.into())
+    match classify_transport_error(&error) {
+        TransportCategory::Timeout => SearchError::Timeout("request timed out"),
+        TransportCategory::Engine(category) => SearchError::Engine(category.into()),
+    }
 }
 
-/// Map a transport error's display text to a fixed static category so raw
-/// upstream messages or URLs never reach logs.
-fn classify_transport_message(message: &str) -> &'static str {
+#[derive(Debug, PartialEq, Eq)]
+enum TransportCategory {
+    Timeout,
+    Engine(&'static str),
+}
+
+/// Classify a transport error by walking its `std::error::Error::source()`
+/// chain and inspecting typed `std::io::Error` causes rather than matching
+/// against the outer `reqwest::Error` display text (which includes the URL
+/// and hostname).
+fn classify_transport_error(error: &opensearch::Error) -> TransportCategory {
+    use std::error::Error as _;
+
+    // `opensearch::Error::Kind::Lib` has no `source()` and carries fixed
+    // library messages such as AWS SigV4 signing errors.
+    let Some(first_source) = error.source() else {
+        let msg = error.to_string();
+        if msg.starts_with("AWSV4 Signing Failed")
+            || msg.contains("credentials_provider")
+            || msg.starts_with("SdkConfig ")
+        {
+            return TransportCategory::Engine("signing failed");
+        }
+        return TransportCategory::Engine("request failed");
+    };
+
+    // Walk the source chain. Skip text inspection on `first_source` itself
+    // (which is typically `reqwest::Error` and embeds the request URL/host)
+    // unless it downcasts directly to `std::io::Error`.
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first_source);
+    let mut depth = 0usize;
+    let mut fallback_category: Option<&'static str> = None;
+    while let Some(cause) = current {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::TimedOut => return TransportCategory::Timeout,
+                std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::BrokenPipe => {
+                    return TransportCategory::Engine("connect failed");
+                }
+                _ => {
+                    if let Some(cat) = classify_cause_message(&io_err.to_string()) {
+                        return TransportCategory::Engine(cat);
+                    }
+                }
+            }
+        } else if depth > 0 {
+            if let Some(cat) = classify_cause_message(&cause.to_string()) {
+                // Keep walking in case a deeper typed `std::io::Error` is
+                // more specific (e.g., DNS vs connect).
+                fallback_category.get_or_insert(cat);
+            }
+        }
+        current = cause.source();
+        depth += 1;
+    }
+
+    TransportCategory::Engine(fallback_category.unwrap_or("request failed"))
+}
+
+/// Map an inner (non-URL-bearing) cause display string to a fixed static
+/// category.
+fn classify_cause_message(message: &str) -> Option<&'static str> {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
-        "dns lookup failed"
+    if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("nodename")
+        || lower.contains("name or service not known")
+    {
+        Some("dns lookup failed")
     } else if lower.contains("tls")
         || lower.contains("ssl")
         || lower.contains("certificate")
         || lower.contains("handshake")
+        || lower.contains("rustls")
     {
-        "tls error"
-    } else if lower.contains("connect") || lower.contains("connection refused") {
-        "connect failed"
-    } else if lower.contains("sigv4") || lower.contains("credential") || lower.contains("signing") {
-        "signing failed"
-    } else if lower.contains("body") || lower.contains("decode") {
-        "response decode failed"
+        Some("tls error")
+    } else if lower.contains("tcp connect")
+        || lower.contains("connect error")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("channel closed")
+    {
+        Some("connect failed")
+    } else if lower.contains("error reading a body")
+        || lower.contains("error decoding")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+    {
+        Some("response decode failed")
     } else {
-        "request failed"
+        None
     }
 }
 
@@ -1307,54 +1425,103 @@ mod tests {
     }
 
     #[test]
-    fn extract_error_type_keeps_only_safe_identifiers() {
+    fn extract_error_type_maps_only_recognized_types_to_static_strings() {
         assert_eq!(
             extract_error_type(&json!({ "error": { "type": "too_many_clauses" } })),
-            Some("too_many_clauses".into())
+            Some("too_many_clauses")
         );
         assert_eq!(
             extract_error_type(&json!({
                 "error": { "root_cause": [{ "type": "index_not_found_exception" }] }
             })),
-            Some("index_not_found_exception".into())
+            Some("index_not_found_exception")
         );
-        // Arbitrary text with spaces or query content is rejected.
+        // Short, identifier-shaped upstream sentinels must never pass through.
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "tenant_secret_token_42" } })),
+            Some("unknown")
+        );
         assert_eq!(
             extract_error_type(&json!({ "error": { "type": "bad query: secret text" } })),
-            None
-        );
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "a".repeat(65) } })),
-            None
+            Some("unknown")
         );
         assert_eq!(extract_error_type(&json!({})), None);
     }
 
-    #[test]
-    fn classify_transport_message_returns_fixed_categories() {
-        assert_eq!(
-            classify_transport_message("dns error: failed to lookup address"),
-            "dns lookup failed"
-        );
-        assert_eq!(
-            classify_transport_message("invalid peer certificate: UnknownIssuer"),
-            "tls error"
-        );
-        assert_eq!(
-            classify_transport_message("tcp connect error: Connection refused"),
-            "connect failed"
-        );
-        assert_eq!(
-            classify_transport_message("failed to sign SigV4 request"),
-            "signing failed"
-        );
-        assert_eq!(
-            classify_transport_message("error decoding response body"),
-            "response decode failed"
-        );
-        assert_eq!(
-            classify_transport_message("something unexpected with https://secret.example"),
-            "request failed"
-        );
+    #[tokio::test]
+    async fn closed_loopback_port_classifies_as_connect_failed() {
+        // Bind an ephemeral loopback port and immediately drop the listener so
+        // TCP connect is refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+        let err = index.preflight().await.expect_err("connection refused");
+        assert_eq!(err.kind(), "opensearch: connect failed", "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
+        let sentinel = "upstream_sentinel_xyz";
+        let app = axum::Router::new()
+            .route(
+                "/_bulk",
+                axum::routing::post(move || async move {
+                    axum::Json(json!({
+                        "errors": true,
+                        "items": [{
+                            "index": {
+                                "status": 400,
+                                "error": { "type": sentinel, "reason": "secret doc text" }
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .fallback(move || async move {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({
+                        "error": { "type": sentinel, "reason": "secret query text" }
+                    })),
+                )
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+
+        // HTTP error path: sentinel is replaced with fixed "unknown".
+        let err = index.preflight().await.expect_err("400");
+        assert_eq!(err.kind(), "opensearch rejected: HTTP 400: unknown");
+        assert!(!err.kind().contains(sentinel));
+
+        // Bulk item error path: sentinel is replaced with fixed "unknown".
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &[large_document(1)],
+                &[],
+                1,
+            )
+            .await
+            .expect("bulk response");
+        server.abort();
+        assert_eq!(outcome.reason.as_deref(), Some("unknown"));
+        assert!(!outcome.reason.unwrap_or_default().contains(sentinel));
     }
 }

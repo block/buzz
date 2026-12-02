@@ -330,6 +330,31 @@ impl Recorded {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+
+    fn shadow_comparisons(&self) -> u64 {
+        self.counters
+            .iter()
+            .filter(|(key, _)| key.starts_with("buzz_search_shadow_comparison_total"))
+            .map(|(_, value)| *value)
+            .sum()
+    }
+
+    /// Wait until `want` shadow comparisons have been recorded (both OpenSearch
+    /// and Postgres observations received and logged).
+    async fn wait_for_shadow_comparisons(&mut self, want: u64) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.collect();
+            if self.shadow_comparisons() >= want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shadow comparisons never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// How a [`FakeCluster`] answers every request.
@@ -544,7 +569,7 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         "Postgres serves in shadow mode"
     );
     assert_eq!(f.search(&c, &c.owner, &missing).await, Ok(vec![]));
-    recorded.wait_for_shadows(4).await;
+    recorded.wait_for_shadow_comparisons(4).await;
 
     for backend in ["postgres", "opensearch"] {
         let role = if backend == "postgres" {
