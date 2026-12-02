@@ -1,5 +1,25 @@
 part of '../compose_bar.dart';
 
+class _ComposerAccessibilityObserver extends WidgetsBindingObserver {
+  _ComposerAccessibilityObserver(this.onChange);
+  final VoidCallback onChange;
+  @override
+  void didChangeAccessibilityFeatures() => onChange();
+}
+
+bool _useComposerReducedMotion(BuildContext context) {
+  final dispatcher = View.of(context).platformDispatcher;
+  final reduceMotion = useState(dispatcher.accessibilityFeatures.reduceMotion);
+  useEffect(() {
+    final observer = _ComposerAccessibilityObserver(() {
+      reduceMotion.value = dispatcher.accessibilityFeatures.reduceMotion;
+    });
+    WidgetsBinding.instance.addObserver(observer);
+    return () => WidgetsBinding.instance.removeObserver(observer);
+  }, [dispatcher]);
+  return MediaQuery.disableAnimationsOf(context) || reduceMotion.value;
+}
+
 String _composerDraftIdentity(WidgetRef ref) =>
     '${ref.watch(relayConfigProvider).baseUrl}'
     ':${ref.watch(myPubkeyProvider) ?? 'anon'}';
@@ -782,7 +802,23 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   required String channelId,
   required List<MentionCandidate> selectedMentions,
   required String? currentPubkey,
+  List<ChannelMember>? draftMembers,
 }) async {
+  if (draftMembers != null) {
+    return _NonMemberMentionScan(
+      channelId: channelId,
+      outside: selectedMentions
+          .where(
+            (candidate) => !draftMembers.any(
+              (member) => member.pubkey == candidate.pubkey,
+            ),
+          )
+          .toList(),
+      canAddMembers: false,
+      isDm: true,
+    );
+  }
+
   final none = _NonMemberMentionScan(
     channelId: channelId,
     outside: const [],
