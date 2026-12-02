@@ -14,4 +14,4 @@ token_revocation:
 webhook:
   api_key: devkey
   urls:
-    - http://host.docker.internal:3000/livekit/webhook
+    - http://relay:3000/livekit/webhook

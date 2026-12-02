@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+# Build just the relay used by the local huddle clients.
+FROM rust:1.98-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+ARG EXTRA_CA_CERTS
+COPY ${EXTRA_CA_CERTS:-Dockerfile} /tmp/build-ca
+RUN if [ -n "$EXTRA_CA_CERTS" ]; then cp /tmp/build-ca /usr/local/share/ca-certificates/build-ca.crt && update-ca-certificates; fi
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked -p buzz-relay --bin buzz-relay && \
+    cp target/debug/buzz-relay /usr/local/bin/buzz-relay
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --home-dir /var/lib/buzz --uid 1000 buzz
+COPY --from=builder /usr/local/bin/buzz-relay /usr/local/bin/buzz-relay
+USER buzz
+WORKDIR /var/lib/buzz
+ENTRYPOINT ["/usr/local/bin/buzz-relay"]
