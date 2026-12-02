@@ -1333,6 +1333,35 @@ async fn activity_backfill_restores_history_from_before_the_tables() {
     assert!(stale.rows.iter().all(|row| row.kind != RowKind::Thread));
     let marker = stale.marker.expect("marker");
 
+    // A reply in a channel whose row is gone since, its messages not yet
+    // purged: the backfill skips it, so the validation must not count it.
+    let gone = f.channel().await;
+    let gone_root = f.event(&f.other, 9, "gone root", 50, vec![]);
+    f.store(&gone_root, gone, None).await;
+    let gone_reply = f.event(&f.me, 9, "gone reply", 51, vec![]);
+    f.store(&gone_reply, gone, Some((&gone_root, false))).await;
+    for table in [
+        "personal_read_frontiers",
+        "channel_heads",
+        "thread_heads",
+        "channel_members",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE community_id = $1 AND channel_id = $2"
+        )))
+        .bind(f.community.as_uuid())
+        .bind(gone)
+        .execute(&f.pool)
+        .await
+        .expect("forget the channel");
+    }
+    sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(gone)
+        .execute(&f.pool)
+        .await
+        .expect("delete the channel");
+
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/maintenance/backfill-activity.sql");
     // Twice: a rerun changes nothing and still validates.
