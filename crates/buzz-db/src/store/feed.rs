@@ -14,8 +14,10 @@
 //! full-table scan with an indexed lookup, keeping feed queries
 //! sub-millisecond at scale (>100k events).
 //!
-//! **Phase 2 implemented**: the `event_mentions` table is populated by
-//! [`crate::insert_mentions`] on every event insert.  `query_mentions` and
+//! **Phase 2 implemented**: event writes populate the `event_mentions` table
+//! inside their own transaction (`insert_mentions_in_transaction`). Huddle
+//! mention events (kind 48101) index after commit through
+//! [`crate::Db::insert_mentions`].  `query_mentions` and
 //! `query_needs_action` now use `INNER JOIN event_mentions` instead of
 //! scanning tags JSON.
 //!
@@ -660,7 +662,7 @@ mod postgres_tests {
         crate::event::insert_event(pool, community, &event, channel_id)
             .await
             .expect("insert feed event");
-        crate::insert_mentions(pool, community, &event, channel_id)
+        crate::runtime::insert_mentions(pool, community, &event, channel_id)
             .await
             .expect("insert mentions");
         event
