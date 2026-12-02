@@ -4,6 +4,12 @@ import 'package:flutter/foundation.dart';
 
 import 'thread_reference.dart';
 
+// The latest Unix second DateTime can represent.
+const _maxDateTimeUnixSeconds = 8640000000000;
+
+// NIP-CL `created_at`: a decimal string, as desktop parses it.
+final _decimalSeconds = RegExp(r'^(?:0|[1-9]\d{0,15})$');
+
 /// Nostr event kind constants.
 ///
 /// Keep in sync with `crates/buzz-core/src/kind.rs`.
@@ -363,8 +369,18 @@ class ChannelData {
     final ttlDeadline = ttlDeadlineRaw != null
         ? DateTime.tryParse(ttlDeadlineRaw)
         : null;
+    // NIP-CL `created_at` is untrusted decimal seconds. Accept only what
+    // desktop accepts (no sign, padding or leading zeros) within DateTime's
+    // range; anything else falls back to the event time.
+    final createdTag = event.getTagValue('created_at');
+    final tagSeconds =
+        createdTag != null && _decimalSeconds.hasMatch(createdTag)
+        ? int.parse(createdTag)
+        : null;
     final createdAtSeconds =
-        int.tryParse(event.getTagValue('created_at') ?? '') ?? event.createdAt;
+        tagSeconds != null && tagSeconds <= _maxDateTimeUnixSeconds
+        ? tagSeconds
+        : event.createdAt;
     final createdAt = DateTime.fromMillisecondsSinceEpoch(
       createdAtSeconds * 1000,
       isUtc: true,

@@ -258,15 +258,36 @@ void main() {
           memberships: [
             _membership(_channelA, myPk),
             _membership(_channelB, myPk),
+            _membership(_channelC, myPk),
+            _membership(_channelD, myPk),
+            _membership(_channelE, myPk),
           ],
           metadata: [
             _meta(
               id: _channelA,
               name: 'edited',
               createdAt: 500,
-              createdTag: 100,
+              createdTag: '100',
             ),
             _meta(id: _channelB, name: 'untagged', createdAt: 200),
+            _meta(
+              id: _channelC,
+              name: 'hex tag',
+              createdAt: 300,
+              createdTag: '0x64',
+            ),
+            _meta(
+              id: _channelD,
+              name: 'out-of-range tag',
+              createdAt: 400,
+              createdTag: '9000000000000',
+            ),
+            _meta(
+              id: _channelE,
+              name: 'signed tag',
+              createdAt: 500,
+              createdTag: '-5',
+            ),
           ],
         ),
       );
@@ -277,6 +298,9 @@ void main() {
           channels.firstWhere((channel) => channel.id == id).createdAt;
       expect(createdAt(_channelA), DateTime.utc(1970, 1, 1, 0, 1, 40));
       expect(createdAt(_channelB), DateTime.utc(1970, 1, 1, 0, 3, 20));
+      expect(createdAt(_channelC), DateTime.utc(1970, 1, 1, 0, 5));
+      expect(createdAt(_channelD), DateTime.utc(1970, 1, 1, 0, 6, 40));
+      expect(createdAt(_channelE), DateTime.utc(1970, 1, 1, 0, 8, 20));
     },
   );
 
@@ -4801,6 +4825,7 @@ void main() {
 const _channelA = '11111111-1111-4111-8111-111111111111';
 const _channelB = '22222222-2222-4222-8222-222222222222';
 const _channelD = '44444444-4444-4444-8444-444444444444';
+const _channelE = '55555555-5555-4555-8555-555555555555';
 const _otherPk = 'someone-else';
 
 String _generatedChannelId(int index) =>
@@ -4851,7 +4876,7 @@ NostrEvent _meta({
   String channelType = 'stream',
   String visibility = 'open',
   int createdAt = 1,
-  int? createdTag,
+  String? createdTag,
   int? ttlSeconds,
   String? creator,
   String? description,
@@ -4867,7 +4892,7 @@ NostrEvent _meta({
     ['d', id],
     ['name', name],
     if (creator != null) ['P', creator],
-    if (createdTag != null) ['created_at', '$createdTag'],
+    if (createdTag != null) ['created_at', createdTag],
     if (description != null) ['about', description],
     ['t', channelType],
     [visibility == 'private' ? 'private' : 'public'],
