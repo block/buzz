@@ -2015,8 +2015,9 @@ mod postgres_tests {
         let (root_channel, parent_channel) = (channels[0], channels[1]);
 
         // The root is older than the parent, so a lookup that misses it falls
-        // back to the parent's timestamp and the assertion below fails.
-        let root_created = 1_767_225_600;
+        // back to the parent's timestamp and the assertion below fails. It
+        // stays inside the channel write floor.
+        let root_created = nostr::Timestamp::now().as_u64() - 300;
         let root_event = EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), "root")
             .tags([Tag::parse(["h", &root_channel.to_string()]).expect("h tag")])
             .custom_created_at(nostr::Timestamp::from(root_created))
