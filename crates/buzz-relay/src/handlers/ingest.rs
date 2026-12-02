@@ -1229,7 +1229,6 @@ pub(crate) async fn resolve_nip10_thread_meta(
         None => {
             let (parent_root, root_created, depth) = derive_ancestry_from_parent_tags(
                 community_id,
-                channel_id,
                 &parent_event.event,
                 &parent_bytes,
                 parent_created,
@@ -1280,7 +1279,6 @@ pub(crate) async fn resolve_nip10_thread_meta(
 /// diverge. Returns `(root_event_id, root_event_created_at, depth)`.
 async fn derive_ancestry_from_parent_tags(
     community_id: CommunityId,
-    channel_id: Uuid,
     parent_event: &Event,
     parent_bytes: &[u8],
     parent_created: chrono::DateTime<Utc>,
@@ -1298,12 +1296,11 @@ async fn derive_ancestry_from_parent_tags(
     if parent_root.as_slice() == parent_bytes {
         (parent_root, parent_created, 1)
     } else {
+        // The root id comes from the legacy parent's tags, so the root can be
+        // in any channel: this lookup by id stays cross-scope.
         let root_created = if let Ok(Some(root_ev)) = state
             .db
-            .get_event_by_id_for_event_write(
-                buzz_db::Scope::Channel(community_id, channel_id),
-                &parent_root,
-            )
+            .get_event_by_id_for_event_write(buzz_db::Scope::Home(community_id), &parent_root)
             .await
         {
             chrono::DateTime::from_timestamp(root_ev.event.created_at.as_secs() as i64, 0)
@@ -1427,7 +1424,6 @@ pub(crate) async fn resolve_relay_reply_thread_meta(
         None => {
             derive_ancestry_from_parent_tags(
                 community_id,
-                channel_id,
                 &parent_event.event,
                 &parent_bytes,
                 parent_created,
