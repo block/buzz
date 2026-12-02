@@ -271,10 +271,21 @@ async fn before(
     .bind(seq)
     .execute(tx.conn())
     .await?;
+    // The mentions of the messages `anchor` accepts for this context: a
+    // channel's top-level messages and broadcast replies, or a thread's root
+    // and its replies.
     sqlx::query(
-        "UPDATE event_mentions SET read_at=NULL
-         WHERE community_id=$1 AND pubkey_hex=$2 AND received_at >= $3
-            AND channel_id=$4 AND COALESCE(root_id, ''::bytea)=$5 AND read_at IS NOT NULL",
+        "UPDATE event_mentions m SET read_at=NULL
+         WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.received_at >= $3
+            AND m.channel_id=$4 AND m.read_at IS NOT NULL
+            AND CASE WHEN $5 = ''::bytea
+                THEN m.root_id IS NULL OR EXISTS (
+                    SELECT 1 FROM thread_metadata tm
+                    WHERE tm.community_id=m.community_id
+                        AND tm.event_created_at=m.event_created_at
+                        AND tm.event_id=m.event_id AND tm.channel_id=m.channel_id
+                        AND tm.depth=1 AND tm.broadcast)
+                ELSE m.root_id=$5 OR m.event_id=$5 END",
     )
     .bind(community.as_uuid())
     .bind(hex::encode(actor))

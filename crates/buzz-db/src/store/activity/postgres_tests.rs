@@ -2132,6 +2132,51 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     assert!(f.mention_ids(true).await.is_empty());
     assert!(f.row(&root.id.to_hex()).await.unread);
 
+    // Mark unread from here unreads every mention its context can read on
+    // its own: a broadcast reply on the channel, and a thread's own root.
+    let unread = |root: Option<&Event>, message: &Event| ReadIntent::MarkUnread {
+        target: f.target(root),
+        message_id: Some(message.id.to_hex()),
+    };
+    let echoed = f.event(
+        &f.other,
+        9,
+        "for you, and the channel",
+        80,
+        vec![
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).expect("tag"),
+            f.tag_me(),
+        ],
+    );
+    f.store(&echoed, f.channel, Some((&root, true))).await;
+    assert_eq!(
+        f.intent(mark_read(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(
+        f.intent(unread(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.mention_ids(true).await, [(echoed.id.to_hex(), true)]);
+    assert_eq!(
+        f.intent(mark_read(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    let asked = f.event(&f.other, 9, "a question for you", 90, vec![f.tag_me()]);
+    f.store(&asked, f.channel, None).await;
+    f.reply(&f.me, &asked, "an answer", 100).await;
+    assert_eq!(
+        f.intent(mark_read(Some(&asked), &asked)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(
+        f.intent(unread(Some(&asked), &asked)).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.mention_ids(true).await, [(asked.id.to_hex(), true)]);
+
     // Operands are checked.
     let bad = ReadIntent::MarkRead {
         target: f.target(None),
