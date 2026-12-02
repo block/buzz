@@ -435,7 +435,8 @@ class FrostedAppBar extends StatelessWidget {
         externalExpandedTitle: centerExpandedTitle,
         key: ConversationPaneScope.nativeHeaderKeyOf(context),
         centerTitleInPane:
-            (portraitTitleRow != null || strip != null) && !nativeLargeTitle,
+            (compactTitle || portraitTitleRow != null || strip != null) &&
+            !nativeLargeTitle,
         titleInsets: portraitTitleRow != null
             ? EdgeInsets.only(
                 left: portraitTitleRow.left + nativeTitleInsets.left,
