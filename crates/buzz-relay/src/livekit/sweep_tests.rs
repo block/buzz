@@ -757,8 +757,19 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             .clone()
             .run(Arc::new(state.clone()), stop.clone()),
     );
+    // Wait for the whole pass, not just its RPC, so stopping cannot cut the trace.
     let observed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while mock.removed.lock().unwrap().is_empty() {
+        loop {
+            let steps = mock.control.trace_steps.lock().unwrap().clone();
+            if steps.iter().any(|s| {
+                matches!(
+                    s.action,
+                    buzz_conformance::livekit::HuddleAction::Remove { .. }
+                )
+            }) && buzz_conformance::livekit::check_log("buzz-http-test", &steps).is_ok()
+            {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
