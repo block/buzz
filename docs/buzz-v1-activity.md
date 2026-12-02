@@ -288,8 +288,9 @@ in the list's row shape; a target in a channel you have not joined, or a thread
 the list would not show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload
 `GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
-updated `totals`. `rows` is omitted when the rows could not be read within the request's
-deadline after the writes committed.
+updated `totals`. `rows` is omitted when the rows could not be read after the
+writes committed: the request's deadline passed, or the read or its access
+recheck failed. The outcomes stand either way.
 
 A read position is the relay arrival time of its anchor, never the author's
 time, which the sender chooses. The order is the relay's: send the anchors the
