@@ -11,7 +11,6 @@
 
 mod search_suite;
 
-use buzz_db::Scope;
 use search_suite::{search_suite_tests, Backend};
 
 // Not run here, with the reason:

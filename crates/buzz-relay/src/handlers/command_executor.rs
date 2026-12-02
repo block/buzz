@@ -9,7 +9,6 @@
 //! 3. Pubkey/auth identity match
 //! 4. Per-kind scope authorization
 
-use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -5,7 +5,6 @@
 //! The relay-member references (join-policy acceptances) are covered next to
 //! the removal path they race, in `relay_members.rs`.
 
-use crate::Scope;
 use sqlx::PgPool;
 use uuid::Uuid;
 

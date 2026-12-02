@@ -47,7 +47,6 @@ pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 /// the relay's default log filter shows it without enabling other workflow logs.
 pub const AGENT_MENTIONS_LOG_TARGET: &str = "buzz_relay::workflow_agent_mentions";
 
-use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;

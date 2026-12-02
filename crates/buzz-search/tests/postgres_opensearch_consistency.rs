@@ -25,7 +25,6 @@
 #[allow(unused_macros, unused_imports)]
 mod search_suite;
 
-use buzz_db::Scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
