@@ -1,75 +1,118 @@
 #!/usr/bin/env python3
-"""Exercise the SQLx boundary guard through its real command and manifests."""
+"""Exercise the SQLx boundary guard through its real command.
+
+Each case builds a small Cargo workspace and runs the guard on it, so Cargo
+itself resolves membership, workspace inheritance and renames.
+"""
 
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MEMBERS = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
-RELAY = "crates/buzz-relay/Cargo.toml"
+GUARD = ROOT / "scripts/check-sqlx-boundary.py"
+WORKSPACE = """
+[workspace]
+resolver = "2"
+members = ["buzz-db", "buzz-push-gateway", "app"]
+
+[workspace.dependencies]
+sqlx = { version = "0.9" }
+db_driver = { package = "sqlx", version = "0.9" }
+"""
 
 
-def append(text: str, addition: str) -> str:
-    return text.rstrip("\n") + "\n\n" + addition + "\n"
+def manifest(name: str, sections: str = "") -> str:
+    return f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n{sections}\n'
+
+
+def run_guard(root: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(GUARD), str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 class SqlxBoundaryTests(unittest.TestCase):
-    def run_guard(self, manifest=None, change=None):
+    def workspace(self, app: str, extra: dict | None = None) -> subprocess.CompletedProcess:
+        """Run the guard on a workspace with buzz-db, buzz-push-gateway and
+        an `app` crate whose dependency sections are `app`. `extra` maps more
+        crate directories to their manifests."""
+        crates = {
+            "buzz-db": manifest("buzz-db", "[dependencies]\nsqlx = { workspace = true }"),
+            "buzz-push-gateway": manifest(
+                "buzz-push-gateway", "[dependencies]\nsqlx = { workspace = true }"
+            ),
+            "app": manifest("app", app),
+        }
+        crates.update(extra or {})
         with tempfile.TemporaryDirectory(prefix="buzz-sqlx-boundary-") as directory:
             root = Path(directory)
-            shutil.copy(ROOT / "Cargo.toml", root / "Cargo.toml")
-            for member in MEMBERS:
-                path = Path(member) / "Cargo.toml"
-                text = (ROOT / path).read_text()
-                (root / member).mkdir(parents=True)
-                (root / path).write_text(change(text) if str(path) == manifest else text)
-            return subprocess.run(
-                [sys.executable, str(ROOT / "scripts/check-sqlx-boundary.py"), str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            (root / "Cargo.toml").write_text(WORKSPACE)
+            for crate, text in crates.items():
+                (root / crate / "src").mkdir(parents=True)
+                (root / crate / "src/lib.rs").write_text("")
+                (root / crate / "Cargo.toml").write_text(text)
+            return run_guard(root)
 
     def test_current_repository_passes(self):
-        result = self.run_guard()
+        result = run_guard(ROOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_buzz_db_and_push_gateway_pass(self):
+        result = self.workspace("")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_sqlx_outside_buzz_db_fails(self):
         cases = [
-            ("normal dependency", "[dependencies.sqlx]\nworkspace = true", "[dependencies] sqlx"),
-            ("renamed dependency", '[dependencies.db]\npackage = "sqlx"\nversion = "0.9"', "db"),
-            ("driver crate", '[dependencies.sqlx-postgres]\nversion = "0.9"', "sqlx-postgres"),
-            ("build dependency", "[build-dependencies]\nsqlx = { workspace = true }", "build-dependencies"),
+            ("normal dependency", "[dependencies]\nsqlx = { workspace = true }", "[dependencies] sqlx"),
+            (
+                "direct rename",
+                '[dependencies]\ndb = { package = "sqlx", version = "0.9" }',
+                "[dependencies] db",
+            ),
+            (
+                "inherited rename",
+                "[dependencies]\ndb_driver = { workspace = true }",
+                "[dependencies] db_driver",
+            ),
+            ("driver crate", '[dependencies]\nsqlx-postgres = "0.9"', "[dependencies] sqlx-postgres"),
+            (
+                "build dependency",
+                "[build-dependencies]\nsqlx = { workspace = true }",
+                "[build-dependencies] sqlx",
+            ),
             (
                 "target dependency",
                 "[target.'cfg(unix)'.dependencies]\nsqlx = { workspace = true }",
-                "target.cfg(unix).dependencies",
+                "[target.cfg(unix).dependencies] sqlx",
             ),
         ]
-        for name, addition, diagnostic in cases:
+        for name, sections, diagnostic in cases:
             with self.subTest(name=name):
-                result = self.run_guard(RELAY, lambda text: append(text, addition))
+                result = self.workspace(sections)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("buzz-relay", result.stderr)
-                self.assertIn(diagnostic, result.stderr)
+                self.assertIn(f"app {diagnostic}", result.stderr)
 
-    def test_exemptions_pass(self):
-        cases = [
-            # The relay already has sqlx in [dev-dependencies]; another test
-            # crate gaining one stays allowed.
-            ("dev dependency", "crates/buzz-media/Cargo.toml", "[dev-dependencies.sqlx]\nworkspace = true"),
-            ("push gateway", "crates/buzz-push-gateway/Cargo.toml", '[build-dependencies]\nsqlx-core = "0.9"'),
-        ]
-        for name, manifest, addition in cases:
-            with self.subTest(name=name):
-                result = self.run_guard(manifest, lambda text: append(text, addition))
-                self.assertEqual(result.returncode, 0, result.stderr)
+    def test_implicit_member_is_checked(self):
+        # `hidden` is not in `members`, but Cargo makes it a member because
+        # `app` depends on it by a path inside the workspace.
+        result = self.workspace(
+            '[dependencies]\nhidden = { path = "../hidden" }',
+            {"hidden": manifest("hidden", "[dependencies]\nsqlx = { workspace = true }")},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("hidden [dependencies] sqlx", result.stderr)
+
+    def test_dev_dependency_passes(self):
+        result = self.workspace("[dev-dependencies]\nsqlx = { workspace = true }")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

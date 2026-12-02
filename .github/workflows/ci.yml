@@ -56,6 +56,7 @@ jobs:
               - 'schema/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'scripts/*-sqlx-boundary.py'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
               - 'scripts/postgres-test-*.sh'
@@ -181,10 +182,6 @@ jobs:
         run: |
           python3 scripts/check-sqlx-pin.py
           python3 scripts/test-sqlx-pin.py
-      - name: SQLx boundary
-        run: |
-          python3 scripts/check-sqlx-boundary.py
-          python3 scripts/test-sqlx-boundary.py
       - name: CI required-context isolation contract
         run: scripts/test-ci-required-context-isolation.sh
       - name: CI path selection regression tests

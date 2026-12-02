@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Fail when a workspace crate other than buzz-db depends on SQLx (Python 3.11+).
+"""Fail when a workspace crate other than buzz-db depends on SQLx.
 
 Every crate reaches Postgres only through `buzz-db` (see ARCHITECTURE.md), so
 only `buzz-db` may depend on SQLx in its normal or build dependencies.
+
+Cargo resolves the workspace (`cargo metadata --no-deps`), so the check sees
+what Cargo builds: implicit members (path dependencies inside the workspace),
+dependencies inherited from `[workspace.dependencies]`, and renamed ones.
 
 Exemptions:
 - `buzz-push-gateway` is a separate service with its own database and pool.
@@ -11,44 +15,63 @@ Exemptions:
   them a raw pool. Dev-dependencies never reach a production build.
 """
 
+import json
+import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 
 ALLOWED = {"buzz-db", "buzz-push-gateway"}
-SECTIONS = ("dependencies", "build-dependencies")
+SECTIONS = {None: "dependencies", "build": "build-dependencies"}
 
 
-def is_sqlx(name: str, spec) -> bool:
-    package = spec.get("package", name) if isinstance(spec, dict) else name
+def is_sqlx(package: str) -> bool:
     return package == "sqlx" or package.startswith("sqlx-")
 
 
-def violations(root: Path) -> list[str]:
-    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+def workspace_packages(root: Path) -> list[dict]:
+    output = subprocess.run(
+        [
+            "cargo",
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(root / "Cargo.toml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return json.loads(output)["packages"]
+
+
+def violations(packages: list[dict]) -> list[str]:
     found = []
-    for member in workspace["members"]:
-        manifest = tomllib.loads((root / member / "Cargo.toml").read_text())
-        crate = manifest["package"]["name"]
-        if crate in ALLOWED:
+    for package in packages:
+        if package["name"] in ALLOWED:
             continue
-        tables = [(section, manifest.get(section, {})) for section in SECTIONS]
-        for target, config in manifest.get("target", {}).items():
-            tables += [(f"target.{target}.{section}", config.get(section, {})) for section in SECTIONS]
-        for section, dependencies in tables:
-            for name, spec in dependencies.items():
-                if is_sqlx(name, spec):
-                    found.append(f"{crate} [{section}] {name}")
+        for dependency in package["dependencies"]:
+            # `name` is the package Cargo builds; `rename` is the key the
+            # manifest uses for it.
+            if dependency["kind"] not in SECTIONS or not is_sqlx(dependency["name"]):
+                continue
+            section = SECTIONS[dependency["kind"]]
+            if dependency["target"]:
+                section = f"target.{dependency['target']}.{section}"
+            key = dependency["rename"] or dependency["name"]
+            found.append(f"{package['name']} [{section}] {key}")
     return found
 
 
 if __name__ == "__main__":
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     try:
-        found = violations(root)
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
-        sys.exit(f"SQLx boundary check could not read the workspace: {error}")
+        found = violations(workspace_packages(root))
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"SQLx boundary check could not read the workspace:\n{error.stderr}")
     if found:
         sys.exit(
             "SQLx boundary check failed: only buzz-db may depend on sqlx outside "
