@@ -1283,6 +1283,7 @@ mod shutdown_tests {
 #[cfg(test)]
 mod postgres_tests {
     use super::{channel_authorizes_wake, load_match_context, match_job};
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
     /// Real workflow messages from `RelayActionSink` against mobile-shaped

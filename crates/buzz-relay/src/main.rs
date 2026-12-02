@@ -14,7 +14,7 @@ use buzz_audit::AuditService;
 use buzz_auth::AuthService;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -1765,7 +1765,6 @@ fn log_discovery_repair_result(
 #[cfg(test)]
 mod env_filter_tests {
     use super::log_filter;
-    use buzz_db::Scope;
     use buzz_relay::telemetry::{otel_filter, DirectiveFilter};
     use std::io;
     use std::sync::{Arc, Mutex};

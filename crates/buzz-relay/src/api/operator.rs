@@ -1086,7 +1086,6 @@ pub async fn community_nip_fi_binding(
 
 #[cfg(test)]
 mod tests {
-    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag, TagKind, Timestamp};
 
     use super::*;
@@ -1255,6 +1254,7 @@ pub async fn no_store_policy_response(
 
 #[cfg(test)]
 mod postgres_tests {
+    use buzz_db::Scope;
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;

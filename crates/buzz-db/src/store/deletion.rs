@@ -4723,7 +4723,6 @@ fn bound_text(input: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scope;
 
     /// Each provenance `SET` clause clears the column the purge and the
     /// final check match on.
@@ -5250,6 +5249,7 @@ pub(crate) mod owner_provenance_contract {
 #[cfg(test)]
 pub(crate) mod postgres_tests {
     use super::*;
+    use crate::Scope;
     use crate::test_support::ScratchDb;
     use crate::{
         relay_members::{ProvisionOwnerResult, TransferResult},

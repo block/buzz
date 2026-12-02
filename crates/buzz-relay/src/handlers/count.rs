@@ -1,6 +1,5 @@
 //! NIP-45 COUNT handler — aggregate queries with channel access enforcement.
 
-use buzz_db::Scope;
 use std::collections::HashSet;
 use std::sync::Arc;
 

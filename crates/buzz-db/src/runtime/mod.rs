@@ -2432,6 +2432,7 @@ mod floor_retirement_postgres_tests;
 #[cfg(test)]
 mod span_route_tests {
     use super::{Db, DbPoolRole};
+    use crate::Scope;
     use buzz_datastore_tracing::datastore_span;
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
