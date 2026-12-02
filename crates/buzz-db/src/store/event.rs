@@ -3617,14 +3617,16 @@ mod scope_rejection_tests {
         };
         let mut budget = crate::thread_window::ScanBudget::default();
 
-        let err = db
+        let result = db
             .get_thread_window_with_session(
                 Scope::Channel(community, Uuid::new_v4()),
                 &request,
                 &mut budget,
             )
-            .await
-            .expect_err("a scope for another channel is not the request channel");
+            .await;
+        let Err(err) = result else {
+            panic!("a scope for another channel is not the request channel");
+        };
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
 }
