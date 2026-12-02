@@ -335,11 +335,16 @@ is bounded at eight; this is not evidence of the T1 timing bound under load.
 From the repository root, start a local relay and LiveKit with:
 
 ```sh
-docker compose --profile huddles up -d --build
+docker compose --profile huddles up -d --build relay
 ```
 
-The first build compiles the relay and the pinned LiveKit revision with token
-revocation. Follow startup with `docker compose logs -f relay livekit`. The
+Naming `relay` starts only it and its dependencies. Without it, Compose also
+starts Adminer, Keycloak and Prometheus. The first build compiles the relay and
+the pinned LiveKit revision with token revocation. Behind a TLS-intercepting
+proxy, pass its CA with the `EXTRA_CA_CERTS` build argument, as for the root
+`Dockerfile`. If something else already holds these ports, remap them in an
+override file and set the relay's `BUZZ_LIVEKIT_URL` and LiveKit's `rtc` ports
+to match. Follow startup with `docker compose logs -f relay livekit`. The
 relay migrates the development database and keeps its generated signing key in
 the relay data volume. Clients on this machine connect to `ws://localhost:3000`
 and receive grants for `ws://localhost:7880`. RoomService and webhooks use
