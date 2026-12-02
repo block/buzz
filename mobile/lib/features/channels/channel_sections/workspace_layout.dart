@@ -144,6 +144,8 @@ class WorkspaceRecord {
   final Set<String> _unfiled;
   final bool _legacyImportClosed;
 
+  bool get importsLegacy => !_legacyImportClosed;
+
   const WorkspaceRecord._(
     this._sections,
     this._assignments,

@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
+
+import 'package:buzz/features/channels/channel_sections/channel_sections_manager.dart';
 
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
@@ -561,6 +564,78 @@ void main() {
       'later',
     );
     expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
+    // The relay accepted the move, but its confirmation read failed.
+    relay.replaceNextPublish = (event) {
+      relay.writerFailures = 1;
+      return event;
+    };
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('ack-lost', 'later');
+    await tester.pumpAndSettle();
+    final sent = relay.published.last;
+    final journalKey = prefs.getKeys().singleWhere(
+      (key) => key.startsWith('workspace-filings:'),
+    );
+    final crypto = ChannelSectionsCrypto(relay.keys.nsec, relay.pubkey);
+    final journal =
+        jsonDecode(crypto.decrypt(prefs.getString(journalKey)!)) as Map;
+    expect(journal['ack-lost']['mayHavePublished'], true);
+    journal['ack-lost']['retryAt'] = 0;
+    // An unsent intent also needs to respect a later desktop move.
+    journal['solo-scratch'] = {
+      'token': 'unsent',
+      'previous': 'later',
+      'target': 'launch',
+      'mayHavePublished': false,
+    };
+    await prefs.setString(journalKey, crypto.encrypt(jsonEncode(journal)));
+    final desktop = relay.decrypt(sent) as Map;
+    desktop['assignments'].remove('solo-scratch');
+    desktop['assignments'].remove('ack-lost');
+    relay.stored.add(
+      relay.event('channel-workspaces', desktop, sent.createdAt + 1),
+    );
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    expect(relay.published.last.id, sent.id);
+    expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
+    expect(
+      container.read(channelSectionsProvider).filingErrors.keys,
+      containsAll(['ack-lost', 'solo-scratch']),
+    );
+
+    const chat = '12345678-1234-1234-1234-123456789abc';
+    const origin = 'https://relay.example';
+    const legacy = MeGroups(
+      groups: [
+        {'id': 'later', 'name': 'Later', 'defaultTemplateId': ''},
+      ],
+      assignments: {chat: 'later'},
+    );
+    relay.stored.add(
+      relay.event(
+        MeGroups.coordinate(origin),
+        jsonDecode(legacy.encode(origin)),
+        sent.createdAt + 2,
+      ),
+    );
+    relay.stored.add(
+      relay.event('channel-workspaces', {
+        'version': 1,
+        'sections': [
+          {'id': 'launch', 'name': 'Launch', 'order': 0},
+        ],
+        'assignments': {chat: 'launch'},
+        'sectionOrder': ['group:launch'],
+        'unifiedOnly': 'Ag',
+      }, sent.createdAt + 2),
+    );
+    await container
+        .read(channelSectionsProvider.notifier)
+        .fileSoloChat(chat, null, 'launch');
+    final unfiled = relay.decrypt(relay.published.last) as Map;
+    expect(unfiled['unfiled'], contains(chat));
     await tester.pumpWidget(const SizedBox());
   });
 }

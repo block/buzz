@@ -79,23 +79,33 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
 
   Future<void> enqueueFiling(String id, String target) async {
     final token = _uuid.v4();
-    await _rememberFiling(id, target, token);
+    await _rememberFiling(id, target, null, token);
     _resumeFilings();
   }
 
-  Future<void> _rememberFiling(String id, String? target, String token) {
+  Future<void> _rememberFiling(
+    String id,
+    String? target,
+    String? previous,
+    String token,
+  ) {
     if (_disposed || !_servesThisCommunity) {
       throw StateError('Your community changed.');
     }
     filingErrors.remove(id);
     return _updatePending(
-      (moves) => moves[id] = {'target': target, 'token': token},
+      (moves) => moves[id] = {
+        'target': target,
+        'previous': previous,
+        'mayHavePublished': false,
+        'token': token,
+      },
     );
   }
 
-  Future<void> fileSoloChat(String id, String? target) async {
+  Future<void> fileSoloChat(String id, String? target, String? previous) async {
     final token = _uuid.v4();
-    await _rememberFiling(id, target, token);
+    await _rememberFiling(id, target, previous, token);
     await _submitPending(id, target, token);
   }
 
@@ -151,54 +161,98 @@ extension WorkspaceFilingSync on ChannelSectionsManager {
   ) async {
     final session = _relaySession!;
 
-    Future<NostrEvent> head() async {
+    Future<NostrEvent?> head(String coordinate) async {
       final events = await session.queryRelay([
         NostrFilter(
           kinds: const [EventKind.readState],
           authors: [pubkey],
           tags: {
-            '#d': [workspaceCoordinate],
+            '#d': [coordinate],
           },
           limit: 1,
           extensions: const {'consistency': 'strong'},
         ),
       ]);
       if (!active()) throw StateError('Workspace change expired.');
-      if (events.isEmpty) throw StateError('Workspace layout is unavailable.');
+      if (events.isEmpty) return null;
       final event = events.single;
-      if (event.getTagValue('d') != workspaceCoordinate ||
+      if (event.getTagValue('d') != coordinate ||
           !isAuthenticReadStateEvent(event, viewer: pubkey)) {
         throw StateError('Could not verify your saved workspaces.');
       }
+      return event;
+    }
+
+    Future<({NostrEvent event, ChannelSectionStore team, MeGroups solo})>
+    snapshot() async {
+      final event = await head(workspaceCoordinate);
+      if (event == null) throw StateError('Workspace layout is unavailable.');
       _mergeWorkspace(event);
       if (_workspaceEventId != event.id) {
         throw StateError('Workspaces changed. Try again.');
       }
       _onChanged();
-      return event;
+      var team = const ChannelSectionStore();
+      var solo = const MeGroups();
+      if (_workspace!.importsLegacy) {
+        final community = Uri.parse(relayUrl).origin;
+        final legacy = await Future.wait([
+          head('channel-sections'),
+          head(MeGroups.coordinate(community)),
+        ]);
+        if (legacy.first case final teamEvent?) {
+          team = ChannelSectionStore.fromJson(
+            jsonDecode(_crypto.decrypt(teamEvent.content))
+                as Map<String, dynamic>,
+          );
+        }
+        if (legacy.last case final soloEvent?) {
+          solo = MeGroups.decode(_crypto.decrypt(soloEvent.content), community);
+        }
+      }
+      if (_workspaceEventId != event.id) {
+        throw StateError('Workspaces changed. Try again.');
+      }
+      return (event: event, team: team, solo: solo);
     }
 
-    final base = await head();
-    WorkspaceLayout layout() => effectiveWorkspaceLayout(
+    final base = await snapshot();
+    final current = effectiveWorkspaceLayout(
       unified: _workspace,
-      team: _confirmed,
-      solo: latestSolo?.call(),
-    );
-    if (layout().assignments[id] == target) return;
+      team: base.team,
+      solo: base.solo,
+    ).assignments[id];
+    if (current == target) return;
+    final intent = _pending[id] as Map;
+    // Older entries cannot distinguish an unsent move from a lost acknowledgement.
+    if (intent['mayHavePublished'] != false || current != intent['previous']) {
+      throw StateError(
+        'This chat moved or its save could not be confirmed. Choose a workspace to retry.',
+      );
+    }
     final payload = workspaceFilingPayload(
       _workspacePlaintext!,
       id,
       target,
-      _confirmed,
-      latestSolo?.call(),
+      base.team,
+      base.solo,
+    );
+    await _updatePending(
+      (moves) => moves[id]['mayHavePublished'] = true,
+      current: active,
     );
     await session.publishWorkspace(
       content: _crypto.encrypt(payload, maxBytes: 128 * 1024),
-      createdAt: max(currentUnixSeconds(), base.createdAt + 1),
-      active: () => active() && _workspaceEventId == base.id,
+      createdAt: max(currentUnixSeconds(), base.event.createdAt + 1),
+      active: () => active() && _workspaceEventId == base.event.id,
     );
-    await head();
-    if (layout().assignments[id] != target) {
+    final confirmed = await snapshot();
+    if (effectiveWorkspaceLayout(
+          unified: _workspace,
+          team: confirmed.team,
+          solo: confirmed.solo,
+        ).assignments[id] !=
+        target) {
       throw StateError('Workspace change was not confirmed. Try again.');
     }
   }

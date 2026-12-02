@@ -86,7 +86,7 @@ useMeWorkspace(
       } else if (unified) {
         await ref
             .read(channelSectionsProvider.notifier)
-            .fileSoloChat(channelId, project);
+            .fileSoloChat(channelId, project, current);
       } else {
         await sync.update(
           mayFile: () => ref.read(channelSectionsProvider).editable,

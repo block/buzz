@@ -68,7 +68,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     late final ChannelSectionsManager manager;
     manager = ChannelSectionsManager(
       pubkey: pubkey,
-      latestSolo: () => ref.read(meGroupsProvider).value,
       relayUrl: relayConfig.baseUrl,
       prefs: prefs,
       crypto: crypto,
@@ -135,10 +134,14 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     await manager.enqueueFiling(id, target);
   }
 
-  Future<void> fileSoloChat(String channelId, String? target) async {
+  Future<void> fileSoloChat(
+    String channelId,
+    String? target,
+    String? previous,
+  ) async {
     final manager = _manager;
     if (manager == null) throw StateError('Workspaces are unavailable.');
-    await manager.fileSoloChat(channelId, target);
+    await manager.fileSoloChat(channelId, target, previous);
   }
 
   void unassignChannel(String channelId) =>

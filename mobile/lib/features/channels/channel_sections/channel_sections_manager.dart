@@ -61,7 +61,6 @@ class ChannelSectionsManager {
   Future<void> _filing = Future.value();
   Timer? _filingRetry;
   final _backgroundFilings = <String>{};
-  final MeGroups? Function()? latestSolo;
   final filingErrors = <String, String>{};
   final SharedPreferences _prefs;
   WorkspaceRecord? _workspace;
@@ -89,7 +88,6 @@ class ChannelSectionsManager {
 
   ChannelSectionsManager({
     required this.pubkey,
-    this.latestSolo,
     required this.relayUrl,
     required SharedPreferences prefs,
     required ChannelSectionsCrypto crypto,
