@@ -10,6 +10,7 @@ use std::{
 use buzz_core::filter::{
     filters_match, is_workflow_owner_attribution, reader_authorized_for_event,
 };
+use buzz_db::Scope;
 use chrono::{TimeDelta, Utc};
 use nostr::Filter;
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ async fn matcher_loop(state: &AppState) {
     let mut last_reap = tokio::time::Instant::now();
     loop {
         if last_reap.elapsed() >= REAP_INTERVAL {
-            match state.db.reap_exhausted_push_matches().await {
+            match state.db.reap_exhausted_push_matches(Scope::Fleet).await {
                 Ok(reaped) if reaped > 0 => warn!(reaped, "reaped exhausted push match jobs"),
                 Ok(_) => {}
                 Err(e) => error!("push match reap failed: {e}"),
@@ -108,7 +109,7 @@ async fn matcher_loop(state: &AppState) {
         let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
         match state
             .db
-            .claim_due_push_match_batch(MATCH_BATCH_LIMIT, until)
+            .claim_due_push_match_batch(Scope::Fleet, MATCH_BATCH_LIMIT, until)
             .await
         {
             Ok(Some(batch)) => {
@@ -142,7 +143,10 @@ async fn load_match_context(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
 ) -> anyhow::Result<MatchContext> {
-    let leases = state.db.active_push_match_leases(batch.community).await?;
+    let leases = state
+        .db
+        .active_push_match_leases(Scope::Home(batch.community))
+        .await?;
     let mut channels: Vec<uuid::Uuid> = batch
         .jobs
         .iter()
@@ -201,7 +205,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             if let Err(e) = state
                 .db
                 .retry_push_match_batch(
-                    community,
+                    Scope::Home(community),
                     batch.claim_id,
                     &ids,
                     Utc::now() + TimeDelta::seconds(2),
@@ -255,7 +259,11 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     // Duplicate outcomes are per-request non-errors; only a failed enqueue
     // transaction sends the contributing jobs back for an idempotent rematch
     // (the outbox dedup key absorbs any wakes that did commit elsewhere).
-    match state.db.enqueue_push_wakes(community, &wakes).await {
+    match state
+        .db
+        .enqueue_push_wakes(Scope::Home(community), &wakes)
+        .await
+    {
         Ok(outcomes) => {
             for outcome in outcomes {
                 let result = match outcome {
@@ -281,7 +289,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
     if let Err(e) = state
         .db
-        .complete_push_match_batch(community, batch.claim_id, &completed)
+        .complete_push_match_batch(Scope::Home(community), batch.claim_id, &completed)
         .await
     {
         warn!(%community, "push match batch completion failed: {e}");
@@ -289,7 +297,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     if let Err(e) = state
         .db
         .retry_push_match_batch(
-            community,
+            Scope::Home(community),
             batch.claim_id,
             &retry,
             Utc::now() + TimeDelta::seconds(2),
@@ -443,7 +451,7 @@ async fn channel_authorizes_wake(
     };
     if !state
         .db
-        .push_author_admitted(wake.community, &wake.author, admission)
+        .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
         .await?
     {
         return Ok(false);
@@ -513,7 +521,11 @@ async fn delivery_worker_loop(state: &AppState) {
         let mut found = false;
         let mut after = None;
         loop {
-            let communities = match state.db.due_push_wake_communities(after).await {
+            let communities = match state
+                .db
+                .due_push_wake_communities(Scope::Fleet, after)
+                .await
+            {
                 Ok(communities) if communities.is_empty() => break,
                 Ok(communities) => communities,
                 Err(e) => {
@@ -526,7 +538,11 @@ async fn delivery_worker_loop(state: &AppState) {
             after = communities.last().copied();
             for community in communities {
                 let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
-                match state.db.claim_due_push_wakes(community, 16, until).await {
+                match state
+                    .db
+                    .claim_due_push_wakes(Scope::Home(community), 16, until)
+                    .await
+                {
                     Ok(wakes) => {
                         for wake in wakes {
                             found = true;
@@ -558,14 +574,14 @@ async fn deliver_one(
 ) {
     let outcome = match state
         .db
-        .revalidate_push_wake(claimed.community, claimed.id, claimed.claim_id)
+        .revalidate_push_wake(Scope::Home(claimed.community), claimed.id, claimed.claim_id)
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(claimed.community, claimed.id, claimed.claim_id)
+                .fail_push_wake(Scope::Home(claimed.community), claimed.id, claimed.claim_id)
                 .await;
             record_delivery("suppressed");
             return;
@@ -590,7 +606,7 @@ async fn deliver_one(
             Ok(false) => {
                 let _ = state
                     .db
-                    .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                     .await;
                 record_delivery("suppressed");
                 return;
@@ -600,7 +616,7 @@ async fn deliver_one(
                 let _ = state
                     .db
                     .retry_push_wake(
-                        outcome.community,
+                        Scope::Home(outcome.community),
                         outcome.id,
                         outcome.claim_id,
                         Utc::now() + TimeDelta::seconds(2),
@@ -615,14 +631,14 @@ async fn deliver_one(
     // fence as the final database operation before transport.
     let outcome = match state
         .db
-        .revalidate_push_wake(outcome.community, outcome.id, outcome.claim_id)
+        .revalidate_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                 .await;
             record_delivery("suppressed");
             return;
@@ -645,7 +661,7 @@ async fn deliver_one(
             warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                 .await;
             record_delivery("suppressed");
             return;
@@ -696,14 +712,18 @@ async fn deliver_one(
             Ok(DeliveryResponse::Accepted) => {
                 let _ = state
                     .db
-                    .complete_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .complete_push_wake(
+                        Scope::Home(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("accepted");
             }
             _ => {
                 let _ = state
                     .db
-                    .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                     .await;
                 record_delivery("failed");
             }
@@ -715,15 +735,12 @@ async fn deliver_one(
                     invalid_at,
                 }) => {
                     if generation == outcome.lease_generation {
-                        let _ = state
-                            .db
-                            .disable_push_endpoint(
-                                outcome.community,
-                                &outcome.author,
-                                &outcome.installation_id,
-                                generation,
-                            )
-                            .await;
+                        if let Ok(scope) = author_scope(outcome.community, &outcome.author) {
+                            let _ = state
+                                .db
+                                .disable_push_endpoint(scope, &outcome.installation_id, generation)
+                                .await;
+                        }
                     }
                     warn!(wake=%outcome.id, ?invalid_at, "push endpoint permanently invalid");
                 }
@@ -731,7 +748,7 @@ async fn deliver_one(
             }
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                 .await;
             record_delivery("invalid_endpoint");
         }
@@ -757,7 +774,7 @@ async fn deliver_one(
         Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && outcome.attempt > 1 => {
             let _ = state
                 .db
-                .complete_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .complete_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                 .await;
             record_delivery("replay_terminal");
         }
@@ -767,7 +784,7 @@ async fn deliver_one(
         _ => {
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
                 .await;
             record_delivery("failed");
         }
@@ -804,6 +821,13 @@ async fn send_gateway_request(
         .await
 }
 
+/// The per-user scope of a lease author stored as raw pubkey bytes.
+fn author_scope(community: buzz_core::CommunityId, author: &[u8]) -> buzz_db::Result<Scope> {
+    let author = nostr::PublicKey::from_slice(author)
+        .map_err(|e| buzz_db::DbError::InvalidData(format!("push lease author: {e}")))?;
+    Ok(Scope::User(community, author))
+}
+
 fn record_delivery(outcome: &'static str) {
     metrics::counter!("buzz_push_deliveries_total", "outcome" => outcome).increment(1);
 }
@@ -816,7 +840,7 @@ async fn retry_or_fail(
     if wake.attempt >= MAX_ATTEMPTS {
         let _ = state
             .db
-            .fail_push_wake(wake.community, wake.id, wake.claim_id)
+            .fail_push_wake(Scope::Home(wake.community), wake.id, wake.claim_id)
             .await;
         "exhausted"
     } else {
@@ -824,7 +848,7 @@ async fn retry_or_fail(
         let _ = state
             .db
             .retry_push_wake(
-                wake.community,
+                Scope::Home(wake.community),
                 wake.id,
                 wake.claim_id,
                 Utc::now() + TimeDelta::seconds(secs),
