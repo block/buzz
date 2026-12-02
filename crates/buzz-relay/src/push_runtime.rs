@@ -493,7 +493,7 @@ pub async fn run_delivery_worker(state: Arc<AppState>) {
 }
 
 async fn delivery_worker_loop(state: &AppState) {
-    let http = match reqwest::Client::builder()
+    let http = match buzz_core::http::client_builder()
         .timeout(state.config.push_gateway_timeout)
         .build()
     {

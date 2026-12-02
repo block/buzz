@@ -24,7 +24,7 @@ pub struct Net {
 
 impl Net {
     pub async fn new(scenario: &Scenario) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(1024);
         let mut plaintext_hosts = HashSet::new();

@@ -13,6 +13,10 @@ fn witness() {
     #[expect(clippy::disallowed_methods)]
     let _ = reqwest::get::<&str>;
     #[expect(clippy::disallowed_methods)]
+    let _ = reqwest::Client::builder;
+    #[expect(clippy::disallowed_methods)]
+    let _ = reqwest::ClientBuilder::new;
+    #[expect(clippy::disallowed_methods)]
     let _ = redis::Client::open::<&str>;
     #[expect(clippy::disallowed_methods)]
     let _ = tokio::sync::mpsc::unbounded_channel::<()>;

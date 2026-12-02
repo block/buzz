@@ -1027,7 +1027,6 @@ async fn call_webhook_impl(
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &Option<String>,
 ) -> Result<JsonValue, WorkflowError> {
-    use reqwest::Client;
     use std::time::Duration;
 
     let parsed_url = reqwest::Url::parse(url)
@@ -1046,13 +1045,12 @@ async fn call_webhook_impl(
     // This disables connection pooling but is required for SSRF safety: without
     // pinning, reqwest performs its own DNS resolution which could return a
     // different address than the one validated above (DNS rebinding TOCTOU).
-    let client = Client::builder()
+    let client = buzz_core::http::client_builder()
         .timeout(Duration::from_secs(10))
         // A system proxy would resolve the original hostname itself, bypassing
         // the validated and pinned address above.
         .no_proxy()
         // Disable redirects — a redirect to an internal host bypasses the SSRF check.
-        .redirect(reqwest::redirect::Policy::none())
         .resolve(host, std::net::SocketAddr::new(safe_ip, port))
         .build()
         .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
@@ -1118,7 +1116,7 @@ fn shared_http_client() -> &'static reqwest::Client {
     use std::sync::LazyLock;
     use std::time::Duration;
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
+        buzz_core::http::client_builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("HTTP client build must succeed")

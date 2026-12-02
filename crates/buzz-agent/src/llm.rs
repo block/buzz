@@ -67,9 +67,14 @@ const LLM_USER_AGENT: &str = concat!("buzz-agent/", env!("CARGO_PKG_VERSION"));
 
 impl Llm {
     pub fn new(cfg: &Config) -> Result<Self, AgentError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "deliberately omits client-level timeout so slow-model per-request timeouts are not floored"
+        )]
         let http = Client::builder()
             .user_agent(LLM_USER_AGENT)
             .connect_timeout(LLM_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             // No client-level read_timeout: we apply a per-request total
             // timeout via RequestBuilder::timeout() so that escalated budgets
             // on slow models are not silently floored by a fixed client-level

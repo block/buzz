@@ -154,15 +154,14 @@ pub async fn discover_databricks_models_with_cache_dir(
     discover_databricks_models_with_token_source(cfg, token_source).await
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "existing default client; move to Client::builder() with timeouts"
-)]
 async fn discover_databricks_models_with_token_source(
     cfg: &Config,
     token_source: Arc<dyn TokenSource>,
 ) -> Result<Vec<ModelEntry>, AgentError> {
-    discover_databricks_models_with_client(cfg, token_source, &Client::new()).await
+    let http = crate::http_client_builder()
+        .build()
+        .map_err(|e| AgentError::Llm(format!("http: {e}")))?;
+    discover_databricks_models_with_client(cfg, token_source, &http).await
 }
 
 pub(crate) async fn discover_databricks_models_with_client(

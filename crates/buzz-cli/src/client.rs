@@ -578,11 +578,10 @@ impl BuzzClient {
     /// A value of zero for either variable is treated as invalid and falls back to the default.
     /// A client for the relay at `relay_url`, as configured.
     pub fn new(relay_url: String, credentials: Credentials) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder()
+        let http = buzz_core::http::client_builder()
             // Never replay credentials to a redirect target: reqwest strips
             // `Authorization` across origins but not `x-auth-tag` or the
             // NIP-FI assertion. A 3xx surfaces as a relay error instead.
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()
@@ -1130,8 +1129,7 @@ impl BuzzClient {
         let url = format!("{}{path}", self.relay_url);
         let body = serde_json::to_vec(body).map_err(|e| CliError::Other(e.to_string()))?;
         let unknown = |detail: String| CliError::DeliveryUnknown(detail);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let http = buzz_core::http::client_builder()
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()?;
@@ -1596,10 +1594,8 @@ impl BuzzClient {
     pub async fn download_media(&self, input: &str) -> Result<bytes::Bytes, CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
         // Use a dedicated client: 120 s timeout, no redirect forwarding.
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(120))
-            // Do not forward Authorization or x-auth-tag to redirect targets.
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CliError::Other(format!("http client init failed: {e}")))?;
         self.with_retry_body(|| {

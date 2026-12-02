@@ -178,7 +178,7 @@ pub struct HttpStatusListSource {
 impl HttpStatusListSource {
     /// A source for [`GOOGLE_STATUS_LIST_URL`].
     pub fn google() -> Result<Self, FetchError> {
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(|_| FetchError::Request)?;

@@ -3,6 +3,9 @@
 //!
 //! Run: cargo test -p buzz-test-client --test e2e_media_extended -- --ignored --nocapture
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use reqwest::Client;

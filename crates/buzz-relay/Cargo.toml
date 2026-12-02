@@ -16,7 +16,7 @@ name = "buzz-relay"
 path = "src/main.rs"
 
 [dependencies]
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
 buzz-db = { workspace = true }
 # The relay chooses its flag provider at startup (BUZZ_FEATURE_FLAGS_PROVIDER),

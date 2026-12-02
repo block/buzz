@@ -192,9 +192,8 @@ impl DeliveryTransport for ReqwestDeliveryTransport {
 }
 
 fn build_delivery_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    buzz_core::http::client_builder()
         .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 

@@ -31,6 +31,7 @@ x509-parser = { version = "0.18.1", default-features = false, features = ["verif
 axum = { workspace = true }
 async-trait = "0.1"
 base64 = "0.22"
+buzz-core = { workspace = true, features = ["http-client"] }
 chrono = { workspace = true }
 hex = { workspace = true }
 getrandom = "0.4"

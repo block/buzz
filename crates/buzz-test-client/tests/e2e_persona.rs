@@ -13,6 +13,9 @@
 //! RELAY_URL=ws://localhost:3000 cargo test --test e2e_persona -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use buzz_test_client::{BuzzTestClient, RelayMessage};

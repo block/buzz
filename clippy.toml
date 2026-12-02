@@ -25,8 +25,10 @@ disallowed-methods = [
     # Outbound HTTP. reqwest's default client follows up to ten redirects and
     # has no timeout; a signed NIP-98 delivery followed a redirect to the wrong
     # endpoint (#7793).
-    { path = "reqwest::Client::new", reason = "the default client follows redirects and never times out; build with reqwest::Client::builder() and set .timeout(), .connect_timeout() and .redirect()" },
-    { path = "reqwest::get", reason = "uses a default client that follows redirects and never times out; build a client with reqwest::Client::builder()" },
+    { path = "reqwest::Client::new", reason = "the default client follows redirects and never times out; use buzz_core::http::client_builder()" },
+    { path = "reqwest::get", reason = "uses a default client that follows redirects and never times out; use buzz_core::http::client_builder()" },
+    { path = "reqwest::Client::builder", reason = "raw Client::builder() defaults to following redirects and no timeouts; use buzz_core::http::client_builder()" },
+    { path = "reqwest::ClientBuilder::new", reason = "raw ClientBuilder::new() defaults to following redirects and no timeouts; use buzz_core::http::client_builder()" },
 
     # Redis. Every relay reconnects at once after a Redis restart, so a connect
     # with no deadline stalls the whole fleet.

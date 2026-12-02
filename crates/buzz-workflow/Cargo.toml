@@ -33,4 +33,4 @@ sqlx = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-reqwest = ["dep:reqwest"]
+reqwest = ["dep:reqwest", "buzz-core/http-client"]

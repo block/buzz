@@ -414,7 +414,7 @@ impl PkceOAuthTokenSource {
         opener: Arc<dyn BrowserOpener>,
         http_timeout: Duration,
     ) -> Result<Arc<Self>, AgentError> {
-        let http = Client::builder()
+        let http = crate::http_client_builder()
             .timeout(http_timeout)
             .build()
             .map_err(|_| AgentError::Llm("oauth http client construction failed".into()))?;
