@@ -26,6 +26,9 @@
 //! - `buzz_outbox_age_seconds{kind}`: how long each leased item had been
 //!   queued when it was claimed.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::future::Future;
 use std::time::Duration;
 
