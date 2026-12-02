@@ -115,6 +115,10 @@ pub(crate) struct Staged {
     /// `(thread root, parent id, parent author time)`: the parent's author is
     /// part of the thread.
     parents: BTreeSet<(Id, Id, DateTime<Utc>)>,
+    /// An edit was dropped at the bound. `seen` still covers it, and a read's
+    /// probe looks only for new messages, so the write marks the channel's row
+    /// unverified and the next read rebuilds it, edit included.
+    distrust: bool,
 }
 
 fn preview_text(content: &str) -> String {
@@ -202,6 +206,8 @@ pub(crate) fn stage(
                 &mut staged.threads.entry(root).or_default().seen,
                 created_at,
             );
+        } else {
+            metrics::counter!(SHARED_DROPPED).increment(1);
         }
     }
     if kind == KIND_STREAM_MESSAGE_EDIT {
@@ -215,6 +221,7 @@ pub(crate) fn stage(
                 });
             } else {
                 metrics::counter!(SHARED_DROPPED).increment(1);
+                staged.distrust = true;
             }
         }
         return;
@@ -294,6 +301,7 @@ impl Staged {
             keep_later(&mut self.seen, at);
         }
         self.attempts = self.attempts.max(other.attempts);
+        self.distrust |= other.distrust;
         // Only the latest edit of a message matters, so a stream of edits to
         // one message stays one entry.
         for edit in other.edits {
@@ -309,7 +317,10 @@ impl Staged {
                     }
                 }
                 None if self.edits.len() < MAX_STAGED_EDITS => self.edits.push(edit),
-                None => metrics::counter!(SHARED_DROPPED).increment(1),
+                None => {
+                    metrics::counter!(SHARED_DROPPED).increment(1);
+                    self.distrust = true;
+                }
             }
         }
         for (root, thread) in other.threads {
@@ -604,6 +615,46 @@ pub(super) async fn install_head_for_test(
     apply_one(&mut conn, community, channel, &staged)
         .await
         .expect("install head");
+}
+
+/// Write a coalesced contribution whose last edit, `edit` of `target`, came
+/// after the staged edits were full and was dropped, as the writer does: the
+/// channel's `seen` still moves past it.
+#[cfg(test)]
+pub(super) async fn drop_an_edit_for_test(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channel: Uuid,
+    edit: &Event,
+    target: Id,
+) {
+    let at = DateTime::from_timestamp(edit.created_at.as_secs() as i64, 0).expect("timestamp");
+    let mut staged = Staged {
+        edits: (0..MAX_STAGED_EDITS)
+            .map(|i| StagedEdit {
+                target: [i as u8 + 1; 32],
+                id: [i as u8 + 1; 32],
+                at,
+                text: String::new(),
+            })
+            .collect(),
+        ..Staged::default()
+    };
+    // The edit's own transaction recorded it as seen, so `seen_at` covers it.
+    staged.merge(Staged {
+        seen: Some(at),
+        edits: vec![StagedEdit {
+            target,
+            id: *edit.id.as_bytes(),
+            at,
+            text: preview_text(&edit.content),
+        }],
+        ..Staged::default()
+    });
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    apply_one(&mut conn, community, channel, &staged)
+        .await
+        .expect("write the rest");
 }
 
 /// The writer's two transactions for one channel, a batch with a head and a
@@ -908,6 +959,16 @@ async fn apply_one(
             .bind(thread.seen)
             .execute(&mut *conn)
             .await?;
+    }
+    if staged.distrust {
+        sqlx::query(
+            "UPDATE channel_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+             WHERE community_id = $1 AND channel_id = $2 AND seen_at IS NOT NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

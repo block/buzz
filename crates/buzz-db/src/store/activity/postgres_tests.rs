@@ -1107,6 +1107,28 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     f.store(&lost, f.channel, None).await;
     f.forget().await;
     assert_eq!(preview_text(&f.conversation().await), Some("lost update"));
+
+    // An edit the writer dropped at its bound is found by the next read,
+    // though no new message arrived.
+    let late = f.event(
+        &f.other,
+        40003,
+        "lost edit",
+        55,
+        vec![Tag::parse(["e", &lost.id.to_hex()]).expect("tag")],
+    );
+    set_writer_enabled(false);
+    f.insert(&late, f.channel, None).await;
+    set_writer_enabled(true);
+    super::writer::drop_an_edit_for_test(
+        &f.pool,
+        f.community,
+        f.channel,
+        &late,
+        *lost.id.as_bytes(),
+    )
+    .await;
+    assert_eq!(preview_text(&f.conversation().await), Some("lost edit"));
 }
 
 /// A flush waits for a write that failed and is being retried, rather than
