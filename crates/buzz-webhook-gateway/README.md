@@ -4,6 +4,9 @@ Receives webhooks from providers (GitHub, PagerDuty, Sentry, incident.io),
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
+For Kubernetes installation and container packages, see the
+[webhook gateway Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md).
+
 ```text
 provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
                                               │ webhook_gateway_deliveries
