@@ -3036,7 +3036,9 @@ impl Db {
 
     /// Returns full channel records for all channels a user can access.
     ///
-    /// Scope: [`Scope::User`].
+    /// Scope: [`Scope::User`]. A cross-scope read: besides the user's
+    /// memberships, it reads the community's listed open channels (the
+    /// [`Scope::Home`] directory).
     #[datastore_span(name = "get_accessible_channels", system = "postgresql")]
     pub async fn get_accessible_channels(
         &self,
