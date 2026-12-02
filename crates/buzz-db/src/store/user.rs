@@ -729,7 +729,9 @@ impl Db {
     /// Atomically set agent owner — only if no owner is currently assigned.
     /// Returns Ok(true) if set, Ok(false) if an owner already exists.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner", system = "postgresql")]
     pub async fn set_agent_owner(
         &self,
@@ -744,7 +746,9 @@ impl Db {
     /// Materialize an authenticated NIP-OA agent-owner relationship under
     /// authorization attribution.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner_for_authorization", system = "postgresql")]
     pub async fn set_agent_owner_for_authorization(
         &self,

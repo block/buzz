@@ -159,7 +159,9 @@ impl Db {
     /// and profile fallback, including the absence check for uploader previews.
     /// `visible` is the ordinary relay REQ visibility predicate.
     ///
-    /// Scope: any community scope (lookup by media hash).
+    /// Scope: any community scope (lookup by media hash). A cross-scope read:
+    /// it scans the messages that reference the hash in every channel and
+    /// checks the reader's membership in those channels.
     #[allow(clippy::too_many_arguments)] // Complete tenant/media/reader authority stays explicit.
     #[datastore_span(name = "media_access", system = "postgresql")]
     pub async fn media_access(

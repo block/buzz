@@ -829,7 +829,9 @@ impl Db {
 
     /// Claim an invite and persist caller-verified ownership atomically.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "claim_relay_invite_with_owner", system = "postgresql")]
     pub async fn claim_relay_invite_with_owner(
         &self,

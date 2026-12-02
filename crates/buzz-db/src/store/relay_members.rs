@@ -1491,7 +1491,9 @@ impl Db {
 
     /// Claim legacy membership and verified ownership in one admission transaction.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "claim_relay_membership_with_owner", system = "postgresql")]
     pub async fn claim_relay_membership_with_owner(
         &self,
@@ -1531,7 +1533,7 @@ impl Db {
 
     /// Removes a relay member from `community` atomically, refusing to delete the owner.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It also removes the member's agent members.
     #[datastore_span(name = "remove_relay_member", system = "postgresql")]
     pub async fn remove_relay_member(
         &self,
@@ -1548,7 +1550,7 @@ impl Db {
     /// Atomic conditional delete — eliminates the TOCTOU race between a
     /// prior role read and the delete. See [`remove_relay_member_if_role`].
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. It also removes the member's agent members.
     #[datastore_span(name = "remove_relay_member_if_role", system = "postgresql")]
     pub async fn remove_relay_member_if_role(
         &self,

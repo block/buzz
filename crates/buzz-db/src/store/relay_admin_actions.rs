@@ -2254,7 +2254,8 @@ impl crate::Db {
     /// Returns `Removed` (member was present), `AlreadyGone` (absent before this action),
     /// or `AlreadyMarked` (marker already committed by another driver or lease lost).
     ///
-    /// Scope: [`Scope::Channel`].
+    /// Scope: [`Scope::Channel`]. It also advances the action's marker row,
+    /// which is a community row ([`Scope::Home`]).
     #[datastore_span(name = "execute_kick_with_marker", system = "postgresql")]
     pub async fn execute_kick_with_marker(
         &self,
