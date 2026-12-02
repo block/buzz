@@ -1134,13 +1134,13 @@ mod postgres_tests {
 
 mod external_infra {
     use super::super::*;
-    use buzz_db::Scope;
     use axum::{
         body::{to_bytes, Body},
         http::Request,
     };
     use base64::Engine;
     use buzz_core::channel::MemberRole;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;

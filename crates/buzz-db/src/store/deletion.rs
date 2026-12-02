@@ -5249,8 +5249,8 @@ pub(crate) mod owner_provenance_contract {
 #[cfg(test)]
 pub(crate) mod postgres_tests {
     use super::*;
-    use crate::Scope;
     use crate::test_support::ScratchDb;
+    use crate::Scope;
     use crate::{
         relay_members::{ProvisionOwnerResult, TransferResult},
         CreateCommunityWithOwnerResult, Db, DbConfig, UnarchiveCommunityResult,
