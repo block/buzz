@@ -351,8 +351,9 @@ for (const [name, paths, expected] of scenarios) {
   });
 }
 
-// Each workspace member's own files must select the Rust lane, so its
-// tests, clippy and the SQLx boundary check run when it changes. The members
+// Each workspace member's manifest and source must select the Rust lane, so
+// its tests, clippy and the SQLx boundary check run when it changes. A
+// manifest-only edit is the one the SQLx check exists to catch. The members
 // come from the root Cargo.toml, and the real paths-filter does the matching:
 // its `*` stops at `/`, unlike a shell-style glob.
 test("real paths-filter: every workspace member selects rust", async () => {
@@ -364,12 +365,16 @@ test("real paths-filter: every workspace member selects rust", async () => {
     ...manifest.match(/^members = \[([^\]]*)\]/m)[1].matchAll(/"([^"]+)"/g),
   ].map(([, member]) => member);
   assert.ok(members.includes("examples/countdown-bot"));
+  for (const member of members) {
+    assert.ok(!/[*?[]/.test(member), `expand the member glob ${member}`);
+  }
   await Promise.all(
-    members.map(async (member) => {
-      assert.ok(!/[*?[]/.test(member), `expand the member glob ${member}`);
-      const outputs = await select([`${member}/src/lib.rs`]);
-      assert.equal(outputs.rust, "true", `${member} does not select rust`);
-    }),
+    members
+      .flatMap((member) => [`${member}/Cargo.toml`, `${member}/src/lib.rs`])
+      .map(async (path) => {
+        const outputs = await select([path]);
+        assert.equal(outputs.rust, "true", `${path} does not select rust`);
+      }),
   );
 });
 
