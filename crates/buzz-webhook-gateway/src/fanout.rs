@@ -4,14 +4,14 @@
 //!   deliveries (state = queued, next_attempt_at <= now)
 //!        │ claim_due: lease rows, bump attempts
 //!        ▼
-//!   live subscriptions of the integration
+//!   current NIP-AR subscription rules for the posting agent
 //!        │ per subscription: filter? ── false → nothing
 //!        │                           ── true  → the integration's message,
 //!        │                                      rendered once per delivery
 //!        │                           ── error → failed message (visible)
 //!        ▼
 //!   complete_fanout: messages + delivery → accepted, in one transaction,
-//!   only if those are still the live subscriptions (else due again now)
+//!   after checking that the relay snapshot is still current
 //! ```
 //!
 //! Caller-selected deliveries evaluate `channel_expr` once to create one message
@@ -19,23 +19,21 @@
 //!
 //! CEL runs on a blocking thread: each expression is parsed and evaluated on a
 //! scoped thread with a large stack, and that must not stall the runtime.
-use crate::channel_subscriptions::{ChannelSubscriptions, Snapshot};
+use crate::channel_subscriptions::{ChannelSubscriptions, SubscriptionSource};
 use crate::filter::{
-    compile_filter, compile_message_data_expr, compile_message_expr, Budget, CompileError,
-    Delivery, EvalError,
+    compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
 use crate::metrics::{record_fanout, record_forwarder_failure, FanoutResult};
 use crate::signer::SignerError;
 use crate::store::{
-    storable, ClaimedDelivery, DeliveryMode, Evaluated, FanoutCommit, FanoutOutcome, NewMessage,
-    Store, StoreError, Subscription,
+    storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, NewMessage, Store,
+    StoreError,
 };
 use crate::subscription_artifact::Rule;
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
-use uuid::Uuid;
 
 const CLAIM_LEASE: Duration = Duration::seconds(60);
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -63,43 +61,7 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
 
 /// Resolve the caller-selected destination or evaluate the live subscriptions,
 /// rendering the message once for this delivery.
-pub fn evaluate(delivery: &ClaimedDelivery, subscriptions: &[Subscription]) -> Evaluation {
-    evaluate_routes(
-        delivery,
-        subscriptions.iter().map(Route::Stored),
-        |messages| FanoutOutcome::Fanned {
-            messages,
-            evaluated: Evaluated::of(subscriptions),
-        },
-    )
-}
-
-enum Route<'a> {
-    Stored(&'a Subscription),
-    Channel(&'a Rule),
-}
-
-impl Route<'_> {
-    fn destination(&self) -> (Uuid, Uuid) {
-        match self {
-            Self::Stored(subscription) => (subscription.id, subscription.channel_id),
-            Self::Channel(rule) => (rule.id, rule.channel),
-        }
-    }
-
-    fn matches(&self, input: &Delivery) -> Result<bool, EvalError> {
-        match self {
-            Self::Stored(subscription) => filter_matches(input, subscription),
-            Self::Channel(rule) => rule.filter.matches(input, &BUDGET),
-        }
-    }
-}
-
-fn evaluate_routes<'a>(
-    delivery: &ClaimedDelivery,
-    routes: impl Iterator<Item = Route<'a>>,
-    finish: impl FnOnce(Vec<NewMessage>) -> FanoutOutcome,
-) -> Evaluation {
+fn evaluate<'a>(delivery: &ClaimedDelivery, rules: impl Iterator<Item = &'a Rule>) -> Evaluation {
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivery.body) else {
         return Evaluation::Settled(FanoutOutcome::Failed(
             "stored payload is not JSON".to_owned(),
@@ -120,9 +82,8 @@ fn evaluate_routes<'a>(
     }
     let mut rendered = None;
     let mut messages = Vec::new();
-    for route in routes {
-        let (subscription_id, channel_id) = route.destination();
-        let result = match route.matches(&input) {
+    for rule in rules {
+        let result = match rule.filter.matches(&input, &BUDGET) {
             Ok(false) => continue,
             Ok(true) => rendered
                 .get_or_insert_with(|| message_for(delivery, &input))
@@ -132,7 +93,7 @@ fn evaluate_routes<'a>(
         };
         let (content, group, data) = match result {
             Ok((text, key, data)) => {
-                let group = message_group(delivery, channel_id, key.as_deref());
+                let group = message_group(delivery, rule.channel, key.as_deref());
                 (Ok(text.clone()), group, data.clone())
             }
             Err(EvalError::Unavailable(error)) => return Evaluation::Retry(error),
@@ -140,13 +101,13 @@ fn evaluate_routes<'a>(
         };
         messages.push(NewMessage {
             group,
-            subscription_id,
-            channel_id,
+            subscription_id: rule.id,
+            channel_id: rule.channel,
             content,
             data,
         });
     }
-    Evaluation::Settled(finish(messages))
+    Evaluation::Settled(FanoutOutcome::FannedFromRelay { messages })
 }
 
 fn directed_message(delivery: &ClaimedDelivery, input: &Delivery) -> Result<NewMessage, EvalError> {
@@ -201,17 +162,6 @@ fn compile_failure(error: CompileError) -> EvalError {
     match error {
         CompileError::Unavailable(error) => EvalError::Unavailable(error),
         error => EvalError::Failed(error.to_string()),
-    }
-}
-
-/// Expressions were checked when they were written, so a compile error here is
-/// reported as a failed message rather than trusted away.
-fn filter_matches(input: &Delivery, subscription: &Subscription) -> Result<bool, EvalError> {
-    match &subscription.filter {
-        Some(source) => compile_filter(source)
-            .map_err(compile_failure)?
-            .matches(input, &BUDGET),
-        None => Ok(true),
     }
 }
 
@@ -273,13 +223,9 @@ pub struct Fanout {
 
 impl Fanout {
     /// Claim one batch and fan it out. Returns how many deliveries were claimed.
-    pub async fn run_once(&self) -> Result<usize, StoreError> {
-        self.run_once_with(None).await
-    }
-
-    async fn run_once_with(
+    pub(crate) async fn run_once(
         &self,
-        relay_subscriptions: Option<&Arc<ChannelSubscriptions>>,
+        subscriptions: &Arc<impl SubscriptionSource>,
     ) -> Result<usize, StoreError> {
         let now = (self.now)();
         let batch = self
@@ -292,14 +238,14 @@ impl Fanout {
             let store = Arc::clone(&self.store);
             let retry_max_age = self.retry_max_age;
             let now_fn = self.now;
-            let relay_subscriptions = relay_subscriptions.cloned();
+            let subscriptions = Arc::clone(subscriptions);
             tasks.spawn(async move {
                 if let Err(error) = fan_out(
                     &*store,
                     delivery,
                     retry_max_age,
                     now_fn,
-                    relay_subscriptions.as_deref(),
+                    subscriptions.as_ref(),
                 )
                 .await
                 {
@@ -313,18 +259,9 @@ impl Fanout {
     }
 
     /// Poll the store until the task is aborted.
-    pub async fn run(self) {
-        self.run_with(None).await;
-    }
-
-    /// Poll the store using relay-backed channel subscriptions when applicable.
-    pub async fn run_with_channel_subscriptions(self, subscriptions: Arc<ChannelSubscriptions>) {
-        self.run_with(Some(subscriptions)).await;
-    }
-
-    async fn run_with(self, relay_subscriptions: Option<Arc<ChannelSubscriptions>>) {
+    pub async fn run(self, subscriptions: Arc<ChannelSubscriptions>) {
         loop {
-            match self.run_once_with(relay_subscriptions.as_ref()).await {
+            match self.run_once(&subscriptions).await {
                 Ok(0) => tokio::time::sleep(IDLE_POLL).await,
                 Ok(_) => {}
                 Err(error) => {
@@ -342,7 +279,7 @@ async fn fan_out(
     delivery: ClaimedDelivery,
     retry_max_age: Duration,
     now: fn() -> DateTime<Utc>,
-    relay_subscriptions: Option<&ChannelSubscriptions>,
+    subscriptions: &impl SubscriptionSource,
 ) -> Result<(), StoreError> {
     let (integration_id, delivery_id, received_at, attempts) = (
         delivery.integration_id,
@@ -350,7 +287,7 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let evaluation = evaluate_delivery(store, delivery, relay_subscriptions).await?;
+    let evaluation = evaluate_delivery(delivery, subscriptions).await;
 
     let outcome = match evaluation {
         Evaluation::Settled(outcome) => outcome,
@@ -365,7 +302,7 @@ async fn fan_out(
         }
     };
     let result = match &outcome {
-        FanoutOutcome::Fanned { messages, .. } | FanoutOutcome::FannedFromRelay { messages } => {
+        FanoutOutcome::FannedFromRelay { messages } => {
             FanoutResult::Fanned(u64::try_from(messages.len()).unwrap_or(u64::MAX))
         }
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
@@ -376,76 +313,52 @@ async fn fan_out(
         .await?
     {
         FanoutCommit::Settled => record_fanout(result),
-        // The subscriptions changed under the evaluation; it runs again now.
-        FanoutCommit::Stale => record_fanout(FanoutResult::Retry),
         FanoutCommit::Lost => {}
     }
     Ok(())
 }
 
 async fn evaluate_delivery(
-    store: &dyn Store,
     delivery: ClaimedDelivery,
-    relay_subscriptions: Option<&ChannelSubscriptions>,
-) -> Result<Evaluation, StoreError> {
-    let snapshot = if let Some(source) = relay_subscriptions {
-        let Some(integration) = store.integration(delivery.integration_id).await? else {
-            return Ok(Evaluation::Settled(FanoutOutcome::Failed(
-                "integration missing".into(),
-            )));
-        };
-        if integration.config.delivery_mode == DeliveryMode::ChannelSubscriptions {
-            match source
-                .snapshot(
-                    &integration.community_host,
-                    integration.id,
-                    delivery.source_agent,
-                )
-                .await
-            {
-                Ok(snapshot) => Some(snapshot),
-                Err(SignerError::Unavailable(error)) => return Ok(Evaluation::Retry(error)),
-                Err(SignerError::Unconfigured(error)) => {
-                    return Ok(Evaluation::Settled(FanoutOutcome::Failed(error)));
-                }
+    subscriptions: &impl SubscriptionSource,
+) -> Evaluation {
+    let snapshot = match delivery.config.delivery_mode {
+        DeliveryMode::ChannelSubscriptions => match subscriptions
+            .snapshot(
+                &delivery.community_host,
+                delivery.integration_id,
+                delivery.source_agent,
+            )
+            .await
+        {
+            Ok(snapshot) => Some(snapshot),
+            Err(SignerError::Unavailable(error)) => return Evaluation::Retry(error),
+            Err(SignerError::Unconfigured(error)) => {
+                return Evaluation::Settled(FanoutOutcome::Failed(error))
             }
-        } else {
-            None
-        }
-    } else {
-        None
+        },
+        DeliveryMode::CallerSelectsChannel => None,
     };
-    let evaluation = if let Some(Snapshot { rules, .. }) = snapshot.as_ref() {
-        let rules = Arc::clone(rules);
-        tokio::task::spawn_blocking(move || {
-            evaluate_routes(&delivery, rules.rules().map(Route::Channel), |messages| {
-                FanoutOutcome::FannedFromRelay { messages }
-            })
-        })
-        .await
-    } else {
-        let subscriptions = match delivery.config.delivery_mode {
-            DeliveryMode::ChannelSubscriptions => {
-                store.live_subscriptions(delivery.integration_id).await?
-            }
-            DeliveryMode::CallerSelectsChannel => Vec::new(),
-        };
-        tokio::task::spawn_blocking(move || evaluate(&delivery, &subscriptions)).await
-    };
+    let rules = snapshot
+        .as_ref()
+        .map(|snapshot| Arc::clone(&snapshot.rules));
+    let evaluation = tokio::task::spawn_blocking(move || {
+        evaluate(&delivery, rules.iter().flat_map(|rules| rules.rules()))
+    })
+    .await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
-        return Ok(Evaluation::Retry(
-            "channel subscriptions changed during fan-out".into(),
-        ));
+        return Evaluation::Retry("channel subscriptions changed during fan-out".into());
     }
-    Ok(evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}"))))
+    evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel_subscriptions::fixtures::TestSubscriptions;
     use crate::store::{
         DeliveryState, IntegrationConfig, MemoryStore, MessageKey, Mutation, NewDelivery,
-        Operation, Provider, SubscriptionChange, SubscriptionStore, SubscriptionWrite,
+        Operation, Provider,
     };
     use chrono::TimeZone;
     use uuid::Uuid;
@@ -483,26 +396,6 @@ mod tests {
         integration_id
     }
 
-    async fn subscribe(store: &MemoryStore, integration_id: Uuid, filter: Option<&str>) -> Uuid {
-        let id = Uuid::new_v4();
-        store
-            .write_subscription(
-                SubscriptionWrite {
-                    id,
-                    integration_id,
-                    revision: 1,
-                    change: SubscriptionChange::Put {
-                        channel_id: Uuid::new_v4(),
-                        filter: filter.map(str::to_owned),
-                    },
-                },
-                t0(),
-            )
-            .await
-            .unwrap();
-        id
-    }
-
     async fn deliver(store: &MemoryStore, integration_id: Uuid, id: &str, body: &[u8]) {
         store
             .insert_delivery(NewDelivery {
@@ -533,11 +426,24 @@ mod tests {
     #[tokio::test]
     async fn deliveries_fan_out_to_matching_subscriptions_with_the_integration_message() {
         let store = Arc::new(MemoryStore::default());
-        let opened = Some(r#"payload.action == "opened""#);
+        let opened = r#"payload.action == "opened""#;
+        let agent = nostr::Keys::generate().public_key();
+        let mut subscriptions = TestSubscriptions::default();
         let plain = integration(&store, None, None).await;
-        let everything = subscribe(&store, plain, None).await;
-        let closed = subscribe(&store, plain, Some(r#"payload.action == "closed""#)).await;
-        let broken = subscribe(&store, plain, Some("payload.missing == 1")).await;
+        let everything = subscriptions
+            .add(plain, agent, Uuid::new_v4(), "true")
+            .await;
+        let closed = subscriptions
+            .add(
+                plain,
+                agent,
+                Uuid::new_v4(),
+                r#"payload.action == "closed""#,
+            )
+            .await;
+        let broken = subscriptions
+            .add(plain, agent, Uuid::new_v4(), "payload.missing == 1")
+            .await;
         let templated = integration(
             &store,
             Some(r#""PR #" + string(payload.number) + ": " + payload.title"#),
@@ -545,29 +451,44 @@ mod tests {
         )
         .await;
         let shared = [
-            subscribe(&store, templated, None).await,
-            subscribe(&store, templated, opened).await,
+            subscriptions
+                .add(templated, agent, Uuid::new_v4(), "true")
+                .await,
+            subscriptions
+                .add(templated, agent, Uuid::new_v4(), opened)
+                .await,
         ];
         let unstorable = integration(&store, Some(r#""x" + payload.nul"#), None).await;
-        let nul = subscribe(&store, unstorable, opened).await;
+        let nul = subscriptions
+            .add(unstorable, agent, Uuid::new_v4(), opened)
+            .await;
         let oversized = integration(&store, None, Some(r#""x".repeat(20000)"#)).await;
-        let too_big = subscribe(&store, oversized, opened).await;
+        let too_big = subscriptions
+            .add(oversized, agent, Uuid::new_v4(), opened)
+            .await;
         let unrenderable = integration(&store, None, Some("payload.missing")).await;
-        let no_data = subscribe(&store, unrenderable, opened).await;
+        let no_data = subscriptions
+            .add(unrenderable, agent, Uuid::new_v4(), opened)
+            .await;
         let body = br#"{"action":"opened","number":7,"title":"Fix it","nul":"\u0000"}"#;
         for integration_id in [plain, templated, unstorable, oversized, unrenderable] {
             deliver(&store, integration_id, "d-1", body).await;
         }
         deliver(&store, plain, "d-2", b"not json").await;
 
+        let subscriptions = Arc::new(subscriptions);
         let fanout = Fanout {
             store: store.clone(),
             concurrency: 8,
             retry_max_age: Duration::hours(24),
             now: one_second_later,
         };
-        assert_eq!(fanout.run_once().await.unwrap(), 6);
-        assert_eq!(fanout.run_once().await.unwrap(), 0, "settled exactly once");
+        assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 6);
+        assert_eq!(
+            fanout.run_once(&subscriptions).await.unwrap(),
+            0,
+            "settled exactly once"
+        );
 
         let delivery = store.delivery(plain, "d-1").unwrap();
         assert_eq!(delivery.state, DeliveryState::Accepted);

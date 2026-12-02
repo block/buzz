@@ -14,7 +14,7 @@ provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, d
                                            forwarder: sign message, reply or edit, POST {scheme}://{community_host}/events
 ```
 
-Trusted relays manage integrations, secrets and subscriptions through the
+Trusted relays manage integrations and secrets through the
 management API on the private listener. Callers sign each request with NIP-98
 using a key listed in `BUZZ_WEBHOOK_RELAY_PUBKEYS`. In production the relay
 makes these calls; locally you make them yourself.
@@ -128,8 +128,10 @@ done
 
 ### 4. Create the gateway database and start the gateway
 
-The gateway keeps its own database. Migrations run with the admin role from
-`.env`; the gateway runs as a separate role with a generated password.
+Use a fresh gateway database for this undeployed spike. The initial migration
+has changed, so a database initialized from the earlier spike has a different
+SQLx checksum. Migrations run with the admin role from `.env`. The gateway
+runs as a separate role with a generated password.
 
 ```bash
 ADMIN_URL=$(sed -n 's/^DATABASE_URL=//p' .env | sed 's#/[^/]*$#/buzz_gateway#')
@@ -164,9 +166,13 @@ CHANNEL=$(BUZZ_PRIVATE_KEY=$(cat $GW/owner.sk) $BUZZ --format json channels crea
 echo $CHANNEL
 ```
 
-Messages are signed by the gateway's key. The relay lets anyone in the
-community post to an open channel; for a private channel, add the gateway's
-public key as a member first.
+Add the posting key to the channel so the gateway discovers its subscription.
+
+```bash
+AGENT=$(cat "$GW/gateway.pk")
+OWNER=$(cat "$GW/owner.sk")
+BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member --channel "$CHANNEL" --pubkey "$AGENT" --role bot
+```
 
 ### 6. Create an integration, its secret and a subscription
 
@@ -191,16 +197,15 @@ mgmt PUT /v1/integrations/$INTEGRATION "$(jq -nc --arg op $(uuidgen | tr A-Z a-z
   message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"}')"
 mgmt PUT /v1/integrations/$INTEGRATION/secret \
   "{\"operation_id\":\"$(uuidgen | tr A-Z a-z)\",\"revision\":2,\"secret\":\"$(cat $GW/github.secret)\",\"grace_seconds\":0}"
-mgmt PUT /v1/integrations/$INTEGRATION/subscriptions/$(uuidgen | tr A-Z a-z) "$(jq -nc --arg c $CHANNEL '{
-  revision: 1, channel_id: $c,
-  filter: "event.type == \"pull_request.opened\""}')"
+BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
+  "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" create 'event.type == "pull_request.opened"'
 ```
 
 The integration's `message_expr` and each subscription's `filter` are CEL
 over `event` (`provider` and `type`, for example `pull_request.opened`) and
-`payload` (the webhook body). Both are optional. Without a filter, every
-delivery matches. Every matching subscription posts the integration's message;
-without a message expression, it is `<provider>: <type>`.
+`payload` (the webhook body). Use `true` as the artifact filter to match every
+delivery. Each matching channel receives the integration's message. The default
+message is `<provider>: <type>`.
 
 An integration also stores `delivery_mode` (`channel_subscriptions`, the
 default, or `caller_selects_channel`, which requires `channel_expr`),
@@ -301,12 +306,13 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
 
-## Channel-owned subscriptions (experimental)
+## Channel-owned subscriptions
 
-Set `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=true` when starting the gateway to
-route integrations in `channel_subscriptions` mode using channel artifacts.
-The default uses gateway-managed subscriptions. A registered source agent reads
-its own channel subscriptions.
+In `channel_subscriptions` mode, the gateway syncs the current NIP-AR
+artifacts from the posting agent's channels. It caches their rules in memory
+and rebuilds the cache from the relay after a restart. A delivery waits for a
+ready snapshot before fan-out. Once a message is queued, its outbox row
+survives rule changes and gateway restarts.
 
 The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
 kind 45010, the receiving channel as `h`, and the posting agent's lowercase
@@ -323,20 +329,13 @@ its record, including other community members in an open channel.
    - Run the relay with `BUZZ_BIND_ADDR=127.0.0.1:18090`,
      `RELAY_URL=ws://localhost:18090` and a free `BUZZ_HEALTH_PORT`
      such as 18080. Keep the relay in a separate terminal to restart it later.
-   - Start the gateway with `BUZZ_WEBHOOK_RELAY_PORT=18090`,
-     `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=true` and
+   - Start the gateway with `BUZZ_WEBHOOK_RELAY_PORT=18090` and
      `RUST_LOG=buzz_webhook_gateway=debug`. Set
      `BUZZ_RELAY_URL=http://localhost:18090` for CLI commands.
-   - Add the posting identity to the channel after creating it. Create the
-     integration and secret, then use the artifact example below in place
-     of the management API subscription call.
+   - In step 6, create the integration and secret. Defer the artifact creation
+     until the first webhook below has completed.
 
    ```bash
-   AGENT=$(cat "$GW/gateway.pk")
-   OWNER=$(cat "$GW/owner.sk")
-   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member \
-     --channel "$CHANNEL" --pubkey "$AGENT" --role bot
-
    artifact() {
      BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
        "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" "$@"
@@ -403,11 +402,9 @@ its record, including other community members in an open channel.
 4. Stop the relay from its terminal and restart the same command with the
    same database and key. Keep the gateway running. After a new sync reports
    one rule, run `webhook closed after-relay-restart` and expect 1.
-5. Restart the gateway with the same keyring and
-   `BUZZ_WEBHOOK_CHANNEL_SUBSCRIPTIONS=false`. Create the management API
-   subscription from step 6 and send `webhook opened stored-matching`.
-   Expect 1 for that request and 0 for `webhook closed stored-nonmatching`,
-   even though the artifact still matches closed pull requests.
+5. Restart the gateway with the same keyring, then send
+   `webhook closed after-gateway-restart`. Expect one message after the gateway
+   rebuilds its subscriptions from the relay.
 
 ### Other providers
 

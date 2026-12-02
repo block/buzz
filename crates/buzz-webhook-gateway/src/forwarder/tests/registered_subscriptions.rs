@@ -1,7 +1,7 @@
-//! A managed subscription selects and verifies its signer by agent pubkey.
+//! A channel subscription selects and verifies its signer by agent pubkey.
 use super::*;
 use crate::fanout::Fanout;
-use crate::store::{ApplyOutcome, Registration, SubscriptionChange, SubscriptionWrite};
+use crate::store::{ApplyOutcome, Registration};
 
 struct SelectedSigner {
     expected: PublicKey,
@@ -48,21 +48,11 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         store.apply(registration.clone(), t0()).await.unwrap(),
         ApplyOutcome::Applied(_)
     ));
-    store
-        .write_subscription(
-            SubscriptionWrite {
-                id: Uuid::new_v4(),
-                integration_id,
-                revision: 1,
-                change: SubscriptionChange::Put {
-                    channel_id,
-                    filter: None,
-                },
-            },
-            t0(),
-        )
-        .await
-        .unwrap();
+    let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+    subscriptions
+        .add(integration_id, agent.public_key(), channel_id, "true")
+        .await;
+    let subscriptions = Arc::new(subscriptions);
     let item = |id: &str| NewDelivery {
         integration_id,
         delivery_id: id.into(),
@@ -92,7 +82,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
     };
 
     store.insert_delivery(item("person")).await.unwrap();
-    fanout.run_once().await.unwrap();
+    fanout.run_once(&subscriptions).await.unwrap();
     let claim = || store.claim_due_messages(one_second_later(), Duration::minutes(1), 1);
     let message = claim().await.unwrap().pop().unwrap();
     assert!(matches!(
@@ -127,7 +117,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
     }
 
     store.insert_delivery(item("journal")).await.unwrap();
-    fanout.run_once().await.unwrap();
+    fanout.run_once(&subscriptions).await.unwrap();
     let previous = claim().await.unwrap().pop().unwrap();
     let now = one_second_later() + Duration::minutes(2);
     let current = store
@@ -200,7 +190,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
             ApplyOutcome::BindingConflict
         );
         store.insert_delivery(item("channel")).await.unwrap();
-        fanout.run_once().await.unwrap();
+        fanout.run_once(&subscriptions).await.unwrap();
         let message = claim().await.unwrap().pop().unwrap();
         assert_eq!(message.required_author, Some(agent.public_key()));
         let outcome = sender.attempt(&message).await;

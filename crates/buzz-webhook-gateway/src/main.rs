@@ -91,15 +91,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retry_max_age,
         now: chrono::Utc::now,
     };
-    let fanout = if c.channel_subscriptions {
-        let source = Arc::new(ChannelSubscriptions::new(
-            c.relay_scheme,
-            Arc::clone(&signer),
-        ));
-        tokio::spawn(fanout.run_with_channel_subscriptions(source))
-    } else {
-        tokio::spawn(fanout.run())
-    };
+    let subscriptions = Arc::new(ChannelSubscriptions::new(
+        c.relay_scheme,
+        Arc::clone(&signer),
+    ));
+    let fanout = tokio::spawn(fanout.run(subscriptions));
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,

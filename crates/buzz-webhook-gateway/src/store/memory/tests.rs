@@ -170,10 +170,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
             integration_id,
             "early",
             2,
-            FanoutOutcome::Fanned {
-                messages: vec![],
-                evaluated: vec![],
-            },
+            FanoutOutcome::FannedFromRelay { messages: vec![] },
             at(92),
         )
         .await
@@ -295,45 +292,11 @@ async fn disable_and_enable_toggle_without_losing_configuration() {
 }
 
 #[tokio::test]
-async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
+async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
     let store = MemoryStore::default();
     let integration_id = Uuid::new_v4();
     store.apply(put(integration_id, 1), at(0)).await.unwrap();
     let (sub_a, sub_b, channel) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    for sub in [sub_a, sub_b] {
-        let write = SubscriptionWrite {
-            id: sub,
-            integration_id,
-            revision: 1,
-            change: SubscriptionChange::Put {
-                channel_id: channel,
-                filter: None,
-            },
-        };
-        assert!(matches!(
-            store.write_subscription(write, at(1)).await.unwrap(),
-            WriteOutcome::Applied(_)
-        ));
-    }
-    assert_eq!(
-        store
-            .write_subscription(
-                SubscriptionWrite {
-                    id: Uuid::new_v4(),
-                    integration_id: Uuid::new_v4(),
-                    revision: 1,
-                    change: SubscriptionChange::Put {
-                        channel_id: channel,
-                        filter: None,
-                    },
-                },
-                at(1),
-            )
-            .await
-            .unwrap(),
-        WriteOutcome::NotFound,
-        "a subscription needs an existing integration"
-    );
     store
         .insert_delivery(NewDelivery {
             integration_id,
@@ -367,40 +330,14 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
         .await
         .unwrap()
         .remove(0);
-    let live = Evaluated::of(&store.live_subscriptions(integration_id).await.unwrap());
-    let fanned = |evaluated: Vec<Evaluated>| FanoutOutcome::Fanned {
-        messages: messages.clone(),
-        evaluated,
-    };
-    // (evaluated set, claimed attempt, commit, why)
-    let commits = [
-        (
-            vec![live[0]],
-            claim.attempts,
-            FanoutCommit::Stale,
-            "a subscription was added",
-        ),
-        (
-            live.clone(),
-            0,
-            FanoutCommit::Lost,
-            "an older claim cannot settle",
-        ),
-        (
-            live.clone(),
-            claim.attempts,
-            FanoutCommit::Settled,
-            "current",
-        ),
-        (
-            live.clone(),
-            claim.attempts,
-            FanoutCommit::Lost,
-            "settled once",
-        ),
-    ];
-    for (evaluated, attempts, commit, why) in commits {
-        let outcome = fanned(evaluated);
+    for (attempts, commit, why) in [
+        (0, FanoutCommit::Lost, "an older claim cannot settle"),
+        (claim.attempts, FanoutCommit::Settled, "current"),
+        (claim.attempts, FanoutCommit::Lost, "settled once"),
+    ] {
+        let outcome = FanoutOutcome::FannedFromRelay {
+            messages: messages.clone(),
+        };
         assert_eq!(
             store
                 .complete_fanout(integration_id, "d1", attempts, outcome, at(11))
@@ -409,19 +346,6 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
             commit,
             "{why}"
         );
-        if commit == FanoutCommit::Stale {
-            let row = store.delivery(integration_id, "d1").unwrap();
-            assert_eq!(row.state, DeliveryState::Queued, "{why}");
-            assert_eq!(row.next_attempt_at, Some(at(11)), "{why}: due again now");
-            assert!(!row.delivery.body.is_empty(), "{why}");
-            assert!(store
-                .message(&MessageKey {
-                    integration_id,
-                    delivery_id: "d1".into(),
-                    subscription_id: sub_a,
-                })
-                .is_none());
-        }
     }
     assert_eq!(
         store
@@ -481,19 +405,6 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
         .unwrap()
         .is_empty());
 
-    let delete = SubscriptionWrite {
-        id: sub_a,
-        integration_id,
-        revision: 2,
-        change: SubscriptionChange::Delete,
-    };
-    store.write_subscription(delete, at(22)).await.unwrap();
-    let cancelled = store.message(&key(sub_a)).unwrap();
-    assert_eq!(cancelled.state, DeliveryState::Failed);
-    assert_eq!(
-        cancelled.last_error.as_deref(),
-        Some("subscription deleted")
-    );
     store
         .complete_message(
             &claimed[0],
@@ -505,21 +416,12 @@ async fn fanout_queues_messages_once_and_delete_cancels_unsent_ones() {
         .await
         .unwrap();
     assert_eq!(
-        store.message(&key(sub_a)).unwrap(),
-        cancelled,
-        "an in-flight send cannot revive a cancelled message"
+        store.message(&key(sub_a)).unwrap().state,
+        DeliveryState::Accepted
     );
     assert!(store
         .claim_due_messages(at(200), lease, 10)
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(
-        store
-            .live_subscriptions(integration_id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
 }
