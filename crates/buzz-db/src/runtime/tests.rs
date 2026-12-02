@@ -3644,6 +3644,65 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
     drop(db);
 }
 
+/// An auxiliary scan on a proved replica session that is dropped while it
+/// waits on the replica names the reader on its span. The route is set
+/// before the scan awaits; set after it, a cancelled scan would export the
+/// macro's `writer` default.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn cancelled_thread_window_aux_names_the_replica_session() {
+    use crate::thread_window::{AuxQuery, ScanBudget};
+    let fx = e_tag_fixture("twaxd").await;
+    let db = fx.routed_db().await;
+    let reader_tx = db
+        .read_pool
+        .as_ref()
+        .expect("reader pool")
+        .begin()
+        .await
+        .expect("begin reader tx");
+    let mut session = ReadSession {
+        inner: ReadSessionInner::Replica {
+            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            writer: fx.writer.clone(),
+        },
+    };
+    let mut locker = fx.replica.begin().await.expect("begin locker");
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .expect("lock replica events");
+    let targets = [fx.root_hex.clone()];
+    let accessible = [fx.channel];
+    let aux = AuxQuery {
+        community: fx.cid,
+        targets: &targets,
+        kinds: &[7],
+        accessible: &accessible,
+        cursor: None,
+        since: None,
+    };
+    let mut budget = ScanBudget::default();
+    let (outcome, fields) = super::span_route_tests::named_records(tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        session.thread_window_aux(&aux, &mut budget),
+    ))
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the scan must still be waiting on the lock"
+    );
+    let span = "thread_window_aux";
+    assert_eq!(fields.once(span, "db.pool.role"), Some("reader"));
+    assert_eq!(fields.once(span, "db.route.decision"), Some("replica"));
+    assert_eq!(fields.once(span, "db.route.reason"), Some("session"));
+    assert_eq!(fields.once(span, "error.type"), None);
+
+    locker.rollback().await.expect("unlock");
+    drop(session);
+    drop(db);
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn replica_non_cancel_failure_still_falls_back_to_writer() {
