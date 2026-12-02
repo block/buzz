@@ -1486,7 +1486,7 @@ pub async fn find_by_owner_and_name(
 impl Db {
     /// Create a new workflow run.
     ///
-    /// Scope: any community scope (lookup by workflow id; the run has no
+    /// Scope: any community scope (cross-scope lookup by workflow id; the run has no
     /// channel column).
     #[datastore_span(name = "create_workflow_run", system = "postgresql")]
     pub async fn create_workflow_run(
@@ -1511,7 +1511,7 @@ impl Db {
 
     /// Fetch a single workflow run, scoped to its community.
     ///
-    /// Scope: any community scope (lookup by run id).
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "get_workflow_run", system = "postgresql")]
     pub async fn get_workflow_run(
         &self,
@@ -1524,7 +1524,7 @@ impl Db {
 
     /// List runs for a workflow.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs", system = "postgresql")]
     pub async fn list_workflow_runs(
         &self,
@@ -1538,7 +1538,7 @@ impl Db {
 
     /// List one keyset-paginated page of workflow runs.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs_page", system = "postgresql")]
     pub async fn list_workflow_runs_page(
         &self,
@@ -1562,7 +1562,7 @@ impl Db {
 
     /// Update a workflow run's status.
     ///
-    /// Scope: any community scope (lookup by run id).
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "update_workflow_run", system = "postgresql")]
     pub async fn update_workflow_run(
         &self,
@@ -1602,7 +1602,7 @@ impl Db {
 
     /// Fetch an approval by raw token.
     ///
-    /// Scope: any community scope (lookup by token hash).
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval", system = "postgresql")]
     pub async fn get_approval(
         &self,
@@ -1615,7 +1615,7 @@ impl Db {
 
     /// Fetch an approval by its already-hashed token (no re-hashing).
     ///
-    /// Scope: any community scope (lookup by token hash).
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval_by_stored_hash", system = "postgresql")]
     pub async fn get_approval_by_stored_hash(
         &self,
@@ -1628,7 +1628,7 @@ impl Db {
 
     /// Fetch all approvals for a workflow run.
     ///
-    /// Scope: any community scope (lookup by workflow and run id).
+    /// Scope: any community scope (cross-scope lookup by workflow and run id).
     #[datastore_span(name = "get_run_approvals", system = "postgresql")]
     pub async fn get_run_approvals(
         &self,
@@ -1642,7 +1642,7 @@ impl Db {
 
     /// Update an approval's status.
     ///
-    /// Scope: any community scope (lookup by token hash).
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval", system = "postgresql")]
     pub async fn update_approval(
         &self,
@@ -1666,7 +1666,7 @@ impl Db {
 
     /// Update an approval by its already-hashed token (no re-hashing).
     ///
-    /// Scope: any community scope (lookup by token hash).
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval_by_stored_hash", system = "postgresql")]
     pub async fn update_approval_by_stored_hash(
         &self,
@@ -1696,6 +1696,8 @@ impl Db {
     ///
     /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
     /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]).
     #[datastore_span(name = "create_workflow", system = "postgresql")]
     pub async fn create_workflow(
         &self,
@@ -1722,6 +1724,8 @@ impl Db {
     ///
     /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
     /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]).
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
     pub async fn upsert_workflow(
         &self,
@@ -1748,7 +1752,7 @@ impl Db {
 
     /// Fetch a single workflow by ID, scoped to its community.
     ///
-    /// Scope: any community scope (lookup by workflow id). The caller passes
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
     /// the workflow's [`Scope::Channel`] when it knows it, else
     /// [`Scope::Home`].
     #[datastore_span(name = "get_workflow", system = "postgresql")]
@@ -1810,7 +1814,7 @@ impl Db {
     /// is keyed `(community_id, id)`, so the claim must bind both to avoid
     /// fanning across communities that share the workflow UUID.
     ///
-    /// Scope: any community scope (lookup by workflow id). The caller passes
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
     /// the workflow's [`Scope::Channel`] when it has one, else
     /// [`Scope::Home`].
     #[datastore_span(name = "claim_scheduled_workflow_fire", system = "postgresql")]
@@ -1832,7 +1836,7 @@ impl Db {
 
     /// Fetch the latest claimed schedule instant for interval trigger anchoring.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "latest_scheduled_workflow_fire", system = "postgresql")]
     pub async fn latest_scheduled_workflow_fire(
         &self,
@@ -1845,7 +1849,7 @@ impl Db {
 
     /// Attach the workflow run id created from a won scheduled-fire claim.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "attach_scheduled_workflow_run", system = "postgresql")]
     pub async fn attach_scheduled_workflow_run(
         &self,
@@ -1880,7 +1884,7 @@ impl Db {
 
     /// Update a workflow's name, definition, and hash.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow", system = "postgresql")]
     pub async fn update_workflow(
         &self,
@@ -1904,7 +1908,7 @@ impl Db {
 
     /// Update a workflow's status.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow_status", system = "postgresql")]
     pub async fn update_workflow_status(
         &self,
@@ -1918,7 +1922,7 @@ impl Db {
 
     /// Enable or disable a workflow.
     ///
-    /// Scope: any community scope (lookup by workflow id).
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "set_workflow_enabled", system = "postgresql")]
     pub async fn set_workflow_enabled(&self, scope: Scope, id: Uuid, enabled: bool) -> Result<()> {
         let community_id = scope.community_key()?;
@@ -1948,7 +1952,7 @@ impl Db {
     /// Find a workflow by owner pubkey and name within a community. Used for
     /// NIP-09 a-tag deletion where the d-tag is the workflow name (not UUID).
     ///
-    /// Scope: any community scope (lookup by owner and name; the workflow's
+    /// Scope: any community scope (cross-scope lookup by owner and name; the workflow's
     /// channel is not known yet). The caller passes [`Scope::Home`].
     #[datastore_span(name = "find_workflow_by_owner_and_name", system = "postgresql")]
     pub async fn find_workflow_by_owner_and_name(

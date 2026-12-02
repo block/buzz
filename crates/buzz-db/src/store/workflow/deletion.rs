@@ -28,7 +28,9 @@ impl Db {
     /// No tombstone is retained: clients may intentionally publish backdated definitions.
     ///
     /// Scope: any community scope (lookup by owner and `d` tag; the workflow's
-    /// channel is not known yet). The caller passes [`Scope::Home`].
+    /// channel is not known yet). The caller passes [`Scope::Home`]. A
+    /// cross-scope write: it deletes the workflow and its runs, approvals and
+    /// scheduled fires in whatever channel the workflow is.
     #[datastore_span(name = "delete_workflow_by_coordinate", system = "postgresql")]
     pub async fn delete_workflow_by_coordinate(
         &self,
@@ -54,7 +56,9 @@ impl Db {
     ///
     /// Scope: any community scope. The deletion request is a channel-less
     /// event and the workflow's channel is not known yet, so the caller
-    /// passes [`Scope::Home`].
+    /// passes [`Scope::Home`]. A cross-scope write: it deletes the workflow in
+    /// whatever channel it is, and writes one mention row per p-tagged user
+    /// ([`Scope::User`]).
     pub async fn insert_workflow_deletion(
         &self,
         scope: Scope,
