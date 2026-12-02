@@ -65,7 +65,7 @@ async fn role(
 /// change the setting, and a relay admin cannot make it a default channel. Turned
 /// off by its owner, the usual open-channel rules return.
 /// Mutation: drop `restricted` for `admin_adds`, the kind:9021 refusal, the
-/// `decide_member_put` rule, the
+/// `decide_member_put` rule or its non-member no-op guard, the
 /// non-member post rule, `admin_adds` from the privileged kind:9002 tags, or
 /// the `auto_join` refusal → RED.
 #[tokio::test]
@@ -114,6 +114,20 @@ async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
         "a non-member must not post where they could not join"
     );
     let outsider_hex = outsider.public_key().to_hex();
+    // Naming an existing member changes nothing, but a non-member still
+    // writes nothing here.
+    let member_hex = member.public_key().to_hex();
+    let refused = send(
+        &state,
+        &tenant,
+        &outsider,
+        9000,
+        channel_id,
+        &[&["p", &member_hex]],
+    )
+    .await
+    .expect_err("non-member no-op add");
+    assert!(refused.contains("only owners and admins"), "{refused}");
     let refused = send(
         &state,
         &tenant,

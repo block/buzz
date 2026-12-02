@@ -330,12 +330,14 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
         return Err(MemberPutDenial::NotAMember);
     }
     if put.admin_adds && !actor_elevated {
-        // A put that leaves an active member's role as it is stays
-        // idempotent; anything else is an admission or a role change.
-        let unchanged = put.target_role.is_some_and(|current| {
-            put.requested
-                .is_none_or(|requested| requested.as_str() == current)
-        });
+        // A member's put that leaves an active member's role as it is stays
+        // idempotent; anything else is an admission or a role change. A
+        // non-member writes nothing here, as `non_member_may_post` says.
+        let unchanged = put.actor_role.is_some()
+            && put.target_role.is_some_and(|current| {
+                put.requested
+                    .is_none_or(|requested| requested.as_str() == current)
+            });
         if !unchanged {
             return Err(MemberPutDenial::AdminOnlyAdds);
         }
@@ -359,7 +361,7 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
     if !put.target_is_actor {
         let may_add = match put.actor_role {
             Some(role) => role.can_post(),
-            None => put.join_role == ChannelJoinRole::Member,
+            None => !put.admin_adds && put.join_role == ChannelJoinRole::Member,
         };
         if !may_add {
             return Err(MemberPutDenial::GuestCannotAdd);
@@ -923,8 +925,11 @@ mod tests {
             // A non-member joining an open channel, with or without a role tag.
             (false, None, true, None, None, denied),
             (false, None, true, None, Some(Guest), denied),
-            // A non-member adding someone else to an open channel.
+            // A non-member adding someone else to an open channel, or naming
+            // an active member with or without their current role.
             (false, None, false, None, None, denied),
+            (false, None, false, Some("member"), None, denied),
+            (false, None, false, Some("member"), Some(Member), denied),
             // Members, bots and guests adding someone new.
             (false, Some(Member), false, None, None, denied),
             (true, Some(Member), false, None, Some(Guest), denied),

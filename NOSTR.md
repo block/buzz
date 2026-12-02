@@ -214,8 +214,8 @@ setting is `admin_adds` on the channel, off by default.
   before the event is stored, as on kind:9002.
 - While it is on, a kind:9000 from anyone but an owner or admin is refused
   (`only owners and admins can add people to this channel`) if it would add
-  someone or change a role. One that leaves an active member's role as it
-  is still succeeds, as before. kind:9021 is refused with `restricted:` and
+  someone or change a role. One from a member that leaves an active
+  member's role as it is still succeeds, as before. kind:9021 is refused with `restricted:` and
   the same message.
 - It stacks on top of the other rules: `visibility`, `join_role` and each
   agent's `channel_add_policy` still apply to an owner's or admin's add.
@@ -223,7 +223,8 @@ setting is `admin_adds` on the channel, off by default.
   could not join it. A private ephemeral huddle with it on does not
   auto-add members of its parent channel either.
 - Such a channel cannot be a [default channel](#default-channels): a
-  kind:9002 that would leave both `auto_join` and `admin_adds` on is refused.
+  kind:9002 that sets `auto_join` to `true` while `admin_adds` is on, or is
+  turned on in the same event, is refused.
   Turning `admin_adds` on in a default channel is allowed and keeps the
   stored `auto_join` value, but the relay stops joining new members to it
   and kind:39000 drops the `auto_join` tag until `admin_adds` is off again.
@@ -266,7 +267,7 @@ one the relay joins every new community member into. The setting is
   value in place; to take a private channel out of the defaults, clear the
   flag before making it private or once it is open again.
 - kind:39000 carries a bare `["auto_join"]` tag only while the setting is
-  effective: set, open and unarchived. What the event says is what the relay
+  effective: set, open, unarchived and without `admin_adds`. What the event says is what the relay
   does, so a client never has to combine the flag with the access flags.
 - Nothing is a default channel until someone asks for it: new channels and
   existing channels start with `auto_join` off. `buzz channels update
@@ -318,7 +319,7 @@ All discovery events include a `d` tag set to the channel UUID (NIP-29 addressab
 
 | Kind | Tags | Content |
 |------|------|---------|
-| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, `join_role=guest`, and `admin_adds`); `closed` (private channels, and `admin_adds`); `unlisted` (unlisted channels); `admin_adds` (see [Admin-only adds](#admin-only-adds)); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
+| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, `join_role=guest`, and `admin_adds`); `closed` (private channels, and `admin_adds`); `unlisted` (unlisted channels); `admin_adds` (see [Admin-only adds](#admin-only-adds)); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on and without `admin_adds`, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
 | **39001** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags with role label (`owner`, `admin`) | Admin list |
 | **39002** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags for all members | Member list |
 

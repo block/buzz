@@ -494,9 +494,6 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
 
-/// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
-/// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
-/// had.
 /// Names of the starter channels that released desktop and mobile apps join
 /// every invitee into by kind:9021, matching by name.
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
@@ -527,6 +524,9 @@ fn admin_adds_strands_starter(
         && STARTER_CHANNEL_NAMES.contains(&name.as_str())
 }
 
+/// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
+/// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
+/// had.
 fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
     match (&error, name) {
         (sqlx::Error::Database(db), Some(name)) if db.constraint() == Some(LISTED_NAME_INDEX) => {
