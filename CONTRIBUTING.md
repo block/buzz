@@ -210,8 +210,12 @@ locations and the local Docker volumes. It does not touch the installed app's
 just test-unit
 ```
 
-Unit tests are self-contained and run without Docker. They cover event
-parsing, filter matching, auth logic, workflow YAML parsing, and more.
+Unit tests are self-contained and run without Docker. `just test-unit` runs
+`cargo nextest run --workspace --profile unit-ci` (defined in
+`.config/nextest.toml`), so any new non-ignored `#[test]` in the root workspace
+runs in CI automatically. Tests that require PostgreSQL or external services
+must be marked `#[ignore]` and follow the `postgres_tests` / `postgres_*`
+naming convention.
 
 ### Integration Tests (requires running infrastructure)
 

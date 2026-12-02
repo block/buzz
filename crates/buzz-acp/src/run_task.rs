@@ -213,6 +213,10 @@ pub(crate) async fn run() -> i32 {
         }
     };
     let config = runtime.config();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "existing default client; move to Client::builder() with timeouts"
+    )]
     let rest = crate::relay::RestClient {
         http: reqwest::Client::new(),
         base_url: crate::relay::relay_ws_to_http(&config.relay_url),
