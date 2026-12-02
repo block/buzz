@@ -2,10 +2,10 @@
 use crate::config::RelayScheme;
 use crate::filter::CompileError;
 use crate::relay_ws::RelaySession;
-use crate::signer::{MessageSigner, SignerError};
+use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::subscription_artifact::{self, tag, Rule, RuleError};
 use buzz_ws_client::{RelayMessage, WsClientError};
-use nostr::{Event, EventId, NostrSigner, PublicKey};
+use nostr::{Event, EventId, PublicKey};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -171,11 +171,6 @@ impl Snapshot {
     }
 }
 
-enum SessionSigner {
-    Local(Arc<dyn NostrSigner>),
-    Remote(crate::remote_signer::RemoteSigner),
-}
-
 impl ChannelSubscriptions {
     /// Construct a source. A relay socket is opened lazily on the first lookup.
     pub fn new(scheme: RelayScheme, signer: Arc<dyn MessageSigner>) -> Self {
@@ -202,34 +197,16 @@ impl SubscriptionSource for ChannelSubscriptions {
     async fn snapshot(
         &self,
         host: &str,
-        integration: Uuid,
+        _integration: Uuid,
         bound_agent: Option<PublicKey>,
     ) -> Result<Snapshot, SignerError> {
-        let (signer, agent) = match (self.signer.remote(), bound_agent) {
-            (Some(remote), Some(agent)) => (SessionSigner::Remote(remote.clone()), agent),
-            _ => {
-                let signer = self
-                    .signer
-                    .signer_for_integration(host, integration)
-                    .await?;
-                let agent = signer
-                    .get_public_key()
-                    .await
-                    .map_err(|e| SignerError::Unavailable(e.to_string()))?;
-                if bound_agent.is_some_and(|bound| bound != agent) {
-                    return Err(SignerError::Unconfigured(
-                        "signer does not match the registered source-agent".into(),
-                    ));
-                }
-                (SessionSigner::Local(signer), agent)
-            }
-        };
+        let (signer, agent) = self.signer.poster(bound_agent).await?;
         let mut receiver = {
             let mut sessions = self.sessions.lock().await;
             let key = SessionKey {
                 community: host.to_owned(),
                 agent,
-                remote: matches!(signer, SessionSigner::Remote(_)),
+                remote: matches!(signer, Identity::Remote { .. }),
             };
             if sessions
                 .get(&key)
@@ -277,7 +254,7 @@ impl SubscriptionSource for ChannelSubscriptions {
 
 async fn run_until_idle(
     url: String,
-    signer: SessionSigner,
+    signer: Identity,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
     mut activity: watch::Receiver<Instant>,
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
@@ -311,7 +288,7 @@ async fn run_until_idle(
 
 async fn supervise(
     url: String,
-    signer: SessionSigner,
+    signer: Identity,
     agent: PublicKey,
     sender: watch::Sender<Option<Arc<RuleSet>>>,
 ) {
@@ -354,14 +331,14 @@ fn jitter(cap_ms: u64) -> Duration {
 
 async fn sync_session(
     url: &str,
-    signer: &SessionSigner,
+    signer: &Identity,
     agent: PublicKey,
     sender: &watch::Sender<Option<Arc<RuleSet>>>,
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), WsClientError> {
     let mut relay = match signer {
-        SessionSigner::Local(s) => RelaySession::connect(url, s, None).await?,
-        SessionSigner::Remote(remote) => remote.session(url, agent).await?,
+        Identity::Local(s) => RelaySession::connect(url, s, None).await?,
+        Identity::Remote { custodian, agent } => custodian.session(url, *agent).await?,
     };
     let (channels, mut rules) = timeout(SYNC_TIMEOUT, initial_sync(&mut relay, agent))
         .await
@@ -623,7 +600,7 @@ mod tests {
     use super::fixtures::test_head;
     use super::*;
     use crate::{fanout::BUDGET, filter::Delivery};
-    use nostr::{EventBuilder, Keys, Kind, Tag};
+    use nostr::{EventBuilder, Keys, Kind, NostrSigner, Tag};
 
     #[tokio::test]
     async fn heads_replace_cached_filters_and_invalid_heads_do_not_keep_old_rules() {
@@ -821,7 +798,7 @@ mod tests {
             Duration::from_secs(1),
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                SessionSigner::Local(signer),
+                Identity::Local(signer),
                 sender,
                 activity_rx,
                 sessions,
@@ -875,7 +852,7 @@ mod tests {
             start_rx.await.unwrap();
             run_until_idle(
                 "ws://127.0.0.1:1".into(),
-                SessionSigner::Local(signer),
+                Identity::Local(signer),
                 sender,
                 activity_rx,
                 task_sessions,
