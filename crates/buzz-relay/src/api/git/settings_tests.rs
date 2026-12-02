@@ -3749,6 +3749,176 @@ mod external_infra {
         serving.finish().await.unwrap();
     }
 
+    /// A land that needs a wildcard grant waits behind that grant's held
+    /// revocation, then decides on the committed revocation: it is refused,
+    /// the head stays put, and nothing records it as landed.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_land_waiting_on_a_wildcard_revocation_is_refused() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                f.tenant.community(),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        f.state
+            .db
+            .remove_member(
+                f.tenant.community(),
+                f.channel,
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        f.floor().await;
+        let _ = f.snapshot().await;
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let hydrate = || async {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &f.owner.public_key().to_hex(),
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let landed = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 \
+                 AND action = 'git_landed' AND object_id = $2",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            n
+        };
+        let grant = super::super::super::authority::test_grants::give(
+            &f.pool,
+            f.tenant.community(),
+            f.owner.public_key().as_bytes(),
+            agent.public_key().as_bytes(),
+            None,
+            "push",
+            Some(600),
+        )
+        .await;
+        let (push, parent) = hydrate().await;
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/granted", "refs/heads/main"],
+        )
+        .await;
+        assert_eq!(
+            f.land_push_as(&agent, &push, &parent).await,
+            Verdict::Landed,
+            "the wildcard grant alone permits the push"
+        );
+
+        let (push, parent) = hydrate().await;
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/revoked", "refs/heads/main"],
+        )
+        .await;
+        let (before, receipts) = (
+            f.state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap(),
+            landed().await,
+        );
+        let mut revoking = f
+            .state
+            .db
+            .begin_event_write_transaction(f.tenant.community())
+            .await
+            .unwrap();
+        let revoke = buzz_core::governance::revoke_command_builder(
+            *f.tenant.community().as_uuid(),
+            &buzz_core::governance::GrantScope::Community,
+            &grant,
+        )
+        .unwrap()
+        .sign_with_keys(&f.owner)
+        .unwrap();
+        let outcome = buzz_db::git_grants::prepare_command(
+            &mut revoking,
+            &revoke,
+            !f.state.config.require_relay_membership,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                buzz_db::git_grants::GrantOutcome::Revoked { replay: false, .. }
+            ),
+            "{outcome:?}"
+        );
+        let land = f.land_push_as(&agent, &push, &parent);
+        tokio::pin!(land);
+        // The shared synchronization point: the land's backend is blocked on
+        // the community fence the revocation holds.
+        let blocked = async {
+            loop {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                )
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+                if n > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            v = &mut land => panic!("the land passed the held revocation: {v:?}"),
+            r = tokio::time::timeout(std::time::Duration::from_secs(30), blocked) => {
+                r.expect("the land waits on the revocation's fence")
+            }
+        }
+        revoking.commit().await.unwrap();
+        let v = tokio::time::timeout(std::time::Duration::from_secs(30), land)
+            .await
+            .expect("the land decides once the revocation commits");
+        assert!(
+            matches!(v, Verdict::Refused(_)),
+            "revoked while waiting: {v:?}"
+        );
+        assert_eq!(
+            f.state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap(),
+            before,
+            "the head stays put"
+        );
+        assert_eq!(landed().await, receipts, "no receipt for the refused push");
+    }
+
     /// With no floor to bound it, a manage grant can be unbounded. A direct
     /// member's change that membership permits is still credited to
     /// membership; only a change that needs the grant is credited to it.
