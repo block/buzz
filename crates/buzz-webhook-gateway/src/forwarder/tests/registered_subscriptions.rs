@@ -10,12 +10,9 @@ struct SelectedSigner {
 
 #[async_trait]
 impl MessageSigner for SelectedSigner {
-    async fn signer_for(
-        &self,
-        target: &SigningTarget<'_>,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        assert_eq!(target.source_agent, Some(self.expected));
-        Ok(Arc::new(self.key.clone()))
+    async fn identity(&self, bound_agent: Option<PublicKey>) -> Result<Identity, SignerError> {
+        assert_eq!(bound_agent, Some(self.expected));
+        Ok(Identity::Local(Arc::new(self.key.clone())))
     }
 }
 
