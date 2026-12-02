@@ -3875,16 +3875,19 @@ mod external_infra {
             ),
             "{outcome:?}"
         );
+        let revoker = revoking.backend_pid().await.unwrap();
         let land = f.land_push_as(&agent, &push, &parent);
         tokio::pin!(land);
-        // The shared synchronization point: the land's backend is blocked on
-        // the community fence the revocation holds.
+        // The shared synchronization point: a backend is blocked on an
+        // advisory lock that this revocation holds.
         let blocked = async {
             loop {
                 let n: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                     AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                     AND wait_event_type = 'Lock' AND wait_event = 'advisory' \
+                     AND $1 = ANY(pg_blocking_pids(pid))",
                 )
+                .bind(revoker)
                 .fetch_one(&f.pool)
                 .await
                 .unwrap();

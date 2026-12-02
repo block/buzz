@@ -159,6 +159,15 @@ impl AdmittedTx {
         &mut self.tx
     }
 
+    /// This transaction's server process ID. Tests only: needs the
+    /// `test-support` feature outside this crate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn backend_pid(&mut self) -> Result<i32> {
+        Ok(sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *self.tx)
+            .await?)
+    }
+
     /// Record that an event committed with this transaction belongs to
     /// `channel_id`, so [`AdmittedTx::commit`] refreshes the channel's TTL.
     pub(crate) fn record_channel_event(&mut self, channel_id: Option<Uuid>, kind: i32) {
