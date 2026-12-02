@@ -18,10 +18,13 @@ final class NativeAttachmentPopoverViewController:
   }
 
   private let channel: FlutterMethodChannel
+  private let composerBounds: CGRect
+  private static let expandedGutter: CGFloat = 12
   private let expandedWidth: CGFloat
   private let maximumMenuHeight: CGFloat
   private let expandedHeight = NativeAttachmentMenuLayout.maximumHeight
   private let contentHost = UIView()
+  private let glassView = UIVisualEffectView()
   private let cameraSession = AVCaptureSession()
   private let cameraOutput = AVCapturePhotoOutput()
   private let cameraQueue = DispatchQueue(
@@ -48,6 +51,8 @@ final class NativeAttachmentPopoverViewController:
   private var activeCameraCaptureID: Int64?
   private var isFinishing = false
   private var didNotifyDismissal = false
+  private var restoreMenuCorners: [() -> Void] = []
+  private var menuMargins: UIEdgeInsets?
   private var keyboardDismissalOffset: CGFloat = 0
   var menuStackHeightConstraint: NSLayoutConstraint?
 
@@ -63,9 +68,11 @@ final class NativeAttachmentPopoverViewController:
   init(
     channel: FlutterMethodChannel,
     expandedWidth: CGFloat,
+    composerBounds: CGRect = .zero,
     maximumMenuHeight: CGFloat = NativeAttachmentMenuLayout.maximumHeight
   ) {
     self.channel = channel
+    self.composerBounds = composerBounds
     self.expandedWidth = expandedWidth
     self.maximumMenuHeight = maximumMenuHeight
     super.init(nibName: nil, bundle: nil)
@@ -83,19 +90,11 @@ final class NativeAttachmentPopoverViewController:
   override func viewDidLoad() {
     super.viewDidLoad()
     view.backgroundColor = .clear
-    view.layer.cornerRadius = NativeAttachmentPopoverStyle.cornerRadius
-    view.layer.cornerCurve = .continuous
-    view.layer.borderColor = UIColor.black.withAlphaComponent(0.04).cgColor
-    view.layer.borderWidth = NativeAttachmentPopoverStyle.borderWidth
-    view.layer.shadowColor = UIColor.black.cgColor
-    view.layer.shadowOpacity = NativeAttachmentPopoverStyle.shadowOpacity
-    view.layer.shadowRadius = NativeAttachmentPopoverStyle.shadowRadius
-    view.layer.shadowOffset = NativeAttachmentPopoverStyle.shadowOffset
-    view.clipsToBounds = false
-
     let glassEffect = UIGlassEffect(style: .regular)
     glassEffect.isInteractive = true
-    let glassView = UIVisualEffectView(effect: glassEffect)
+    // UIKit already supplies the compact menu background.
+    glassView.alpha = 0
+    glassView.effect = glassEffect
     glassView.translatesAutoresizingMaskIntoConstraints = false
     glassView.layer.cornerRadius = NativeAttachmentPopoverStyle.cornerRadius
     glassView.layer.cornerCurve = .continuous
@@ -124,11 +123,6 @@ final class NativeAttachmentPopoverViewController:
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    view.layer.shadowPath =
-      UIBezierPath(
-        roundedRect: view.bounds,
-        cornerRadius: NativeAttachmentPopoverStyle.cornerRadius
-      ).cgPath
     cameraPreviewLayer?.frame = cameraPreviewView?.bounds ?? .zero
   }
 
@@ -322,7 +316,8 @@ final class NativeAttachmentPopoverViewController:
         keyboardDismissalOffset,
         NativeAttachmentExpandedSurfaceBehavior.keyboardOverlap(
           containerBounds: sourceHost.bounds,
-          keyboardLayoutFrame: sourceHost.keyboardLayoutGuide.layoutFrame
+          keyboardLayoutFrame: sourceHost.keyboardLayoutGuide.layoutFrame,
+          safeAreaBottom: sourceHost.safeAreaInsets.bottom
         )
       )
     }
@@ -378,14 +373,69 @@ final class NativeAttachmentPopoverViewController:
       options: [.beginFromCurrentState, .allowUserInteraction]
     ) {
       self.preferredContentSize = targetSize
-      if let popover = self.popoverPresentationController,
-        let sourceView = popover.sourceView
-      {
+      if let popover = self.popoverPresentationController {
+        let extraWidth = isExpanding ? self.expandedWidth - self.composerBounds.width : 0
+        let panelBounds = self.composerBounds.insetBy(dx: -extraWidth / 2, dy: 0)
+        var verticalOffset = self.keyboardDismissalOffset
+        if let anchor = popover.sourceView, let host = anchor.superview {
+          let original = self.menuMargins ?? popover.popoverLayoutMargins
+          self.menuMargins = original
+          var margins = original
+          margins.left -= extraWidth / 2
+          margins.right -= extraWidth / 2
+          if isExpanding {
+            let viewport = host.window.map { host.convert($0.bounds, from: $0) } ?? host.bounds
+            let targetBottom = viewport.maxY - Self.expandedGutter
+            margins.bottom = host.bounds.maxY - targetBottom - host.safeAreaInsets.bottom
+            verticalOffset = targetBottom - anchor.convert(panelBounds, to: host).maxY
+          }
+          popover.popoverLayoutMargins = margins
+        }
         popover.sourceRect = NativeAttachmentPopoverAnchorLayout.sourceRect(
-          anchorBounds: sourceView.bounds,
-          keyboardDismissalOffset: self.keyboardDismissalOffset,
-          isExpanded: isExpanding
+          composerBounds: panelBounds, panelWidth: targetSize.width,
+          keyboardDismissalOffset: verticalOffset
         )
+      }
+      self.glassView.alpha = isExpanding ? 1 : 0
+      if isExpanding, let container = self.popoverPresentationController?.containerView {
+        // Resolve UIKit's destination geometry in this animation transaction.
+        // The presentation layers then travel straight to the corrected frame.
+        container.setNeedsLayout()
+        container.layoutIfNeeded()
+        self.alignExpandedPanelToWindow()
+        container.layoutIfNeeded()
+      }
+      if isExpanding {
+        let radius = self.expandedCornerRadius(for: targetSize)
+        let corners = UICornerConfiguration.uniformCorners(radius: .fixed(radius))
+        nextView.cornerConfiguration = corners
+        nextView.clipsToBounds = true
+        var panelViews = [self.view!, self.glassView, self.contentHost]
+        var wrapper = self.view.superview
+        while let current = wrapper, current !== self.presentationController?.containerView,
+          current.bounds.size == self.view.bounds.size {
+          panelViews.append(current)
+          wrapper = current.superview
+        }
+        // Presentation wrappers can each start with different UIKit defaults.
+        // Restore those exact values when the picker shrinks back to the menu.
+        if self.restoreMenuCorners.isEmpty {
+          self.restoreMenuCorners = panelViews.map { panel in
+            let original = panel.cornerConfiguration
+            let clipped = panel.clipsToBounds
+            return { [weak panel] in
+              panel?.cornerConfiguration = original
+              panel?.clipsToBounds = clipped
+            }
+          }
+        }
+        for panel in panelViews {
+          panel.cornerConfiguration = corners
+          panel.clipsToBounds = true
+        }
+      } else {
+        self.restoreMenuCorners.forEach { $0() }
+        self.restoreMenuCorners.removeAll()
       }
       previousView?.alpha = 0
       nextView.alpha = 1
@@ -401,6 +451,39 @@ final class NativeAttachmentPopoverViewController:
       ])
       completion?()
     }
+  }
+
+  private func expandedCornerRadius(for size: CGSize) -> CGFloat {
+    let minimum = NativeAttachmentPopoverStyle.cornerRadius
+    guard let window = popoverPresentationController?.sourceView?.window else { return minimum }
+
+    // The popover supplies its own corner container. Resolve the radius in the
+    // presenting window at the destination inset to follow the display instead.
+    let anchor = popoverPresentationController?.sourceView
+    let centerX = anchor?.convert(composerBounds, to: window).midX ?? window.bounds.midX
+    let reference = UIView(frame: CGRect(
+      x: centerX - size.width / 2,
+      y: window.bounds.maxY - Self.expandedGutter - size.height,
+      width: size.width, height: size.height
+    ))
+    reference.isUserInteractionEnabled = false
+    reference.accessibilityElementsHidden = true
+    reference.cornerConfiguration = .uniformCorners(radius: .containerConcentric(minimum: minimum))
+    window.addSubview(reference)
+    defer { reference.removeFromSuperview() }
+    reference.layoutIfNeeded()
+    return reference.effectiveRadius(corner: .bottomLeft)
+  }
+
+  private func alignExpandedPanelToWindow() {
+    guard let popover = popoverPresentationController,
+      let window = popover.sourceView?.window else { return }
+    let frame = view.convert(view.bounds, to: window)
+    let adjustment = window.bounds.maxY - Self.expandedGutter - frame.maxY
+    guard abs(adjustment) > 1 / window.screen.scale else { return }
+    popover.popoverLayoutMargins.bottom -= adjustment
+    popover.sourceRect = popover.sourceRect.offsetBy(dx: 0, dy: adjustment)
+    popover.containerView?.setNeedsLayout()
   }
 
   private func makeCameraCaptureButton() -> UIButton {
@@ -444,13 +527,14 @@ final class NativeAttachmentPopoverViewController:
     var constraints = [
       leading.leadingAnchor.constraint(
         equalTo: container.leadingAnchor,
-        constant: 12
+        constant: 24
       ),
       leading.bottomAnchor.constraint(
         equalTo: container.bottomAnchor,
-        constant: -12
+        constant: -24
       ),
-      leading.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+      leading.widthAnchor.constraint(equalToConstant: 44),
+      leading.heightAnchor.constraint(equalToConstant: 44),
     ]
 
     if let center {
@@ -460,10 +544,7 @@ final class NativeAttachmentPopoverViewController:
         center.centerXAnchor.constraint(equalTo: container.centerXAnchor)
       )
       constraints.append(
-        center.bottomAnchor.constraint(
-          equalTo: container.bottomAnchor,
-          constant: -12
-        )
+        center.centerYAnchor.constraint(equalTo: leading.centerYAnchor)
       )
     }
     if let trailing {
@@ -472,14 +553,11 @@ final class NativeAttachmentPopoverViewController:
       constraints.append(
         trailing.trailingAnchor.constraint(
           equalTo: container.trailingAnchor,
-          constant: -12
+          constant: -24
         )
       )
       constraints.append(
-        trailing.bottomAnchor.constraint(
-          equalTo: container.bottomAnchor,
-          constant: -12
-        )
+        trailing.centerYAnchor.constraint(equalTo: leading.centerYAnchor)
       )
       constraints.append(
         trailing.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)

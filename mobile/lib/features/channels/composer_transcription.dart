@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import '../../shared/theme/message_typography.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../shared/transcription/private_transcript_storage.dart';
@@ -73,6 +75,50 @@ final _pendingStopsProvider = Provider(
 );
 final _cleanupOperationsProvider = Provider((ref) => <String, Future<void>>{});
 const _pendingSourcePrefix = 'pending-source:';
+
+class ComposerTranscribingLabel extends StatelessWidget {
+  const ComposerTranscribingLabel({super.key, this.onDismiss});
+  final VoidCallback? onDismiss;
+  static const label = 'Transcribing';
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    onDismiss: onDismiss,
+    child: Stack(
+      alignment: Alignment.center,
+      children: [
+        const SizedBox(
+          width: double.infinity,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: 48,
+              vertical: messageBubbleVerticalInset,
+            ),
+            child: Text(
+              label,
+              style: messageBodyTextStyle,
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+        if (onDismiss != null)
+          Positioned(
+            right: 2,
+            top: 0,
+            bottom: 0,
+            width: 44,
+            child: IconButton(
+              tooltip: 'Discard transcription',
+              padding: EdgeInsets.zero,
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close, size: 20),
+            ),
+          ),
+      ],
+    ),
+  );
+}
 
 /// Recognition owns only a local recording; it never publishes a message.
 ComposerTranscription useComposerTranscription({
@@ -349,9 +395,7 @@ ComposerTranscription useComposerTranscription({
             .timeout(const Duration(seconds: 65));
         if (!current(ticket)) return;
         if (text.trim().isEmpty) {
-          throw StateError(
-            'No speech recognized. Retry or discard the recording.',
-          );
+          throw StateError('No speech detected.');
         }
         insert.value(text.trim(), path);
       }
@@ -417,40 +461,64 @@ ComposerTranscription useComposerTranscription({
   }
 
   return ComposerTranscription(
-    busy.value || savedPath.value != null
+    busy.value &&
+            !discarding.value &&
+            defaultTargetPlatform == TargetPlatform.iOS
+        ? ComposerTranscribingLabel(onDismiss: retaining.value ? null : discard)
+        : busy.value || savedPath.value != null
         ? Semantics(
             liveRegion: true,
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Discard recording',
-                  onPressed: retaining.value || discarding.value
-                      ? null
-                      : discard,
-                  icon: const Icon(Icons.close),
-                ),
-                Expanded(
-                  child: Text(
-                    discarding.value
-                        ? 'Discarding…'
-                        : busy.value
-                        ? 'Transcribing…'
-                        : error.value ?? 'Recording saved.',
-                  ),
-                ),
-                if (busy.value)
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: BuzzLoadingIndicator(
-                      size: 20,
-                      semanticLabel: discarding.value
-                          ? 'Discarding'
-                          : 'Transcribing',
+            child: Padding(
+              padding: const EdgeInsets.all(6),
+              child: Row(
+                children: [
+                  SizedBox.square(
+                    dimension: 36,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      tooltip: 'Discard recording',
+                      onPressed: retaining.value || discarding.value
+                          ? null
+                          : discard,
+                      icon: const Icon(Icons.close, size: 22),
                     ),
-                  )
-                else
-                  TextButton(onPressed: transcribe, child: const Text('Retry')),
-              ],
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      discarding.value
+                          ? 'Discarding…'
+                          : busy.value
+                          ? 'Transcribing…'
+                          : error.value ?? 'Recording saved.',
+                    ),
+                  ),
+                  if (busy.value)
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: BuzzLoadingIndicator(
+                        size: 20,
+                        semanticLabel: discarding.value
+                            ? 'Discarding'
+                            : 'Transcribing',
+                      ),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: FilledButton(
+                        onPressed: transcribe,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 36),
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: const StadiumBorder(),
+                        ),
+                        child: const Text('Retry'),
+                      ),
+                    ),
+                ],
+              ),
             ),
           )
         : null,

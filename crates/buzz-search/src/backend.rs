@@ -1,5 +1,5 @@
 //! Which engine answers a message search, chosen for the whole relay by the
-//! `search.backend` flag, and the shadow comparison between the two.
+//! `buzz.relay.search.backend` flag, and the shadow comparison between the two.
 //!
 //! | Flag value | Setting | Who serves | OpenSearch |
 //! |---|---|---|---|
@@ -36,8 +36,8 @@ use crate::opensearch::SearchIndex;
 use crate::{SearchError, SearchMode, SearchQuery, SearchResult};
 
 /// Integer flag choosing the search backend for the relay; see the module
-/// docs. Environment form: `BUZZ_FEATURE_FLAG_SEARCH_BACKEND`.
-pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("search.backend", 0);
+/// docs. Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND`.
+pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search.backend", 0);
 
 /// Longest a shadow OpenSearch query may run before it is abandoned and
 /// counted as a timeout.
@@ -50,7 +50,7 @@ pub const SHADOW_MAX_IN_FLIGHT: usize = 32;
 /// How many top hits the shadow overlap compares.
 pub const OVERLAP_TOP: usize = 10;
 
-/// What the relay's `search.backend` value asks for.
+/// What the relay's `buzz.relay.search.backend` value asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSetting {
     /// Postgres serves; OpenSearch is not queried (0, and unknown values).

@@ -829,9 +829,9 @@ class _MessageList extends HookConsumerWidget {
         alignment: Alignment.bottomCenter,
         child: Padding(
           padding: EdgeInsets.fromLTRB(
-            Grid.gutter,
+            messageListHorizontalGutter,
             0,
-            Grid.gutter,
+            messageListHorizontalGutter,
             composerBottomInset,
           ),
           child: _aboveHiddenHistory(
@@ -929,8 +929,8 @@ class _MessageList extends HookConsumerWidget {
               itemPositionsListener: itemPositionsListener,
               reverse: true,
               padding: EdgeInsets.only(
-                left: Grid.gutter,
-                right: Grid.gutter,
+                left: messageListHorizontalGutter,
+                right: messageListHorizontalGutter,
                 top: _conversationHeaderHeight(
                   context,
                   titleContentHeight: appBarTitleContentHeight,
