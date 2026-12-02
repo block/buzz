@@ -142,6 +142,106 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn artifact_summaries_use_current_revisions_and_channel_access() {
+    let f = Fixture::new().await;
+    let task_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let task = f.revision(task_id, "create", None);
+    let doc = EventBuilder::new(Kind::Custom(45010), "a private document body")
+        .tags([
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &doc_id.to_string()]).unwrap(),
+            Tag::parse(["h", &f.private.to_string()]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["op", "create"]).unwrap(),
+            Tag::parse(["title", "A document"]).unwrap(),
+            Tag::parse(["preview", "A short excerpt"]).unwrap(),
+        ])
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    f.publish(&task).await;
+    f.publish(&doc).await;
+
+    let query = json!({"artifact":"head","#h":[f.home,f.private],"#d":[task_id,doc_id],"limit":2});
+    let filter = json!([{"artifact":"summary","query":query}]);
+    let (status, body) = f.request("/query", filter.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let rows = body["summaries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = rows
+        .iter()
+        .find(|row| row["artifactId"] == doc_id.to_string())
+        .unwrap();
+    assert_eq!(row["artifactType"], "sample.doc");
+    assert_eq!(row["revision"], doc.id.to_hex());
+    assert_eq!(row["editor"], f.owner.public_key().to_hex());
+    assert_eq!(row["title"], "A document");
+    assert_eq!(row["preview"], "A short excerpt");
+    assert!(row.get("content").is_none() && row.get("sig").is_none());
+    let (status, body) = f.request_as(&f.peer, "/query", filter.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(body["summaries"][0]["artifactId"], task_id.to_string());
+
+    let search = json!([{"artifact":"summary","query":query,"bodyContains":"PRIVATE DOC"}]);
+    let (status, body) = f.request_as(&f.peer, "/query", search.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+    let (status, body) = f.request("/query", search).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(body["summaries"][0]["artifactId"], doc_id.to_string());
+
+    let deletion = f.revision(task_id, "delete", Some(&task));
+    f.publish(&deletion).await;
+    let (status, body) = f.request("/query", filter).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let deleted = body["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["artifactId"] == task_id.to_string())
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["revision"], deletion.id.to_hex());
+    assert_eq!(deleted["previousRevision"], task.id.to_hex());
+    let current = json!([{"artifact":"summary","query":{"artifact":"current","#d":[task_id]}}]);
+    let (status, body) = f.request("/query", current).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+
+    let history = json!({"artifact":"history","#h":[f.home],"#d":[task_id],"limit":1});
+    let list = json!([{"artifact":"summary","query":history}]);
+    let (status, body) = f.request("/query", list).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let newest = &body["summaries"][0];
+    assert_eq!(newest["revision"], deletion.id.to_hex());
+    assert_eq!(newest["deleted"], true);
+    assert!(newest.get("content").is_none());
+    let restored = f.revision(task_id, "restore", Some(&deletion));
+    f.publish(&restored).await;
+    let page = json!([{"artifact":"summary","query":history,"cursor":newest["cursor"]}]);
+    let (status, body) = f.request("/query", page).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"][0]["revision"], task.id.to_hex());
+    assert_eq!(body["summaries"][0]["deleted"], false);
+
+    let private_history = json!([{"artifact":"summary","query":{
+        "artifact":"history","#h":[f.private],"#d":[doc_id]}}]);
+    let (status, body) = f.request_as(&f.peer, "/query", private_history).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+    let selected = json!([{"kinds":[45010],"#h":[f.private],"ids":[doc.id.to_hex()],"limit":1}]);
+    let (status, body) = f.request("/query", selected.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body[0]["content"], "a private document body");
+    let (status, body) = f.request_as(&f.peer, "/query", selected).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body, json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn project_filter_survives_artifact_query_hook() {
     let f = Fixture::new().await;
     let home = f.home.to_string();

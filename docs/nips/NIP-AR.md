@@ -237,6 +237,46 @@ Clients validate content before interpreting it as a known type. Unknown types o
 
 Artifact text is untrusted. A type name, relationship tag, or payload cannot authorize a privileged action. Moving, deleting, or revoking access cannot erase copies already downloaded.
 
+## Summary reads
+
+Relays advertise this optional signed HTTP read as
+`"artifacts": {"summary": {"version": 1}}` in NIP-11. Send one filter to
+`POST /query`:
+
+```json
+[{"artifact":"summary","query":{"artifact":"current","#type":["buzz.task"],"limit":100}}]
+```
+
+The wrapped filter has the ordinary current, head, or history query's
+predicates, access rules and ordering, with a maximum limit of 100. A head
+query still requires `#d`. History summaries require one channel in `#h`
+and one artifact in `#d`, and use cursor pagination. `/count` does not accept
+summary mode.
+The response is `{"summaries":[...]}`. Each row has `artifactId`,
+`channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey),
+`createdAt` (event Unix seconds), `deleted`, `title`, `preview` and
+`previousRevision`. The last three fields are nullable. A row is a
+relay-asserted view of a revision. Fetch the original event through an
+ordinary read scoped to its channel and revision ID.
+
+History rows include `cursor`, a string identifying a position in
+`received_at DESC, id ASC` order. After a full page, pass the last row's
+cursor as the outer filter's `cursor` field with the same query. The cursor
+continues from that position even if the original row is removed. History
+summaries omit preview text and do not accept `offset` other than zero or
+`bodyContains`. The relay checks access again on each page.
+
+An artifact writer may include one `["preview", "<plain text>"]` annotation
+with up to 512 UTF-8 bytes. A missing, ambiguous, or oversized annotation
+produces a null preview. A deletion has null title and preview.
+The relay uses the same permission checks for summaries as for full bodies.
+
+For a bounded collection that is already loaded, clients may add a
+`bodyContains` field to the outer filter to match a case-insensitive literal
+substring in current bodies. This requires `#h` and at most 100 `#d` values in
+the wrapped filter. The literal takes at most 32 KiB of UTF-8. Deleted heads
+never match. Results still contain summary rows.
+
 ## Incremental reads
 
 Incremental reads maintain an eventually consistent local store. They do not prove a complete set at one database snapshot. Absence from a page never proves deletion or loss of access.

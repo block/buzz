@@ -4,11 +4,31 @@ use buzz_core::{
     artifact::{ArtifactQuery, ArtifactView},
     CommunityId, StoredEvent,
 };
-use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Transaction};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
+
+/// A relay-asserted view of the accepted head, never a signed event.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactSummary {
+    artifact_id: Uuid,
+    channel_id: Uuid,
+    artifact_type: String,
+    revision: String,
+    editor: String,
+    created_at: i64,
+    deleted: bool,
+    title: Option<String>,
+    preview: Option<String>,
+    previous_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
 
 /// Own the visibility and tag rules for artifact queries and current-ID
 /// reads: the `query.view` join, then `push_scope` with the channels `#h`
@@ -186,6 +206,90 @@ impl ArtifactSnapshot {
 }
 
 impl Db {
+    /// Read compact revisions using the same channel and tag predicates as
+    /// event reads. The optional body match is scoped to named artifacts.
+    pub async fn query_artifact_summaries(
+        &self,
+        community: CommunityId,
+        reader: &[u8],
+        query: &ArtifactQuery,
+        body_contains: Option<&str>,
+        before: Option<(DateTime<Utc>, Vec<u8>)>,
+    ) -> Result<Vec<ArtifactSummary>> {
+        let connection = read_connection(self).await?;
+        let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        let history = query.view == ArtifactView::History;
+        let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
+        if history {
+            qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='d' LIMIT 1)::uuid AS artifact_id, \
+                     e.channel_id, (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='type' LIMIT 1) AS artifact_type, \
+                     e.tags @> '[ [ \"op\", \"delete\" ] ]'::jsonb AS deleted, \
+                     NULL::text AS preview, ");
+        } else {
+            qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
+                     CASE WHEN NOT a.deleted THEN (SELECT CASE WHEN count(*)=1 THEN max( \
+                         CASE WHEN jsonb_array_length(tag)=2 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
+                         THEN tag->>1 END) END FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='preview') \
+                     END AS preview, ");
+        }
+        qb.push(
+            "e.received_at, \
+             e.id, e.pubkey, floor(EXTRACT(EPOCH FROM e.created_at))::bigint AS created_at, \
+             (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='title' LIMIT 1) AS title, \
+             (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='prev' LIMIT 1) AS previous_revision \
+             FROM events e ",
+        );
+        predicates(&mut qb, community, reader, query);
+        if let Some(term) = body_contains {
+            qb.push(" AND NOT a.deleted AND strpos(lower(e.content), lower(")
+                .push_bind(term)
+                .push(")) > 0");
+        }
+        if let Some((received_at, id)) = before {
+            qb.push(" AND (e.received_at < ")
+                .push_bind(received_at)
+                .push(" OR (e.received_at = ")
+                .push_bind(received_at)
+                .push(" AND e.id > ")
+                .push_bind(id)
+                .push("))");
+        }
+        qb.push(" ORDER BY e.received_at DESC,e.id ASC LIMIT ")
+            .push_bind(query.limit)
+            .push(" OFFSET ")
+            .push_bind(query.offset);
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|row| {
+                let revision = hex::encode(row.try_get::<Vec<u8>, _>("id")?);
+                let deleted = row.try_get("deleted")?;
+                let cursor = if history {
+                    let received_at: DateTime<Utc> = row.try_get("received_at")?;
+                    Some(format!("{}:{revision}", received_at.timestamp_micros()))
+                } else {
+                    None
+                };
+                Ok(ArtifactSummary {
+                    artifact_id: row.try_get("artifact_id")?,
+                    channel_id: row.try_get("channel_id")?,
+                    artifact_type: row.try_get("artifact_type")?,
+                    revision,
+                    editor: hex::encode(row.try_get::<Vec<u8>, _>("pubkey")?),
+                    created_at: row.try_get("created_at")?,
+                    deleted,
+                    title: if deleted { None } else { row.try_get("title")? },
+                    preview: row.try_get("preview")?,
+                    previous_revision: row.try_get("previous_revision")?,
+                    cursor,
+                })
+            })
+            .collect()
+    }
+
     /// Execute a bounded query against current artifacts, current heads
     /// including deletions, or revision history. Permission is resolved in
     /// the query snapshot.

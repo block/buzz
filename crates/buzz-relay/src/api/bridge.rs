@@ -153,7 +153,7 @@ impl ProvenCaller {
         }
         let standard = |v: &Value| -> Value {
             let v = match v.get("artifact").and_then(Value::as_str) {
-                Some("incremental") => v.get("query").unwrap_or(v),
+                Some("incremental" | "summary") => v.get("query").unwrap_or(v),
                 _ => v,
             };
             let mut kept = serde_json::Map::new();
@@ -1710,11 +1710,14 @@ pub async fn query_events(
     // helper; the caller's access line is the request's one line, covering
     // every outcome including a refused login.
     let result = query_events_authed(&state, &tenant, &headers, &body, &mut caller).await;
-    // A generic or artifact read returns its events; an incremental read
-    // returns `{changes: [...]}`, removals included.
+    // Ordinary reads return events. Incremental and summary reads wrap rows.
     let returned = match &result {
         Ok(Json(Value::Array(events))) => Some(events.len()),
-        Ok(Json(value)) => value.get("changes").and_then(Value::as_array).map(Vec::len),
+        Ok(Json(value)) => value
+            .get("changes")
+            .or_else(|| value.get("summaries"))
+            .and_then(Value::as_array)
+            .map(Vec::len),
         Err(_) => None,
     };
     if let Some(n) = returned {
