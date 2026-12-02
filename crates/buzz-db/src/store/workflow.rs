@@ -3020,7 +3020,7 @@ mod postgres_tests {
 
         crate::Db::from_pool(pool.clone())
             .delete_workflow_by_coordinate(
-                community_a,
+                Scope::Home(community_a),
                 &[0xb2; 32],
                 &shared_workflow_id.to_string(),
                 chrono::Utc::now().timestamp(),

@@ -2,6 +2,7 @@ use super::scrub_postgres_tests::{options, setup, PauseAfterPlan};
 use super::workflow_postgres_tests::definition;
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
