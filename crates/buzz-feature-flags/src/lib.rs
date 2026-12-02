@@ -2,6 +2,9 @@
 #![warn(missing_docs)]
 //! Typed boolean and integer feature flags for Buzz server components.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use buzz_core::{CommunityId, PublicKey};
 
 pub mod environment;

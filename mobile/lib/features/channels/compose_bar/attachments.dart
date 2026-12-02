@@ -538,6 +538,7 @@ Future<BlobDescriptor> _uploadPendingAttachment(
 };
 
 class _AttachmentTrigger extends StatelessWidget {
+  final Animation<double>? turns;
   final _AttachmentSurface surface;
   final bool formattingOpen;
   final double size;
@@ -545,6 +546,7 @@ class _AttachmentTrigger extends StatelessWidget {
   final ValueChanged<BuildContext> onTap;
 
   const _AttachmentTrigger({
+    this.turns,
     super.key,
     this.size = 36,
     this.enabled = true,
@@ -555,7 +557,7 @@ class _AttachmentTrigger extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (defaultTargetPlatform == TargetPlatform.android) {
+    if (_usesMobileComposer) {
       return SizedBox.square(
         dimension: size,
         child: IconButton(
@@ -567,45 +569,20 @@ class _AttachmentTrigger extends StatelessWidget {
             _AttachmentSurface.photos => 'Back to attachment options',
           },
           style: _composerIconStyle,
-          icon: Icon(switch (surface) {
-            _AttachmentSurface.closed =>
-              formattingOpen ? BuzzIcons.x : BuzzIcons.plus,
-            _AttachmentSurface.menu => BuzzIcons.x,
-            _AttachmentSurface.photos ||
-            _AttachmentSurface.camera => BuzzIcons.chevronLeft,
-          }, size: 24),
+          icon: RotationTransition(
+            turns: turns ?? const AlwaysStoppedAnimation(0),
+            child: Icon(switch (surface) {
+              _AttachmentSurface.closed =>
+                formattingOpen ? BuzzIcons.x : BuzzIcons.plus,
+              _AttachmentSurface.menu => BuzzIcons.x,
+              _AttachmentSurface.photos ||
+              _AttachmentSurface.camera => BuzzIcons.chevronLeft,
+            }, size: 24),
+          ),
           onPressed: enabled
               ? () => _runComposerAction(() => onTap(context))
               : null,
         ),
-      );
-    }
-    if (_usesMobileComposer) {
-      return IosGlassNavigationButton(
-        icon: switch (surface) {
-          _AttachmentSurface.closed =>
-            formattingOpen
-                ? IosGlassNavigationIcon.close
-                : IosGlassNavigationIcon.plus,
-          _AttachmentSurface.menu => IosGlassNavigationIcon.close,
-          _AttachmentSurface.camera ||
-          _AttachmentSurface.photos => IosGlassNavigationIcon.back,
-        },
-        semanticLabel: switch (surface) {
-          _AttachmentSurface.closed =>
-            formattingOpen ? 'Close formatting' : 'Add attachment',
-          _AttachmentSurface.menu => 'Close attachments',
-          _AttachmentSurface.camera ||
-          _AttachmentSurface.photos => 'Back to attachment options',
-        },
-        width: size,
-        height: size,
-        controlSize: size,
-        iconSize: 20,
-        foregroundColor: context.colors.onSurfaceVariant,
-        onPressed: enabled
-            ? () => _runComposerAction(() => onTap(context))
-            : null,
       );
     }
     final duration = MediaQuery.disableAnimationsOf(context)
@@ -836,7 +813,11 @@ class _AttachmentStrip extends StatelessWidget {
   final List<_PendingAttachment> attachments;
   final ValueChanged<int> onRemove;
 
-  const _AttachmentStrip({required this.attachments, required this.onRemove});
+  const _AttachmentStrip({
+    super.key,
+    required this.attachments,
+    required this.onRemove,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -847,6 +828,7 @@ class _AttachmentStrip extends StatelessWidget {
       height: thumbHeight,
       child: LayoutBuilder(
         builder: (context, constraints) => ListView.separated(
+          padding: EdgeInsets.zero,
           scrollDirection: Axis.horizontal,
           itemCount: attachments.length,
           separatorBuilder: (_, _) => const SizedBox(width: Grid.half),
@@ -856,6 +838,7 @@ class _AttachmentStrip extends StatelessWidget {
               return SizedBox(
                 width: constraints.maxWidth,
                 child: VoiceNoteAttachment.local(
+                  compact: constraints.maxWidth < 128,
                   path: attachment.file.path,
                   duration: attachment.duration ?? Duration.zero,
                   waveform: attachment.waveform,
