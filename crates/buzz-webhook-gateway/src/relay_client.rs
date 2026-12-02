@@ -1,6 +1,7 @@
 //! Outbound submission of signed events to a community relay.
 //!
 //! ```text
+//! local key:
 //! forwarder ──POST {scheme}://{community_host}/events──▶ relay
 //!            Authorization: Nostr <NIP-98 event signed by the message author>
 //!            body: the signed channel message or edit
@@ -8,10 +9,15 @@
 //! forwarder ──POST {scheme}://{community_host}/query───▶ relay
 //!            body: [{"ids": [...], "kinds": [9, 40003], "#h": [channel]}]
 //!            (did an earlier send land before its timestamp expired?)
+//!
+//! custodian:
+//! forwarder ──WebSocket admitted as the agent──▶ relay
+//!            EVENT for a submission, REQ for the same lookup
 //! ```
 //!
-//! Every HTTP status the relay can return maps onto one of three outcomes the
+//! Every answer the relay can give maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
+use crate::signer::Identity;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
@@ -27,19 +33,18 @@ use uuid::Uuid;
 /// Seam between the forwarder and the relay transport.
 #[async_trait]
 pub trait RelayClient: Send + Sync {
-    /// Submit one signed event to `url`, authorizing the request with
-    /// `signer` (the event's author), and classify the relay's answer.
-    async fn submit(&self, url: &Url, event: &Event, signer: &Arc<dyn NostrSigner>)
-        -> SubmitResult;
+    /// Submit one signed event to the relay's `/events` endpoint at `url` as
+    /// `author` (the event's author), and classify the relay's answer.
+    async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult;
 
-    /// Ask the relay at `url` whether the channel holds any of the requested
-    /// events `ids`, reading as `signer`.
+    /// Ask the relay's `/query` endpoint at `url` whether the channel holds
+    /// any of the requested events `ids`, reading as `author`.
     async fn find(
         &self,
         url: &Url,
         ids: &[String],
         channel_id: Uuid,
-        signer: &Arc<dyn NostrSigner>,
+        author: &Identity,
     ) -> LookupResult;
 }
 
@@ -72,20 +77,94 @@ const RESPONSE_LIMIT_BYTES: usize = 4096;
 const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 256 * 1024;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// [`RelayClient`] over HTTPS with NIP-98 request signing.
-pub struct HttpRelayClient {
+/// [`RelayClient`] over HTTP with NIP-98 request signing for the local key,
+/// and over an admitted WebSocket for an agent in custody.
+pub struct NetworkRelayClient {
     client: reqwest::Client,
 }
 
-impl HttpRelayClient {
-    /// Build a client; each submission brings its own signer.
+/// Why a signed POST produced no relay answer.
+enum PostError {
+    Signing(String),
+    Transport(String),
+}
+
+impl NetworkRelayClient {
+    /// Build a client; each request brings its own identity.
     pub fn new() -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder().timeout(SUBMIT_TIMEOUT).build()?;
+        let client = reqwest::Client::builder()
+            .timeout(SUBMIT_TIMEOUT)
+            // A NIP-98 proof names one URL, so a redirect target would refuse it.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self { client })
+    }
+
+    /// POST `body` to `url` with a NIP-98 proof from `signer`, reading at most
+    /// `limit` bytes of the answer.
+    async fn post(
+        &self,
+        url: &Url,
+        body: Vec<u8>,
+        signer: &Arc<dyn NostrSigner>,
+        limit: usize,
+    ) -> Result<(StatusCode, String), PostError> {
+        let proof = authorization(url, &body, signer)
+            .await
+            .map_err(PostError::Signing)?;
+        let transport = |e: reqwest::Error| PostError::Transport(transport_error(&e));
+        let response = self
+            .client
+            .post(url.clone())
+            .header("Authorization", proof)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let text = bounded_body(response, limit).await.map_err(transport)?;
+        Ok((status, text))
+    }
+
+    /// Read the one event matching `filter` from the relay's `/query` endpoint
+    /// at `url`, as `reader`. Any answer other than zero or one event is an error.
+    pub(crate) async fn query_one(
+        &self,
+        url: &Url,
+        filter: serde_json::Value,
+        reader: &Identity,
+    ) -> Result<Option<Event>, String> {
+        let signer = match reader {
+            Identity::Local(signer) => signer,
+            Identity::Remote { custodian, agent } => {
+                return custodian
+                    .query(&websocket_origin(url), *agent, filter)
+                    .await
+                    .map_err(|_| "relay session or query unavailable".to_owned())
+            }
+        };
+        let body = serde_json::json!([filter]).to_string().into_bytes();
+        let (status, text) = self
+            .post(url, body, signer, LOOKUP_RESPONSE_LIMIT_BYTES + 1)
+            .await
+            .map_err(|(PostError::Signing(e) | PostError::Transport(e))| e)?;
+        if status != StatusCode::OK {
+            return Err(format!("relay answered the query with {}", status.as_u16()));
+        }
+        if text.len() > LOOKUP_RESPONSE_LIMIT_BYTES {
+            return Err("relay returned an oversized query result".to_owned());
+        }
+        let mut events: Vec<Event> = serde_json::from_str(&text)
+            .map_err(|_| "relay returned an unreadable query result".to_owned())?;
+        if events.len() > 1 {
+            return Err("relay returned more than one event".to_owned());
+        }
+        Ok(events.pop())
     }
 }
 
-pub(crate) async fn authorization(
+async fn authorization(
     url: &Url,
     body: &[u8],
     signer: &Arc<dyn NostrSigner>,
@@ -100,37 +179,42 @@ pub(crate) async fn authorization(
     Ok(format!("Nostr {}", STANDARD.encode(event.as_json())))
 }
 
+/// Classify the relay's `OK` answer to an `EVENT` sent over a WebSocket.
+fn classify_ok(accepted: bool, message: String) -> SubmitResult {
+    if accepted || message.starts_with("duplicate:") {
+        SubmitResult::Accepted
+    } else if message.starts_with("error:") || message.starts_with("rate-limited:") {
+        SubmitResult::Retry(message)
+    } else {
+        SubmitResult::Rejected(message)
+    }
+}
+
 #[async_trait]
-impl RelayClient for HttpRelayClient {
-    async fn submit(
-        &self,
-        url: &Url,
-        event: &Event,
-        signer: &Arc<dyn NostrSigner>,
-    ) -> SubmitResult {
-        let body = event.as_json().into_bytes();
-        let authorization = match authorization(url, &body, signer).await {
-            Ok(h) => h,
-            Err(e) => return SubmitResult::Rejected(e),
-        };
-        let response = self
-            .client
-            .post(url.clone())
-            .header("Authorization", authorization)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await;
-        let response = match response {
-            Ok(r) => r,
-            Err(e) => return SubmitResult::Retry(transport_error(&e)),
-        };
-        let status = response.status();
-        let text = match bounded_body(response, RESPONSE_LIMIT_BYTES).await {
-            Ok(text) => text,
-            Err(e) => return SubmitResult::Retry(transport_error(&e)),
-        };
-        classify(status, &text)
+impl RelayClient for NetworkRelayClient {
+    async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult {
+        match author {
+            Identity::Local(signer) => {
+                let body = event.as_json().into_bytes();
+                match self.post(url, body, signer, RESPONSE_LIMIT_BYTES).await {
+                    Ok((status, text)) => classify(status, &text),
+                    Err(PostError::Signing(e)) => SubmitResult::Rejected(e),
+                    Err(PostError::Transport(e)) => SubmitResult::Retry(e),
+                }
+            }
+            Identity::Remote { custodian, agent } => {
+                let sent = async {
+                    let mut session = custodian.session(&websocket_origin(url), *agent).await?;
+                    session.send_event(event.clone()).await
+                };
+                match sent.await {
+                    Ok(ok) => classify_ok(ok.accepted, ok.message),
+                    Err(_) => {
+                        SubmitResult::Retry("relay session or publication unavailable".into())
+                    }
+                }
+            }
+        }
     }
 
     async fn find(
@@ -138,37 +222,40 @@ impl RelayClient for HttpRelayClient {
         url: &Url,
         ids: &[String],
         channel_id: Uuid,
-        signer: &Arc<dyn NostrSigner>,
+        author: &Identity,
     ) -> LookupResult {
-        let filter = serde_json::json!([{
+        let mut filter = serde_json::json!({
             "ids": ids,
             "kinds": [9, 40003],
             "#h": [channel_id.to_string()],
             "limit": ids.len(),
-        }]);
-        let body = filter.to_string().into_bytes();
-        let authorization = match authorization(url, &body, signer).await {
-            Ok(h) => h,
-            Err(e) => return LookupResult::Rejected(e),
-        };
-        let response = self
-            .client
-            .post(url.clone())
-            .header("Authorization", authorization)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await;
-        let response = match response {
-            Ok(r) => r,
-            Err(e) => return LookupResult::Retry(transport_error(&e)),
-        };
-        let status = response.status();
-        let text = match bounded_body(response, LOOKUP_RESPONSE_LIMIT_BYTES).await {
-            Ok(text) => text,
-            Err(e) => return LookupResult::Retry(transport_error(&e)),
-        };
-        classify_lookup(status, &text, ids)
+        });
+        match author {
+            Identity::Local(signer) => {
+                let body = serde_json::json!([filter]).to_string().into_bytes();
+                match self
+                    .post(url, body, signer, LOOKUP_RESPONSE_LIMIT_BYTES)
+                    .await
+                {
+                    Ok((status, text)) => classify_lookup(status, &text, ids),
+                    Err(PostError::Signing(e)) => LookupResult::Rejected(e),
+                    Err(PostError::Transport(e)) => LookupResult::Retry(e),
+                }
+            }
+            Identity::Remote { agent, .. } => {
+                // A custody read returns one event, and only the agent's own.
+                filter["authors"] = serde_json::json!([agent]);
+                filter["limit"] = 1.into();
+                match self.query_one(url, filter, author).await {
+                    Ok(Some(event)) if ids.contains(&event.id.to_hex()) => {
+                        LookupResult::Found(event.id.to_hex())
+                    }
+                    Ok(Some(_)) => LookupResult::Retry("relay returned another event".into()),
+                    Ok(None) => LookupResult::Missing,
+                    Err(error) => LookupResult::Retry(error),
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +279,16 @@ pub fn classify_lookup(status: StatusCode, body: &str, ids: &[String]) -> Lookup
         SubmitResult::Accepted => {
             LookupResult::Rejected(format!("relay answered the query with {}", status.as_u16()))
         }
+    }
+}
+
+/// The WebSocket origin of the relay that serves the HTTP endpoint `url`.
+fn websocket_origin(url: &Url) -> String {
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     }
 }
 
@@ -364,8 +461,8 @@ mod tests {
             .sign_with_keys(&gateway)
             .unwrap();
         let url = Url::parse(&format!("http://{addr}/events")).unwrap();
-        let client = HttpRelayClient::new().unwrap();
-        let signer: Arc<dyn NostrSigner> = Arc::new(gateway.clone());
+        let client = NetworkRelayClient::new().unwrap();
+        let signer = Identity::Local(Arc::new(gateway.clone()));
         assert_eq!(
             client.submit(&url, &event, &signer).await,
             SubmitResult::Accepted
@@ -400,8 +497,8 @@ mod tests {
             .sign_with_keys(&keys)
             .unwrap();
         let url = Url::parse(&format!("http://{addr}/events")).unwrap();
-        let client = HttpRelayClient::new().unwrap();
-        let signer: Arc<dyn NostrSigner> = Arc::new(keys);
+        let client = NetworkRelayClient::new().unwrap();
+        let signer = Identity::Local(Arc::new(keys));
         assert!(matches!(
             client.submit(&url, &event, &signer).await,
             SubmitResult::Retry(_)
