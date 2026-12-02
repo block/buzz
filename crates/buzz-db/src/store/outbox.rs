@@ -361,8 +361,8 @@ impl OutboxStore {
     /// this table, which a worker runs on each shard. It applies no admission,
     /// so it may return a scope whose community deletion has fenced; claiming
     /// that scope returns nothing. It reads at most 10 000 due rows, oldest
-    /// first, so a caller passes communities whose claims came back empty in
-    /// `skip` to see past them.
+    /// first, so a caller passes communities whose claims were refused
+    /// ([`Claim::refused`]) in `skip` to see past them.
     pub async fn due_scopes(
         &self,
         kinds: &[&str],

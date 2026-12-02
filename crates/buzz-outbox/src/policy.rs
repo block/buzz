@@ -56,9 +56,9 @@ pub struct Policy {
     /// Longest wait after repeated database errors. At least
     /// [`MIN_INTERVAL`].
     pub db_backoff_max: Duration,
-    /// How long the worker leaves out a community whose claims came back
-    /// empty, such as one whose deletion has started, so its due rows cannot
-    /// hide other scopes from the scan. At least [`MIN_INTERVAL`].
+    /// How long the worker leaves out a community whose claim admission
+    /// refused because its deletion has started, so its due rows cannot hide
+    /// other scopes from the scan. At least [`MIN_INTERVAL`].
     pub refused_skip: Duration,
 }
 
