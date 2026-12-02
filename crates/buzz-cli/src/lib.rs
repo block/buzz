@@ -382,6 +382,10 @@ pub enum RawCmd {
         /// Filter JSON: one object or an array of objects. Use `-` to read it from stdin.
         filter: String,
     },
+    /// Sign a request proof for an explicitly trusted external service (stdin JSON).
+    SignService,
+    /// Return the public key of the inherited agent identity.
+    ServiceIdentity,
     /// Build, sign, and publish any event.
     ///
     /// Give `--kind` with optional `--tag` and `--content`, or a full unsigned
@@ -2731,6 +2735,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             PackCmd::Validate { path } => commands::pack::cmd_validate(path),
             PackCmd::Inspect { path } => commands::pack::cmd_inspect(path),
         };
+    }
+
+    if matches!(
+        &cli.command,
+        Cmd::Raw(RawCmd::SignService | RawCmd::ServiceIdentity)
+    ) && (std::env::var_os("BUZZ_CREDENTIAL_PROVIDER").is_none() || cli.private_key.is_some())
+    {
+        return Err(CliError::Auth(
+            "service signing requires the inherited agent credential".into(),
+        ));
     }
 
     // Credential chain: the first link that applies to this relay is the
