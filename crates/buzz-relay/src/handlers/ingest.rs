@@ -3693,6 +3693,11 @@ async fn ingest_event_inner(
                 buzz_db::DbError::ChannelNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
+                // A setting the create may not have (for example
+                // `admin_adds` on a starter channel) is the client's error.
+                buzz_db::DbError::AccessDenied(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })? {
             buzz_db::channel::ChannelCreate::Created(stored) => {

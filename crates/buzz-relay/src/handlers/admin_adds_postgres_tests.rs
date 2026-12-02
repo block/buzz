@@ -64,7 +64,8 @@ async fn role(
 /// Nobody joins or posts in it on their own, a member adds nobody and cannot
 /// change the setting, and a relay admin cannot make it a default channel. Turned
 /// off by its owner, the usual open-channel rules return.
-/// Mutation: drop the kind:9021 refusal, the `decide_member_put` rule, the
+/// Mutation: drop `restricted` for `admin_adds`, the kind:9021 refusal, the
+/// `decide_member_put` rule, the
 /// non-member post rule, `admin_adds` from the privileged kind:9002 tags, or
 /// the `auto_join` refusal → RED.
 #[tokio::test]
@@ -82,6 +83,7 @@ async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
     let tags = group_state_tags(&state, &tenant, channel_id, 39000).await;
     assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
     assert!(has_marker(&tags, "closed"), "{tags:?}");
+    assert!(has_marker(&tags, "restricted"), "{tags:?}");
     assert!(has_marker(&tags, "public"), "{tags:?}");
 
     for (who, role) in [(&admin, "admin"), (&member, "member")] {
@@ -191,6 +193,7 @@ async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
     let tags = group_state_tags(&state, &tenant, channel_id, 39000).await;
     assert!(!has_marker(&tags, "admin_adds"), "{tags:?}");
     assert!(!has_marker(&tags, "closed"), "{tags:?}");
+    assert!(!has_marker(&tags, "restricted"), "{tags:?}");
     let later = Keys::generate();
     send(&state, &tenant, &later, 9021, channel_id, &[])
         .await
@@ -246,6 +249,106 @@ async fn owners_and_admins_turn_admin_adds_on_with_an_edit() {
         refused.contains("restricted: only owners and admins"),
         "{refused}"
     );
+}
+
+/// Released apps join every invitee to the starter channels, open unarchived
+/// streams named `general` and `welcome-everyone`, by kind:9021 and retry a
+/// refusal forever. So `admin_adds` is refused on one, at create and by any
+/// edit that would leave one with it on, and allowed once it is not a starter.
+/// Mutation: drop the starter check from `insert_channel_rows` or from
+/// `apply_channel_metadata_event`, or decide it on the stored state instead
+/// of the state the edit leaves → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn admin_adds_is_refused_on_starter_channels() {
+    let state = state().await;
+    let tenant = community(&state, "admin-adds-starter").await;
+    let owner = Keys::generate();
+    let starter_refusal = |result: Result<(), String>, what: &str| {
+        let refused = result.expect_err(what);
+        assert!(
+            refused.contains("not available on the general and welcome-everyone"),
+            "{what}: {refused}"
+        );
+    };
+
+    for name in ["general", " Welcome-Everyone "] {
+        starter_refusal(
+            send(
+                &state,
+                &tenant,
+                &owner,
+                9007,
+                Uuid::new_v4(),
+                &[&["name", name], &["admin_adds", "true"]],
+            )
+            .await,
+            "create a starter with admin_adds",
+        );
+    }
+
+    let general = Uuid::new_v4();
+    send(
+        &state,
+        &tenant,
+        &owner,
+        9007,
+        general,
+        &[&["name", "general"]],
+    )
+    .await
+    .expect("create general");
+    starter_refusal(
+        edit_channel(&state, &tenant, &owner, general, &[&["admin_adds", "true"]]).await,
+        "turn admin_adds on in general",
+    );
+
+    // Not a starter while private or archived, so it may be turned on then,
+    // but opening or unarchiving it again is refused.
+    edit_channel(
+        &state,
+        &tenant,
+        &owner,
+        general,
+        &[&["archived", "true"], &["admin_adds", "true"]],
+    )
+    .await
+    .expect("archive general with admin_adds");
+    starter_refusal(
+        edit_channel(&state, &tenant, &owner, general, &[&["archived", "false"]]).await,
+        "unarchive general with admin_adds on",
+    );
+
+    // A channel with admin_adds on cannot be renamed into a starter.
+    let leads = create_channel(&state, &tenant, &owner, &[&["admin_adds", "true"]]).await;
+    starter_refusal(
+        edit_channel(
+            &state,
+            &tenant,
+            &owner,
+            leads,
+            &[&["name", "welcome-everyone"]],
+        )
+        .await,
+        "rename into a starter",
+    );
+
+    // Any other name, or a private channel named general, is fine.
+    let private = Uuid::new_v4();
+    send(
+        &state,
+        &tenant,
+        &owner,
+        9007,
+        private,
+        &[
+            &["name", "general"],
+            &["visibility", "private"],
+            &["admin_adds", "true"],
+        ],
+    )
+    .await
+    .expect("a private channel named general may use admin_adds");
 }
 
 /// A non-member may write (post, join a huddle) only where joining would give

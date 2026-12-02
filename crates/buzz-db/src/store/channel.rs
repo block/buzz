@@ -393,6 +393,15 @@ async fn insert_channel_rows(
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
     }
+    if admin_adds_strands_starter(
+        admin_adds,
+        name,
+        channel_type.as_str(),
+        visibility.as_str(),
+        false,
+    ) {
+        return Err(DbError::AccessDenied(ADMIN_ADDS_STARTER_REFUSAL.into()));
+    }
 
     let rows_affected = sqlx::query(
         r#"
@@ -488,6 +497,36 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
 /// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
 /// had.
+/// Names of the starter channels that released desktop and mobile apps join
+/// every invitee into by kind:9021, matching by name.
+const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
+
+/// The refusal for [`admin_adds_strands_starter`].
+const ADMIN_ADDS_STARTER_REFUSAL: &str =
+    "admin_adds is not available on the general and welcome-everyone channels";
+
+/// Whether `admin_adds` would leave a channel that released apps treat as a
+/// starter (an open, unarchived stream named `general` or
+/// `welcome-everyone`, matched as they match it: trimmed, ignoring case)
+/// refusing their kind:9021. They retry a refused starter join forever, so
+/// every invitee would be stuck in setup.
+fn admin_adds_strands_starter(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> bool {
+    let name = buzz_core::channel::canonical_channel_name(name)
+        .trim()
+        .to_lowercase();
+    admin_adds
+        && !archived
+        && visibility == ChannelVisibility::Open.as_str()
+        && channel_type == ChannelType::Stream.as_str()
+        && STARTER_CHANNEL_NAMES.contains(&name.as_str())
+}
+
 fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
     match (&error, name) {
         (sqlx::Error::Database(db), Some(name)) if db.constraint() == Some(LISTED_NAME_INDEX) => {
@@ -967,7 +1006,9 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
         tags.push(tag(&["admin_adds"]));
     }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
-    if !open || join_role == ChannelJoinRole::Guest {
+    // `restricted`: a non-member cannot write here, because joining would
+    // give a guest or, with `admin_adds`, is not possible at all.
+    if !open || join_role == ChannelJoinRole::Guest || channel.admin_adds {
         tags.push(tag(&["restricted"]));
     }
     // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
@@ -1288,6 +1329,8 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     archived: bool,
     listed: bool,
     admin_adds: bool,
+    name: String,
+    channel_type: String,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1312,6 +1355,12 @@ impl ChannelSettingsWriter<'_> {
     /// row lock keeps this current until the transaction ends.
     pub(crate) fn admin_adds(&self) -> bool {
         self.admin_adds
+    }
+
+    /// The channel's name and type when the lock was taken. The row lock
+    /// keeps them current until the transaction ends.
+    pub(crate) fn name_and_type(&self) -> (&str, &str) {
+        (&self.name, &self.channel_type)
     }
 
     /// The locked transaction, for writes that are not channel settings
@@ -1403,17 +1452,25 @@ async fn lock_channel_row(
     // every other settings write and a huddle join, but not against a
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
-    let (previous_visibility, archived, listed, admin_adds): (String, bool, bool, bool) =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds \
+    #[allow(clippy::type_complexity)]
+    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+        String,
+        bool,
+        bool,
+        bool,
+        String,
+        String,
+    ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
+             name, channel_type::text \
              FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
-        )))
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .fetch_optional(tx.conn())
-        .await?
-        .ok_or(DbError::ChannelNotFound(channel_id))?;
+    )))
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(DbError::ChannelNotFound(channel_id))?;
     Ok(ChannelSettingsWriter {
         tx,
         channel_id,
@@ -1423,6 +1480,8 @@ async fn lock_channel_row(
         archived,
         listed,
         admin_adds,
+        name,
+        channel_type,
     })
 }
 
@@ -1901,6 +1960,21 @@ pub(crate) async fn apply_channel_metadata_event(
                     .to_string(),
             ));
         }
+    }
+    // Decided on the state this event leaves behind, so renaming, opening or
+    // unarchiving a starter with `admin_adds` on is refused too.
+    let (locked_name, channel_type) = locked.name_and_type();
+    if admin_adds_strands_starter(
+        edit.columns.admin_adds.unwrap_or(locked.admin_adds()),
+        edit.columns.name.as_deref().unwrap_or(locked_name),
+        channel_type,
+        edit.columns
+            .visibility
+            .as_deref()
+            .unwrap_or(locked.previous_visibility()),
+        edit.archived.unwrap_or(locked.archived()),
+    ) {
+        return Err(DbError::AccessDenied(ADMIN_ADDS_STARTER_REFUSAL.into()));
     }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
@@ -2718,8 +2792,9 @@ mod group_metadata_tag_tests {
         }
     }
 
-    /// `admin_adds` is a bare flag that also adds NIP-29 `closed` to an open
-    /// channel, since nobody joins it on their own, and withholds `auto_join`.
+    /// `admin_adds` is a bare flag that also adds NIP-29 `closed` and
+    /// `restricted` to an open channel, since nobody joins or writes there on
+    /// their own, and withholds `auto_join`.
     #[test]
     fn publishes_admin_adds_as_closed_and_not_auto_join() {
         let flag = |name: &str| vec![name.to_string()];
@@ -2728,16 +2803,19 @@ mod group_metadata_tag_tests {
         let tags = group_metadata_tags(&open, &[]);
         assert!(!tags.contains(&flag("admin_adds")));
         assert!(!tags.contains(&flag("closed")));
+        assert!(!tags.contains(&flag("restricted")));
         open.admin_adds = true;
         let tags = group_metadata_tags(&open, &[]);
         assert!(tags.contains(&flag("admin_adds")));
         assert!(tags.contains(&flag("closed")));
+        assert!(tags.contains(&flag("restricted")));
         assert!(!tags.contains(&flag("auto_join")));
         let mut private = channel("private", "member");
         private.admin_adds = true;
         let tags = group_metadata_tags(&private, &[]);
         assert!(tags.contains(&flag("admin_adds")));
         assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
+        assert_eq!(tags.iter().filter(|t| t[0] == "restricted").count(), 1);
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.

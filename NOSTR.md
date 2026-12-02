@@ -159,10 +159,11 @@ explicit `["join_role", ...]` tag so clients can tell what joining gives:
 |--------------|-------------|-----------|----------|--------------|----------|
 | open | `member` | | ✓ | | |
 | open | `guest` | | ✓ | ✓ | |
+| open, `admin_adds` on | either | | ✓ | ✓ | ✓ |
 | private | either | ✓ | | ✓ | ✓ |
 
-`admin_adds` adds `closed` to an open channel, since nobody can join it on
-their own.
+`admin_adds` adds `restricted` and `closed` to an open channel, since a
+non-member can neither join it on their own nor write in it.
 
 ### Unlisted channels
 
@@ -229,7 +230,14 @@ setting is `admin_adds` on the channel, off by default.
   change to the setting takes, so an add racing a change is decided on the
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
-  `closed`.
+  `restricted` and `closed`.
+- It is refused on a starter channel: an open, unarchived stream named
+  `general` or `welcome-everyone` (trimmed, ignoring case). Released apps
+  join every invitee to those by kind:9021 and retry a refusal, so the
+  relay refuses a kind:9007 or kind:9002 that would leave such a channel with
+  `admin_adds` on, including a rename, opening or unarchiving:
+  `admin_adds is not available on the general and welcome-everyone
+  channels`.
 - Each change is announced by one kind:40099 `admin_adds_changed` system
   message in the channel.
 - Relays that support it advertise `buzz-admin-adds` in NIP-11
@@ -309,7 +317,7 @@ All discovery events include a `d` tag set to the channel UUID (NIP-29 addressab
 
 | Kind | Tags | Content |
 |------|------|---------|
-| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels, and `admin_adds`); `unlisted` (unlisted channels); `admin_adds` (see [Admin-only adds](#admin-only-adds)); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
+| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, `join_role=guest`, and `admin_adds`); `closed` (private channels, and `admin_adds`); `unlisted` (unlisted channels); `admin_adds` (see [Admin-only adds](#admin-only-adds)); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
 | **39001** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags with role label (`owner`, `admin`) | Admin list |
 | **39002** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags for all members | Member list |
 
