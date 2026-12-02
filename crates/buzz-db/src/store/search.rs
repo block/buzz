@@ -66,12 +66,54 @@ impl SearchStore {
         DbPoolStats::from_pool(&self.pool)
     }
 
-    /// See [`search`].
+    /// Execute a community-scoped FTS query.
+    ///
+    /// The mode-specific tsquery is resolved first and bound as a value, so the
+    /// planner estimates its selectivity instead of assuming a rare match. The
+    /// search itself is a one-shot statement, planned for that value every time.
+    ///
+    /// SQL shape:
+    /// ```sql
+    /// SELECT id, kind, pubkey, channel_id, EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s,
+    ///        ts_rank_cd(search_tsv, $q) AS rank
+    /// FROM events            -- prefix relevance: the newest PREFIX_RANK_WINDOW matches
+    /// WHERE community_id = $ctx
+    ///   AND deleted_at IS NULL
+    ///   AND search_tsv @@ $q
+    ///   [+ channel scope, kinds, authors, since, until]
+    /// ORDER BY rank DESC, created_at DESC, id   -- SearchSort::Newest: created_at DESC, id
+    /// LIMIT $per_page OFFSET (($page - 1) * $per_page)
+    /// ```
+    ///
+    /// `community_id = $ctx` is the first predicate and is non-negotiable. There
+    /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
         search(&self.pool, query).await
     }
 
-    /// See [`search_profile_names`].
+    /// Find people whose current kind:0 `name` or `display_name` matches `q`,
+    /// or, with `verified_by`, whose current verified profile does.
+    ///
+    /// Matching is the NIP-50 [`SearchMode::Prefix`] rule (every completed query
+    /// word must equal a word, the last may be a prefix, in any order), applied to
+    /// name fields only. For kind:0 these are `name` and `display_name`; other
+    /// profile fields, such as `picture` data URLs, `about` and `nip05`, cannot
+    /// satisfy a word, and the existing `search_tsv` index stays the access path.
+    /// With `verified_by`, a current kind:30382 event signed by that key matches
+    /// on its `display_name`, `username` and `full_name` tags; its `d` tag names
+    /// the person.
+    ///
+    /// Order is per person, by their best match: a name equal to the query, then
+    /// a name that starts with it, then a name with a word that starts with it,
+    /// then any other match. The query and names are compared lower-cased with
+    /// whitespace collapsed, both normalized by the same SQL. Ties go by
+    /// relevance of the query to the names (`ts_rank_cd` over the names alone,
+    /// not the whole event), then newest first, then pubkey, so pages are stable.
+    /// Pages are 1-based, like [`SearchQuery::page`], and count people.
+    ///
+    /// Each person yields their current kind:0, when they have one, then, with
+    /// `verified_by`, their current verified profile, when they have one,
+    /// whichever of the two matched.
     pub async fn search_profile_names(
         &self,
         community: CommunityId,
@@ -430,29 +472,9 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
     }
 }
 
-/// Execute a community-scoped FTS query.
-///
-/// The mode-specific tsquery is resolved first and bound as a value, so the
-/// planner estimates its selectivity instead of assuming a rare match. The
-/// search itself is a one-shot statement, planned for that value every time.
-///
-/// SQL shape:
-/// ```sql
-/// SELECT id, kind, pubkey, channel_id, EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s,
-///        ts_rank_cd(search_tsv, $q) AS rank
-/// FROM events            -- prefix relevance: the newest PREFIX_RANK_WINDOW matches
-/// WHERE community_id = $ctx
-///   AND deleted_at IS NULL
-///   AND search_tsv @@ $q
-///   [+ channel scope, kinds, authors, since, until]
-/// ORDER BY rank DESC, created_at DESC, id   -- SearchSort::Newest: created_at DESC, id
-/// LIMIT $per_page OFFSET (($page - 1) * $per_page)
-/// ```
-///
-/// `community_id = $ctx` is the first predicate and is non-negotiable. There
-/// is no code path through this function that omits it.
+/// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -642,34 +664,12 @@ fn tier_name(column: &str) -> String {
     format!("{}{column}{}", TIER_TEXT[0], TIER_TEXT[1])
 }
 
-/// Largest page size [`search_profile_names`] accepts.
+/// Largest page size [`SearchStore::search_profile_names`] accepts.
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
-/// Find people whose current kind:0 `name` or `display_name` matches `q`,
-/// or, with `verified_by`, whose current verified profile does.
-///
-/// Matching is the NIP-50 [`SearchMode::Prefix`] rule (every completed query
-/// word must equal a word, the last may be a prefix, in any order), applied to
-/// name fields only. For kind:0 these are `name` and `display_name`; other
-/// profile fields, such as `picture` data URLs, `about` and `nip05`, cannot
-/// satisfy a word, and the existing `search_tsv` index stays the access path.
-/// With `verified_by`, a current kind:30382 event signed by that key matches
-/// on its `display_name`, `username` and `full_name` tags; its `d` tag names
-/// the person.
-///
-/// Order is per person, by their best match: a name equal to the query, then
-/// a name that starts with it, then a name with a word that starts with it,
-/// then any other match. The query and names are compared lower-cased with
-/// whitespace collapsed, both normalized by the same SQL. Ties go by
-/// relevance of the query to the names (`ts_rank_cd` over the names alone,
-/// not the whole event), then newest first, then pubkey, so pages are stable.
-/// Pages are 1-based, like [`SearchQuery::page`], and count people.
-///
-/// Each person yields their current kind:0, when they have one, then, with
-/// `verified_by`, their current verified profile, when they have one,
-/// whichever of the two matched.
+/// Implements [`SearchStore::search_profile_names`].
 #[datastore_span(name = "search_profile_names", system = "postgresql", pool = "search")]
-pub async fn search_profile_names(
+pub(crate) async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,
     q: &str,

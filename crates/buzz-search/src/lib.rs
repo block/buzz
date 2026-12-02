@@ -169,7 +169,7 @@ impl SearchService {
     }
 
     /// Find people by profile name, and by verified profile names signed by
-    /// `verified_by`; see [`search_profile_names`].
+    /// `verified_by`; see [`buzz_db::SearchStore::search_profile_names`].
     pub async fn search_profile_names(
         &self,
         community: CommunityId,
