@@ -74,16 +74,18 @@ class MembersSheet extends HookConsumerWidget {
         !channel.isArchived;
     // A DM has no admins, but any person in it may remove any agent. Agent
     // status comes from verified owner facts, as in the profile sheet, so an
-    // unverified bot row offers no remove the relay would refuse.
-    final names = ref.watch(identityNameSourcesProvider);
-    bool hasVerifiedOwner(String? pubkey) =>
-        pubkey != null && names.factFor(pubkey)?.ownerPubkey != null;
-    final canRemoveDmAgents =
+    // unverified bot row offers no remove the relay would refuse. Only an
+    // active DM reads those facts, so no other sheet rebuilds when they change.
+    final names =
         currentMember != null &&
-        !currentMember.isBot &&
-        !hasVerifiedOwner(currentPubkey) &&
-        channel.isDm &&
-        !channel.isArchived;
+            !currentMember.isBot &&
+            channel.isDm &&
+            !channel.isArchived
+        ? ref.watch(identityNameSourcesProvider)
+        : null;
+    bool hasVerifiedOwner(String? pubkey) =>
+        pubkey != null && names?.factFor(pubkey)?.ownerPubkey != null;
+    final canRemoveDmAgents = names != null && !hasVerifiedOwner(currentPubkey);
 
     void openActivity(ChannelMember bot) {
       final navigator = Navigator.of(context);

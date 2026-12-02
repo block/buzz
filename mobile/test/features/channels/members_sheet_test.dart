@@ -40,6 +40,7 @@ Future<void> _pump(
   Set<String> working = const {},
   String channelType = 'stream',
   Map<String, String> owners = const {},
+  VoidCallback? onNamesRead,
 }) async {
   final names = IdentityNameSources.empty.scope(
     members.map((m) => m.pubkey),
@@ -54,9 +55,10 @@ Future<void> _pump(
         userStatusCacheProvider.overrideWith(_Statuses.new),
         workingBotPubkeysProvider('channel').overrideWith((ref) => working),
         identityArchivesProvider.overrideWith((ref) async => archived),
-        identityNameSourcesProvider.overrideWithValue(
-          IdentityNameSources(agentOwners: owners),
-        ),
+        identityNameSourcesProvider.overrideWith((ref) {
+          onNamesRead?.call();
+          return IdentityNameSources(agentOwners: owners);
+        }),
       ],
       child: MaterialApp(
         theme: AppTheme.light(),
@@ -282,7 +284,8 @@ void main() {
       for (final (i, role) in [
         (0, 'owner'),
         (1, 'member'),
-        (2, 'bot'),
+        // The relay writes `member` for every DM participant.
+        (2, 'member'),
         (3, 'bot'),
       ])
         ChannelMember(
@@ -293,7 +296,15 @@ void main() {
         ),
     ];
     // Agent 3 has no verified owner, so the relay would refuse its removal.
-    await _pump(tester, roster, channelType: 'dm', owners: {_key(2): _key(1)});
+    var reads = 0;
+    await _pump(
+      tester,
+      roster,
+      channelType: 'dm',
+      owners: {_key(2): _key(1)},
+      onNamesRead: () => reads++,
+    );
+    expect(reads, 1);
     Finder menuFor(String name) => find.descendant(
       of: find.ancestor(of: find.text(name), matching: find.byType(ListTile)),
       matching: find.byIcon(BuzzIcons.ellipsis),
@@ -311,6 +322,14 @@ void main() {
     // A DM has no roles to change.
     expect(find.text('Role'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets("a stream's members sheet does not watch identity name sources", (
+    tester,
+  ) async {
+    var reads = 0;
+    await _pump(tester, _roster(2, 1), onNamesRead: () => reads++);
+    expect(reads, 0);
   });
 
   testWidgets('empty roster retains empty message', (tester) async {
