@@ -9,10 +9,12 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
-    activity::{self, Cursor, Marker, Page, Row, RowKind, Select, DEFAULT_LIMIT, MAX_LIMIT},
+    activity::{
+        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, DEFAULT_LIMIT, MAX_LIMIT,
+    },
     personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -140,25 +142,60 @@ fn parse_mentions(query: MentionsQuery) -> Option<(activity::Query, &'static str
     Some((activity::Query { kinds, select }, filter))
 }
 
-/// The response body. A listing too large for the response limit is cut and
-/// continues from `next`; a `since` read too large asks the caller to start
-/// over.
-fn body(mut page: Page, filter: &str, since: bool) -> Value {
+/// A page of the list, or a `since` read.
+#[derive(Serialize)]
+struct Listing<'a> {
+    rows: &'a [Row],
+    removed: &'a [Removed],
+    totals: Option<Totals>,
+    next: Option<String>,
+    marker: Option<String>,
+    reset: bool,
+}
+
+/// A page of the mention feed: only rows and where they continue.
+#[derive(Serialize)]
+struct Feed<'a> {
+    rows: &'a [Row],
+    next: Option<String>,
+}
+
+/// What a read answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Page,
+    Since,
+    Mentions,
+}
+
+/// The serialized response body, at most `limit` bytes unless a single row
+/// is larger. A page too large is cut and continues from `next`; a `since`
+/// read too large asks the caller to start over.
+fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<u8>, Error> {
     loop {
-        let value = json!({
-            "rows": page.rows,
-            "removed": page.removed,
-            "totals": page.totals,
-            "next": page.next.as_ref().map(|cursor| encode_cursor(cursor, filter)),
-            "marker": page.marker.map(Marker::encode),
-            "reset": page.reset,
-        });
-        let fits =
-            serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= auth::MAX_RESPONSE_BYTES);
-        if fits || page.rows.len() <= 1 {
-            return value;
+        let next = page
+            .next
+            .as_ref()
+            .map(|cursor| encode_cursor(cursor, filter));
+        let bytes = match shape {
+            Shape::Mentions => serde_json::to_vec(&Feed {
+                rows: &page.rows,
+                next,
+            }),
+            Shape::Page | Shape::Since => serde_json::to_vec(&Listing {
+                rows: &page.rows,
+                removed: &page.removed,
+                totals: page.totals,
+                next,
+                marker: page.marker.map(Marker::encode),
+                reset: page.reset,
+            }),
         }
-        if since {
+        .map_err(|_| Error::unavailable())?;
+        if bytes.len() <= limit || page.rows.len() <= 1 {
+            return Ok(bytes);
+        }
+        if shape == Shape::Since {
             page = Page {
                 reset: true,
                 ..Page::default()
@@ -182,8 +219,11 @@ pub(super) async fn activity(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_query(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
-        let since = matches!(query.select, Select::Since(_));
-        auth::response(body(page, &filter, since))
+        let shape = match query.select {
+            Select::Since(_) => Shape::Since,
+            _ => Shape::Page,
+        };
+        auth::json_response(body(page, &filter, shape, auth::MAX_RESPONSE_BYTES)?)
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -202,12 +242,12 @@ pub(super) async fn mentions(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
-        let mut body = body(page, filter, false);
-        // The feed has only rows and where they continue.
-        if let Some(fields) = body.as_object_mut() {
-            fields.retain(|name, _| name == "rows" || name == "next");
-        }
-        auth::response(body)
+        auth::json_response(body(
+            page,
+            filter,
+            Shape::Mentions,
+            auth::MAX_RESPONSE_BYTES,
+        )?)
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -392,6 +432,93 @@ mod tests {
             limit: None,
             unread: unread.then_some(true),
         }
+    }
+
+    /// A conversation row with the given preview text, `i` places down.
+    fn row(i: usize, text: &str) -> Row {
+        let channel = Uuid::from_u128(i as u128 + 1);
+        Row {
+            kind: RowKind::Channel,
+            id: channel.to_string(),
+            channel_id: channel,
+            root_id: None,
+            at: 1_700_000_000 - i as i64,
+            preview: Some(activity::Preview {
+                id: "ab".repeat(32),
+                pubkey: "cd".repeat(32),
+                created_at: 1_700_000_000,
+                text: text.to_owned(),
+            }),
+            unread: true,
+            state: "default",
+            sort_at: 1_700_000_000_000_000 - i as i64,
+        }
+    }
+
+    #[test]
+    fn a_body_too_large_is_cut_or_starts_over() {
+        let text = "x".repeat(activity::PREVIEW_CHARS);
+        let page = || Page {
+            rows: (0..40).map(|i| row(i, &text)).collect(),
+            totals: Some(Totals::default()),
+            marker: Some(Marker { seq: 3, micros: 5 }),
+            ..Page::default()
+        };
+        let filter = filter_tag(&RowKind::LIST);
+        let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap();
+        let whole =
+            body(page(), &filter, Shape::Page, usize::MAX).unwrap_or_else(|_| panic!("body"));
+        assert_eq!(parse(&whole)["rows"].as_array().unwrap().len(), 40);
+        assert!(parse(&whole)["next"].is_null());
+        let limit = whole.len() / 3;
+
+        // A page keeps the newest rows that fit and continues after the last.
+        let cut = body(page(), &filter, Shape::Page, limit).unwrap_or_else(|_| panic!("body"));
+        assert!(cut.len() <= limit, "{} > {limit}", cut.len());
+        let cut = parse(&cut);
+        let kept: Vec<&str> = cut["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert!(!kept.is_empty() && kept.len() < 40);
+        let expected: Vec<String> = (0..kept.len()).map(|i| row(i, &text).id).collect();
+        assert_eq!(kept, expected);
+        let next = decode_cursor(cut["next"].as_str().unwrap(), &filter, &[0, 1]).unwrap();
+        assert_eq!(next, row(kept.len() - 1, &text).cursor());
+        assert_eq!(
+            (&cut["marker"], &cut["reset"]),
+            (&json!("3.5"), &json!(false))
+        );
+
+        // A `since` read that does not fit starts over.
+        let since =
+            parse(&body(page(), &filter, Shape::Since, limit).unwrap_or_else(|_| panic!("body")));
+        assert_eq!(
+            since,
+            json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
+                "reset":true})
+        );
+
+        // The mention feed is only rows and where they continue, cut the same way.
+        let feed =
+            parse(&body(page(), "m", Shape::Mentions, limit).unwrap_or_else(|_| panic!("body")));
+        let mut fields: Vec<&String> = feed.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["next", "rows"]);
+        assert_eq!(feed["rows"].as_array().unwrap().len(), kept.len());
+    }
+
+    #[test]
+    fn largest_write_response_fits_the_response_limit() {
+        // A control character is the longest a preview character serializes.
+        let text = "\u{1}".repeat(activity::PREVIEW_CHARS);
+        let rows: Vec<Row> = (0..MAX_INTENTS).map(|i| row(i, &text)).collect();
+        let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
+        let body = json!({ "outcomes": outcomes, "rows": rows });
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+        assert!(bytes <= auth::MAX_RESPONSE_BYTES, "{bytes} bytes");
     }
 
     #[test]
