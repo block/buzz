@@ -1297,7 +1297,10 @@ async fn derive_ancestry_from_parent_tags(
         (parent_root, parent_created, 1)
     } else {
         // The root id comes from the legacy parent's tags, so the root can be
-        // in any channel: this lookup by id stays cross-scope.
+        // in any channel: this lookup by id stays cross-scope. Lookups by id
+        // read only the community key today, so a test can't yet tell `Home`
+        // from `Channel(parent)` here. That check waits until routing reads
+        // the channel key.
         let root_created = if let Ok(Some(root_ev)) = state
             .db
             .get_event_by_id_for_event_write(buzz_db::Scope::Home(community_id), &parent_root)
