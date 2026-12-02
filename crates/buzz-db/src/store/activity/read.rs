@@ -641,7 +641,7 @@ impl Db {
         if let Some((seq, since)) = since {
             page.removed = removed(&mut tx, community, &actor_bytes, since).await?;
             page.removed.extend(
-                removed_threads(&mut tx, community, &actor_bytes, seq, snapshot.now).await?,
+                removed_threads(&mut tx, community, &actor_bytes, seq, since, snapshot.now).await?,
             );
             // More removals than one read returns: the client reads again.
             if page.removed.len() > MAX_SINCE_ROWS {
@@ -905,21 +905,27 @@ async fn removed(
         .collect()
 }
 
-/// Threads the person's own change since `seq` took off the list: a state set
-/// back to `default`, or a flag cleared, on a thread they are not otherwise
-/// part of. A thread that only aged out is not reported.
+/// Threads that left the list since the marker: the person's own change since
+/// `seq` (a state set back to `default`, or a flag cleared, on a thread they
+/// are not otherwise part of), or a shared row that lost its last activity
+/// since `since` (its only reply was deleted). A thread that only aged out is
+/// not reported.
 async fn removed_threads(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
     seq: i64,
+    since: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Vec<Removed>> {
     let rows = sqlx::query(
         "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
-         WHERE f.community_id = $1 AND f.actor = $2 AND f.seq > $3 AND f.root_id <> ''::bytea
-            AND NOT (f.state <> 'default' OR f.marked_unread
-                OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5), false))
+         LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
+         WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+            AND ((f.seq > $3 AND NOT (f.state <> 'default' OR f.marked_unread
+                    OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5),
+                        false)))
+                OR (h.activity_at IS NULL AND h.updated_at >= $7))
          ORDER BY f.seq LIMIT $6",
     )
     .bind(community.as_uuid())
@@ -928,6 +934,7 @@ async fn removed_threads(
     .bind(now)
     .bind(HORIZON_SECONDS as f64)
     .bind(MAX_SINCE_ROWS as i64 + 1)
+    .bind(since)
     .fetch_all(&mut *conn)
     .await?;
     rows.iter()
