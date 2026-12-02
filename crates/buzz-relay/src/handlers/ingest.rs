@@ -3765,14 +3765,14 @@ async fn ingest_event_inner(
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
+        // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
         state
             .db
             .replace_addressable_event(tenant.community(), &event, channel_id)
             .await
             .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
-    } else if super::workspace_filing::is_conditional_workspace(&event) {
-        super::workspace_filing::persist(&state.db, tenant.community(), &event, channel_id).await?
     } else if is_parameterized_replaceable(kind_u32) {
+        // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
         let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
         if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
             return Err(IngestError::Rejected(format!(

@@ -57,7 +57,7 @@ String workspaceFilingPayload(
   }
   if (templates.isNotEmpty) data['legacyTemplates'] = templates;
   // Leave other fallback filings in their own register. Copying one here
-  // would shadow a later legacy move, even when the unified CAS succeeds.
+  // would shadow a later legacy move.
   final legacy = legacyWorkspaceLayout(team, solo ?? const MeGroups());
   for (final section in legacy.sections) {
     origins.remove('s:${section.id}');

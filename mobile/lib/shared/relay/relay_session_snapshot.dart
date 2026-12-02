@@ -1,10 +1,9 @@
 part of 'relay_session.dart';
 
 extension on RelaySessionNotifier {
-  Future<List<NostrEvent>> _fetchReadStateSnapshot(
-    Ref providerRef,
-    Duration timeout,
-  ) async {
+  Future<List<NostrEvent>> _fetchReadStateSnapshot({
+    required Duration timeout,
+  }) async {
     if (_disposed || _ageRestricted) {
       throw StateError('Relay session is unavailable');
     }
@@ -74,9 +73,6 @@ extension on RelaySessionNotifier {
         maxInflatedBytes: 64 * 1024,
       ),
     );
-    providerRef
-        .read(workspaceCapabilitiesProvider.notifier)
-        .observe(origin.origin, info);
     final descriptor = info is Map<String, dynamic>
         ? info['read_state_snapshot']
         : null;

@@ -10,7 +10,6 @@ import 'workspace_layout.dart';
 
 class ChannelSectionsState {
   final bool isReady;
-  final bool supportsFiling;
   final Set<String> pendingFilings;
   final Map<String, String> filingErrors;
   final ChannelSectionStore store;
@@ -24,7 +23,6 @@ class ChannelSectionsState {
 
   const ChannelSectionsState({
     this.isReady = false,
-    this.supportsFiling = false,
     this.pendingFilings = const {},
     this.filingErrors = const {},
     this.store = const ChannelSectionStore(),
@@ -70,7 +68,7 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     late final ChannelSectionsManager manager;
     manager = ChannelSectionsManager(
       pubkey: pubkey,
-      latestSolo: () => ref.read(meSyncProvider).latestCacheCandidate,
+      latestSolo: () => ref.read(meGroupsProvider).value,
       relayUrl: relayConfig.baseUrl,
       prefs: prefs,
       crypto: crypto,
@@ -80,15 +78,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       onChanged: () => _emitManagerState(manager),
     );
     _manager = manager;
-    final capability = workspaceCapabilitiesProvider.select(
-      (caps) => caps[Uri.parse(relayConfig.baseUrl).origin] == true,
-    );
-    manager.supportsFiling = ref.read(capability);
-    ref.listen(
-      capability,
-      (_, supported) => manager.setFilingSupport(supported),
-    );
-
     // Resume re-read catches an EVENT a healthy socket never delivered.
     ref.listen(appForegroundProvider, (_, foreground) {
       if (foreground) manager.refreshFromRelay();
@@ -112,7 +101,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       isReady: false,
       store: manager.store,
       workspace: manager.workspace,
-      supportsFiling: manager.supportsFiling,
       pendingFilings: manager.pendingFilings,
       filingErrors: Map.of(manager.filingErrors),
       version: 1,
@@ -147,14 +135,10 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     await manager.enqueueFiling(id, target);
   }
 
-  Future<void> fileSoloChat(
-    String channelId,
-    String? target,
-    String? previous,
-  ) async {
+  Future<void> fileSoloChat(String channelId, String? target) async {
     final manager = _manager;
     if (manager == null) throw StateError('Workspaces are unavailable.');
-    await manager.fileSoloChat(channelId, target, previous);
+    await manager.fileSoloChat(channelId, target);
   }
 
   void unassignChannel(String channelId) =>
@@ -175,7 +159,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       isReady: _isInitialized,
       store: manager.store,
       workspace: manager.workspace,
-      supportsFiling: manager.supportsFiling,
       pendingFilings: manager.pendingFilings,
       filingErrors: Map.of(manager.filingErrors),
       version: state.version + 1,

@@ -126,7 +126,6 @@ Future<NostrEvent> submitSignedEventOnce({
   Duration timeout = const Duration(seconds: 12),
   DateTime? deadline,
   bool Function()? mayPublish,
-  bool returnSignedEvent = false,
   RelaySocketFactory socketFactory = RelaySocket.new,
   Map<String, String> headers = const {},
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
@@ -172,17 +171,15 @@ Future<NostrEvent> submitSignedEventOnce({
       ] when eventId == event.id && !result.isCompleted) {
         if (accepted) {
           result.complete(
-            returnSignedEvent
-                ? event
-                : NostrEvent(
-                    id: event.id,
-                    pubkey: event.pubkey,
-                    createdAt: event.createdAt,
-                    kind: event.kind,
-                    tags: event.tags,
-                    content: detail,
-                    sig: event.sig,
-                  ),
+            NostrEvent(
+              id: event.id,
+              pubkey: event.pubkey,
+              createdAt: event.createdAt,
+              kind: event.kind,
+              tags: event.tags,
+              content: detail,
+              sig: event.sig,
+            ),
           );
         } else {
           if (isInvalidRequestRejection(detail)) {
@@ -203,7 +200,7 @@ Future<NostrEvent> submitSignedEventOnce({
         return;
       }
       sent = true;
-      socket.send(event.publishFrame());
+      socket.send(['EVENT', event.toJson()]);
     },
     onDisconnected: (error) {
       // The socket's own authentication deadline is shorter than [timeout],

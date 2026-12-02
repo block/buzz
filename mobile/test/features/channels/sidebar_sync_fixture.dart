@@ -49,8 +49,6 @@ class SidebarRelay {
   final reqs = <List<dynamic>>[];
   final snapshotHosts = <String>[];
   final _liveSubIds = <String?, String>{};
-  NostrEvent? workspaceWriteBeforeNextMove;
-  bool supportsWorkspaceFiling = true;
   int historyFailures = 0;
   int writerFailures = 0;
   final writerQueries = <String>[];
@@ -129,30 +127,8 @@ class SidebarRelay {
 
   void _onSend(List<dynamic> message, [void Function(List<dynamic>)? reply]) {
     final acknowledge = reply ?? _reply;
-    if (message.first == 'EVENT' || message.first == 'WORKSPACE_CAS') {
+    if (message.first == 'EVENT') {
       final event = NostrEvent.fromJson(message[1] as Map<String, dynamic>);
-      if (message.first == 'WORKSPACE_CAS') {
-        if (workspaceWriteBeforeNextMove case final concurrent?) {
-          stored.add(concurrent);
-        }
-        workspaceWriteBeforeNextMove = null;
-        final heads =
-            stored
-                .where((e) => e.getTagValue('d') == 'channel-workspaces')
-                .toList()
-              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-        if (event.getTagValue('expected-revision') != heads.firstOrNull?.id) {
-          scheduleMicrotask(
-            () => acknowledge([
-              'OK',
-              event.id,
-              false,
-              'conflict: workspace revision changed',
-            ]),
-          );
-          return;
-        }
-      }
       published.add(event);
       publishedTo.add(session.relayUrl);
       final replace = replaceNextPublish;
@@ -225,9 +201,6 @@ class SidebarRelay {
     if (request.method == 'GET' && request.url.path == '/') {
       return http.Response(
         jsonEncode({
-          'supported_extensions': [
-            if (supportsWorkspaceFiling) 'buzz-workspace-cas-v1',
-          ],
           'read_state_snapshot': {'version': 1, 'community_id': community},
         }),
         200,

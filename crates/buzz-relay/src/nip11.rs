@@ -268,7 +268,6 @@ impl RelayInfo {
             "buzz-unlisted-channels".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
-            "buzz-workspace-cas-v1".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -835,7 +834,6 @@ mod tests {
             None,
         );
         let extensions = info.supported_extensions.expect("extensions");
-        assert!(extensions.contains(&"buzz-workspace-cas-v1".to_string()));
         assert!(extensions.contains(&"nip-cl".to_string()));
         assert!(extensions.contains(&"buzz-search-sort".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));

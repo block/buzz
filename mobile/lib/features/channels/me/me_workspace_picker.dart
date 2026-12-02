@@ -38,9 +38,6 @@ useMeWorkspace(
   final unified = enabled
       ? ref.watch(channelSectionsProvider.select((s) => !s.editable))
       : false;
-  final supported =
-      !unified ||
-      ref.watch(channelSectionsProvider.select((s) => s.supportsFiling));
   final pending =
       unified &&
       channelId != null &&
@@ -72,7 +69,6 @@ useMeWorkspace(
     // Read now: a menu opened before the unified record arrived is stale.
     if (sync == null ||
         busy.value ||
-        (unified && !ref.read(channelSectionsProvider).supportsFiling) ||
         unified == ref.read(channelSectionsProvider).editable) {
       return;
     }
@@ -90,7 +86,7 @@ useMeWorkspace(
       } else if (unified) {
         await ref
             .read(channelSectionsProvider.notifier)
-            .fileSoloChat(channelId, project, current);
+            .fileSoloChat(channelId, project);
       } else {
         await sync.update(
           mayFile: () => ref.read(channelSectionsProvider).editable,
@@ -119,7 +115,6 @@ useMeWorkspace(
 
   final available =
       enabled &&
-      supported &&
       !locked &&
       !busy.value &&
       (unified || groups != null || groupState?.hasError == true);

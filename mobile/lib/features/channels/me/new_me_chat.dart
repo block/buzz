@@ -162,8 +162,7 @@ Future<Channel> _createMeChat(
     rememberWorkspace: () async {
       if (project != null &&
           !filedInLegacy &&
-          !container.read(channelSectionsProvider).editable &&
-          container.read(channelSectionsProvider).supportsFiling) {
+          !container.read(channelSectionsProvider).editable) {
         sync.check();
         await container
             .read(channelSectionsProvider.notifier)

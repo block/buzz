@@ -61,9 +61,8 @@ class ChannelSectionsManager {
   Future<void> _filing = Future.value();
   Timer? _filingRetry;
   final _backgroundFilings = <String>{};
-  final NostrEvent? Function()? latestSolo;
+  final MeGroups? Function()? latestSolo;
   final filingErrors = <String, String>{};
-  bool supportsFiling = false;
   final SharedPreferences _prefs;
   WorkspaceRecord? _workspace;
   String? _workspacePlaintext;

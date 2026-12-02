@@ -190,7 +190,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   /// Throws if discovery, completeness, scope or event validation fails.
   Future<List<NostrEvent>> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
-  }) => _fetchReadStateSnapshot(ref, timeout);
+  }) => _fetchReadStateSnapshot(timeout: timeout);
 
   /// Finds people by profile name, for typeahead surfaces.
   ///
@@ -487,7 +487,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
       callSite: callSite,
     );
 
-    _socket?.send(event.publishFrame());
+    _socket?.send(['EVENT', event.toJson()]);
     return completer.future;
   }
 

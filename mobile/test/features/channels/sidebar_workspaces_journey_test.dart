@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:buzz/features/channels/channel.dart';
-import 'package:buzz/features/channels/channel_sections/channel_sections_manager.dart';
 import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_activity.dart';
 import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
@@ -524,10 +522,8 @@ void main() {
     );
     final concurrent = relay.decrypt(base) as Map;
     concurrent['assignments']['design-crit'] = 'later';
-    relay.workspaceWriteBeforeNextMove = relay.event(
-      'channel-workspaces',
-      concurrent,
-      base.createdAt + 1,
+    relay.stored.add(
+      relay.event('channel-workspaces', concurrent, base.createdAt + 1),
     );
     await tester.longPress(inList('solo-plan'));
     await tester.pumpAndSettle();
@@ -543,10 +539,8 @@ void main() {
     expect(saved['legacyImportClosed'], true);
     expect(
       relay.writerQueries.where((c) => c == 'channel-workspaces'),
-      hasLength(1),
+      hasLength(2),
     );
-    expect(relay.published.last.getTagValue('expected-team'), isNull);
-    expect(relay.published.last.getTagValue('expected-solo'), isNull);
     final reads = relay.writerQueries.length;
     final writes = relay.published.length;
     await tester.longPress(inList('solo-plan'));
@@ -557,109 +551,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(relay.writerQueries, hasLength(reads));
     expect(relay.published, hasLength(writes));
-    relay.supportsWorkspaceFiling = false;
-    await relay.session.fetchReadStateSnapshot();
-    container.invalidate(channelSectionsProvider);
-    await tester.pumpAndSettle();
-    expect(container.read(channelSectionsProvider).supportsFiling, false);
     await container
         .read(channelSectionsProvider.notifier)
         .rememberFiling('solo-scratch', 'later');
-    expect(
-      container.read(channelSectionsProvider).pendingFilings,
-      contains('solo-scratch'),
-    );
-    await container
-        .read(channelSectionsProvider.notifier)
-        .rememberFiling('another', 'later');
-    final newer = relay.decrypt(relay.published.last) as Map;
-    newer['assignments']['another'] = 'launch';
-    relay.stored.removeWhere((e) => e.getTagValue('d') == 'channel-workspaces');
-    relay.stored.add(
-      relay.event(
-        'channel-workspaces',
-        newer,
-        relay.published.last.createdAt + 1,
-      ),
-    );
-    final resumedReads = relay.writerQueries.length;
-    final sends = relay.published.length;
-    relay.supportsWorkspaceFiling = true;
-    await relay.session.fetchReadStateSnapshot();
-    container.invalidate(channelSectionsProvider);
     await tester.pumpAndSettle();
-    expect(container.read(channelSectionsProvider).supportsFiling, true);
-    expect(relay.published, hasLength(sends + 1));
-    expect(relay.writerQueries, hasLength(resumedReads));
     expect(
       (relay.decrypt(relay.published.last)
           as Map)['assignments']['solo-scratch'],
       'later',
     );
-    expect(
-      (relay.decrypt(relay.published.last) as Map)['assignments']['another'],
-      'launch',
-    );
-    expect(
-      container.read(channelSectionsProvider).filingErrors,
-      contains('another'),
-    );
     expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
-    // Desktop moves a newly filed chat back before mobile receives the ACK.
-    final freshReads = relay.writerQueries.length;
-    final beforeMove = relay.published.last;
-    final heldAck = relay.holdOk = Completer<void>();
-    await container
-        .read(channelSectionsProvider.notifier)
-        .rememberFiling('lost-ack', 'later');
-    await tester.pumpAndSettle();
-    expect(relay.writerQueries, hasLength(freshReads));
-    final sent = relay.published.last;
-    expect(sent.id, isNot(beforeMove.id));
-    relay.stored.removeWhere((e) => e.id == sent.id);
-    final recoveryRead = relay.holdWriterResponse = Completer<void>();
-    await relay.session.fetchReadStateSnapshot();
-    container.invalidate(channelSectionsProvider);
-    await tester.pumpAndSettle();
-    expect(relay.writerQueries.length, freshReads + 1);
-    relay.workspaceWriteBeforeNextMove = sent;
-    relay.writerFailures = 1;
-    recoveryRead.complete();
-    await tester.pumpAndSettle();
-    expect(relay.writerQueries.length, freshReads + 2);
-    expect(
-      container.read(channelSectionsProvider).pendingFilings,
-      contains('lost-ack'),
-    );
-    // Resume the persisted retry after its backoff, with desktop now ahead.
-    final journalKey = prefs.getKeys().singleWhere(
-      (key) => key.startsWith('workspace-filings:'),
-    );
-    final crypto = ChannelSectionsCrypto(relay.keys.nsec, relay.pubkey);
-    final journal =
-        jsonDecode(crypto.decrypt(prefs.getString(journalKey)!)) as Map;
-    expect(journal['lost-ack']['revision'], beforeMove.id);
-    expect(journal['lost-ack']['retryAt'], isPositive);
-    journal['lost-ack']['retryAt'] = 0;
-    await prefs.setString(journalKey, crypto.encrypt(jsonEncode(journal)));
-    relay.stored.removeWhere((e) => e.getTagValue('d') == 'channel-workspaces');
-    relay.stored.add(
-      relay.event(
-        'channel-workspaces',
-        relay.decrypt(beforeMove)!,
-        sent.createdAt + 1,
-      ),
-    );
-    await relay.session.fetchReadStateSnapshot();
-    container.invalidate(channelSectionsProvider);
-    await tester.pumpAndSettle();
-    heldAck.complete();
-    await tester.pumpAndSettle();
-    expect(relay.published.last.id, sent.id);
-    expect(
-      container.read(channelSectionsProvider).filingErrors,
-      contains('lost-ack'),
-    );
     await tester.pumpWidget(const SizedBox());
   });
 }
