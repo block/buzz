@@ -149,6 +149,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         Arc::new(signer),
         one_second_later,
     );
+    worker.client = Arc::new(crate::relay_client::NetworkRelayClient::new().unwrap());
     worker.scheme = RelayScheme::HttpOnPort(port.try_into().unwrap());
     assert_eq!(worker.run_once().await.unwrap(), 1);
     let queued = store.message(&key).unwrap();

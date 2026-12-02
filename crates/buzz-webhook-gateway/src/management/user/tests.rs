@@ -1,4 +1,5 @@
 use super::*;
+use crate::signer::GatewayKeySigner;
 use crate::{
     http::IntakeLimits,
     intake::RateLimiter,
@@ -11,7 +12,7 @@ use axum::{
     http::Request,
 };
 use axum::{routing::post, Json};
-use nostr::EventBuilder;
+use nostr::{EventBuilder, Keys};
 use std::sync::{atomic::AtomicBool, RwLock};
 use tower::ServiceExt;
 
@@ -114,7 +115,7 @@ async fn exercise(store: Arc<dyn Store>) {
             UserManagement::new(
                 HashMap::from([(origin.into(), address.clone())]),
                 RelayScheme::Http,
-                reader,
+                Arc::new(GatewayKeySigner::new(reader)),
             )
             .unwrap(),
         )),
@@ -388,7 +389,7 @@ impl Harness {
                 UserManagement::new(
                     HashMap::from([(ORIGIN.into(), address)]),
                     RelayScheme::Http,
-                    Keys::generate(),
+                    Arc::new(GatewayKeySigner::new(Keys::generate())),
                 )
                 .unwrap(),
             )),

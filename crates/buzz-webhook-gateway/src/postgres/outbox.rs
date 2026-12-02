@@ -300,30 +300,24 @@ mod postgres_tests {
     use crate::fanout::Fanout;
     use crate::forwarder::Forwarder;
     use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
-    use crate::signer::GatewayKeySigner;
+    use crate::signer::{GatewayKeySigner, Identity};
     use crate::store::{
         DeliveryMode, DeliveryPage, GroupKeyAction, IntegrationConfig, Mutation, NewDelivery,
         Operation, Provider, Store,
     };
-    use nostr::{Event, Keys, NostrSigner, Url};
+    use nostr::{Event, Keys, Url};
     use std::sync::{Arc, Mutex};
 
     struct AcceptingRelay(Mutex<Vec<(Url, Event)>>);
 
     #[async_trait]
     impl RelayClient for AcceptingRelay {
-        async fn submit(&self, url: &Url, event: &Event, _: &Arc<dyn NostrSigner>) -> SubmitResult {
+        async fn submit(&self, url: &Url, event: &Event, _: &Identity) -> SubmitResult {
             self.0.lock().unwrap().push((url.clone(), event.clone()));
             SubmitResult::Accepted
         }
 
-        async fn find(
-            &self,
-            _: &Url,
-            _: &[String],
-            _: Uuid,
-            _: &Arc<dyn NostrSigner>,
-        ) -> LookupResult {
+        async fn find(&self, _: &Url, _: &[String], _: Uuid, _: &Identity) -> LookupResult {
             LookupResult::Missing
         }
     }
