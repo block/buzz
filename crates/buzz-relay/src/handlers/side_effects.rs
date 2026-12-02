@@ -633,8 +633,8 @@ async fn actor_owns_any_owner_agent(
     Ok(false)
 }
 
-/// Why kind:9000, and kind:9001 for anyone but yourself or your own agent,
-/// are refused on a DM.
+/// Why kind:9000, and kind:9001 for anyone but yourself, your own agent, or
+/// (for a person) any agent, are refused on a DM.
 const DM_MEMBERSHIP_REFUSAL: &str = "DM members change only through kind:41011";
 
 /// Validate an admin kind event BEFORE storage.
@@ -692,15 +692,20 @@ pub async fn validate_admin_event(
         return Err(anyhow::anyhow!("channel is archived"));
     }
     // A DM is identified by its people, so people join it only through
-    // kind:41011, which keeps that identity in step. Anyone may leave, and
-    // an owner may remove their own agent: every removal releases the DM's
-    // identity when its people change (`release_dm_identity`).
+    // kind:41011, which keeps that identity in step. Anyone may leave, an
+    // owner may remove their own agent, and any person may remove an agent:
+    // every removal releases the DM's identity when its people change
+    // (`release_dm_identity`). That the actor is in the DM is checked below.
     if channel.channel_type == "dm" && kind == 9001 {
         let target = extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
         if target != actor_bytes
             && !state
                 .db
                 .is_agent_owner(tenant.community(), &target, &actor_bytes)
+                .await?
+            && !state
+                .db
+                .may_remove_agent_from_dm(tenant.community(), channel_id, &target, &actor_bytes)
                 .await?
         {
             return Err(anyhow::anyhow!(DM_MEMBERSHIP_REFUSAL));
@@ -724,10 +729,12 @@ pub async fn validate_admin_event(
                 match channel_authz::classify_remove_other(&members, &actor_bytes, &target_pubkey) {
                     RemoveOtherDecision::Allow => Ok(()),
                     RemoveOtherDecision::CheckAgentOwner => {
-                        if state
-                            .db
-                            .is_agent_owner(tenant.community(), &target_pubkey, &actor_bytes)
-                            .await?
+                        // A DM removal was authorized above.
+                        if channel.channel_type == "dm"
+                            || state
+                                .db
+                                .is_agent_owner(tenant.community(), &target_pubkey, &actor_bytes)
+                                .await?
                         {
                             Ok(())
                         } else {
@@ -4398,20 +4405,19 @@ pub async fn reconcile_large_channel_member_snapshots(
     })
 }
 
-/// Reconcile channels that exist in the DB but don't have kind:39000 events.
+/// Reconcile channels that exist in the DB but lack any of their
+/// relay-signed discovery events (kinds 39000, 39001 and 39002).
 ///
 /// This handles the case where channels were created via direct SQL inserts
 /// (e.g. test seed scripts) rather than through the Nostr event pipeline.
-/// Emits kind:39000 (metadata) and kind:39002 (members) for each channel
-/// that is missing its discovery events.
+/// Production relays repair recent channels with
+/// [`super::discovery_repair::reconcile_missing_channel_discovery`] instead.
 ///
-/// Idempotent: checks for existing kind:39000 events before emitting.
+/// Idempotent: checks for the live discovery events before emitting.
 pub async fn reconcile_channel_events(
     tenant: &TenantContext,
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
-    use buzz_db::event::EventQuery;
-
     let channels = state
         .db
         .list_channels_for_bootstrap(tenant.community(), None)
@@ -4422,39 +4428,22 @@ pub async fn reconcile_channel_events(
 
     let mut reconciled = 0u32;
     for channel in &channels {
-        // Check if kind:39000 event already exists for this channel.
-        let channel_id_str = channel.id.to_string();
-        let existing = match state
-            .db
-            .query_events_for_bootstrap(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(channel_id_str.clone()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
-            .await
+        match super::discovery_repair::republish_missing_discovery(
+            tenant,
+            state,
+            channel.id,
+            "bootstrap",
+        )
+        .await
         {
-            Ok(v) => v,
+            Ok(true) => reconciled += 1,
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(
                     channel_id = %channel.id,
                     error = %e,
-                    "reconcile: failed to query existing discovery events"
+                    "reconcile: failed to repair discovery events"
                 );
-                continue;
-            }
-        };
-
-        if existing.is_empty() {
-            // No discovery event — emit one.
-            if let Err(e) = emit_group_discovery_events(tenant, state, channel.id).await {
-                tracing::warn!(
-                    channel_id = %channel.id,
-                    error = %e,
-                    "reconcile: failed to emit discovery events"
-                );
-            } else {
-                reconciled += 1;
             }
         }
     }

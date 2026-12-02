@@ -72,7 +72,12 @@ impl Fixture {
         let transition = UserDeletionTransition::new(&store);
         // Save explicit prerequisites through the storage APIs. Do not run or
         // pretend to exercise the preceding handlers in this account retry test.
-        for name in ["gate_user", "purge_media", "purge_content"] {
+        for name in [
+            "gate_user",
+            "wait_for_draining",
+            "purge_media",
+            "purge_content",
+        ] {
             let NextStage::Stage(row) = transition.get_next_stage(&lease, None).await.unwrap()
             else {
                 panic!("expected prerequisite stage");
@@ -83,7 +88,9 @@ impl Fixture {
                 .save_stage_success(
                     &lease,
                     row.id,
-                    if name == "purge_content" {
+                    if name == "wait_for_draining" {
+                        json!({"drained":true})
+                    } else if name == "purge_content" {
                         json!({"content": {"record": "delete_complete"}})
                     } else {
                         json!({"fixture_prerequisite": true})
@@ -167,7 +174,7 @@ impl Fixture {
         assert_eq!(state.execution.retry_count, 0);
         assert!(state.execution.last_error.is_none());
         assert!(state.execution.next_attempt_at.is_none());
-        assert_eq!(state.stage_history.len(), 5);
+        assert_eq!(state.stage_history.len(), 6);
         let account = state
             .stage_history
             .iter()

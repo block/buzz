@@ -384,6 +384,7 @@ mod tests {
             per_page: 10,
             mode: crate::SearchMode::FullText,
             sort: crate::SearchSort::Relevance,
+            from: None,
         };
         for (kinds, indexed) in [
             (Some(vec![9]), true),
