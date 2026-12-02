@@ -20,6 +20,7 @@ pub mod user;
 
 use cel_validator::refuse_config;
 
+use crate::config::RelayScheme;
 use crate::http::{error, AppState};
 use crate::secrets::MAX_SECRET_BYTES;
 use crate::store::{
@@ -163,10 +164,13 @@ impl<T: DeserializeOwned> FromRequest<AppState> for RelayJson<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Reject {
     Unauthorized,
     Invalid,
+    NotFound,
+    ProofReused,
+    Store(StoreError),
 }
 
 impl IntoResponse for Reject {
@@ -174,6 +178,9 @@ impl IntoResponse for Reject {
         match self {
             Reject::Unauthorized => error(StatusCode::UNAUTHORIZED, "unauthorized"),
             Reject::Invalid => invalid(),
+            Reject::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
+            Reject::ProofReused => error(StatusCode::UNAUTHORIZED, "proof_reused"),
+            Reject::Store(e) => store_error(e),
         }
     }
 }
@@ -249,11 +256,15 @@ fn integration_response(state: &AppState, view: IntegrationView) -> Response {
     }
 }
 
+fn delivery_url(scheme: RelayScheme, community_host: &str, id: Uuid) -> String {
+    format!("{}://{community_host}/webhooks/{id}", scheme.as_str())
+}
+
 fn integration_json(
     state: &AppState,
     view: IntegrationView,
 ) -> Result<serde_json::Value, StoreError> {
-    let delivery_url = view.delivery_url(state.public_scheme);
+    let delivery_url = delivery_url(state.public_scheme, &view.community_host, view.id);
     let mut body = match serde_json::to_value(view) {
         Ok(serde_json::Value::Object(map)) => map,
         _ => return Err(StoreError::Invalid("integration view is not serializable")),

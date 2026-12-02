@@ -5,8 +5,8 @@ mod outbox;
 use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
     DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
-    IntegrationSecret, IntegrationView, MessageCounts, Mutation, NewDelivery, Operation, Provider,
-    Store, StoreError,
+    IntegrationSecret, IntegrationView, MessageCounts, Mutation, NewDelivery, Operation,
+    OwnedIntegration, Provider, Store, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 8] = [
+const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -24,6 +24,7 @@ const GATEWAY_TABLES: [&str; 8] = [
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
     "webhook_gateway_agent_bindings",
+    "webhook_gateway_deleted_integrations",
 ];
 
 pub struct PostgresStore {
@@ -229,6 +230,14 @@ async fn load_verifying_secrets(
         .collect()
 }
 
+async fn lock_integration(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl Store for PostgresStore {
     async fn consume_proof(
@@ -263,6 +272,95 @@ impl Store for PostgresStore {
         .await?
         .map(integration_from_row)
         .transpose()
+    }
+
+    async fn owned_integrations(
+        &self,
+        community: &str,
+        owner: nostr::PublicKey,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<OwnedIntegration>, StoreError> {
+        sqlx::query(
+            "SELECT i.id, i.provider, b.agent_pubkey
+             FROM webhook_gateway_integrations i
+             JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
+             WHERE i.community_host = $1 AND b.owner_pubkey = $2 AND b.owner_channel_id IS NULL
+               AND ($3::uuid IS NULL OR i.id > $3)
+             ORDER BY i.id LIMIT $4",
+        )
+        .bind(community)
+        .bind(owner.to_hex())
+        .bind(after)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let provider: String = row.try_get("provider")?;
+            Ok(OwnedIntegration {
+                id: row.try_get("id")?,
+                source_agent: public_key_column(&row, "agent_pubkey")?
+                    .ok_or(StoreError::Invalid("missing integration source agent"))?,
+                provider: Provider::parse(&provider)
+                    .ok_or(StoreError::Invalid("unknown provider stored"))?,
+            })
+        })
+        .collect()
+    }
+
+    async fn delete_owned_integration(
+        &self,
+        id: Uuid,
+        community: &str,
+        owner: nostr::PublicKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        lock_integration(&mut tx, id).await?;
+        let owner = owner.to_hex();
+        let removed = sqlx::query(
+            "DELETE FROM webhook_gateway_integrations i USING webhook_gateway_agent_bindings b
+             WHERE i.id = $1 AND i.community_host = $2 AND b.integration_id = i.id
+               AND b.owner_pubkey = $3 AND b.owner_channel_id IS NULL",
+        )
+        .bind(id)
+        .bind(community)
+        .bind(&owner)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM webhook_gateway_deleted_integrations
+                                WHERE id = $1 AND community_host = $2 AND owner_pubkey = $3)",
+            )
+            .bind(id)
+            .bind(community)
+            .bind(&owner)
+            .fetch_one(&mut *tx)
+            .await?);
+        }
+        sqlx::query("INSERT INTO webhook_gateway_deleted_integrations (id, community_host, owner_pubkey) VALUES ($1, $2, $3)")
+            .bind(id).bind(community).bind(&owner).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM webhook_gateway_integration_secrets WHERE integration_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM webhook_gateway_agent_bindings WHERE integration_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM webhook_gateway_applied_operations WHERE integration_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE webhook_gateway_deliveries SET state = 'failed', next_attempt_at = NULL, completed_at = $2, last_error = 'integration deleted' WHERE integration_id = $1 AND state = 'queued'")
+            .bind(id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE webhook_gateway_messages SET state = 'failed', next_attempt_at = NULL, completed_at = $2, last_error = 'integration deleted' WHERE integration_id = $1 AND state = 'queued'")
+            .bind(id).bind(now).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn integration_with_secrets(
@@ -346,10 +444,16 @@ impl Store for PostgresStore {
         // Serialize concurrent operations on one integration: the row lock (or
         // the advisory lock when the row does not exist yet) makes the
         // idempotency check and the revision check a single linearizable step.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
-            .bind(operation.integration_id)
-            .execute(&mut *tx)
-            .await?;
+        lock_integration(&mut tx, operation.integration_id).await?;
+        let deleted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM webhook_gateway_deleted_integrations WHERE id = $1)",
+        )
+        .bind(operation.integration_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if deleted {
+            return Ok(ApplyOutcome::NotFound);
+        }
         if let Some(row) = sqlx::query("SELECT operation_id, integration_id, revision, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
              WHERE operation_id = $1")
         .bind(operation.operation_id)
@@ -509,12 +613,16 @@ impl Store for PostgresStore {
     }
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
-        let inserted = sqlx::query(
-            "INSERT INTO webhook_gateway_deliveries
-                 (integration_id, delivery_id, event_type, provider_timestamp, headers, body,
-                  state, next_attempt_at, received_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7)
-             ON CONFLICT (integration_id, delivery_id) DO NOTHING",
+        let (exists, inserted): (bool, bool) = sqlx::query_as(
+            "WITH integration AS (
+                 SELECT id FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE
+             ), inserted AS (
+                 INSERT INTO webhook_gateway_deliveries
+                     (integration_id, delivery_id, event_type, provider_timestamp, headers, body,
+                      state, next_attempt_at, received_at)
+                 SELECT id, $2, $3, $4, $5, $6, 'queued', $7, $7 FROM integration
+                 ON CONFLICT (integration_id, delivery_id) DO NOTHING RETURNING 1
+             ) SELECT EXISTS (SELECT 1 FROM integration), EXISTS (SELECT 1 FROM inserted)",
         )
         .bind(delivery.integration_id)
         .bind(&delivery.delivery_id)
@@ -523,13 +631,12 @@ impl Store for PostgresStore {
         .bind(&delivery.headers)
         .bind(&delivery.body)
         .bind(delivery.received_at)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(if inserted == 1 {
-            InsertOutcome::Inserted
-        } else {
-            InsertOutcome::Duplicate
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(match (exists, inserted) {
+            (_, true) => InsertOutcome::Inserted,
+            (true, false) => InsertOutcome::Duplicate,
+            (false, false) => InsertOutcome::MissingIntegration,
         })
     }
 

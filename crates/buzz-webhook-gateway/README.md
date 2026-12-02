@@ -44,6 +44,14 @@ NIP-OA `auth` tag from the same user. The relay lookup runs on every request,
 including retries. A channel membership or a caller-supplied owner key cannot
 establish individual ownership.
 
+The signed-in owner can list their configurations in this community with
+`GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
+`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+request and include it in the signed URL. To delete one, sign an empty-body
+`POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
+its verification secrets and returns `{"deleted":true}`. Retrying as the same
+owner is safe. Previously published messages and relay agent profiles are retained.
+
 ```json
 {
   "operation_id": "03e657d6-aabc-4274-ab91-ab84135111b9",

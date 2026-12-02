@@ -17,7 +17,6 @@ pub use outbox::{
     NewMessage, OutboxStore,
 };
 
-use crate::config::RelayScheme;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -262,6 +261,7 @@ pub struct NewDelivery {
 pub enum InsertOutcome {
     Inserted,
     Duplicate,
+    MissingIntegration,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -365,16 +365,6 @@ pub struct IntegrationView {
 }
 
 impl IntegrationView {
-    /// URL the provider must deliver webhooks to for this integration.
-    pub fn delivery_url(&self, scheme: RelayScheme) -> String {
-        format!(
-            "{}://{}/webhooks/{}",
-            scheme.as_str(),
-            self.community_host,
-            self.id
-        )
-    }
-
     /// Project an integration and its currently verifying secrets at `now`.
     pub fn new(
         integration: &Integration,
@@ -401,6 +391,13 @@ impl IntegrationView {
     }
 }
 
+#[derive(Debug)]
+pub struct OwnedIntegration {
+    pub id: Uuid,
+    pub source_agent: nostr::PublicKey,
+    pub provider: Provider,
+}
+
 /// Integrations, secrets, idempotent operations and stored deliveries. The
 /// message outbox half lives in [`OutboxStore`].
 #[async_trait]
@@ -415,6 +412,22 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
+    async fn owned_integrations(
+        &self,
+        community: &str,
+        owner: nostr::PublicKey,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<OwnedIntegration>, StoreError>;
+    /// Remove an individually owned configuration and its secrets. A matching
+    /// previous deletion also succeeds so the caller can retry safely.
+    async fn delete_owned_integration(
+        &self,
+        id: Uuid,
+        community: &str,
+        owner: nostr::PublicKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// An integration and its verifying secrets read from one snapshot, so a
     /// concurrent write cannot pair one revision with another's secrets.
     async fn integration_with_secrets(

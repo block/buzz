@@ -113,7 +113,13 @@ async fn exercise(store: Arc<dyn Store>) {
         ),
         user_management: Some(Arc::new(
             UserManagement::new(
-                HashMap::from([(origin.into(), address.clone())]),
+                HashMap::from([
+                    (origin.into(), address.clone()),
+                    (
+                        "https://other.example.org".into(),
+                        "other-relay.example.org".into(),
+                    ),
+                ]),
                 RelayScheme::Http,
                 Arc::new(GatewayKeySigner::new(reader)),
             )
@@ -322,12 +328,115 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(refused["error"], "invalid_source_profile");
     profile.write().unwrap().clear();
     assert_eq!(
-        send(second, path.clone(), auth(&owner, &path, &body), body)
-            .await
-            .0,
+        send(
+            second.clone(),
+            path.clone(),
+            auth(&owner, &path, &body),
+            body.clone()
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 2);
+
+    let management = |app: Router, key: &Keys, host: &str, method: &str, path: &str| {
+        let proof = super::super::tests::signed_header(
+            key,
+            method,
+            &format!("https://{host}{path}"),
+            Some(b""),
+        );
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", host)
+            .header(AUTHORIZATION, proof)
+            .body(Body::empty())
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let host = "gateway.example.org";
+    let list_path = "/v1/integrations";
+    let delete_path = format!("{path}/delete");
+    let (status, list) = management(first.clone(), &owner, host, "GET", list_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list,
+        serde_json::json!({
+            "integrations": [{
+                "id": id,
+                "source_agent": agent.public_key(),
+                "provider": "github",
+                "delivery_url": created["delivery_url"],
+            }],
+            "next": null,
+        })
+    );
+    for (key, host) in [(&stranger, host), (&owner, "other.example.org")] {
+        let (status, list) = management(first.clone(), key, host, "GET", list_path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["integrations"], serde_json::json!([]));
+        assert_eq!(
+            management(first.clone(), key, host, "POST", &delete_path)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        management(
+            first.clone(),
+            &owner,
+            host,
+            "GET",
+            &format!("{list_path}?after={id}")
+        )
+        .await
+        .1["integrations"],
+        serde_json::json!([])
+    );
+    assert!(!store
+        .verifying_secrets(id, chrono::Utc::now())
+        .await
+        .unwrap()
+        .is_empty());
+    for app in [first.clone(), second.clone()] {
+        assert_eq!(
+            management(app, &owner, host, "POST", &delete_path).await,
+            (StatusCode::OK, serde_json::json!({"deleted": true}))
+        );
+    }
+    assert!(store.integration(id).await.unwrap().is_none());
+    assert!(store
+        .verifying_secrets(id, chrono::Utc::now())
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        management(first.clone(), &owner, host, "GET", list_path)
+            .await
+            .1["integrations"],
+        serde_json::json!([])
+    );
+    profile
+        .write()
+        .unwrap()
+        .push(super::tests::profile(&owner, &agent, ""));
+    assert_eq!(
+        send(second, path.clone(), auth(&owner, &path, &body), body)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     relay.abort();
 }
 

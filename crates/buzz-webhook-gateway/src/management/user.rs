@@ -1,5 +1,7 @@
 //! Direct, user-signed integration configuration on an operator-configured HTTPS origin.
-use super::{apply, invalid, parse_body, store_error, Reject, MAX_MANAGEMENT_BODY_BYTES};
+use super::{
+    apply, delivery_url, invalid, parse_body, store_error, Reject, MAX_MANAGEMENT_BODY_BYTES,
+};
 use crate::config::RelayScheme;
 use crate::http::{error, AppState};
 use crate::relay_client::NetworkRelayClient;
@@ -11,13 +13,14 @@ use crate::store::{
 use axum::http::{header, Uri};
 use axum::{
     body::Bytes,
-    extract::{OriginalUri, Path, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::put,
-    Router,
+    routing::{get, post, put},
+    Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chrono::{DateTime, Utc};
 use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
     Event, JsonUtil, PublicKey, Timestamp,
@@ -71,12 +74,14 @@ impl UserManagement {
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/v1/integrations", get(list))
         .route("/v1/integrations/{id}", put(configure))
+        .route("/v1/integrations/{id}/delete", post(delete))
         .layer(RequestBodyLimitLayer::new(MAX_MANAGEMENT_BODY_BYTES))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
-                .allow_methods([Method::PUT])
+                .allow_methods([Method::GET, Method::PUT, Method::POST])
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
         )
 }
@@ -113,9 +118,15 @@ fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     ))
 }
 
-fn user_proof(headers: &HeaderMap, url: &Url, body: &[u8], now: Timestamp) -> Option<Event> {
+fn user_proof(
+    headers: &HeaderMap,
+    url: &Url,
+    method: HttpMethod,
+    body: &[u8],
+    now: Timestamp,
+) -> Option<Event> {
     let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    verify_auth_header(header, url, HttpMethod::PUT, now, Some(body)).ok()?;
+    verify_auth_header(header, url, method, now, Some(body)).ok()?;
     let event = Event::from_json(STANDARD.decode(header.strip_prefix("Nostr ")?).ok()?).ok()?;
     // URL normalization by a parser must not authorize a different wire spelling.
     let mut urls = event
@@ -157,6 +168,124 @@ fn individual_owner(profile: &Event, agent: PublicKey, now: Timestamp) -> Option
     verify(&tag, &agent, now.as_secs()).ok()
 }
 
+struct UserRequest<'a> {
+    management: &'a UserManagement,
+    community: &'a str,
+    owner: PublicKey,
+    now: DateTime<Utc>,
+    timestamp: Timestamp,
+}
+
+async fn authorize<'a>(
+    state: &'a AppState,
+    uri: &Uri,
+    headers: &HeaderMap,
+    method: HttpMethod,
+    body: &[u8],
+) -> Result<UserRequest<'a>, Reject> {
+    let management = state.user_management.as_ref().ok_or(Reject::NotFound)?;
+    let origin = request_origin(uri, headers).ok_or(Reject::Invalid)?;
+    let community = management
+        .communities
+        .get(&origin)
+        .ok_or(Reject::NotFound)?;
+    if method != HttpMethod::GET && uri.query().is_some() {
+        return Err(Reject::Invalid);
+    }
+    let target = uri.path_and_query().ok_or(Reject::Invalid)?;
+    let external_url = format!("{origin}{target}");
+    let url = Url::parse(&external_url).map_err(|_| Reject::Invalid)?;
+    if url.as_str() != external_url {
+        return Err(Reject::Invalid);
+    }
+    let now = (state.now)();
+    let timestamp = Timestamp::from_secs(now.timestamp().max(0) as u64);
+    let proof = user_proof(headers, &url, method, body, timestamp).ok_or(Reject::Unauthorized)?;
+    match state.store.consume_proof(proof.id, now).await {
+        Ok(true) => Ok(UserRequest {
+            management,
+            community,
+            owner: proof.pubkey,
+            now,
+            timestamp,
+        }),
+        Ok(false) => Err(Reject::ProofReused),
+        Err(e) => Err(Reject::Store(e)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    after: Option<Uuid>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    Query(query): Query<ListQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    const PAGE_SIZE: usize = 100;
+    if !body.is_empty() {
+        return invalid();
+    }
+    let request = match authorize(&state, &uri, &headers, HttpMethod::GET, &body).await {
+        Ok(request) => request,
+        Err(rejection) => return rejection.into_response(),
+    };
+    match state
+        .store
+        .owned_integrations(request.community, request.owner, query.after, PAGE_SIZE + 1)
+        .await
+    {
+        Ok(mut integrations) => {
+            let more = integrations.len() > PAGE_SIZE;
+            integrations.truncate(PAGE_SIZE);
+            let next = integrations.last().filter(|_| more).map(|entry| entry.id);
+            let integrations: Vec<_> = integrations
+                .into_iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "id": entry.id,
+                        "source_agent": entry.source_agent,
+                        "provider": entry.provider,
+                        "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "integrations": integrations, "next": next })).into_response()
+        }
+        Err(e) => store_error(e),
+    }
+}
+
+async fn delete(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !body.is_empty() {
+        return invalid();
+    }
+    let request = match authorize(&state, &uri, &headers, HttpMethod::POST, &body).await {
+        Ok(request) => request,
+        Err(rejection) => return rejection.into_response(),
+    };
+    match state
+        .store
+        .delete_owned_integration(id, request.community, request.owner, request.now)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => store_error(e),
+    }
+}
+
 async fn configure(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -164,35 +293,16 @@ async fn configure(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(management) = state.user_management.as_ref() else {
-        return error(StatusCode::NOT_FOUND, "not_found");
+    let UserRequest {
+        management,
+        community,
+        owner,
+        timestamp,
+        ..
+    } = match authorize(&state, &uri, &headers, HttpMethod::PUT, &body).await {
+        Ok(request) => request,
+        Err(rejection) => return rejection.into_response(),
     };
-    let Some(origin) = request_origin(&uri, &headers) else {
-        return invalid();
-    };
-    let Some(community) = management.communities.get(&origin) else {
-        return error(StatusCode::NOT_FOUND, "not_found");
-    };
-    if uri.query().is_some() {
-        return invalid();
-    }
-    let external_url = format!("{origin}{}", uri.path());
-    let Ok(url) = Url::parse(&external_url) else {
-        return invalid();
-    };
-    if url.as_str() != external_url {
-        return invalid();
-    }
-    let now = (state.now)();
-    let timestamp = Timestamp::from_secs(now.timestamp().max(0) as u64);
-    let Some(proof) = user_proof(&headers, &url, &body, timestamp) else {
-        return Reject::Unauthorized.into_response();
-    };
-    match state.store.consume_proof(proof.id, now).await {
-        Ok(true) => {}
-        Ok(false) => return error(StatusCode::UNAUTHORIZED, "proof_reused"),
-        Err(e) => return store_error(e),
-    }
     let request: Configure = match parse_body(&body) {
         Ok(request) => request,
         Err(err) => return err.into_response(),
@@ -215,8 +325,8 @@ async fn configure(
         Ok(profile) => profile,
         Err(()) => return error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable"),
     };
-    let Some(profile) = profile
-        .filter(|p| individual_owner(p, request.source_agent, timestamp) == Some(proof.pubkey))
+    let Some(profile) =
+        profile.filter(|p| individual_owner(p, request.source_agent, timestamp) == Some(owner))
     else {
         return error(StatusCode::FORBIDDEN, "not_integration_owner");
     };
@@ -251,11 +361,11 @@ async fn configure(
             integration_id: id,
             revision: request.revision,
             mutation: Mutation::PutIntegration {
-                community_host: community.clone(),
+                community_host: community.to_owned(),
                 provider: request.provider,
                 config,
                 registration: Some(Registration {
-                    owner: proof.pubkey,
+                    owner,
                     agent: request.source_agent,
                     secret,
                 }),

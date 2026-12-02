@@ -3,8 +3,8 @@ use super::{
     initial_message_state, storable, transition, AppliedOperation, ApplyOutcome, ClaimedDelivery,
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
     FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
-    MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, Store,
-    StoreError,
+    MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
+    Store, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -70,6 +70,8 @@ struct GroupState {
 struct MemoryState {
     proofs: HashMap<nostr::EventId, DateTime<Utc>>,
     bindings: HashMap<nostr::PublicKey, Uuid>,
+    owners: HashMap<Uuid, nostr::PublicKey>,
+    deleted: HashMap<Uuid, (String, nostr::PublicKey)>,
     groups: HashMap<String, GroupState>,
     integrations: HashMap<Uuid, Integration>,
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
@@ -148,6 +150,79 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
+    async fn owned_integrations(
+        &self,
+        community: &str,
+        owner: nostr::PublicKey,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<OwnedIntegration>, StoreError> {
+        let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        let mut result: Vec<_> = s
+            .bindings
+            .iter()
+            .filter_map(|(&source_agent, &id)| {
+                let integration = s.integrations.get(&id)?;
+                (integration.community_host == community
+                    && s.owners.get(&id) == Some(&owner)
+                    && after.is_none_or(|cursor| id > cursor))
+                .then_some(OwnedIntegration {
+                    id,
+                    source_agent,
+                    provider: integration.provider,
+                })
+            })
+            .collect();
+        result.sort_by_key(|entry| entry.id);
+        result.truncate(limit);
+        Ok(result)
+    }
+
+    async fn delete_owned_integration(
+        &self,
+        id: Uuid,
+        community: &str,
+        owner: nostr::PublicKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        if let Some((host, deleted_by)) = s.deleted.get(&id) {
+            return Ok(host == community && *deleted_by == owner);
+        }
+        if !s
+            .integrations
+            .get(&id)
+            .is_some_and(|entry| entry.community_host == community)
+            || s.owners.get(&id) != Some(&owner)
+        {
+            return Ok(false);
+        }
+        s.deleted.insert(id, (community.into(), owner));
+        s.integrations.remove(&id);
+        s.secrets.remove(&id);
+        s.owners.remove(&id);
+        s.bindings.retain(|_, bound| *bound != id);
+        s.operations
+            .retain(|_, applied| applied.integration_id != id);
+        for ((integration, _), delivery) in &mut s.deliveries {
+            if *integration == id && delivery.state == DeliveryState::Queued {
+                delivery.state = DeliveryState::Failed;
+                delivery.next_attempt_at = None;
+                delivery.completed_at = Some(now);
+                delivery.last_error = Some("integration deleted".into());
+            }
+        }
+        for (key, message) in &mut s.messages {
+            if key.integration_id == id && message.state == DeliveryState::Queued {
+                message.state = DeliveryState::Failed;
+                message.next_attempt_at = None;
+                message.completed_at = Some(now);
+                message.last_error = Some("integration deleted".into());
+            }
+        }
+        Ok(true)
+    }
+
     async fn integration_with_secrets(
         &self,
         id: Uuid,
@@ -183,6 +258,9 @@ impl Store for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        if s.deleted.contains_key(&operation.integration_id) {
+            return Ok(ApplyOutcome::NotFound);
+        }
         if let Some(applied) = s.operations.get(&operation.operation_id) {
             return Ok(if applied.matches(&operation) {
                 ApplyOutcome::Replayed(applied.clone())
@@ -207,7 +285,7 @@ impl Store for MemoryStore {
                 {
                     return Ok(ApplyOutcome::BindingConflict);
                 }
-                Some(r.agent)
+                Some((r.agent, r.owner))
             }
             _ => None,
         };
@@ -230,8 +308,9 @@ impl Store for MemoryStore {
             response,
             applied_at: now,
         };
-        if let Some(agent) = binding {
+        if let Some((agent, owner)) = binding {
             s.bindings.insert(agent, next.id);
+            s.owners.insert(next.id, owner);
         }
         s.integrations.insert(next.id, next);
         s.secrets.insert(operation.integration_id, secrets);
@@ -241,6 +320,9 @@ impl Store for MemoryStore {
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        if s.deleted.contains_key(&delivery.integration_id) {
+            return Ok(InsertOutcome::MissingIntegration);
+        }
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);

@@ -220,6 +220,9 @@ async fn receive(
             )
                 .into_response()
         }
+        Ok(InsertOutcome::MissingIntegration) => {
+            reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
+        }
         Err(_) => reply(
             IntakeOutcome::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
