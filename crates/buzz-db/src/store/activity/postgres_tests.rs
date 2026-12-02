@@ -28,6 +28,13 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    // Off by default, as in any process but a relay serving `/buzz/v1`.
+    set_writer_enabled(true);
+    unwritten_fixture().await
+}
+
+/// A fixture in a process that never turned the writer on.
+async fn unwritten_fixture() -> Fixture {
     let pool = PgPool::connect(&crate::test_support::database_url())
         .await
         .expect("connect to isolated database");
@@ -1042,6 +1049,34 @@ async fn activity_writer_off_leaves_rows_to_the_next_read() {
     assert_eq!(named, 0);
     set_writer_enabled(true);
     assert_eq!(preview_text(&f.conversation().await), Some("while off"));
+}
+
+/// A process that never turns the writer on (`buzz-admin`, a tool) stores
+/// messages without writing activity rows: the writer is off by default.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_writer_is_off_until_turned_on() {
+    let f = unwritten_fixture().await;
+    let quiet = f.event(&f.other, 9, "never on", 10, vec![]);
+    let (_, inserted) =
+        f.db.insert_event_with_thread_metadata(
+            crate::Scope::Channel(f.community, f.channel),
+            &quiet,
+            None,
+        )
+        .await
+        .expect("store event");
+    assert!(inserted);
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM channel_heads WHERE community_id = $1) \
+             + (SELECT count(*) FROM personal_read_frontiers WHERE community_id = $1)",
+    )
+    .bind(f.community.as_uuid())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count rows");
+    assert_eq!(rows, 0);
 }
 
 /// A message signed in the same second as the head, whose hand-off to the

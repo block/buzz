@@ -37,8 +37,10 @@ rebuildable from the log in every case (Limits).
   transaction. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
   moves the author's read position and marks the thread as one the parent's
-  author and the people tagged are part of. A relay with `BUZZ_V1_ENABLED`
-  off does none of this, so the API costs nothing until it is turned on.
+  author and the people tagged are part of. Only a relay with
+  `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
+  that stores messages (`buzz-admin`, for one), does none of it, so the API
+  costs nothing until it is turned on.
 - **On shutdown.** Once a relay has stopped serving it waits up to three
   seconds for the writes still in memory, so a deploy or a restart loses none.
   Only a process that is killed, or crashes, loses them.
