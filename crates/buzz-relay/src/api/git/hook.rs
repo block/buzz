@@ -209,6 +209,10 @@ pub(crate) fn retry_while_busy<T>(
     for _ in 0..10 {
         match run() {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "runs once while the config loads at startup, before any task; ETXTBSY clears within milliseconds"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             result => return result,
