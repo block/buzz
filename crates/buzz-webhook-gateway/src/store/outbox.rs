@@ -1,7 +1,7 @@
 //! Durable fan-out and the per-channel message outbox.
 //!
 //! ```text
-//!   delivery (queued) ── fan-out: evaluate each live subscription's filter
+//!   delivery (queued) ── fan-out: evaluate each subscription rule's filter
 //!        │                and render the integration's message, then in one
 //!        │                transaction:
 //!        ▼
@@ -41,7 +41,7 @@ pub struct NewMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FanoutOutcome {
     /// Store messages selected by the current NIP-AR snapshot.
-    FannedFromRelay { messages: Vec<NewMessage> },
+    Fanned { messages: Vec<NewMessage> },
     /// One destination selected by the integration, independent of subscriptions.
     Directed {
         message: NewMessage,

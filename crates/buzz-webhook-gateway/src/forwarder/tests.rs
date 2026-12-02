@@ -268,7 +268,7 @@ async fn seed_message(
             integration_id,
             "d-1",
             claim[0].attempts,
-            FanoutOutcome::FannedFromRelay {
+            FanoutOutcome::Fanned {
                 messages: vec![message],
             },
             t0(),

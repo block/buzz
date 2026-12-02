@@ -374,7 +374,7 @@ impl OutboxStore for MemoryStore {
                 row.last_error = Some(storable(&error));
                 return Ok(FanoutCommit::Settled);
             }
-            FanoutOutcome::FannedFromRelay { messages } => (messages, None),
+            FanoutOutcome::Fanned { messages } => (messages, None),
             FanoutOutcome::Directed { message, author } => (vec![message], Some(author)),
         };
         row.state = DeliveryState::Accepted;
