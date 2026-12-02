@@ -32,6 +32,10 @@ impl Keepalive {
 
     /// Open a pub/sub connection, bounding connect and handshake.
     pub(crate) async fn connect(&self, redis_url: &str) -> RedisResult<(PubSubSink, PubSubStream)> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "pub/sub connect; self.bounded bounds the connect and handshake"
+        )]
         let client = redis::Client::open(redis_url)?;
         Ok(self.bounded(client.get_async_pubsub()).await?.split())
     }

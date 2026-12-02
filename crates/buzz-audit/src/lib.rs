@@ -18,6 +18,9 @@
 //! [`buzz_db::AuditLog`]. This crate is pure chain logic: it ships no DDL and
 //! no SQL.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Audit action types recorded in the log.
 pub mod action;
 /// Audit log entry types (stored and input).

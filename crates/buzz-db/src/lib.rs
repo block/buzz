@@ -21,6 +21,9 @@
 //! Existing crate-root modules, records, and [`Db`] methods remain the public
 //! API. The internal `runtime` and `store` namespaces are not public APIs.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
 /// index entries. Mention-index reads (`#p` filters and feeds) never return a

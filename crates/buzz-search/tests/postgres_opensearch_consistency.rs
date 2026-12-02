@@ -19,6 +19,9 @@
 //! - `BUZZ_TEST_CONSISTENCY_SEQUENCE_BACK=1`: the version sequence is set
 //!   back now and then, as promoting a lagging replica would.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 #[allow(unused_macros, unused_imports)]
 mod search_suite;
 

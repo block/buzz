@@ -6,6 +6,9 @@
 //! -p buzz-search --tests` with OpenSearch at `BUZZ_TEST_OPENSEARCH_URL`
 //! (default `http://localhost:9200`; `docker compose --profile search up -d opensearch`).
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 mod search_suite;
 
 use search_suite::{search_suite_tests, Backend};

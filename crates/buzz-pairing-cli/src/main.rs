@@ -12,6 +12,9 @@
 //! as the receiving device. Together they exercise the full NIP-AB protocol
 //! over a live Nostr relay.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 

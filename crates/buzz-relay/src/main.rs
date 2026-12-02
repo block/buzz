@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
@@ -658,7 +661,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // With an OpenSearch address, admission queues searchable events in the
     // search outbox, the indexer (spawned below) drains it, and the
-    // `search.backend` flag chooses for the whole relay whether searches use
+    // `buzz.relay.search.backend` flag chooses for the whole relay whether searches use
     // Postgres, shadow OpenSearch, or OpenSearch. Without one, Postgres
     // serves every search and the flag is never read.
     let search_index = match &config.opensearch {
