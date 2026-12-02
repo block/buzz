@@ -162,7 +162,9 @@ fn tagged(event: &Event) -> impl Iterator<Item = Id> + '_ {
 /// channel's row accounts for it. Every channel event insert calls this
 /// through `after_admitted_insert`.
 pub(crate) fn seen(tx: &mut CommunityTx, created_at: DateTime<Utc>, channel_id: Option<Uuid>) {
-    let Some(channel) = channel_id else { return };
+    let Some(channel) = channel_id.filter(|_| writer_enabled()) else {
+        return;
+    };
     keep_later(&mut tx.channel_activity(channel).seen, created_at);
 }
 
@@ -189,7 +191,9 @@ pub(crate) fn stage(
         received_at,
         root,
     });
-    let Some(channel) = channel_id else { return };
+    let Some(channel) = channel_id.filter(|_| writer_enabled()) else {
+        return;
+    };
     let kind = u32::from(event.kind.as_u16());
     let staged = tx.channel_activity(channel);
     if let Some(root) = root {
@@ -373,9 +377,15 @@ impl Drop for Draining {
     }
 }
 
-/// Whether [`submit`] hands work to the background writer. On by default;
-/// the relay turns it off at startup while `/buzz/v1` is off.
-static WRITER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Whether ingest stages and hands work to the background writer. Off by
+/// default, so a process that never turns it on (`buzz-admin`, a tool, a test)
+/// writes no activity rows; the relay turns it on at startup while `/buzz/v1`
+/// is on.
+static WRITER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn writer_enabled() -> bool {
+    WRITER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Turn the background activity writer on or off for this process.
 ///
@@ -399,7 +409,7 @@ pub fn set_writer_enabled(enabled: bool) {
 /// (a failure, the bound, a process exit) is rebuilt by the next read. With
 /// the writer off ([`set_writer_enabled`]) the contributions are dropped.
 pub(crate) fn submit(pool: &sqlx::PgPool, community: CommunityId, staged: BTreeMap<Uuid, Staged>) {
-    if !WRITER_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    if !writer_enabled() {
         return;
     }
     let writer = writer();
