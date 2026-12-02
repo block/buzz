@@ -67,7 +67,12 @@ pub fn record_fanout(result: FanoutResult) {
     metrics::counter!("webhook_gateway_fanout_total", "outcome" => label).increment(1);
 }
 
-/// Record a forwarder or fan-out poll that could not reach the store.
+/// Record a fan-out poll or settlement that could not reach the store.
+pub fn record_fanout_failure() {
+    metrics::counter!("webhook_gateway_fanout_failures_total").increment(1);
+}
+
+/// Record a forwarder poll or settlement that could not reach the store.
 pub fn record_forwarder_failure() {
     metrics::counter!("webhook_gateway_forwarder_failures_total").increment(1);
 }
@@ -143,6 +148,7 @@ mod tests {
         record_forward(ForwardResult::Retry, Some(2.0));
         record_forward(ForwardResult::Failed, None);
         record_forwarder_failure();
+        record_fanout_failure();
         record_fanout(FanoutResult::Fanned(2));
         record_fanout(FanoutResult::Retry);
         let rendered = handle.render();
@@ -153,6 +159,7 @@ mod tests {
             "webhook_gateway_forward_total",
             "webhook_gateway_forward_seconds",
             "webhook_gateway_forwarder_failures_total",
+            "webhook_gateway_fanout_failures_total",
             "webhook_gateway_fanout_total",
             "webhook_gateway_fanout_messages_total",
             "outcome=\"fanned\"",
