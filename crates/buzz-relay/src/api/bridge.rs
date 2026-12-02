@@ -10743,7 +10743,7 @@ pub(crate) mod postgres_tests {
                 .expect("connect replica"),
         };
         let search_url = format!("{base}/{}", names[0]);
-        let search = buzz_db::search::pool_options()
+        let search = buzz_db::search::test_pool_options()
             .connect_with(
                 search_url
                     .parse::<sqlx::postgres::PgConnectOptions>()

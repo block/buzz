@@ -24,10 +24,17 @@ pub mod cancel;
 /// ([`crate::event::READ_STATEMENT_TIMEOUT`]) unless it is already tighter.
 /// Searches cancel their statement when abandoned (see [`cancel`]); this
 /// bounds the ones a cancel cannot reach.
-pub fn pool_options() -> PgPoolOptions {
+pub(crate) fn pool_options() -> PgPoolOptions {
     PgPoolOptions::new().after_connect(|conn, _meta| {
         Box::pin(crate::event::tighten_session_read_statement_timeout(conn))
     })
+}
+
+/// The search pool's options, for test fixtures that build their own search
+/// pool the way [`SearchStore::connect`] does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_pool_options() -> PgPoolOptions {
+    pool_options()
 }
 
 /// Handle to Postgres full-text message and profile search, over its own

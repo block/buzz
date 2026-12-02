@@ -785,7 +785,7 @@ pub struct DbConfig {
     /// Whether every new writer-pool connection defaults all transactions to
     /// read-only. Intended for operator audit commands, never the relay pool.
     pub default_transaction_read_only: bool,
-    /// `pool_role` label for metrics of the pool [`Db::connect_writer_pool`]
+    /// `pool_role` label for metrics of the pool `Db::connect_writer_pool`
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
     /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
     /// retirements do not count as the serving writer's.
@@ -951,7 +951,7 @@ impl Db {
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.
-    pub async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
+    pub(crate) async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
         use connection_observability::{
             classify_pool_outcome, record_milestone, DbConnectionStep, DbConnectionStepAttempt,
         };

@@ -23,7 +23,7 @@ pub enum SearchError {
 
 impl SearchError {
     /// Whether Postgres cancelled the search statement (SQLSTATE 57014): the
-    /// search pool's statement timeout ([`buzz_db::search::pool_options`])
+    /// search pool's statement timeout ([`buzz_db::SearchStore::connect`])
     /// ended it.
     /// Callers answer it with the same terminal deadline response as any
     /// other cancelled read, so clients do not re-run the same expensive

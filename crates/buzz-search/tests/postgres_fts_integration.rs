@@ -557,10 +557,10 @@ async fn profile_names_use_verified_name_index() {
     teardown(setup_pool, &schema).await;
 }
 
-/// Connect the way the relay does: [`buzz_db::search::pool_options`].
+/// Connect the way the relay does: [`buzz_db::search::test_pool_options`].
 async fn search_pool() -> PgPool {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
-    buzz_db::search::pool_options()
+    buzz_db::search::test_pool_options()
         .max_connections(4)
         .connect(&url)
         .await

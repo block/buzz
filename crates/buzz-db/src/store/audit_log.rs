@@ -81,7 +81,7 @@ impl AuditLog {
     /// Connect the audit pool: a small writer pool (5 connections, 1 kept
     /// open) with the [`DbPoolRole::Audit`] role. It gets the same session
     /// timeouts and isolation checks as every writer pool (see
-    /// [`Db::connect_writer_pool`]). `config`'s reader URL and pool sizes are
+    /// `Db::connect_writer_pool`). `config`'s reader URL and pool sizes are
     /// not used.
     pub async fn connect(config: &DbConfig) -> Result<Self> {
         let audit_config = DbConfig {
