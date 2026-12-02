@@ -1132,14 +1132,19 @@ async fn verify_inheritance(
 
 fn classify_error(error: &DbError) -> PartitionMaintenanceOutcome {
     match error {
-        DbError::Sqlx(sqlx::Error::Database(database)) => match database.code().as_deref() {
-            // A deadlock victim lost a lock race; the next pass retries.
-            Some("55P03" | "40P01") => PartitionMaintenanceOutcome::LockTimeout,
-            Some("57014" | "25P03") => PartitionMaintenanceOutcome::Deadline,
+        // A deadlock victim lost a lock race; the next pass retries.
+        DbError::LockTimeout(_) | DbError::Deadlock(_) => PartitionMaintenanceOutcome::LockTimeout,
+        DbError::Cancelled(_) => PartitionMaintenanceOutcome::Deadline,
+        _ => match error.driver() {
+            // idle_in_transaction_session_timeout
+            Some(sqlx::Error::Database(database))
+                if database.code().as_deref() == Some("25P03") =>
+            {
+                PartitionMaintenanceOutcome::Deadline
+            }
+            Some(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
             _ => PartitionMaintenanceOutcome::Error,
         },
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
-        _ => PartitionMaintenanceOutcome::Error,
     }
 }
 

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buzz_db::{search_backfill, search_outbox, Db, DbError};
+use buzz_db::{search_outbox, Db, DbError};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
@@ -219,7 +219,7 @@ impl Indexer {
     /// Call it only on the lease holder, as [`Indexer::run`] does, so a
     /// fleet queues each stored event once.
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
-        let pool = self.db.pool();
+        let outbox = self.db.search_outbox_store();
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
@@ -229,8 +229,8 @@ impl Indexer {
         } else {
             self.backfill_bound
         };
-        while search_backfill::outbox_below(pool, bound).await? {
-            let Some(step) = search_backfill::step(pool, self.batch_size, &[]).await? else {
+        while outbox.backfill_outbox_below(bound).await? {
+            let Some(step) = outbox.backfill_step(self.batch_size, &[]).await? else {
                 break;
             };
             metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
@@ -337,13 +337,11 @@ impl Indexer {
     }
 
     async fn retry_parked_limit(&self, limit: i64) -> Result<DrainReport, IndexerError> {
-        let Some(batch) = search_outbox::claim_parked_batch(
-            self.db.pool(),
-            limit,
-            self.parked_retry_interval,
-            &[],
-        )
-        .await?
+        let Some(batch) = self
+            .db
+            .search_outbox_store()
+            .claim_parked_batch(limit, self.parked_retry_interval, &[])
+            .await?
         else {
             return Ok(DrainReport::default());
         };
@@ -372,13 +370,11 @@ impl Indexer {
                     break;
                 }
             }
-            let Some(batch) = search_outbox::claim_batch_share(
-                self.db.pool(),
-                self.batch_size,
-                &skipped,
-                self.workers,
-            )
-            .await?
+            let Some(batch) = self
+                .db
+                .search_outbox_store()
+                .claim_batch_share(self.batch_size, &skipped, self.workers)
+                .await?
             else {
                 break;
             };
@@ -499,7 +495,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match search_outbox::parked_counts(self.db.pool()).await {
+        match self.db.search_outbox_store().parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -538,7 +534,7 @@ impl Indexer {
     /// Set `buzz_search_backfill_remaining_communities` from stored progress:
     /// on taking the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        match search_backfill::remaining(self.db.pool()).await {
+        match self.db.search_outbox_store().backfill_remaining().await {
             Ok(remaining) => {
                 metrics::gauge!("buzz_search_backfill_remaining_communities").set(remaining as f64)
             }
@@ -572,7 +568,7 @@ impl Indexer {
             // old one was deleted or lost): backfill every community. Clear
             // the progress before creating the index, so a crash between the
             // two leaves the index missing and the next pass clears again.
-            let reset = search_backfill::reset(self.db.pool()).await?;
+            let reset = self.db.search_outbox_store().backfill_reset().await?;
             info!(
                 communities = reset,
                 "search index missing; backfilling every community again"

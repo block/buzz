@@ -483,7 +483,8 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
         // saturated, so a history read is rejected as retryable rather than
         // moved to the writer; the caller retries, as a client would.
         match db.count_events_routed("stalled_reader_probe", &query).await {
-            Ok(_) | Err(crate::error::DbError::Sqlx(sqlx::Error::PoolTimedOut)) => {}
+            Ok(_) => {}
+            Err(e) if matches!(e.driver(), Some(sqlx::Error::PoolTimedOut)) => {}
             Err(e) => panic!("routed read answers or is rejected as retryable: {e:?}"),
         }
         for (key, n) in drain_counters(&snapshotter) {
