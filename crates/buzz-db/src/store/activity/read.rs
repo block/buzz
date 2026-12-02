@@ -17,7 +17,9 @@ const MAX_NAMED: usize = 200;
 
 /// The person's unread mentions, from their newest mentions since their
 /// floor. Stops counting one past the largest total reported.
-const UNREAD_MENTIONS: &str = r#"SELECT count(*) FROM (
+fn unread_mentions_sql() -> String {
+    format!(
+        r#"SELECT count(*) FROM (
     SELECT 1
     FROM (
         SELECT event_id, event_created_at, channel_id, root_id, received_at
@@ -30,6 +32,7 @@ const UNREAD_MENTIONS: &str = r#"SELECT count(*) FROM (
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
@@ -37,7 +40,10 @@ const UNREAD_MENTIONS: &str = r#"SELECT count(*) FROM (
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity')
         AND e.deleted_at IS NULL AND e.pubkey <> $2
     LIMIT $18
-) unread"#;
+) unread"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
 
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
@@ -74,7 +80,9 @@ fn conversations_sql() -> String {
 /// Threads the person muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history.
-const THREADS: &str = r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
+fn threads_sql() -> String {
+    format!(
+        r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
         f.channel_id, f.root_id, h.activity_at AS sort_at,
         CASE WHEN e.id IS NOT NULL THEN h.activity_id END AS preview_id,
         h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
@@ -89,6 +97,7 @@ const THREADS: &str = r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
         AND e.id = h.activity_id AND e.deleted_at IS NULL
@@ -96,7 +105,10 @@ const THREADS: &str = r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id
         AND h.activity_at IS NOT NULL
         AND (f.state <> 'default' OR f.marked_unread
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-        AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#;
+        AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
 
 /// One page of the messages that tag the person, newest first, in channels
 /// they are still in. A row's unread follows the read position of the channel
@@ -106,7 +118,9 @@ const THREADS: &str = r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id
 /// `$10` of them, so a page costs a bounded scan however few rows pass the
 /// joins and the unread filter (`$11`). The caller continues from the last
 /// mention scanned.
-const MENTIONS: &str = r#"SELECT 'mention' AS kind, encode(m.event_id, 'hex') AS id,
+fn mentions_sql() -> String {
+    format!(
+        r#"SELECT 'mention' AS kind, encode(m.event_id, 'hex') AS id,
         m.channel_id, m.root_id, m.received_at AS sort_at,
         m.event_id AS preview_id, e.pubkey AS preview_pubkey,
         e.created_at AS preview_created_at, left(e.content, $9) AS preview_text,
@@ -125,13 +139,17 @@ const MENTIONS: &str = r#"SELECT 'mention' AS kind, encode(m.event_id, 'hex') AS
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE NOT $11 OR m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
         COALESCE($4::timestamptz, 'infinity'))
-    ORDER BY m.received_at DESC, m.event_id LIMIT $12"#;
+    ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
 
 /// The last mention the scan of [`MENTIONS`] reached, when it ran to its
 /// bound: where the next page continues, whatever the page returned.
@@ -142,10 +160,21 @@ const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentio
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
     ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;
 
-/// Whether a message tagged the person since the marker: the unread mention
-/// total may have changed though no row of the list did.
-const MENTIONED_SINCE: &str = r#"SELECT EXISTS (SELECT 1 FROM event_mentions
-    WHERE community_id = $1 AND pubkey_hex = $2 AND received_at >= $3::timestamptz)"#;
+/// Whether a message tagged the person since the marker, in a channel the
+/// unread mention total counts: the total may have changed though no row of
+/// the list did. Only those channels, so a tag elsewhere tells the person
+/// nothing.
+fn mentioned_since_sql() -> String {
+    format!(
+        r#"SELECT EXISTS (SELECT 1 FROM event_mentions m
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
+        AND cm.pubkey = $4 AND cm.removed_at IS NULL
+    JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    WHERE m.community_id = $1 AND m.pubkey_hex = $2 AND m.received_at >= $3::timestamptz)"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
 
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
@@ -157,10 +186,14 @@ const MENTIONED_SINCE: &str = r#"SELECT EXISTS (SELECT 1 FROM event_mentions
 /// the person changed their own row; a thread, the last two. A post moves its
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
-/// arrived since the marker reports it too.
-const CHANGED: &str = r#"(SELECT cm.channel_id, ''::bytea AS root_id,
+/// arrived since the marker reports it too. Only channels of the types the
+/// list shows, so a busy system channel doesn't make every member recount.
+fn changed_sql() -> String {
+    format!(
+        r#"(SELECT cm.channel_id, ''::bytea AS root_id,
         cm.sync_modified_at >= $4 AS joined
     FROM channel_members cm
+    JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id AND {legacy}
     LEFT JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = cm.channel_id
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
@@ -171,10 +204,14 @@ const CHANGED: &str = r#"(SELECT cm.channel_id, ''::bytea AS root_id,
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
-    LIMIT $5)"#;
+    LIMIT $5)"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
 
 /// The person's thread rows in channels they joined since the marker. A
 /// client dropped them when the person left, and a first join can find
@@ -331,7 +368,7 @@ async fn changed(
     actor: &[u8; 32],
     (seq, since): (i64, DateTime<Utc>),
 ) -> Result<Option<Changed>> {
-    let rows = sqlx::query(CHANGED)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(changed_sql()))
         .bind(community.as_uuid())
         .bind(actor.as_slice())
         .bind(seq)
@@ -535,6 +572,7 @@ impl Db {
         };
         let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
         let conversations = conversations_sql();
+        let threads = threads_sql();
         // The rows each group is restricted to; `None` is the whole group.
         let (channels, roots) = match (&changed, &named) {
             (Some(changed), _) => (
@@ -557,7 +595,7 @@ impl Db {
             ),
             (
                 1,
-                THREADS,
+                &threads,
                 roots.is_none_or(|ids| !ids.is_empty()).then(|| Scope {
                     roots,
                     limit: row_limit,
@@ -617,17 +655,18 @@ impl Db {
                 !page.rows.is_empty()
                     || !page.removed.is_empty()
                     || changed.as_ref().is_some_and(|changed| !changed.is_empty())
-                    || sqlx::query_scalar(MENTIONED_SINCE)
+                    || sqlx::query_scalar(sqlx::AssertSqlSafe(mentioned_since_sql()))
                         .bind(community.as_uuid())
                         .bind(&actor_hex)
                         .bind(at)
+                        .bind(actor_bytes.as_slice())
                         .fetch_one(&mut *tx)
                         .await?
             }
             _ => false,
         };
         if counted {
-            page.totals = Some(totals(&mut tx, &binds, &conversations).await?);
+            page.totals = Some(totals(&mut tx, &binds, &conversations, &threads).await?);
         }
         tx.commit().await?;
         Ok(page)
@@ -679,7 +718,7 @@ impl Db {
             Some(started) if unread => floor.max(started),
             _ => floor,
         };
-        let found = sqlx::query(MENTIONS)
+        let found = sqlx::query(sqlx::AssertSqlSafe(mentions_sql()))
             .bind(community.as_uuid())
             .bind(actor_bytes.as_slice())
             .bind(&actor_hex)
@@ -785,9 +824,14 @@ async fn snapshot(
     })
 }
 
-async fn totals(conn: &mut PgConnection, binds: &Binds<'_>, conversations: &str) -> Result<Totals> {
+async fn totals(
+    conn: &mut PgConnection,
+    binds: &Binds<'_>,
+    conversations: &str,
+    threads: &str,
+) -> Result<Totals> {
     let mut totals = Totals::default();
-    for base in [conversations, THREADS] {
+    for base in [conversations, threads] {
         let rows = binds
             .bind(totals_sql(base), Scope::default())
             .fetch_all(&mut *conn)
@@ -808,7 +852,7 @@ async fn totals(conn: &mut PgConnection, binds: &Binds<'_>, conversations: &str)
         ..Scope::default()
     };
     let unread: i64 = binds
-        .bind(UNREAD_MENTIONS.to_owned(), scope)
+        .bind(unread_mentions_sql(), scope)
         .fetch_one(&mut *conn)
         .await?
         .try_get(0)?;
@@ -824,15 +868,18 @@ async fn removed(
     actor: &[u8; 32],
     since: DateTime<Utc>,
 ) -> Result<Vec<Removed>> {
-    let rows = sqlx::query(
+    // A deletion is reported only to current members: someone who left
+    // earlier no longer has the row.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.channel_type::text AS channel_type, 'buzz.solo' = ANY(c.labels) AS solo
          FROM channel_members cm
          JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
-         WHERE cm.community_id = $1 AND cm.pubkey = $2
+         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND {legacy}
             AND ((cm.removed_at IS NOT NULL AND cm.sync_modified_at >= $3)
-                OR c.deleted_at >= $3)
+                OR (cm.removed_at IS NULL AND c.deleted_at >= $3))
          ORDER BY c.id LIMIT $4",
-    )
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
     .bind(since)
