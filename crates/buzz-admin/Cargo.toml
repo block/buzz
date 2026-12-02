@@ -42,6 +42,7 @@ uuid = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.

@@ -34,11 +34,11 @@ use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
 use crate::aws_credentials::{default_chain, CachedCredentials};
-use crate::query::{normalized_search_text, page_bounds, PageBounds};
 use crate::{
     AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
     SearchQuery, SearchResult, SearchSort,
 };
+use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
 /// whenever the mapping or analysis changes. Until reindexing exists, a

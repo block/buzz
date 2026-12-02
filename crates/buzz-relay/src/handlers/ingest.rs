@@ -4048,7 +4048,7 @@ mod postgres_tests {
     fn huddle_backing_channel_lookup_outage_is_internal() {
         let error = sqlx::Error::Io(std::io::Error::other("database unavailable"));
         assert!(matches!(
-            map_huddle_backing_channel_error(buzz_db::DbError::Sqlx(error)),
+            map_huddle_backing_channel_error(buzz_db::DbError::from(error)),
             IngestError::Internal(message) if message.contains("loading Huddle backing channel")
         ));
     }
@@ -4490,7 +4490,8 @@ mod postgres_tests {
              positive FTS allowlist (migration 0008); run against the desired-state lane"
         );
         let search = |q: &str| {
-            let service = buzz_search::SearchService::new(pool.clone());
+            let service =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let query = buzz_search::SearchQuery {
                 community: tenant.community(),
                 q: q.to_owned(),
@@ -4609,7 +4610,7 @@ mod postgres_tests {
     /// fence nor be reported to an innocent client as a bad request.
     #[test]
     fn serving_fence_lookup_outage_fails_closed_as_internal() {
-        let outage = buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut);
+        let outage = buzz_db::DbError::from(sqlx::Error::PoolTimedOut);
         match map_serving_fence_state(Err(outage)) {
             Err(IngestError::Internal(msg)) => {
                 assert!(
@@ -6774,9 +6775,9 @@ mod postgres_tests {
         config.redis_url = FAKE_REDIS_URL.to_string();
         config.require_relay_membership = false;
 
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -7056,9 +7057,9 @@ mod postgres_tests {
         config.redis_url = FAKE_REDIS_URL.to_string();
         config.require_relay_membership = false;
 
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
