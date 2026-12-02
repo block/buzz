@@ -13,14 +13,16 @@
 //!   one that names an agent, and a kind:9000 that adds an agent or asks for
 //!   the `bot` role, are refused.
 //!
-//! An agent is a pubkey with a recorded NIP-OA owner
-//! (`users.agent_owner_pubkey`), which the relay writes when an agent
-//! authenticates with its owner attestation. The type of a channel never
-//! changes, so these checks run before storage without a lock.
+//! An agent is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
+//! which the relay writes when an agent authenticates with its NIP-OA owner
+//! attestation or a NIP-FI agent token. The check runs when someone is
+//! added, so a key added before its owner is first recorded counts as a
+//! person and stays in the group. The type of a channel never changes, so
+//! these checks run before storage without a lock.
 
 use std::sync::Arc;
 
-use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_core::channel::{ChannelType, MemberRole};
 use buzz_core::CommunityId;
 use nostr::Event;
 
@@ -46,24 +48,21 @@ pub(crate) fn is_group(channel_type: &str) -> bool {
 /// The `admin_adds` a new channel gets, or why its kind:9007 is refused.
 /// `admin_adds` is the value its tags ask for, `false` when absent. A group
 /// is open, listed and permanent and has `admin_adds` on, whatever the event
-/// leaves out; a tag that asks otherwise ([`tag_error`]) is refused rather
-/// than ignored. Other types keep what they ask for.
+/// leaves out (a group's default visibility is open); a tag that asks
+/// otherwise ([`tag_error`]) is refused rather than ignored. Other types
+/// keep what they ask for.
 pub(crate) fn create_admin_adds(
     channel_type: ChannelType,
-    visibility: ChannelVisibility,
     event: &Event,
     admin_adds: bool,
 ) -> Result<bool, &'static str> {
     if channel_type != ChannelType::Group {
         return Ok(admin_adds);
     }
-    if let Some(error) = tag_error(event) {
-        return Err(error);
+    match tag_error(event) {
+        Some(error) => Err(error),
+        None => Ok(true),
     }
-    if visibility != ChannelVisibility::Open {
-        return Err(GROUP_MUST_BE_OPEN);
-    }
-    Ok(true)
 }
 
 /// Why a kind:9007 or kind:9002 tag would break a group: it makes the group
@@ -84,7 +83,7 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
 }
 
 /// Why one person named by a kind:9000 may not be put in a group: they are
-/// an agent (`agent_owner` is their recorded NIP-OA owner), or the event asks
+/// an agent (`agent_owner` is their recorded owner), or the event asks
 /// for the `bot` role.
 pub(crate) fn put_error(
     requested: Option<MemberRole>,
@@ -124,48 +123,42 @@ mod tests {
             .expect("sign")
     }
 
-    /// Mutation: return `Ok(admin_adds)` for groups, or drop either refusal
-    /// → RED.
+    /// Mutation: return `Ok(admin_adds)` for groups, or drop the
+    /// `tag_error` refusal → RED.
     #[test]
     fn a_group_create_is_open_with_admin_adds_on() {
-        let open = ChannelVisibility::Open;
         let none = event(&[]);
         let off = event(&[&["admin_adds", "false"]]);
         let on = event(&[&["admin_adds", "true"]]);
+        let private = event(&[&["visibility", "private"]]);
         let unlisted = event(&[&["unlisted", "true"]]);
         assert_eq!(
-            create_admin_adds(ChannelType::Group, open, &none, false),
+            create_admin_adds(ChannelType::Group, &none, false),
             Ok(true)
         );
+        assert_eq!(create_admin_adds(ChannelType::Group, &on, true), Ok(true));
         assert_eq!(
-            create_admin_adds(ChannelType::Group, open, &on, true),
-            Ok(true)
-        );
-        assert_eq!(
-            create_admin_adds(ChannelType::Group, open, &off, false),
+            create_admin_adds(ChannelType::Group, &off, false),
             Err(GROUP_ADMIN_ADDS_REQUIRED)
         );
         assert_eq!(
-            create_admin_adds(ChannelType::Group, ChannelVisibility::Private, &none, false),
+            create_admin_adds(ChannelType::Group, &private, false),
             Err(GROUP_MUST_BE_OPEN)
         );
         assert_eq!(
-            create_admin_adds(ChannelType::Group, open, &unlisted, false),
+            create_admin_adds(ChannelType::Group, &unlisted, false),
             Err(GROUP_MUST_BE_LISTED)
         );
         // Other types keep what they ask for.
         assert_eq!(
-            create_admin_adds(ChannelType::Stream, open, &none, false),
+            create_admin_adds(ChannelType::Stream, &none, false),
             Ok(false)
         );
         assert_eq!(
-            create_admin_adds(ChannelType::Stream, open, &off, false),
+            create_admin_adds(ChannelType::Stream, &off, false),
             Ok(false)
         );
-        assert_eq!(
-            create_admin_adds(ChannelType::System, ChannelVisibility::Private, &on, true),
-            Ok(true)
-        );
+        assert_eq!(create_admin_adds(ChannelType::System, &on, true), Ok(true));
     }
 
     #[test]

@@ -5,7 +5,11 @@
 -- named-only: the relay leaves it out of queries unless a filter names the
 -- channel or asks for groups with #t:["group"] on kinds 39000-39003.
 --
--- Additive. Do not roll the relay back past this change while groups exist:
--- an older relay cannot read the value and does not exclude these channels.
+-- Additive. The rollout risk is an older relay pod writing, not reading:
+-- it does not know a group's rules, so while old and new pods run side by
+-- side an old one can accept an edit that makes a group private, unlisted
+-- or expiring, turns admin_adds off, or adds an agent. Finish the rollout
+-- before people start creating groups, and do not roll the relay back past
+-- this change while groups exist.
 SET LOCAL lock_timeout = '5s';
 ALTER TYPE channel_type ADD VALUE IF NOT EXISTS 'group';
