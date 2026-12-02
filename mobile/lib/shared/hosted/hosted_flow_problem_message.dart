@@ -32,6 +32,8 @@ String hostedFlowProblemMessage(
     'Secure backup is not supported on this device yet. Your identity has been kept; joining requires a confirmed backup.',
   HostedFlowProblem.requestRejected =>
     'The account service could not accept this setup request. Your saved account and identity have been kept.',
+  HostedFlowProblem.identityRefused =>
+    'Builderlab no longer accepts this identity. Unpairing an identity retires it for good, and an identity connected to another account can’t join this one. Choose a different identity to continue.',
   HostedFlowProblem.invalidResponse =>
     'The account service returned a response this app cannot safely use. Setup has stopped.',
   HostedFlowProblem.identityMismatch =>

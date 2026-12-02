@@ -1309,6 +1309,21 @@ void main() {
     },
   );
 
+  journey('a key refused by another account is not offered again', (
+    tester,
+    f,
+  ) async {
+    f.bindStatus = 409;
+    final original = await rejectedSavedChoice(tester, f);
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    // The refused saved key is left out, so a new identity is created.
+    await f.tap(tester, 'Choose a different identity');
+    final saved = (await f.store.read())!;
+    expect(saved.pubkey, isNot(f.keys.public));
+    expect(f.bound, saved.pubkey);
+    expect((await original.read())!.pubkey, f.keys.public);
+  });
+
   journey('a release outlived by leaving cannot reopen the flow', (
     tester,
     f,
@@ -1427,6 +1442,34 @@ void main() {
     expect(f.flow.stage, HostedFlowStage.idle);
     expect(await f.store.read(), isNull);
   });
+
+  journey(
+    'a refused cloud identity can be replaced by a new one, across restart',
+    (tester, f) async {
+      // Unpairing on the web retires a key for good, but its cloud backup
+      // stays, so every sign-in restores the same refused key.
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      f.cloudKeys.add(f.keys);
+      f.rejectedBindings.add(f.keys.public);
+      f.bindStatus = 409;
+      await f.mount(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      expect((await f.store.read())!.pubkey, f.keys.public);
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      // With no other identity to offer, a new one is created and bound.
+      await f.tap(tester, 'Choose a different identity');
+      expect(f.flow.problem, isNull);
+      final saved = (await f.store.read())!;
+      expect(saved.pubkey, isNot(f.keys.public));
+      expect(f.bound, saved.pubkey);
+      expect(saved.backup!.subject, 'journey-owner');
+    },
+  );
 
   journey('a rejected paired key offers no other identity', (tester, f) async {
     if (!HostedEnvironment.requiresAuth('paired.communities.buzz.xyz')) return;

@@ -68,7 +68,7 @@ class HostedJourneyFixture {
   /// Binding these pubkeys answers [bindStatus]; [challengeStatus] fails the
   /// challenge first.
   final rejectedBindings = <String>{};
-  int bindStatus = 409;
+  int bindStatus = 422;
   int? challengeStatus;
   int starterFailures = 0;
   final policyResponses = <http.Response>[];

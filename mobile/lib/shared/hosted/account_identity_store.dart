@@ -250,18 +250,21 @@ class AccountIdentityStore implements BackupIdentity {
 
   /// Release this slot's unconfirmed copy of [pubkey] so a definitively
   /// rejected choice can be made again. Refuses (false) unless another saved
-  /// slot or [heldElsewhere] holds the same key; never releases a receipt.
+  /// slot or [heldElsewhere] holds the same key, or [retainedInCloud] confirms
+  /// the account's backup keeps it; only that also releases a receipt.
   /// An already-empty slot counts as released, so a retry after a partial
   /// failure or restart converges.
   Future<bool> releaseUnconfirmed(
     String pubkey, {
     required Future<bool> Function(String nsec) heldElsewhere,
     required void Function() checkCurrent,
+    bool retainedInCloud = false,
   }) => _serialized(() async {
     final record = await _read();
     if (record == null) return true;
-    if (record.pubkey != pubkey || record.backup != null) return false;
-    var kept = false;
+    if (record.pubkey != pubkey) return false;
+    if (record.backup != null && !retainedInCloud) return false;
+    var kept = retainedInCloud;
     for (final key in await _identityKeys(pubkey: pubkey)) {
       if (key == _key) continue;
       try {

@@ -52,6 +52,7 @@ enum HostedFlowProblem {
   unsupportedPlatform,
   invalidResponse,
   requestRejected,
+  identityRefused,
   identityMismatch,
   identityUnavailable,
   backupRequired,
@@ -140,6 +141,7 @@ class HostedFlow extends ChangeNotifier {
   bool _importRequested = false;
   bool canCreateIdentity = false;
   _RejectedBinding? _rejectedBinding;
+  _RefusedKeys? _refusedKeys;
 
   String? requiredIdentityPubkey;
   String? _pairedPubkey;
@@ -550,8 +552,10 @@ class HostedFlow extends ChangeNotifier {
     }
     final canSealBackup = await HpkeBackup.supportsSealing();
     if (_disposed || generation != _generation) return;
+    final refused = _refusedFor(session.subject);
     var resolved = await identity.resolve(
       isCurrent: _isCurrent(generation),
+      refused: refused,
       selectedPubkey: selectedPubkey ?? _pairedPubkey,
       importNsec: importNsec,
       canAdopt: (pubkey) =>
@@ -598,6 +602,7 @@ class HostedFlow extends ChangeNotifier {
       // turn failed recovery or a pending backup into a replacement identity.
       resolved = await identity.resolve(
         isCurrent: _isCurrent(generation),
+        refused: refused,
         createNew: true,
         offered: offered,
         canAdopt: (pubkey) =>
@@ -695,7 +700,10 @@ class HostedFlow extends ChangeNotifier {
           break;
         }
         if (_disposed || generation != _generation) return;
-        resolved = await identity.resolve(isCurrent: _isCurrent(generation));
+        resolved = await identity.resolve(
+          isCurrent: _isCurrent(generation),
+          refused: refused,
+        );
       }
     }
     if (generation != _generation || _disposed) return;
@@ -1031,6 +1039,7 @@ class HostedFlow extends ChangeNotifier {
       HostedFlowProblem.accountSetupRequired,
     AccountFailure.rejected ||
     HostedBackupFailure.rejected => HostedFlowProblem.requestRejected,
+    _BindingFailure.refused => HostedFlowProblem.identityRefused,
     HostedBackupFailure.unavailable => HostedFlowProblem.backupUnavailable,
     AccountFailure.differentAccount => HostedFlowProblem.differentAccount,
     AccountIdentityFailure.unreadable ||
