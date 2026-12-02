@@ -35,5 +35,7 @@ libc = "0.2"
 [dev-dependencies]
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.
+axum = { workspace = true }
+reqwest = { workspace = true }
 sqlx = { workspace = true }
 url = { workspace = true }

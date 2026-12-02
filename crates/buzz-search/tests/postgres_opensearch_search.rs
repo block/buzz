@@ -2810,6 +2810,86 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     active.delete().await.expect("delete index");
 }
 
+/// A busy queue cannot keep the lease holder writing a generation an
+/// operator has replaced: a pass stops claiming batches once its drain
+/// budget is spent, and the next pass creates the new generation. The proxy
+/// holds the first bulk request while the operator replaces generation 1,
+/// with more rows queued behind it.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_busy_drain_yields_to_a_replaced_generation() {
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let community = search_suite::mk_community(db.pool(), "busy.example").await;
+    let keys = Keys::generate();
+    db.insert_event(community, &message_at(&keys, "busyword 0", 0), None)
+        .await
+        .expect("insert");
+    let indexer = tokio::spawn(
+        Indexer::new(db.clone(), proxy.index(&prefix))
+            .with_new_index_settle(Duration::ZERO)
+            .with_batch_size(1)
+            .with_pass_drain_budget(Duration::from_millis(100))
+            .run(),
+    );
+    wait_until_backfilled(&db, &index, community, 1).await;
+    let first = active_index(&db, &index).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while search_outbox::depth(db.pool()).await.expect("depth") > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the backfill drains");
+
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived: arrived_tx,
+            release: release_rx,
+        })
+        .await;
+    for n in 1..=5 {
+        db.insert_event(
+            community,
+            &message_at(&keys, &format!("busyword {n}"), -n),
+            None,
+        )
+        .await
+        .expect("insert");
+    }
+    tokio::time::timeout(Duration::from_secs(30), arrived)
+        .await
+        .expect("the first queued batch reaches the cluster")
+        .expect("held");
+    generations::replace(&db, &index, 1).await.expect("replace");
+    // A slow bulk request: the pass's drain budget runs out while it is held.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(()).expect("release the batch");
+
+    // Generation 2 gets every message; generation 1 only the one it had
+    // and the batch already in flight.
+    wait_until_backfilled(&db, &index, community, 6).await;
+    first.refresh().await.expect("refresh generation 1");
+    assert_eq!(
+        first
+            .count_community_documents(community)
+            .await
+            .expect("count generation 1"),
+        2
+    );
+    indexer.abort();
+    let _ = indexer.await;
+    active_index(&db, &index)
+        .await
+        .delete()
+        .await
+        .expect("delete generation 2");
+    first.delete().await.expect("delete generation 1");
+}
+
 /// `buzz.relay.search.backend` fixed at one value, for every relay.
 struct BackendFlag(i64);
 

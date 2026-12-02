@@ -55,6 +55,11 @@ const BACKFILL_OUTBOX_BOUND: i64 = 4 * BATCH_SIZE;
 /// How often an idle leader checks the queue, and a follower the lease.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long one leader pass keeps claiming outbox batches. The next pass
+/// starts at once and first re-reads the active generation, so a busy queue
+/// cannot keep the leader writing a generation an operator has replaced.
+const PASS_DRAIN_BUDGET: Duration = Duration::from_secs(10);
+
 /// How long after its creation (on the Postgres clock) a new index is left
 /// alone before the first write, whichever relay holds the lease. On
 /// OpenSearch Serverless a write sent within two seconds of creating an
@@ -175,6 +180,7 @@ pub struct Indexer {
     backfill_bound: i64,
     workers: usize,
     new_index_settle: Duration,
+    pass_drain_budget: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
 }
@@ -191,6 +197,7 @@ impl Indexer {
             backfill_bound: BACKFILL_OUTBOX_BOUND,
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
+            pass_drain_budget: PASS_DRAIN_BUDGET,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
         }
@@ -234,6 +241,13 @@ impl Indexer {
     /// Backfill only while the outbox holds fewer than `rows` rows.
     pub fn with_backfill_bound(mut self, rows: i64) -> Self {
         self.backfill_bound = rows;
+        self
+    }
+
+    /// Stop claiming outbox batches `budget` into a leader pass, instead of
+    /// after [`PASS_DRAIN_BUDGET`], and start the next pass.
+    pub fn with_pass_drain_budget(mut self, budget: Duration) -> Self {
+        self.pass_drain_budget = budget;
         self
     }
 
@@ -297,16 +311,21 @@ impl Indexer {
     /// generations if none is recorded; it never creates an index.
     pub async fn drain(&self) -> Result<DrainReport, IndexerError> {
         let target = self.tool_target().await?;
-        self.drain_with_lease(None, &target.index).await
+        let (report, _) = self.drain_with_lease(None, &target.index).await?;
+        Ok(report)
     }
 
+    /// Drain the outbox into `index`. Under a lease, stop claiming once the
+    /// pass drain budget is spent; the flag returned says so.
     async fn drain_with_lease(
         &self,
         lease: Option<&LeaseGuard>,
         index: &SearchIndex,
-    ) -> Result<DrainReport, IndexerError> {
+    ) -> Result<(DrainReport, bool), IndexerError> {
         let started = Instant::now();
+        let deadline = lease.map(|_| started + self.pass_drain_budget);
         let stop = Arc::new(AtomicBool::new(false));
+        let cut_short = Arc::new(AtomicBool::new(false));
         let mut report = DrainReport::default();
         let mut result = Ok(());
         let mut keep = |worker_report: DrainReport, outcome: Result<(), IndexerError>| {
@@ -324,22 +343,37 @@ impl Indexer {
         if self.workers == 1 {
             let mut worker_report = DrainReport::default();
             let outcome = self
-                .drain_worker(&mut worker_report, &stop, lease, index)
+                .drain_worker(
+                    &mut worker_report,
+                    &stop,
+                    lease,
+                    index,
+                    deadline,
+                    &cut_short,
+                )
                 .await;
             keep(worker_report, outcome);
         } else {
             let mut workers = tokio::task::JoinSet::new();
             for _ in 0..self.workers {
-                let (indexer, stop, lease, index) = (
+                let (indexer, stop, lease, index, cut_short) = (
                     self.clone(),
                     Arc::clone(&stop),
                     lease.cloned(),
                     index.clone(),
+                    Arc::clone(&cut_short),
                 );
                 workers.spawn(async move {
                     let mut worker_report = DrainReport::default();
                     let outcome = indexer
-                        .drain_worker(&mut worker_report, &stop, lease.as_ref(), &index)
+                        .drain_worker(
+                            &mut worker_report,
+                            &stop,
+                            lease.as_ref(),
+                            &index,
+                            deadline,
+                            &cut_short,
+                        )
                         .await;
                     (worker_report, outcome)
                 });
@@ -371,7 +405,7 @@ impl Indexer {
             );
             self.publish_parked_counts().await;
         }
-        result.map(|()| report)
+        result.map(|()| (report, cut_short.load(Ordering::Relaxed)))
     }
 
     /// Retry at most one bounded batch of parked rows whose `parked_at` is
@@ -408,17 +442,24 @@ impl Indexer {
         }
     }
 
-    /// One worker's share of a drain.
+    /// One worker's share of a drain. It claims no batch after `deadline`,
+    /// setting `cut_short` instead.
     async fn drain_worker(
         &self,
         report: &mut DrainReport,
         stop: &AtomicBool,
         lease: Option<&LeaseGuard>,
         index: &SearchIndex,
+        deadline: Option<Instant>,
+        cut_short: &AtomicBool,
     ) -> Result<(), IndexerError> {
         let mut skipped: Vec<CommunityId> = Vec::new();
         let mut failure = None;
         while !stop.load(Ordering::Relaxed) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                cut_short.store(true, Ordering::Relaxed);
+                break;
+            }
             if let Some(lease) = lease {
                 if !lease.is_live().await {
                     stop.store(true, Ordering::Relaxed);
@@ -802,8 +843,8 @@ impl Indexer {
     /// away, and creating it here rather than at startup means an
     /// unreachable cluster never delays serving. Backfilling before draining
     /// keeps it going while a rejected batch's rows stay queued. Returns
-    /// whether backfill queued anything, in which case the next pass should
-    /// follow at once.
+    /// whether backfill queued anything, parked rows cleared or the drain
+    /// ran out of budget, in which case the next pass should follow at once.
     ///
     /// `settled` names the generation this lease holder has made sure is at
     /// least the settle time old.
@@ -859,8 +900,8 @@ impl Indexer {
                 }
             }
         }
-        drained?;
-        Ok(if backfilled > 0 || parked_cleared {
+        let (_, cut_short) = drained?;
+        Ok(if backfilled > 0 || parked_cleared || cut_short {
             PassOutcome::MoreWork
         } else {
             PassOutcome::Idle
@@ -954,7 +995,8 @@ impl Indexer {
                 }
             }
             if backfilling {
-                // Next backfill batch now, after re-checking the lease.
+                // More backfill, parked rows or a drain cut short by its
+                // budget: the next pass now, after re-checking the lease.
                 tokio::task::yield_now().await;
                 continue;
             }

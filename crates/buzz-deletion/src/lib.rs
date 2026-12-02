@@ -1919,9 +1919,9 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
 /// generations not yet retired (or the configured index while none is
 /// recorded) come first: a generation is marked retired only once the
 /// cluster answered that its index is gone. Every other index named like a
-/// message index is added as defense in depth, such as one a relay from
-/// before generations created again; a cluster that cannot list them leaves
-/// only the recorded ones.
+/// message index is added, such as one a relay from before generations
+/// created again. A cluster that cannot list its indexes fails the step, so
+/// it retries rather than verifying absence over a partial list.
 async fn search_index_targets(
     services: &Services,
     search: &SearchIndex,
@@ -1935,18 +1935,14 @@ async fn search_index_targets(
             .map(|generation| search.at(generation))
             .collect()
     };
-    match search.message_indexes().await {
-        Ok(found) => {
-            for name in found {
-                if !targets.iter().any(|target| target.index_name() == name) {
-                    targets.push(search.at_index(&name));
-                }
-            }
+    let found = search
+        .message_indexes()
+        .await
+        .context("list OpenSearch message indexes")?;
+    for name in found {
+        if !targets.iter().any(|target| target.index_name() == name) {
+            targets.push(search.at_index(&name));
         }
-        Err(error) => tracing::warn!(
-            %error,
-            "could not list message indexes; purging the recorded generations only"
-        ),
     }
     Ok(targets)
 }
@@ -2336,6 +2332,94 @@ mod postgres_tests {
     /// A migrated database of its own, named `{prefix}_{uuid}`, for a test
     /// that changes the catalog: other tests would see the change as drift.
     /// Drop it with [`drop_scratch_test_db`].
+    /// An HTTP proxy in front of the test cluster that answers 403 to
+    /// `_cat/indices` while `refuse` is set, as a cluster whose access
+    /// policy denies listing does, and forwards every other request.
+    struct ListingGate {
+        url: String,
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ListingGate {
+        async fn start(upstream: String) -> Self {
+            let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state = (refuse.clone(), reqwest::Client::new(), upstream);
+            let app = axum::Router::new()
+                .fallback(forward_unless_listing_refused)
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listing gate");
+            let url = format!("http://{}", listener.local_addr().expect("gate address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve listing gate");
+            });
+            Self {
+                url,
+                refuse,
+                server,
+            }
+        }
+
+        fn refuse_listing(&self, refuse: bool) {
+            self.refuse
+                .store(refuse, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ListingGate {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn forward_unless_listing_refused(
+        axum::extract::State((refuse, client, upstream)): axum::extract::State<(
+            Arc<std::sync::atomic::AtomicBool>,
+            reqwest::Client,
+            String,
+        )>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        let (parts, body) = request.into_parts();
+        if parts.uri.path().starts_with("/_cat/indices")
+            && refuse.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return axum::response::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"status":403,"error":{"reason":"403 Forbidden","type":"Forbidden"}}"#,
+                ))
+                .expect("refused listing");
+        }
+        let body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("request body");
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let method =
+            reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).expect("request method");
+        let mut forwarded = client.request(method, format!("{upstream}{path}"));
+        for (name, value) in &parts.headers {
+            if name != "host" && name != "content-length" {
+                forwarded = forwarded.header(name.as_str(), value.as_bytes());
+            }
+        }
+        let answer = forwarded.body(body).send().await.expect("forward request");
+        let mut response = axum::response::Response::builder().status(answer.status().as_u16());
+        if let Some(kind) = answer.headers().get("content-type") {
+            response = response.header("content-type", kind.as_bytes());
+        }
+        response
+            .body(axum::body::Body::from(
+                answer.bytes().await.expect("upstream body"),
+            ))
+            .expect("forwarded response")
+    }
+
     async fn scratch_test_db(prefix: &str) -> (Db, String) {
         let base_url = test_database_url();
         let name = format!("{prefix}_{}", Uuid::new_v4().simple());
@@ -4060,8 +4144,9 @@ mod postgres_tests {
         // under the configured name as a relay from before generations
         // would: the sweep of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
+        let gate = ListingGate::start(opensearch_url).await;
         let configured = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
+            url: gate.url.clone(),
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
@@ -4135,6 +4220,9 @@ mod postgres_tests {
         services.search = Some(configured.clone());
 
         // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
+        // While the cluster refuses to list its indexes, the preflight and
+        // the purge each fail and keep their stage: going on with the
+        // recorded generations alone would leave the unrecorded target doc.
         for expected_next in [
             DeletionStage::Fenced,
             DeletionStage::Drained,
@@ -4143,6 +4231,35 @@ mod postgres_tests {
             DeletionStage::CachePurged,
             DeletionStage::LogicallyVerified,
         ] {
+            if matches!(
+                claim.request.stage,
+                DeletionStage::Approved | DeletionStage::PostgresPurged
+            ) {
+                let stage = claim.request.stage;
+                gate.refuse_listing(true);
+                let refused = execute_stage(&services, &claim, &CancellationToken::new())
+                    .await
+                    .expect_err("a step that cannot list indexes must not advance");
+                gate.refuse_listing(false);
+                assert!(
+                    format!("{refused:#}").contains("list OpenSearch message indexes"),
+                    "unexpected error: {refused:#}"
+                );
+                let reloaded = services
+                    .store
+                    .get(claim.request.id)
+                    .await
+                    .expect("reload refused request");
+                assert_eq!(reloaded.stage, stage);
+                assert_eq!(
+                    configured
+                        .at_index(configured.index_name())
+                        .count_community_documents(target)
+                        .await
+                        .expect("unrecorded target count while listing is refused"),
+                    1
+                );
+            }
             execute_stage(&services, &claim, &CancellationToken::new())
                 .await
                 .unwrap_or_else(|err| {

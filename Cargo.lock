@@ -1595,6 +1595,7 @@ name = "buzz-deletion"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "buzz-core",
  "buzz-db",
  "buzz-media",
@@ -1607,6 +1608,7 @@ dependencies = [
  "libc",
  "nostr 0.44.7",
  "redis",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "sqlx",

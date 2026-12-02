@@ -3,7 +3,7 @@
 //! `docs/opensearch-search-deployment.md` for when to run each.
 
 use anyhow::{Context, Result};
-use buzz_db::search_index::IndexGeneration;
+use buzz_db::search_index::{IndexGeneration, IndexState};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use clap::Subcommand;
@@ -11,7 +11,8 @@ use serde_json::json;
 
 #[derive(Debug, Subcommand)]
 pub enum SearchIndexCommand {
-    /// Print every recorded generation and its state.
+    /// Print every recorded generation, its state, and for one not yet
+    /// retired how many communities its backfill has left.
     List,
     /// Record a new, empty generation at this build's mapping version as the
     /// active one; the current one becomes `retiring`. The indexer lease
@@ -37,11 +38,21 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
     let db = crate::connect_db().await?;
     match command {
         SearchIndexCommand::List => {
-            let rows: Vec<_> = buzz_db::search_index::all(db.pool())
-                .await?
-                .iter()
-                .map(describe)
-                .collect();
+            let mut rows = Vec::new();
+            for generation in buzz_db::search_index::all(db.pool()).await? {
+                let mut row = describe(&generation);
+                // Read from Postgres for this generation, unlike the gauge,
+                // which follows the active one only once the indexer has
+                // seen it.
+                row["backfill_remaining"] = if generation.state == IndexState::Retired {
+                    serde_json::Value::Null
+                } else {
+                    buzz_db::search_backfill::remaining(db.pool(), generation.generation)
+                        .await?
+                        .into()
+                };
+                rows.push(row);
+            }
             println!("{}", serde_json::to_string_pretty(&rows)?);
             Ok(0)
         }
@@ -55,7 +66,8 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                             "replaced": active,
                             "active": describe(&replacement),
                             "next": "the indexer lease holder creates and backfills it; \
-                                     watch buzz_search_backfill_remaining_communities reach 0",
+                                     run `buzz-admin search-index list` until it shows \
+                                     created true and backfill_remaining 0",
                         })
                     }),
             )

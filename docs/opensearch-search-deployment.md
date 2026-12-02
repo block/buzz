@@ -126,8 +126,12 @@ version refuses to write it.
    nothing, if `<N>` is no longer active, so running it twice replaces once.
    The indexer lease holder creates the new index, waits 30 seconds, and
    backfills every community into it.
-4. Wait until `buzz_search_backfill_remaining_communities` is `0` and active
-   `search_outbox` rows have emptied, then set `buzz.relay.search.backend` back.
+4. Run `buzz-admin search-index list` until the new generation shows
+   `"created": true` and `"backfill_remaining": 0`. Read it there, not from
+   `buzz_search_backfill_remaining_communities`: until the indexer's next
+   pass, that gauge and an empty outbox still describe the old generation.
+   Then wait until active `search_outbox` rows have emptied, and set
+   `buzz.relay.search.backend` back.
 5. Retire the old generation: `buzz-admin search-index retire --generation
    <N>`. It deletes that index and marks the generation `retired` only once
    the cluster answers that the index is gone; if it still answers, run the
@@ -194,7 +198,7 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
 | `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has another mapping version, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
-| `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
+| `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. |
@@ -283,10 +287,11 @@ through OpenSearch fail, and the outbox grows. To move to a new version:
 3. Once the rollout is steady, [replace the index](#replacing-the-index)
    with the new release's `buzz-admin`. The relay creates the new generation
    of the new version and backfills every community into it.
-4. Wait until `buzz_search_backfill_remaining_communities` is `0`, active
-   `search_outbox` rows (`parked_at IS NULL`) have emptied, and
-   `buzz_search_outbox_parked` is `0` (or any parked rows are understood),
-   then move to `1` and later `2`.
+4. Wait until `buzz-admin search-index list` shows the new generation
+   `"created": true` and `"backfill_remaining": 0` (step 4 of
+   [Replacing the index](#replacing-the-index)), active `search_outbox` rows
+   (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0`
+   (or any parked rows are understood), then move to `1` and later `2`.
 5. Retire the old generation (step 5 of
    [Replacing the index](#replacing-the-index)).
 
@@ -334,8 +339,9 @@ warning, records the error on the deletion request, and retries. It purges
 and verifies every recorded generation not yet retired, and also every other
 index whose name matches `buzz-messages-v*`, such as one a relay from before
 generations created again. It deletes from such an index through an alias
-of its own, `<index>-purge`, which it attaches first. If the cluster cannot
-list indexes, it logs a warning and covers the recorded generations only. A
+of its own, `<index>-purge`, which it attaches first. It lists indexes with
+`GET _cat/indices`, since OpenSearch Serverless refuses a wildcard in an
+index path; if the cluster cannot list them, the step fails and retries. A
 recorded generation whose index was created again without its write alias
 cannot be purged: deletions retry until an operator replaces and retires it.
 

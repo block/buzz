@@ -894,17 +894,25 @@ impl SearchIndex {
             let Some(result) = item.as_object().and_then(|item| item.values().next()) else {
                 return Err(SearchError::Engine("malformed bulk response item".into()));
             };
-            if result.get("error").is_none() {
-                if result["_index"].as_str() != Some(self.index.as_str()) {
-                    // Acknowledged by another index, such as one deleted
-                    // under a name the cluster still resolves from a stale
-                    // view. Keep the row: the retry carries a later version.
-                    outcome.misrouted += 1;
-                    outcome
-                        .reason
-                        .get_or_insert_with(|| "acknowledged by another index".into());
-                    outcome.failed.push(event);
-                }
+            let errored = result.get("error").is_some();
+            // A success counts only when it names this index. An error
+            // another index answered, such as a mapping rejection from one
+            // deleted under a name the cluster still resolves from a stale
+            // view, says nothing about this one; an error naming no index is
+            // this one's.
+            let elsewhere = result["_index"]
+                .as_str()
+                .map_or(!errored, |index| index != self.index);
+            if elsewhere {
+                // Keep the row: the retry carries a later version.
+                outcome.misrouted += 1;
+                outcome
+                    .reason
+                    .get_or_insert_with(|| "acknowledged by another index".into());
+                outcome.failed.push(event);
+                continue;
+            }
+            if !errored {
                 continue;
             }
             let status = result["status"].as_u64().unwrap_or(0);
@@ -1435,14 +1443,19 @@ mod tests {
     /// A bulk item counts as written only in the index the client targets:
     /// a success acknowledged by another index, as Serverless does for a
     /// while after an index is replaced, or one naming no index, leaves its
-    /// row queued, even when the response reports no errors.
+    /// row queued, even when the response reports no errors. So does an
+    /// error from another index, rather than parking the row; an error
+    /// naming no index is classified as usual.
     #[tokio::test]
     async fn an_item_acknowledged_by_another_index_stays_queued() {
         let app = axum::Router::new().fallback(|| async {
-            json!({ "errors": false, "items": [
+            json!({ "errors": true, "items": [
                 { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
                 { "index": { "_index": "buzz-messages-v3-g1", "status": 200 } },
                 { "index": { "status": 201 } },
+                { "index": { "_index": "buzz-messages-v3-g1", "status": 400,
+                             "error": { "type": "mapper_parsing_exception" } } },
+                { "index": { "status": 400, "error": { "type": "mapper_parsing_exception" } } },
                 { "delete": { "_index": "buzz-messages-v3-g2", "status": 404, "result": "not_found" } },
                 { "delete": { "_index": "buzz-messages-v3-g1", "status": 200 } }
             ] })
@@ -1469,7 +1482,13 @@ mod tests {
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
         });
-        let mut documents = [large_document(1), large_document(2), large_document(3)];
+        let mut documents = [
+            large_document(1),
+            large_document(2),
+            large_document(3),
+            large_document(6),
+            large_document(7),
+        ];
         for document in &mut documents {
             document.content = "small".into();
         }
@@ -1485,11 +1504,11 @@ mod tests {
             .expect("bulk");
         server.abort();
 
-        // Mutation: skip the `_index` check, or read items only when
-        // `errors` is set → RED.
-        assert_eq!(outcome.failed, [[2; 32], [3; 32], [5; 32]]);
-        assert_eq!(outcome.misrouted, 3);
-        assert!(outcome.rejected.is_empty());
+        // Mutation: skip the `_index` check, on successes or errors, or read
+        // items only when `errors` is set → RED.
+        assert_eq!(outcome.failed, [[2; 32], [3; 32], [6; 32], [5; 32]]);
+        assert_eq!(outcome.misrouted, 4);
+        assert_eq!(outcome.rejected, [[7; 32]]);
         assert_eq!(outcome.conflicts, 0);
     }
 
