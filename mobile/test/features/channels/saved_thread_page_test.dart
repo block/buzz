@@ -332,9 +332,11 @@ void main() {
           deletionTarget: reply.id,
         );
         final ticket = store.capture(_scope, args.savedPage);
+        // Leave the root out so only the save after restart can complete
+        // the page, and the wait below observes that save.
         await store.save(
           ticket,
-          prunedBeforeRestart ? [reply] : [head, reply, edit],
+          prunedBeforeRestart ? [reply] : [reply, edit],
           relayAuthor: null,
         );
         if (prunedBeforeRestart) {
