@@ -133,6 +133,22 @@ void main() {
       );
       expect(pane.selectedId, visited[1]);
 
+      // Mod+L puts the caret in the open conversation's composer.
+      expect(
+        FocusManager.instance.primaryFocus?.context
+            ?.findAncestorWidgetOfExactType<EditableText>(),
+        isNull,
+      );
+      await chord(LogicalKeyboardKey.keyL, modifiers: [mod]);
+      final focused = FocusManager.instance.primaryFocus!.context!;
+      expect(focused.findAncestorWidgetOfExactType<EditableText>(), isNotNull);
+      expect(
+        focused.findAncestorWidgetOfExactType<ChannelDetailPage>(),
+        isNotNull,
+      );
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pumpAndSettle();
+
       // Mod+K opens Search over Home, and Mod+[ leaves it.
       await chord(LogicalKeyboardKey.keyK, modifiers: [mod]);
       expect(find.byType(SearchPage), findsOneWidget);

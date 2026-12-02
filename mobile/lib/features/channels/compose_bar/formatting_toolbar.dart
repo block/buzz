@@ -90,6 +90,20 @@ class _ComposeAction extends StatelessWidget {
 }
 
 // Wrap (or insert) markdown formatting around the current selection.
+/// Wraps the selection in Markdown, for the toolbar, menu and keyboard.
+void Function(String prefix, [String? suffix]) _composerFormatter(
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  ObjectRef<bool> isModifyingText,
+) =>
+    (prefix, [suffix]) => _applyComposerFormat(
+      controller,
+      focusNode,
+      isModifyingText,
+      prefix,
+      suffix,
+    );
+
 void _applyComposerFormat(
   _MarkdownEditingController controller,
   FocusNode focusNode,

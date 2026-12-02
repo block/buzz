@@ -833,13 +833,7 @@ class ComposeBar extends HookConsumerWidget {
         }),
       );
     }, [context, ref, queueAttachment, uploadError]);
-    void format(String prefix, [String? suffix]) => _applyComposerFormat(
-      controller,
-      focusNode,
-      isModifyingText,
-      prefix,
-      suffix,
-    );
+    final format = _composerFormatter(controller, focusNode, isModifyingText);
     final buildContextMenu = useCallback<EditableTextContextMenuBuilder>((
       context,
       editable,
@@ -887,14 +881,6 @@ class ComposeBar extends HookConsumerWidget {
       view: View.of(context),
       androidImeTransitionStarted: androidImeTransitionStarted,
       androidImeFallbackTimer: androidImeFallbackTimer,
-    );
-
-    final focusForShortcut = useRef<VoidCallback>(expandComposer);
-    focusForShortcut.value = () =>
-        isComposerExpanded.value ? focusNode.requestFocus() : expandComposer();
-    useEffect(
-      () => registerShortcutComposer(context, () => focusForShortcut.value()),
-      const [],
     );
 
     _useComposerFocusRestorer(
