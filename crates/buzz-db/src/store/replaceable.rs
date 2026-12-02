@@ -765,10 +765,10 @@ impl Db {
         d_tag: &str,
     ) -> Result<(StoredEvent, bool)> {
         // Reject a wrong scope kind before waiting for a connection.
-        scope.channel_or_home_key()?;
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            scope.clone(),
+            scope,
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -777,15 +777,14 @@ impl Db {
             observability::TransactionTimer::start(TransactionOperation::ReplaceParameterizedEvent);
         transaction_timer
             .observe(async {
-                let result = self
-                    .replace_parameterized_event_in_transaction(
-                        scope.clone(),
-                        &mut tx,
-                        event,
-                        d_tag,
-                        ParameterizedReplacePrecondition::Unconditional,
-                    )
-                    .await?;
+                let result = replace_parameterized_event_in_transaction_impl(
+                    &mut tx,
+                    event,
+                    d_tag,
+                    channel_id,
+                    ParameterizedReplacePrecondition::Unconditional,
+                )
+                .await?;
                 let was_inserted = result.status == ParameterizedReplaceStatus::Inserted;
                 if was_inserted {
                     tx.commit().await?;
