@@ -9,6 +9,9 @@
 //!       [--private-key <key> | --private-key-file <path>] [--assertion-file <path>]
 //!       [--statsd-addr 127.0.0.1:8125] [--tag env:staging]...
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;

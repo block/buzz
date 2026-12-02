@@ -21,6 +21,7 @@ import 'push_relay_capability_provider.dart';
 import 'push_subscription.dart';
 import 'push_subscription_provider.dart';
 import 'push_setup_recovery.dart';
+import 'shown_message_store.dart';
 
 const _pushBootstrapRetryDelay = Duration(seconds: 5);
 const _pushBootstrapMaxRetryDelay = Duration(minutes: 15);
@@ -132,6 +133,10 @@ String buzzPushPublicationAttemptKey({
   token,
   descriptor.executorKeyId,
   descriptor.executorPubkey,
+  // On Android a rotated metadata key is recorded by enrolling again. iOS
+  // picks it up from the community refresh instead.
+  if (defaultTargetPlatform == TargetPlatform.android)
+    descriptor.relayMetadataPubkey ?? '',
   descriptor.hGrammar,
   buzzPushSubscriptionsFingerprint(subscriptions),
 ].join('|');
@@ -617,8 +622,8 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
       Env.pushGatewayUrl,
       communitiesForSnapshotRefresh:
           ref.read(communityListProvider).value ?? [community],
-      relayOrigin: descriptor.origin,
       relayPubkey: descriptor.executorPubkey,
+      relayMetadataPubkey: descriptor.relayMetadataPubkey,
       desiredRelays: () => _desiredPushRelays(ref),
       stillWanted: stillWanted,
       // Enrollment can finish after a community switch, when reports already
@@ -629,6 +634,12 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
       ),
     );
     if (grant == null || !stillWanted()) return null;
+    // Before the lease is published, so no wake can come before the record
+    // it starts from. Enrolling again leaves the first one in place.
+    await recordAndroidPushBaseline(
+      ref.read(shownMessageStoreOpenerProvider),
+      community.id,
+    );
     // Relay lease replacement and gateway delegation are independent state
     // machines. Subscription changes advance only the kind-30350 generation;
     // the opaque grant remains reusable until its own authority changes.

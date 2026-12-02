@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// How far before the newest shown message a message may be and still be
@@ -10,6 +10,30 @@ import 'package:path_provider/path_provider.dart';
 /// time than one already shown. Anything older is history. This is the same
 /// window the iOS notification cache uses (`presentationReorderWindow`).
 const shownMessageReorderWindow = Duration(minutes: 15);
+
+/// Starts [communityId]'s shown-message record at the time its Android push
+/// is set up, so a wake that comes long afterwards fetches from there and not
+/// only from its last 15 minutes. With [restart], as when the user turns push
+/// back on, it starts the record afresh even when one exists, so the first
+/// wake doesn't reach back into the time push was off. It does nothing on
+/// iOS, whose notification extension keeps its own record.
+Future<void> recordAndroidPushBaseline(
+  Future<ShownMessageStore> Function() openStore,
+  String communityId, {
+  bool restart = false,
+  DateTime Function()? now,
+}) async {
+  if (defaultTargetPlatform != TargetPlatform.android) return;
+  await (await openStore()).recordBaseline(
+    communityId,
+    (now ?? DateTime.now)(),
+    restart: restart,
+  );
+}
+
+/// The newest time recorded for a community, and whether that is only the
+/// baseline enrollment set, with no shown message at or after it.
+typedef ShownRecordNewest = ({DateTime at, bool baseline});
 
 /// The record of messages already shown in a notification, or seen in the
 /// app, so later wakes don't notify for them again.
@@ -22,9 +46,28 @@ abstract interface class ShownMessageStore {
   /// The newest time among the messages recorded for [community], or null
   /// when none is. Fetches start [shownMessageReorderWindow] before it.
   ///
+  /// `baseline` is true while that time is a baseline's and no shown message
+  /// is as new; a tie with a shown message counts as shown.
+  ///
   /// Every wake calls it first, so it may also do a bounded amount of
   /// cleanup.
-  Future<DateTime?> newestShown(String community);
+  Future<ShownRecordNewest?> newestShown(String community);
+
+  /// Starts the record of [community] at [at], when it has none: the time its
+  /// push was set up, so a wake that comes long after has a start for its
+  /// fetch. Without one a fetch looks back only [shownMessageReorderWindow]
+  /// from the wake, and a message that arrived while the phone was unreachable
+  /// longer than that would be missed.
+  ///
+  /// Does nothing when the community already has a record, so enrolling again
+  /// never moves it, unless [restart]: then it records [at] even so, and
+  /// keeps every shown message, so a message shown before is still not shown
+  /// again. Neither moves [newestShown] backwards.
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  });
 
   /// Records [eventId] as shown and returns true, unless it is already
   /// recorded or is older than [shownMessageReorderWindow] before the newest
@@ -126,11 +169,12 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// app calls on its UI isolate for every message it receives.
   final _created = <String, Future<Directory>>{};
 
-  /// The newest watermark [newestShown] last returned for each community. A
-  /// lost claim for an uncapped message at or below it can't raise the newest
-  /// watermark, so it writes nothing more, and a won claim's window starts no
-  /// earlier than it. The newest watermark on disk is never pruned, so it can
-  /// only be at or above this. A community is a key here, with no value when
+  /// The newest message watermark [newestShown] last read for each community,
+  /// never a baseline, which may later be retired or dropped as future-dated.
+  /// A lost claim for an uncapped message at or below it can't raise the
+  /// newest message watermark, so it writes nothing more, and a won claim's
+  /// window and prune start no earlier than it. The newest message watermark
+  /// on disk is never pruned, so it can only be at or above this. A community is a key here, with no value when
   /// there was no watermark, from its first [newestShown] on: only then has
   /// this store read any watermark kept beside the claim markers.
   final _floor = <String, int?>{};
@@ -186,29 +230,61 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   static File _file(Directory directory, String kind, int seconds, String id) =>
       File('${directory.path}/$kind-${_digits(seconds)}-$id');
 
-  Future<List<({String kind, int seconds, File file})>> _markers(
-    Directory directory,
-  ) async {
+  /// The markers of [directory], without a baseline dated after the present.
+  ///
+  /// A baseline is capped at the phone's clock when it is written, so one
+  /// written while the clock ran fast is in the future once the clock is
+  /// corrected, and as the newest watermark it would hold back every message
+  /// until real time caught up. Message watermarks are capped at the present
+  /// when written too, but only a baseline is deleted here: it names no
+  /// message, so dropping it loses no record. It is deleted, not only skipped,
+  /// so that once real time passes it, it doesn't come back above the claims
+  /// made since.
+  Future<List<_Marker>> _markers(Directory directory) async {
     if (!await directory.exists()) return const [];
-    return [
-      await for (final entry in directory.list())
-        if (entry is File)
-          if (_marker.firstMatch(entry.uri.pathSegments.last) case final match?)
-            (
-              kind: match.group(1)!,
-              seconds: int.parse(match.group(2)!),
-              file: entry,
-            ),
-    ];
+    final markers = <_Marker>[];
+    await for (final entry in directory.list()) {
+      if (entry is! File) continue;
+      final match = _marker.firstMatch(entry.uri.pathSegments.last);
+      if (match == null) continue;
+      final marker = (
+        kind: match.group(1)!,
+        seconds: int.parse(match.group(2)!),
+        id: match.group(3)!,
+        file: entry,
+      );
+      // Read the clock after listing the file: its writer read the clock
+      // before creating it, so a valid baseline is never later than this.
+      if (_isBaseline(marker) && marker.seconds > _seconds(_now())) {
+        await _delete(entry);
+        continue;
+      }
+      markers.add(marker);
+    }
+    return markers;
   }
 
-  static int? _newest(Iterable<({String kind, int seconds, File file})> all) {
+  /// The baseline's marker names no message, so every baseline names the same
+  /// id.
+  static final _baselineId = sha256.convert('baseline'.codeUnits).toString();
+
+  static bool _isBaseline(_Marker marker) =>
+      marker.kind == 'w' && marker.id == _baselineId;
+
+  static int? _newest(Iterable<_Marker> all) {
     final watermarks = [
       for (final marker in all)
         if (marker.kind == 'w') marker.seconds,
     ];
     return watermarks.isEmpty ? null : watermarks.reduce(_max);
   }
+
+  /// The newest watermark of a message, leaving out the baseline. Only this
+  /// drives pruning: a baseline written with the clock ahead is later dropped
+  /// as future-dated, and if it had pruned, the records of messages shown
+  /// just before it would be gone with it.
+  static int? _newestMessage(Iterable<_Marker> all) =>
+      _newest(all.where((marker) => !_isBaseline(marker)));
 
   static Future<void> _delete(File file) async {
     try {
@@ -224,7 +300,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// deletes fail is still bounded.
   Future<void> _prune(
     String community,
-    Iterable<({String kind, int seconds, File file})> all,
+    Iterable<_Marker> all,
     int cutoff,
   ) async {
     for (final marker in all) {
@@ -241,7 +317,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   /// beside them, where older stores kept their watermarks too. Those are
   /// listed first: a concurrent wake may delete one after writing a newer
   /// watermark into the subdirectory, which this listing then still sees.
-  Future<List<({String kind, int seconds, File file})>> _listed(
+  Future<List<_Marker>> _listed(
     Directory directory, {
     required bool everything,
   }) async {
@@ -250,7 +326,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
   }
 
   @override
-  Future<DateTime?> newestShown(String community) async {
+  Future<ShownRecordNewest?> newestShown(String community) async {
     final directory = _directory(community);
     final all = await _listed(directory, everything: true);
     _beside[community] = {
@@ -259,15 +335,75 @@ class DirectoryShownMessageStore implements ShownMessageStore {
           marker.file.uri.pathSegments.last.substring(15),
     };
     final newest = _newest(all);
-    _floor[community] = newest;
+    final newestMessage = _newestMessage(all);
+    _floor[community] = newestMessage;
     _pruneBudget[community] = maxPrunedPerWake;
     if (newest == null) return null;
     // Every wake starts here, so a wake whose claims all lose, which never
     // lists the directory, still cleans up. The deletes are bounded so a
     // directory the app filled can't hold up the fetch that follows. Stale
-    // watermarks go first, since they are all a won claim lists.
-    await _prune(community, all, newest - shownMessageReorderWindow.inSeconds);
-    return DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true);
+    // watermarks go first, since they are all a won claim lists. A baseline
+    // bounds the fetch but prunes nothing.
+    if (newestMessage != null) {
+      await _prune(
+        community,
+        all,
+        newestMessage - shownMessageReorderWindow.inSeconds,
+      );
+    }
+    return (
+      at: DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true),
+      baseline: all.every(
+        (marker) =>
+            marker.kind != 'w' ||
+            marker.seconds < newest ||
+            marker.id == _baselineId,
+      ),
+    );
+  }
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) async {
+    final directory = _directory(community);
+    await _watermarks(directory).create(recursive: true);
+    final existing = await _listed(directory, everything: true);
+    if (!restart && _newest(existing) != null) return;
+    // A watermark is the whole baseline: it is the newest time, capped at the
+    // present like a claim's, and it is pruned like one once messages pass it.
+    // Two baselines, or a claim written between the check and here, only add
+    // watermarks, and the newest is their maximum, so none of them loses a
+    // record. A restart leaves the claims in place: they are pruned once a
+    // message's watermark passes them, never by a baseline.
+    //
+    // A restart retires the earlier baselines first, so if the new one is
+    // later dropped as future-dated, the record falls back to its claims, or
+    // to none, and never to the baseline of an earlier opt-in. Deleting
+    // first means a failed write leaves no baseline rather than two.
+    //
+    // Unlike a prune, this delete must succeed, so a failure reaches Settings,
+    // which reports it and lets the user retry.
+    if (restart) {
+      for (final marker in existing) {
+        if (!_isBaseline(marker)) continue;
+        try {
+          await marker.file.delete();
+        } on PathNotFoundException {
+          // Retired by a concurrent restart.
+        }
+      }
+    }
+    final seconds = _seconds(at);
+    final now = _seconds(_now());
+    await _file(
+      _watermarks(directory),
+      'w',
+      seconds < now ? seconds : now,
+      _baselineId,
+    ).create();
   }
 
   @override
@@ -337,9 +473,12 @@ class DirectoryShownMessageStore implements ShownMessageStore {
         directory,
         everything: !_floor.containsKey(community),
       );
-      final newest = _max(_newest(all) ?? 0, floor ?? 0);
-      final cutoff = newest - shownMessageReorderWindow.inSeconds;
-      await _prune(community, all, cutoff);
+      final window = shownMessageReorderWindow.inSeconds;
+      final cutoff = _max(_newest(all) ?? 0, floor ?? 0) - window;
+      // This claim just wrote its own watermark, so there is always a newest
+      // message here, and a baseline never sets what is pruned.
+      final pruneBelow = _max(_newestMessage(all) ?? 0, floor ?? 0) - window;
+      await _prune(community, all, pruneBelow);
       return created >= cutoff;
     } on Object {
       return true;
@@ -406,3 +545,5 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 }
 
 int _max(int a, int b) => a > b ? a : b;
+
+typedef _Marker = ({String kind, int seconds, String id, File file});

@@ -38,6 +38,8 @@
 //! never be faked by an empty body. Lane ownership is noted per module.
 
 #![allow(clippy::todo, unused)]
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::time::Duration;
 

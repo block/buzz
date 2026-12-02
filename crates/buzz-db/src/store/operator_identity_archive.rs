@@ -5,6 +5,7 @@ use buzz_datastore_tracing::datastore_span;
 use sha2::{Digest, Sha256};
 
 use crate::archived_identities::archive_in_tx;
+use crate::error::DatastoreSpanError;
 use crate::{Db, DbError};
 
 /// Largest identity set an Operator may archive in one request, including the target.
@@ -52,6 +53,24 @@ pub enum ArchiveInventoryError {
     /// Database failure.
     #[error(transparent)]
     Db(#[from] DbError),
+}
+
+impl DatastoreSpanError for ArchiveInventoryError {
+    fn span_error_type(&self) -> &'static str {
+        match self {
+            Self::Changed => "inventory_changed",
+            Self::TooLarge => "inventory_too_large",
+            Self::TargetIsStaff => "target_is_staff",
+            Self::Db(error) => error.span_error_type(),
+        }
+    }
+
+    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+        match self {
+            Self::Db(error) => error.span_sqlx_error(),
+            _ => None,
+        }
+    }
 }
 
 impl From<sqlx::Error> for ArchiveInventoryError {

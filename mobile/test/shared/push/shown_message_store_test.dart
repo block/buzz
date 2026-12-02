@@ -135,9 +135,9 @@ void main() {
     // back later ones.
     expect(await claim(4, const Duration(days: -365)), isTrue);
     expect(await claim(5, const Duration(minutes: 1)), isTrue);
-    expect(await store.newestShown('community'), now);
+    expect((await store.newestShown('community'))?.at, now);
     // Communities don't share a record.
-    expect(await store.newestShown('another'), isNull);
+    expect((await store.newestShown('another'))?.at, isNull);
     expect(await open().claim('another', _id(1), now), isTrue);
   });
 
@@ -189,9 +189,9 @@ void main() {
         );
         // As a wake does, read the watermark before claiming.
         final wake = at(replay);
-        expect(await wake.newestShown('community'), now);
+        expect((await wake.newestShown('community'))?.at, now);
         expect(await wake.claim('community', _id(1), ahead), isFalse);
-        expect(await at(replay).newestShown('community'), now);
+        expect((await at(replay).newestShown('community'))?.at, now);
         expect(await at(replay).claim('community', _id(2), unseen), isTrue);
       });
     }
@@ -211,11 +211,11 @@ void main() {
         };
         final before = files();
         final wake = at(replay);
-        expect(await wake.newestShown('community'), now);
+        expect((await wake.newestShown('community'))?.at, now);
         expect(await wake.claim('community', _id(1), ahead), isFalse);
         expect(files(), before);
         final next = at(replay);
-        expect(await next.newestShown('community'), now);
+        expect((await next.newestShown('community'))?.at, now);
         expect(await next.claim('community', _id(2), unseen), isTrue);
       });
     }
@@ -232,7 +232,7 @@ void main() {
           final wake = at(replay);
           await wake.newestShown('community');
           expect(await wake.claim('community', _id(1), ahead), isFalse);
-          expect(await at(replay).newestShown('community'), now);
+          expect((await at(replay).newestShown('community'))?.at, now);
         }
       },
     );
@@ -269,7 +269,7 @@ void main() {
     test('writes nothing more', () async {
       await setUpRecord();
       final wake = open();
-      expect(await wake.newestShown('community'), now);
+      expect((await wake.newestShown('community'))?.at, now);
       expect(await wake.claim('community', _id(2), recorded), isFalse);
       expect(files(), hasLength(3));
     });
@@ -289,7 +289,7 @@ void main() {
       final wake = open();
       expect(await wake.claim('another', _id(3), now), isTrue);
       await wake.recordShown('another', _id(4), other);
-      expect(await wake.newestShown('community'), now);
+      expect((await wake.newestShown('community'))?.at, now);
       expect(await wake.claim('another', _id(4), other), isFalse);
       expect(
         files().where((name) => name == 'w-${_name(other, 4)}'),
@@ -301,10 +301,10 @@ void main() {
       await setUpRecord();
       final later = now.add(const Duration(minutes: 1));
       final wake = DirectoryShownMessageStore(directory, now: () => later);
-      expect(await wake.newestShown('community'), now);
+      expect((await wake.newestShown('community'))?.at, now);
       await wake.recordShown('community', _id(3), later);
       expect(await wake.claim('community', _id(3), later), isFalse);
-      expect(await wake.newestShown('community'), later);
+      expect((await wake.newestShown('community'))?.at, later);
     });
   });
 
@@ -453,7 +453,7 @@ void main() {
       expect(await open().claim('community', _id(3), history), isFalse);
 
       final wake = open();
-      expect(await wake.newestShown('community'), newest);
+      expect((await wake.newestShown('community'))?.at, newest);
       expect(await wake.claim('community', _id(2), replayed), isFalse);
       expect(await wake.claim('community', _id(4), history), isFalse);
       expect(await wake.claim('community', _id(5), now), isTrue);
@@ -529,6 +529,282 @@ void main() {
         _StuckOverrides(_id(2)),
       );
       expect(won, isFalse);
+    });
+  });
+
+  group('baseline', () {
+    test('is the newest time of a community with no record', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect((await store.newestShown('community'))?.at, enrolled);
+      // Communities don't share a record.
+      expect((await store.newestShown('another'))?.at, isNull);
+    });
+
+    test('is recorded as of now when dated in the future', () async {
+      final store = open();
+      await store.recordBaseline('community', now.add(const Duration(days: 1)));
+      expect((await store.newestShown('community'))?.at, now);
+    });
+
+    test('changes nothing once a community has a record', () async {
+      final store = open();
+      final shown = now.subtract(const Duration(minutes: 30));
+      expect(await store.claim('community', _id(1), shown), isTrue);
+
+      await store.recordBaseline('community', now);
+      expect((await store.newestShown('community'))?.at, shown);
+
+      // Nor does enrolling again move an earlier baseline.
+      final first = now.subtract(const Duration(hours: 3));
+      await store.recordBaseline('another', first);
+      await store.recordBaseline('another', now);
+      expect((await store.newestShown('another'))?.at, first);
+    });
+
+    test('is passed by a later claim, and keeps the reorder window', () async {
+      final store = open();
+      await store.recordBaseline(
+        'community',
+        now.subtract(const Duration(hours: 2)),
+      );
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      expect(await store.newestShown('community'), (
+        at: now.subtract(const Duration(minutes: 1)),
+        baseline: false,
+      ));
+      // The baseline is old history now, so it no longer holds a message back.
+      expect(
+        await store.claim(
+          'community',
+          _id(2),
+          now.subtract(const Duration(hours: 2)),
+        ),
+        isFalse,
+      );
+    });
+
+    test('does not hold back a message sent after it', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect(
+        await store.claim(
+          'community',
+          _id(1),
+          enrolled.add(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+    });
+
+    test('is reported until a message as new as it is shown', () async {
+      final store = open();
+      final enrolled = now.subtract(const Duration(hours: 2));
+      await store.recordBaseline('community', enrolled);
+      expect(await store.newestShown('community'), (
+        at: enrolled,
+        baseline: true,
+      ));
+      // A message from the same second counts as shown.
+      expect(await store.claim('community', _id(1), enrolled), isTrue);
+      expect(await store.newestShown('community'), (
+        at: enrolled,
+        baseline: false,
+      ));
+    });
+
+    test(
+      'restarts when push is turned back on, and keeps what was shown',
+      () async {
+        final store = open();
+        final shown = now.subtract(const Duration(minutes: 1));
+        await store.recordBaseline(
+          'community',
+          now.subtract(const Duration(days: 3)),
+        );
+        expect(await store.claim('community', _id(1), shown), isTrue);
+
+        await store.recordBaseline('community', now, restart: true);
+        expect(await store.newestShown('community'), (at: now, baseline: true));
+        // Turned off and on again within the window, the message shown before
+        // is still not shown again.
+        expect(await store.claim('community', _id(1), shown), isFalse);
+        // A restart dated in the future is recorded as of now.
+        await store.recordBaseline(
+          'community',
+          now.add(const Duration(days: 1)),
+          restart: true,
+        );
+        expect((await store.newestShown('community'))?.at, now);
+      },
+    );
+
+    test('written while the clock ran fast is dropped once it is corrected, '
+        'and keeps what was shown', () async {
+      final shown = now.subtract(const Duration(minutes: 5));
+      expect(await open().claim('community', _id(1), shown), isTrue);
+      final fast = now.add(const Duration(minutes: 40));
+      await DirectoryShownMessageStore(
+        directory,
+        now: () => fast,
+      ).recordBaseline('community', fast, restart: true);
+
+      final store = open();
+      expect(await store.newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+      expect(
+        await store.claim(
+          'community',
+          _id(2),
+          now.subtract(const Duration(minutes: 1)),
+        ),
+        isTrue,
+      );
+      expect(await store.claim('community', _id(1), shown), isFalse);
+      // Once real time passes where it was, it doesn't come back.
+      final later = DirectoryShownMessageStore(
+        directory,
+        now: () => fast.add(const Duration(minutes: 10)),
+      );
+      expect(await later.newestShown('community'), (
+        at: now.subtract(const Duration(minutes: 1)),
+        baseline: false,
+      ));
+    });
+
+    group(
+      'restarted while the clock ran a few seconds fast, then corrected',
+      () {
+        Future<void> restartAhead() =>
+            DirectoryShownMessageStore(
+              directory,
+              now: () => now.add(const Duration(seconds: 3)),
+            ).recordBaseline(
+              'community',
+              now.add(const Duration(seconds: 3)),
+              restart: true,
+            );
+
+        test('does not bring back the earlier baseline', () async {
+          await open().recordBaseline(
+            'community',
+            now.subtract(const Duration(days: 2)),
+          );
+          await restartAhead();
+          expect(await open().newestShown('community'), isNull);
+        });
+
+        test('falls back to what was shown', () async {
+          final shown = now.subtract(const Duration(days: 2, minutes: 5));
+          expect(await open().claim('community', _id(1), shown), isTrue);
+          await open().recordBaseline(
+            'community',
+            now.subtract(const Duration(days: 2)),
+            restart: true,
+          );
+          await restartAhead();
+          expect(await open().newestShown('community'), (
+            at: shown,
+            baseline: false,
+          ));
+        });
+      },
+    );
+
+    test('concurrent with claims never loses a claim or the record', () async {
+      final enrolled = now.subtract(const Duration(hours: 2));
+      final shown = now.subtract(const Duration(minutes: 1));
+      final results = await Future.wait([
+        for (var i = 0; i < 10; i++)
+          open().recordBaseline('community', enrolled).then((_) => true),
+        for (var i = 0; i < 10; i++) open().claim('community', _id(1), shown),
+      ]);
+      // Of the claims for one message, exactly one wins.
+      expect(results.skip(10).where((won) => won), hasLength(1));
+      // The record is never behind the message that was shown.
+      expect(
+        (await open().newestShown('community'))!.at.isBefore(shown),
+        isFalse,
+      );
+    });
+    test('restarted while the clock ran fast keeps the record of what was '
+        'shown, through a wake that reaches no relay', () async {
+      final shown = now.subtract(const Duration(minutes: 14));
+      expect(await open().claim('community', _id(1), shown), isTrue);
+      final fast = now.add(const Duration(seconds: 90));
+      final ahead = DirectoryShownMessageStore(directory, now: () => fast);
+      await ahead.recordBaseline('community', fast, restart: true);
+      // A wake while the clock is still fast, whose fetch then fails.
+      expect(await ahead.newestShown('community'), (at: fast, baseline: true));
+
+      final store = open();
+      expect(await store.newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+      expect(await store.claim('community', _id(1), shown), isFalse);
+      expect(await open().newestShown('community'), (
+        at: shown,
+        baseline: false,
+      ));
+    });
+
+    test('read while the clock ran fast does not let a later claim in the '
+        'same wake prune a restart written meanwhile', () async {
+      var clock = now.add(const Duration(minutes: 16));
+      final wake = DirectoryShownMessageStore(directory, now: () => clock);
+      await wake.recordBaseline('community', clock);
+      expect(await wake.newestShown('community'), (at: clock, baseline: true));
+      clock = now;
+      await open().recordBaseline('community', now, restart: true);
+      expect(
+        await wake.claim(
+          'community',
+          _id(1),
+          now.add(const Duration(minutes: 2)),
+        ),
+        isTrue,
+      );
+
+      final overrides = _StuckOverrides();
+      final newest = await IOOverrides.runWithIOOverrides(
+        () => open().newestShown('community'),
+        overrides,
+      );
+      expect(newest, (at: now, baseline: false));
+      final baseline = sha256.convert('baseline'.codeUnits).toString();
+      expect(overrides.listed.where((name) => name.endsWith(baseline)), [
+        'w-${_name(now, 0).replaceFirst(_id(0), baseline)}',
+      ]);
+    });
+
+    test('restarted when the earlier baseline cannot be retired fails and '
+        'writes no new one', () async {
+      final enrolled = now.subtract(const Duration(days: 2));
+      await open().recordBaseline('community', enrolled);
+      final baseline = sha256.convert('baseline'.codeUnits).toString();
+      await expectLater(
+        IOOverrides.runWithIOOverrides(
+          () => open().recordBaseline('community', now, restart: true),
+          _StuckOverrides(baseline),
+        ),
+        throwsA(isA<PathAccessException>()),
+      );
+      expect(await open().newestShown('community'), (
+        at: enrolled,
+        baseline: true,
+      ));
     });
   });
 }

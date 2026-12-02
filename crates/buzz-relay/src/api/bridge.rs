@@ -880,6 +880,27 @@ fn extract_search_sort(raw: &Value) -> buzz_search::SearchSort {
     }
 }
 
+/// Bridge-only `search_from` extension, advertised as `buzz-search-from`:
+/// `"people"` keeps messages people wrote, `"agents"` messages agents wrote.
+/// It is refused when unknown or on a filter without search text, which
+/// would otherwise drop it, so a client never gets unfiltered results it
+/// asked to filter.
+fn extract_search_from(
+    raw: &Value,
+    filter: &nostr::Filter,
+) -> Result<Option<buzz_search::AuthorKind>, &'static str> {
+    let kind = match raw.get("search_from") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(value)) if value == "people" => buzz_search::AuthorKind::Person,
+        Some(Value::String(value)) if value == "agents" => buzz_search::AuthorKind::Agent,
+        Some(_) => return Err("search_from must be \"people\" or \"agents\""),
+    };
+    if filter.search.as_deref().is_none_or(str::is_empty) {
+        return Err("search_from needs search text");
+    }
+    Ok(Some(kind))
+}
+
 fn extract_search_page(raw: &Value) -> u32 {
     raw.get("page")
         .or_else(|| raw.get("search_page"))
@@ -1869,6 +1890,10 @@ async fn query_member_events(
     )
     .await?;
 
+    for (raw, filter) in raw_filters.iter().zip(&filters) {
+        extract_search_from(raw, filter)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+    }
     if filters.iter().any(|f| f.search.is_some()) {
         if has_mixed_search_filters(&filters) {
             return Err(api_error(
@@ -2240,6 +2265,7 @@ async fn query_member_events(
     // and error semantics match the previous serial loop.
     use futures_util::stream::{self, StreamExt};
     let db = state.db.clone();
+    let lookups = &state.shared_lookups;
     let mut catchall_results = stream::iter(catchall_queries.into_iter().map(
         |(idx, query, read_route)| {
             let db = db.clone();
@@ -2249,9 +2275,22 @@ async fn query_member_events(
                 // read to the writer pool (`query_events`); `Routed` takes the
                 // replica-eligible path. Only these two directions exist — the
                 // inverse "force replica" is deliberately unrepresentable.
+                // A routed latest-state author lookup shares its rows with
+                // identical concurrent ones; phase 3 still scopes them per
+                // request.
                 let result = match read_route {
-                    ReadRoute::Writer => db.query_events(&query).await,
-                    ReadRoute::Routed => db.query_events_routed("bridge_query", &query).await,
+                    ReadRoute::Writer => db.query_events(&query).await.map(Arc::new),
+                    ReadRoute::Routed => match crate::shared_lookups::lookup_key(&query) {
+                        Some(key) => {
+                            lookups
+                                .read(key, || db.query_events_routed("bridge_query", &query))
+                                .await
+                        }
+                        None => db
+                            .query_events_routed("bridge_query", &query)
+                            .await
+                            .map(Arc::new),
+                    },
                 };
                 (idx, result)
             }
@@ -2269,11 +2308,11 @@ async fn query_member_events(
         );
         match filter_events {
             Ok(stored_events) => {
-                for se in stored_events {
-                    if !event_in_accessible_channel(&se, &accessible_channels) {
+                for se in stored_events.iter() {
+                    if !event_in_accessible_channel(se, &accessible_channels) {
                         continue;
                     }
-                    if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se) {
+                    if !buzz_core::filter::filters_match(std::slice::from_ref(filter), se) {
                         continue;
                     }
                     // Result-level read auth: never hand a viewer-private snapshot
@@ -2843,6 +2882,12 @@ async fn handle_bridge_search(
             per_page: limit,
             mode: search_mode,
             sort: extract_search_sort(raw),
+            from: extract_search_from(raw, filter)
+                .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?
+                .map(|kind| buzz_search::AuthorFilter {
+                    kind,
+                    relay: state.relay_keypair.public_key().to_bytes(),
+                }),
         };
 
         let search_result = state
@@ -3774,6 +3819,41 @@ pub(crate) mod postgres_tests {
             ),
         ] {
             assert_eq!(extract_search_sort(&raw), expected);
+        }
+    }
+
+    #[test]
+    fn bridge_search_from_extension_is_refused_rather_than_dropped() {
+        use buzz_search::AuthorKind::{Agent, Person};
+        for (raw, expected) in [
+            (serde_json::json!({ "search": "pro" }), Ok(None)),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "people" }),
+                Ok(Some(Person)),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "agents" }),
+                Ok(Some(Agent)),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": "humans" }),
+                Err("search_from must be \"people\" or \"agents\""),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_from": true }),
+                Err("search_from must be \"people\" or \"agents\""),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_from": "people" }),
+                Err("search_from needs search text"),
+            ),
+            (
+                serde_json::json!({ "search": "", "search_from": "people" }),
+                Err("search_from needs search text"),
+            ),
+        ] {
+            let filter: nostr::Filter = serde_json::from_value(raw.clone()).expect("filter");
+            assert_eq!(extract_search_from(&raw, &filter), expected, "{raw}");
         }
     }
 
@@ -11850,6 +11930,92 @@ pub(crate) mod postgres_tests {
             let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
                 .execute(&admin)
                 .await;
+        }
+    }
+
+    /// Two members' identical profile lookups on `POST /query` take the rows
+    /// of one in-flight read instead of each reading the database.
+    /// Mutation: read straight from the database in phase 2 → each lookup
+    /// finds no stored profile → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn identical_profile_lookups_share_one_in_flight_read() {
+        let state = bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let tenant = fresh_tenant("shared-lookup.test");
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(tenant.community().as_uuid())
+            .bind(format!(
+                "shared-lookup-{}.example",
+                tenant.community().as_uuid().simple()
+            ))
+            .execute(state.db.pool())
+            .await
+            .expect("insert community");
+        let joiner = Keys::generate();
+        let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"joiner"}"#)
+            .sign_with_keys(&joiner)
+            .expect("sign profile");
+        let raw = serde_json::json!([{ "kinds": [0], "authors": [joiner.public_key().to_hex()] }]);
+        let filter: nostr::Filter = serde_json::from_value(raw[0].clone()).expect("filter");
+        let mut query = crate::handlers::req::build_event_query_from_filter(
+            &filter,
+            &[],
+            &state,
+            tenant.community(),
+        )
+        .await;
+        crate::handlers::req::apply_channel_scope_to_query(&mut query, &filter, None, &[]);
+        let key = crate::shared_lookups::lookup_key(&query).expect("a shareable lookup");
+
+        // Stand in for a read already in flight; the profile is never stored.
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let (state, profile) = (state.clone(), profile.clone());
+            tokio::spawn(async move {
+                state
+                    .shared_lookups
+                    .read(key, || async move {
+                        released.await.ok();
+                        Ok(vec![buzz_core::StoredEvent::new(profile, None)])
+                    })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let body = serde_json::to_vec(&raw).expect("body");
+        let lookups: Vec<_> = (0..2)
+            .map(|_| {
+                let (state, tenant, body) = (state.clone(), tenant.clone(), body.clone());
+                tokio::spawn(async move {
+                    let caller = ProvenCaller {
+                        pubkey: Keys::generate().public_key(),
+                        event_id_bytes: fresh_nip98_event_id_bytes(),
+                        signed_at: None,
+                        token_owner: None,
+                        slot: AccessSlot::default(),
+                    };
+                    query_member_events(&state, &tenant, &body, &caller)
+                        .await
+                        .map(|Json(events)| events)
+                        .map_err(|(status, _)| status)
+                })
+            })
+            .collect();
+        // Waiters hold for the pool acquire timeout plus 1 s, far past this.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        release.send(()).expect("leader waits");
+        leader.await.expect("join").expect("leader rows");
+        for lookup in lookups {
+            let events = lookup.await.expect("join").expect("lookup succeeds");
+            let ids: Vec<_> = events
+                .as_array()
+                .expect("event array")
+                .iter()
+                .filter_map(|event| event["id"].as_str())
+                .collect();
+            assert_eq!(ids, [profile.id.to_hex()], "{events}");
         }
     }
 }

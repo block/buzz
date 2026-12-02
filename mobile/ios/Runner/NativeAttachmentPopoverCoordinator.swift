@@ -10,7 +10,8 @@ enum NativeAttachmentExpandedSurfaceBehavior {
 
   static func keyboardOverlap(
     containerBounds: CGRect,
-    keyboardLayoutFrame: CGRect
+    keyboardLayoutFrame: CGRect,
+    safeAreaBottom: CGFloat = 0
   ) -> CGFloat {
     guard
       !keyboardLayoutFrame.isNull,
@@ -19,24 +20,25 @@ enum NativeAttachmentExpandedSurfaceBehavior {
     else {
       return 0
     }
-    return max(0, containerBounds.maxY - keyboardLayoutFrame.minY)
+    // With the keyboard hidden its layout guide can occupy the home-indicator inset.
+    let overlap = containerBounds.maxY - keyboardLayoutFrame.minY
+    return overlap > safeAreaBottom ? overlap : 0
   }
 }
 
 enum NativeAttachmentPopoverAnchorLayout {
-  static let expandedVerticalOffset: CGFloat = 40
-
   static func sourceRect(
-    anchorBounds: CGRect,
-    keyboardDismissalOffset: CGFloat,
-    isExpanded: Bool
+    composerBounds: CGRect,
+    panelWidth: CGFloat,
+    keyboardDismissalOffset: CGFloat
   ) -> CGRect {
-    anchorBounds.offsetBy(
-      dx: 0,
-      dy: keyboardDismissalOffset
-        + (isExpanded ? expandedVerticalOffset : 0)
+    CGRect(
+      x: composerBounds.minX + panelWidth / 2 - 0.5,
+      y: composerBounds.maxY + keyboardDismissalOffset - 1,
+      width: 1, height: 1
     )
   }
+
 }
 
 enum NativeAttachmentPopoverPresentationLayout {
@@ -62,7 +64,8 @@ enum NativeAttachmentPopoverPresentationLayout {
     let keyboardOverlap =
       NativeAttachmentExpandedSurfaceBehavior.keyboardOverlap(
         containerBounds: containerBounds,
-        keyboardLayoutFrame: keyboardLayoutFrame
+        keyboardLayoutFrame: keyboardLayoutFrame,
+        safeAreaBottom: safeAreaInsets.bottom
       )
     guard keyboardOverlap > 0 else { return 0 }
 
@@ -115,6 +118,11 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
     case "present":
       guard
         let arguments = call.arguments as? [String: Any],
+        let composerX = arguments["composerX"] as? NSNumber,
+        let composerY = arguments["composerY"] as? NSNumber,
+        let expandedWidth = arguments["expandedWidth"] as? NSNumber,
+        let composerWidth = arguments["composerWidth"] as? NSNumber,
+        let composerHeight = arguments["composerHeight"] as? NSNumber,
         let x = arguments["x"] as? NSNumber,
         let y = arguments["y"] as? NSNumber,
         let width = arguments["width"] as? NSNumber,
@@ -139,7 +147,9 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
       DispatchQueue.main.async { [weak self] in
         result(
           self?.presentPopover(
-            sourceRect: sourceRect
+            sourceRect: sourceRect, expandedWidth: CGFloat(truncating: expandedWidth),
+            composerRect: CGRect(x: CGFloat(truncating: composerX), y: CGFloat(truncating: composerY),
+              width: CGFloat(truncating: composerWidth), height: CGFloat(truncating: composerHeight))
           ) ?? false
         )
       }
@@ -162,7 +172,7 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
   }
 
   @MainActor
-  private func presentPopover(sourceRect: CGRect) -> Bool {
+  private func presentPopover(sourceRect: CGRect, expandedWidth: CGFloat, composerRect: CGRect) -> Bool {
     guard #available(iOS 26.0, *) else { return false }
     guard presentedController == nil else { return true }
     let rootViewController =
@@ -186,6 +196,7 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
         in: host, sourceRect: convertedRect
       )
     }
+    let triggerOrigin = convertedRect.origin
     if let sourceView {
       let keyboardDismissalOffset =
         NativeAttachmentPopoverPresentationLayout.keyboardDismissalOffset(
@@ -213,16 +224,15 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
     sourceView?.addSubview(anchorView)
     sourceAnchorView = anchorView
 
-    let availableWidth = max(
-      320,
-      min(
-        (sourceView?.bounds.width ?? UIScreen.main.bounds.width) - 40,
-        430
-      )
+    let convertedComposer = sourceView?.convert(composerRect, from: sourceView?.window) ?? composerRect
+    // Keep panel anchors in the trigger view's coordinates as the keyboard moves.
+    let composerBounds = convertedComposer.offsetBy(
+      dx: -triggerOrigin.x, dy: -triggerOrigin.y
     )
     let controller = NativeAttachmentPopoverViewController(
       channel: channel,
-      expandedWidth: availableWidth
+      expandedWidth: expandedWidth,
+      composerBounds: composerBounds
     )
     controller.modalPresentationStyle = .popover
     controller.preferredTransition = .zoom { [weak transitionSource, weak anchorView] _ in
@@ -239,18 +249,16 @@ final class NativeAttachmentPopoverCoordinator: NSObject {
       return false
     }
     popover.sourceView = anchorView
-    popover.sourceRect = anchorView.bounds
+    popover.sourceRect = NativeAttachmentPopoverAnchorLayout.sourceRect(
+      composerBounds: composerBounds, panelWidth: controller.preferredContentSize.width,
+      keyboardDismissalOffset: 0
+    )
     popover.permittedArrowDirections = [.down]
-    // iOS 27 adds a 28-point system inset to these margins. Compensate
-    // for it so the expanded content meets the 20-point message rail.
-    let horizontalMargin: CGFloat
-    if #available(iOS 27.0, *) {
-      horizontalMargin = -8
-    } else {
-      horizontalMargin = 20
-    }
-    popover.popoverLayoutMargins.left = horizontalMargin
-    popover.popoverLayoutMargins.right = horizontalMargin
+    let systemInset: CGFloat
+    if #available(iOS 27.0, *) { systemInset = 28 } else { systemInset = 0 }
+    popover.popoverLayoutMargins.left = convertedComposer.minX - systemInset
+    popover.popoverLayoutMargins.right =
+      (sourceView?.bounds.maxX ?? convertedComposer.maxX) - convertedComposer.maxX - systemInset
     popover.backgroundColor = .clear
     popover.delegate = controller
 
@@ -395,10 +403,6 @@ enum NativeAttachmentMenuTypography {
 
 enum NativeAttachmentPopoverStyle {
   static let cornerRadius: CGFloat = 20
-  static let shadowOpacity: Float = 0.18
-  static let shadowRadius: CGFloat = 12
-  static let shadowOffset = CGSize(width: 0, height: 6)
-  static let borderWidth: CGFloat = 1
 }
 
 func makeNativeAttachmentMenuButton(

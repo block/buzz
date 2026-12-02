@@ -9,6 +9,8 @@ import '../http/app_http_client.dart';
 import '../hosted/hosted_relay_auth.dart';
 import '../hosted/organization_environment.dart';
 import '../relay/relay_provider.dart';
+import 'android_push_authority.dart';
+import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_wake_resolver.dart';
 import 'push_wake_runner.dart';
 import 'shown_message_store.dart';
@@ -89,6 +91,7 @@ Future<void> runAndroidPushWake() async {
       (budget) => resolvePushWake(
         store: store,
         relayHeaders: relayHeaders,
+        relayMetadataKey: _enrolledRelayMetadataKey(),
         timeouts: PushWakeTimeouts(total: budget),
       ),
     ),
@@ -123,4 +126,30 @@ Future<Map<String, String>> Function(Community) _headlessRelayHeaders() {
     RelayConfig(baseUrl: community.relayUrl, nsec: community.nsec),
     background: true,
   );
+}
+
+/// The key each community's relay signs its channel metadata with, as the
+/// foreground app learned it when it last enrolled for that relay. Null for a
+/// relay it hasn't enrolled for, or one that advertised none, so the wake
+/// shows no relay-signed channel titles for it. A build with no push gateway
+/// never enrolls, so it knows none.
+///
+/// The stored state is read once per wake, on the first lookup, and every
+/// community's key comes from that one read.
+Future<String?> Function(Community) _enrolledRelayMetadataKey() {
+  if (!Env.pushGatewayConfigured) return (_) async => null;
+  final store = SecureAndroidPushStateStore.readOnly();
+  final gatewayUrl = Uri.parse(Env.pushGatewayUrl);
+  Future<Map<String, String>>? keys;
+  return (community) async {
+    final String origin;
+    try {
+      origin = canonicalBuzzPushRelayOrigin(community.relayUrl);
+    } on FormatException {
+      // A relay URL with no origin never had a grant.
+      return null;
+    }
+    keys ??= readAndroidPushRelayMetadataKeys(store, gatewayUrl: gatewayUrl);
+    return (await keys!)[origin];
+  };
 }

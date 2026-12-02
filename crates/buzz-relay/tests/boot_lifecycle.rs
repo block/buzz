@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::{
     collections::BTreeMap,
     io::{Read as _, Write as _},

@@ -161,6 +161,19 @@ pub struct Config {
     /// independently so reader capacity can be tuned against the replica's
     /// headroom without touching the writer pool.
     pub db_read_pool_size: Option<u32>,
+    /// Warm floor of the read-replica pool (`BUZZ_DB_READ_POOL_MIN`). `None`
+    /// keeps one fifth of the reader ceiling. See
+    /// [`buzz_db::DbConfig::read_min_connections`].
+    pub db_read_pool_min: Option<u32>,
+    /// Connection lifetime ceiling for the writer and reader pools
+    /// (`BUZZ_DB_MAX_LIFETIME_SECS`). `None` keeps the `buzz-db` default.
+    /// See [`buzz_db::DbConfig::max_lifetime_secs`].
+    pub db_max_lifetime_secs: Option<u64>,
+    /// Retirement window before that ceiling
+    /// (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`; `0` disables). `None` keeps the
+    /// `buzz-db` default. See
+    /// [`buzz_db::DbConfig::max_lifetime_jitter_secs`].
+    pub db_max_lifetime_jitter_secs: Option<u64>,
     /// Public WebSocket URL of this relay, advertised in NIP-11.
     pub relay_url: String,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
@@ -814,6 +827,20 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
+
+        let db_read_pool_min = std::env::var("BUZZ_DB_READ_POOL_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_jitter_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_JITTER_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
 
         let relay_url =
             std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
@@ -1575,6 +1602,9 @@ impl Config {
             redis_url,
             db_pool_size,
             db_read_pool_size,
+            db_read_pool_min,
+            db_max_lifetime_secs,
+            db_max_lifetime_jitter_secs,
             relay_url,
             pairing_relay_url,
             max_connections,
@@ -2750,6 +2780,56 @@ mod tests {
         assert_eq!(overridden, Some(40));
         assert_eq!(zero, None, "zero must fall back to inheriting");
         assert_eq!(junk, None, "unparsable value must fall back to inheriting");
+    }
+
+    #[test]
+    fn db_pool_tuning_env_overrides_and_invalid_fallback() {
+        let _guards = env_guards();
+        let keys = [
+            "BUZZ_DB_READ_POOL_MIN",
+            "BUZZ_DB_MAX_LIFETIME_SECS",
+            "BUZZ_DB_MAX_LIFETIME_JITTER_SECS",
+        ];
+        let previous: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let read = |values: [Option<&str>; 3]| {
+            for (key, value) in keys.iter().zip(values) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let config = Config::from_env().expect("config");
+            (
+                config.db_read_pool_min,
+                config.db_max_lifetime_secs,
+                config.db_max_lifetime_jitter_secs,
+            )
+        };
+
+        let unset = read([None, None, None]);
+        let overridden = read([Some("30"), Some(" 600 "), Some("120")]);
+        let zero = read([Some("0"), Some("0"), Some("0")]);
+        let junk = read([Some("x"), Some("-5"), Some("soon")]);
+
+        for (key, value) in keys.iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        assert_eq!(
+            unset,
+            (None, None, None),
+            "unset keeps the buzz-db defaults"
+        );
+        assert_eq!(overridden, (Some(30), Some(600), Some(120)));
+        assert_eq!(
+            zero,
+            (None, None, Some(0)),
+            "zero floor and lifetime fall back; zero jitter disables it"
+        );
+        assert_eq!(junk, (None, None, None), "unparsable values fall back");
     }
 
     #[test]

@@ -1,6 +1,119 @@
 part of 'message_content_test.dart';
 
 void stackJourneyTests() {
+  testWidgets(
+    'opening a single iOS photo reuses its in-flight and cached preview',
+    (tester) async {
+      final response = Completer<http.Response>();
+      var requests = 0;
+      final client = MockClient((_) {
+        requests++;
+        return response.future;
+      });
+      await tester.pumpWidget(
+        _testable(
+          const MessageContent(
+            bubble: true,
+            content: '![Coast](https://example.com/ios-single-cache.png)',
+          ),
+          disableAnimations: true,
+          overrides: [mediaHttpClientProvider.overrideWithValue(client)],
+        ),
+      );
+      await tester.pump();
+      final card = find.byKey(const ValueKey('stack-card:0'));
+      final viewer = find.byType(MediaImageViewerPage);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(viewer, findsOneWidget);
+      response.complete(
+        http.Response.bytes(
+          base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPj/H4xhDABS0gn5PEa22gAAAABJRU5ErkJggg==',
+          ),
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(requests, 1);
+      Navigator.of(tester.element(viewer)).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(viewer, findsOneWidget);
+      expect(requests, 1);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets('single photo announces loading and failure on its button', (
+    tester,
+  ) async {
+    final response = Completer<http.Response>();
+    await tester.pumpWidget(
+      _testable(
+        const MessageContent(
+          bubble: true,
+          content: '![Beach](https://example.com/state-test.jpg)',
+        ),
+        overrides: [
+          mediaHttpClientProvider.overrideWithValue(
+            MockClient((_) => response.future),
+          ),
+        ],
+      ),
+    );
+    void expectStatus(String status) {
+      final node = tester.getSemantics(find.bySemanticsLabel(RegExp(status)));
+      expect(node.label, contains('Beach'));
+      expect(node.flagsCollection.isLiveRegion, isTrue);
+      expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    }
+
+    expectStatus('Loading image');
+    response.complete(http.Response('', 404));
+    await tester.pumpAndSettle();
+    expectStatus('Image unavailable');
+  });
+
+  testWidgets('single photo mirrors the tilt and opens from either side', (
+    tester,
+  ) async {
+    for (final own in [false, true]) {
+      await tester.pumpWidget(
+        _testable(
+          MessageContent(
+            key: ValueKey(own),
+            bubble: true,
+            ownMessage: own,
+            content: 'Caption\n![Beach](https://example.com/beach.jpg)',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final card = find.byKey(const ValueKey('stack-card:0'));
+      expect(card, findsOneWidget);
+      expect(find.text('Caption'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('message-media-stack-count')),
+        findsNothing,
+      );
+      final rotation = tester
+          .widgetList<Transform>(
+            find.descendant(of: card, matching: find.byType(Transform)),
+          )
+          .elementAt(1)
+          .transform;
+      expect(rotation.entry(1, 0), closeTo(own ? .0973 : -.0973, .001));
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      final viewer = find.byType(MediaImageViewerPage);
+      expect(viewer, findsOneWidget);
+      Navigator.of(tester.element(viewer)).pop();
+      await tester.pumpAndSettle();
+    }
+  });
+
   testWidgets('mixed stacks keep video order and return from the fallback player', (
     tester,
   ) async {

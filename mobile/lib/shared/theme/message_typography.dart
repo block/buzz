@@ -34,7 +34,7 @@ const messageBubbleHorizontalInset = 14.0;
 const messageBubbleVerticalInset = 10.0;
 
 /// Maximum text-bubble width relative to the screen, including padding.
-const messageTextMaxWidthFraction = 2 / 3;
+const messageTextMaxWidthFraction = 3 / 4;
 
 /// Base typography for message content.
 const messageBodyTextStyle = TextStyle(

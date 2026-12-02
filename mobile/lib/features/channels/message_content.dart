@@ -1,4 +1,5 @@
 import 'message_reply_drag_target.dart';
+
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 
 import 'dart:async';
@@ -336,6 +337,7 @@ class MessageContent extends HookConsumerWidget {
             normalizedContent,
             imetaByUrl,
             includeVideos: bubble,
+            includeSinglePhoto: bubble,
           )
         : null;
     final galleryText = trailingGallery?.content ?? normalizedContent;
@@ -606,7 +608,8 @@ class MessageContent extends HookConsumerWidget {
           : CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (bubble) _MessageImageStackCount(items: trailingGallery.items),
+        if (bubble && trailingGallery.items.length > 1)
+          _MessageImageStackCount(items: trailingGallery.items),
         if (trailingGallery.content.trim().isNotEmpty) markdown,
         MessageReplyDragTarget(
           // The photo stack is narrower than the row it aligns itself in, so

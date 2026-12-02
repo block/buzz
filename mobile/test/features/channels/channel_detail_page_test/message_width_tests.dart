@@ -82,7 +82,7 @@ void messageWidthTests() {
                 closeTo(rect.bottom, 0.01),
               );
             }
-            expect(rect.width, closeTo(width * 2 / 3, 1));
+            expect(rect.width, closeTo(width * 3 / 4, 1));
             final paragraph = tester.widget<RichText>(
               find
                   .descendant(of: bubble, matching: find.byType(RichText))
