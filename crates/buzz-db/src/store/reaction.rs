@@ -1175,9 +1175,8 @@ mod postgres_tests {
 
         let error = db
             .insert_reaction_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &reaction,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: reaction.id.as_bytes(),
                     event_created_at: reaction_ts,
@@ -1269,9 +1268,8 @@ mod postgres_tests {
 
         let outcome = db
             .insert_reaction_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &reaction,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: reaction.id.as_bytes(),
                     event_created_at: reaction_ts,
@@ -1374,22 +1372,36 @@ mod postgres_tests {
 
         // (1) Add succeeds under A (this INSERT 500'd before the fix).
         assert!(
-            db.add_reaction(home_a, &event_id, event_created_at, &pubkey, emoji, None)
-                .await
-                .expect("add reaction under A"),
+            db.add_reaction(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji,
+                None
+            )
+            .await
+            .expect("add reaction under A"),
             "first reaction under A must be inserted"
         );
         // Idempotent: re-adding the same active reaction is a no-op.
         assert!(
-            !db.add_reaction(home_a, &event_id, event_created_at, &pubkey, emoji, None)
-                .await
-                .expect("duplicate reaction under A"),
+            !db.add_reaction(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji,
+                None
+            )
+            .await
+            .expect("duplicate reaction under A"),
             "active duplicate under A must not re-insert"
         );
 
         // (2) Visible on A, invisible on B (grouped read path).
         let groups_a = db
-            .get_reactions(home_a, &event_id, event_created_at, 100, None)
+            .get_reactions(home_a.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions A");
         assert_eq!(groups_a.len(), 1, "A must see its own reaction group");
@@ -1397,7 +1409,7 @@ mod postgres_tests {
         assert_eq!(groups_a[0].count, 1);
 
         let groups_b = db
-            .get_reactions(home_b, &event_id, event_created_at, 100, None)
+            .get_reactions(home_b.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions B");
         assert!(
@@ -1407,52 +1419,77 @@ mod postgres_tests {
 
         // (3) Active-record lookup is scoped: present on A, absent on B.
         assert!(
-            db.get_active_reaction_record(home_a, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record A")
-                .is_some(),
+            db.get_active_reaction_record(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record A")
+            .is_some(),
             "A's active reaction record must be present"
         );
         assert!(
-            db.get_active_reaction_record(home_b, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record B")
-                .is_none(),
+            db.get_active_reaction_record(
+                home_b.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record B")
+            .is_none(),
             "B must not find A's active reaction record"
         );
 
         // (4) B can add the identical shape independently (no PK collision).
         assert!(
-            db.add_reaction(home_b, &event_id, event_created_at, &pubkey, emoji, None)
-                .await
-                .expect("add reaction under B"),
+            db.add_reaction(
+                home_b.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji,
+                None
+            )
+            .await
+            .expect("add reaction under B"),
             "B must be able to add the same shape as its own scoped row"
         );
 
         // (5) Removing from B does not touch A's row.
         assert!(
-            db.remove_reaction(home_b, &event_id, event_created_at, &pubkey, emoji)
+            db.remove_reaction(home_b.clone(), &event_id, event_created_at, &pubkey, emoji)
                 .await
                 .expect("remove under B"),
             "B remove must affect B's own row"
         );
         assert!(
-            db.get_active_reaction_record(home_a, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record A after B remove")
-                .is_some(),
+            db.get_active_reaction_record(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record A after B remove")
+            .is_some(),
             "A's reaction must survive a B-side removal"
         );
 
         // (6) A remove affects only A; A's read now empty.
         assert!(
-            db.remove_reaction(home_a, &event_id, event_created_at, &pubkey, emoji)
+            db.remove_reaction(home_a.clone(), &event_id, event_created_at, &pubkey, emoji)
                 .await
                 .expect("remove under A"),
             "A remove must affect A's row"
         );
         let groups_a_after = db
-            .get_reactions(home_a, &event_id, event_created_at, 100, None)
+            .get_reactions(home_a.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions A after remove");
         assert!(
