@@ -1324,6 +1324,21 @@ void main() {
     expect((await original.read())!.pubkey, f.keys.public);
   });
 
+  for (final reason in ['identity_already_bound', 'challenge_consumed', '']) {
+    journey('a 409 not about the key ($reason) records no refusal', (
+      tester,
+      f,
+    ) async {
+      f
+        ..bindStatus = 409
+        ..bindReason = reason;
+      await rejectedSavedChoice(tester, f);
+      expect(f.flow.problem, HostedFlowProblem.requestRejected);
+      expect(await f.store.refusedKeys(), isEmpty);
+      expect((await f.store.read())!.pubkey, f.keys.public);
+    });
+  }
+
   journey('a release outlived by leaving cannot reopen the flow', (
     tester,
     f,
@@ -1483,27 +1498,70 @@ void main() {
     },
   );
 
-  journey('a rejected paired key offers no other identity', (tester, f) async {
-    if (!HostedEnvironment.requiresAuth('paired.communities.buzz.xyz')) return;
-    await f.initialize(localIdentity: false, cloudChoice: true);
-    await f.mount(tester);
-    f.rejectedBindings.add(f.keys.public);
-    await f.flow.stagePairedCommunity(
-      Community.create(
-        name: 'Paired',
-        relayUrl: 'https://paired.communities.buzz.xyz',
-        pubkey: f.keys.public,
-        nsec: f.keys.nsec,
-      ),
-      isCurrent: () => true,
-    );
-    await f.flow.retry();
-    await f.settle(tester);
-    await f.tap(tester, 'Back up and continue');
-    expect(f.flow.problem, HostedFlowProblem.requestRejected);
-    expect(f.flow.canChooseDifferentIdentity, isFalse);
-    expect(find.text('Choose a different identity'), findsNothing);
-  });
+  journey(
+    'a refused cloud identity makes way for a second backup, across restart',
+    (tester, f) async {
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      f.cloudKeys.addAll([f.keys, f.secondKeys]);
+      f.rejectedBindings.add(f.keys.public);
+      f.bindStatus = 409;
+      await f.mount(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      await f.tap(tester, fullNpub(f.keys.public)!);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      // The saved refused choice is retried, not reported as a mismatch.
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      expect(find.text('Choose a different identity'), findsOneWidget);
+      await f.tap(tester, 'Choose a different identity');
+      // Only the second backup is left to recover.
+      expect(find.text(fullNpub(f.keys.public)!), findsNothing);
+      if (find.text(fullNpub(f.secondKeys.public)!).evaluate().isNotEmpty) {
+        await f.tap(tester, fullNpub(f.secondKeys.public)!);
+      }
+      expect(f.flow.problem, isNull);
+      expect(f.bound, f.secondKeys.public);
+      // The released key stays on this device, outside the account slot.
+      final kept = (await AccountIdentityStore()
+          .forPairing(f.keys.public)
+          .read())!;
+      expect(kept.backup, isNull);
+    },
+  );
+
+  for (final status in [422, 409]) {
+    journey('a rejected paired key ($status) offers no other identity', (
+      tester,
+      f,
+    ) async {
+      if (!HostedEnvironment.requiresAuth('paired.communities.buzz.xyz')) {
+        return;
+      }
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      await f.mount(tester);
+      f
+        ..bindStatus = status
+        ..rejectedBindings.add(f.keys.public);
+      await f.flow.stagePairedCommunity(
+        Community.create(
+          name: 'Paired',
+          relayUrl: 'https://paired.communities.buzz.xyz',
+          pubkey: f.keys.public,
+          nsec: f.keys.nsec,
+        ),
+        isCurrent: () => true,
+      );
+      await f.flow.retry();
+      await f.settle(tester);
+      await f.tap(tester, 'Back up and continue');
+      expect(f.flow.problem, HostedFlowProblem.requestRejected);
+      expect(f.flow.canChooseDifferentIdentity, isFalse);
+      expect(find.text('Choose a different identity'), findsNothing);
+    });
+  }
 
   for (final status in [503, 403]) {
     journey('ambiguous binding failure ($status) offers no release', (

@@ -751,6 +751,64 @@ void main() {
     );
   });
 
+  test(
+    'a conflict carries its error code, and an unreadable body none',
+    () async {
+      String verifyBody = '';
+      final client = BuilderlabAccountClient(
+        httpClient: MockClient((request) async {
+          if (request.url.path.endsWith('/exchange')) {
+            return http.Response(
+              jsonEncode({
+                'session_credential': 'secret',
+                'expires_at': expiry,
+              }),
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/verify')) {
+            return http.Response(verifyBody, 409);
+          }
+          return http.Response(
+            jsonEncode({'subject': 'account-1', 'expires_at': expiry}),
+            200,
+          );
+        }),
+      );
+      await client.exchange(code: 'one-use', verifier: verifier);
+      const path = '/v1/buzz/nostr-identities/verify';
+      // The server's BuzzNostrIdentityError(code, message) body.
+      verifyBody = jsonEncode({
+        'error': {
+          'code': 'pubkey_already_bound',
+          'message': 'Nostr public key is already bound.',
+        },
+        'correlation_id': 'c',
+      });
+      await expectLater(
+        client.post(path, {}),
+        throwsA(AccountFailure.rejected),
+      );
+      expect(client.lastRejectedRequest, (
+        path: path,
+        status: 409,
+        reason: 'pubkey_already_bound',
+      ));
+      for (final body in ['', 'not json', '{"error":"pubkey_already_bound"}']) {
+        verifyBody = body;
+        await expectLater(
+          client.post(path, {}),
+          throwsA(AccountFailure.rejected),
+        );
+        expect(client.lastRejectedRequest, (
+          path: path,
+          status: 409,
+          reason: null,
+        ));
+      }
+    },
+  );
+
   test('authenticated post accepts only Buzz account routes', () async {
     final client = BuilderlabAccountClient(
       httpClient: MockClient((_) async => fail('no request expected')),

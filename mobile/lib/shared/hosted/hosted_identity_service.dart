@@ -87,7 +87,6 @@ class HostedIdentityService {
     if (subject == null) throw AccountFailure.signedOut;
     final store = this.store.forSubject(subject);
     final local = await store.read();
-    final refused = await store.refusedKeys();
     final response = await account.currentIdentity();
     _sameAccount(subject);
     if (response['error'] != null) throw AccountFailure.invalidResponse;
@@ -103,6 +102,10 @@ class HostedIdentityService {
     if (local != null && bound != null && importNsec == null) {
       return _result(local, bound, subject);
     }
+    // Refusals only matter while the account has no binding.
+    final refused = bound == null
+        ? await store.refusedKeys()
+        : const <String>{};
 
     final status = await account.post('/v1/buzz/nsec-backups/status', {});
     _sameAccount(subject);
@@ -125,7 +128,7 @@ class HostedIdentityService {
       final pubkey = AccountIdentityStore.publicKeyForNsec(importNsec);
       // A backup arriving while setup is open must use normal recovery, which
       // records the selected backup receipt before adopting its identity.
-      if (bound == null && listedKeys.isNotEmpty) {
+      if (bound == null && statusKeys.isNotEmpty) {
         throw AccountFailure.unavailable;
       }
       if (bound != null && bound != pubkey) {
@@ -150,8 +153,10 @@ class HostedIdentityService {
       // A previously chosen recovery key may still await binding after a
       // restart. Its account-scoped receipt and current backup listing preserve
       // that choice even when the account also retains older identities.
+      // Checked against the unfiltered listing: a saved key refused since
+      // its choice is still this account's selection, not a mismatch.
       final confirmedSelection =
-          statusKeys.contains(local.pubkey) &&
+          listedKeys.contains(local.pubkey) &&
           local.hasBackupFor(
             backend: BuilderlabAccountClient.origin.origin,
             subject: subject,
@@ -342,7 +347,8 @@ class HostedIdentityService {
 
   /// After a definitive binding rejection of [pubkey], release this account's
   /// copy so the user can choose again. Rechecks that the account is still
-  /// unbound, that every backup it lists was refused, and that the key
+  /// unbound, that every backup it lists was refused (unless this key was
+  /// backed up), and that the key
   /// survives elsewhere: on this device, or in this account's own backup when
   /// the key was refused. Returns false and keeps the slot otherwise.
   Future<bool> releaseRejected(
@@ -381,8 +387,11 @@ class HostedIdentityService {
       throw AccountFailure.invalidResponse;
     }
     final listedKeys = listed.map(_pubkey).toSet();
+    // A backed-up refused key may make way for other listed backups, which
+    // recovery then offers; an unbacked key only once every backup was
+    // refused.
     if (status['current_nostr_pubkey'] != null ||
-        !refused.containsAll(listedKeys)) {
+        (!backedUp && !refused.containsAll(listedKeys))) {
       return false;
     }
     final retainedInCloud = listedKeys.contains(pubkey);

@@ -260,7 +260,10 @@ class AccountIdentityStore implements BackupIdentity {
   /// Release this slot's unconfirmed copy of [pubkey] so a definitively
   /// rejected choice can be made again. Refuses (false) unless another saved
   /// slot or [heldElsewhere] holds the same key, or [retainedInCloud] confirms
-  /// the account's backup keeps it; only that also releases a receipt.
+  /// the account's backup lists it; only that also releases a receipt. A
+  /// listed backup is never decrypted to check it, so with no other copy on
+  /// the device the key is first kept, without its receipt, in its pairing
+  /// slot.
   /// An already-empty slot counts as released, so a retry after a partial
   /// failure or restart converges.
   Future<bool> releaseUnconfirmed(
@@ -273,7 +276,7 @@ class AccountIdentityStore implements BackupIdentity {
     if (record == null) return true;
     if (record.pubkey != pubkey) return false;
     if (record.backup != null && !retainedInCloud) return false;
-    var kept = retainedInCloud;
+    var kept = false;
     for (final key in await _identityKeys(pubkey: pubkey)) {
       if (key == _key) continue;
       try {
@@ -282,7 +285,20 @@ class AccountIdentityStore implements BackupIdentity {
         // An unreadable slot is never evidence of a copy.
       }
     }
-    if (!kept && !await heldElsewhere(record.nsec)) return false;
+    if (!kept && !await heldElsewhere(record.nsec)) {
+      if (!retainedInCloud) return false;
+      final pairing = forPairing(pubkey);
+      final String? occupied;
+      try {
+        occupied = await _storage.read(key: pairing._key);
+      } catch (_) {
+        throw AccountIdentityFailure.unreadable;
+      }
+      // An unreadable copy already there is never replaced.
+      if (occupied != null) return false;
+      checkCurrent();
+      await pairing._write(_Record(record.nsec, record.pubkey, null));
+    }
     checkCurrent();
     try {
       await _storage.delete(key: _key);
@@ -305,8 +321,9 @@ class AccountIdentityStore implements BackupIdentity {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(pubkey)) {
       throw AccountIdentityFailure.invalidKey;
     }
+    // An unreadable list fails the append rather than erase earlier entries.
     final raw = jsonEncode(
-      <String>{...await _readRefused(), pubkey}.toList()..sort(),
+      <String>{...await _readRefused(strict: true), pubkey}.toList()..sort(),
     );
     try {
       await _storage.write(key: _refusedKey, value: raw);
@@ -358,7 +375,7 @@ class AccountIdentityStore implements BackupIdentity {
         return operation(keysForHex(_nsecHex(record.nsec)));
       });
 
-  Future<Set<String>> _readRefused() async {
+  Future<Set<String>> _readRefused({bool strict = false}) async {
     try {
       final raw = await _storage.read(key: _refusedKey);
       if (raw == null) return <String>{};
@@ -368,6 +385,7 @@ class AccountIdentityStore implements BackupIdentity {
             pubkey,
       };
     } catch (_) {
+      if (strict) throw AccountIdentityFailure.unreadable;
       // An unreadable list only forgets refusals; the next 409 records again.
       return <String>{};
     }

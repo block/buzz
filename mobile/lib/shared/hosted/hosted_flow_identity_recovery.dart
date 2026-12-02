@@ -6,9 +6,14 @@ const _verifyPath = '/v1/buzz/nostr-identities/verify';
 /// the attempt that observed it.
 typedef _RejectedBinding = ({String subject, String pubkey, int generation});
 
-/// Verify refused to bind the chosen key to this account (409), such as a key
-/// unpaired on the web, which retires it for good.
+/// Verify refused to bind the chosen key to this account (409
+/// `pubkey_already_bound`), such as a key unpaired on the web, which retires it
+/// for good.
 enum _BindingFailure { refused }
+
+/// The only verify conflict that is evidence against the submitted key. Others
+/// (another key bound first, a consumed challenge) say nothing about it.
+const _refusedKeyReason = 'pubkey_already_bound';
 
 /// Recovery when binding the chosen key was definitively rejected.
 extension HostedFlowIdentityRecovery on HostedFlow {
@@ -79,7 +84,11 @@ extension HostedFlowIdentityRecovery on HostedFlow {
           pubkey: pubkey,
           generation: generation,
         );
-        if (account.lastRejectedRequest?.status == 409) {
+        // A paired transfer pins its key and has no other identity to offer,
+        // so it keeps the generic rejection.
+        if (_pairedPubkey == null &&
+            account.lastRejectedRequest?.status == 409 &&
+            account.lastRejectedRequest?.reason == _refusedKeyReason) {
           // Persisted before any release, so a restart after a replacement
           // key is saved still sets the refused key aside.
           await identity.recordRefused(pubkey, subject: subject);

@@ -102,7 +102,9 @@ class BuilderlabAccountClient {
 
   /// Remote-agent registry routes, shared with desktop.
   /// Safe request diagnostics: no headers, credentials, bodies or user data.
-  ({String path, int status})? lastRejectedRequest;
+  /// [reason] is the server's error code for a conflict (409), when its body
+  /// could be read.
+  ({String path, int status, String? reason})? lastRejectedRequest;
 
   /// Why the last request failed as [AccountFailure.unavailable]: a transport
   /// failure (`unreachable`, `insecure`, `timedOut`, `network`) or an
@@ -670,8 +672,9 @@ class BuilderlabAccountClient {
         }
       }
       // Classified from the headers, so a lost, slow or oversized error body
-      // never hides the status.
-      final response = await boundedHttpResponse(
+      // never hides the status. Only a conflict's body is read, for its reason.
+      var conflict = false;
+      final pending = boundedHttpResponse(
         _http,
         request,
         maxBytes: _responseLimit(path),
@@ -695,13 +698,30 @@ class BuilderlabAccountClient {
           }
           if (status == 401) throw AccountFailure.signedOut;
           if (status == 403) throw AccountFailure.denied;
-          if (const {400, 404, 409, 422}.contains(status)) {
-            lastRejectedRequest = (path: path, status: status);
+          if (status == 409) {
+            lastRejectedRequest = (path: path, status: status, reason: null);
+            conflict = true;
+            return;
+          }
+          if (const {400, 404, 422}.contains(status)) {
+            lastRejectedRequest = (path: path, status: status, reason: null);
             throw AccountFailure.rejected;
           }
           _unavailable(path, 'http$status');
         },
       );
+      final response = await pending.onError<Object>((error, stackTrace) {
+        if (conflict) throw AccountFailure.rejected;
+        Error.throwWithStackTrace(error, stackTrace);
+      });
+      if (conflict) {
+        lastRejectedRequest = (
+          path: path,
+          status: 409,
+          reason: _errorCode(response.bodyBytes),
+        );
+        throw AccountFailure.rejected;
+      }
       final Object? value;
       try {
         value = jsonDecode(utf8.decode(response.bodyBytes));
@@ -726,6 +746,20 @@ class BuilderlabAccountClient {
       _unavailable(path, 'timedOut');
     } catch (error) {
       _unavailable(path, transportFailure(error)?.name ?? 'network');
+    }
+  }
+
+  /// The `error.code` of an error body, or null when it is unreadable.
+  static String? _errorCode(List<int> body) {
+    try {
+      final value = jsonDecode(utf8.decode(body));
+      if (value is! Map<String, dynamic>) return null;
+      final error = value['error'];
+      if (error is! Map<String, dynamic>) return null;
+      final code = error['code'];
+      return code is String ? code : null;
+    } on FormatException {
+      return null;
     }
   }
 
