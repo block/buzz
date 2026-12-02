@@ -857,7 +857,7 @@ pub(crate) async fn confirm_requested_channel_access(
     let members: HashSet<uuid::Uuid> = state
         .db
         .membership_pairs(
-            Scope::Channels(community, unconfirmed.to_vec()),
+            buzz_db::Scope::Channels(community, unconfirmed.to_vec()),
             &[pubkey.to_vec()],
         )
         .await?

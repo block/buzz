@@ -98,7 +98,7 @@ async fn access_sets(
 ) -> Result<(Vec<uuid::Uuid>, Vec<uuid::Uuid>), Error> {
     let implicit = state
         .db
-        .get_accessible_channel_ids(Scope::User(tenant.community(), reader))
+        .get_accessible_channel_ids(Scope::User(tenant.community(), *reader))
         .await
         .map_err(|e| database_error(context, e))?;
     let mut named: Vec<uuid::Uuid> = requests

@@ -1,6 +1,7 @@
 mod postgres_tests {
     use super::super::postgres_tests::real_db_state;
     use super::super::*;
+    use buzz_db::Scope;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     type Client = tokio_tungstenite::WebSocketStream<

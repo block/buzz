@@ -1,6 +1,6 @@
 //! Atomic, bounded, writer-only snapshots of an author's kind-30078 state.
 
-use buzz_core::{kind::KIND_READ_STATE, CommunityId};
+use buzz_core::kind::KIND_READ_STATE;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
