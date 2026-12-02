@@ -2705,10 +2705,18 @@ mod postgres_tests {
     }
 
     /// Returns `true` when the first SQL statement in `sql` is
-    /// `SET LOCAL lock_timeout = <positive>` (or `TO <positive>`), ignoring
-    /// leading/interspersed `--` and nested `/* ... */` comments. Rejects `0`,
-    /// `'0ms'`, `DEFAULT`, and any non-positive or malformed value.
+    /// `SET LOCAL lock_timeout = <bounded>` (or `TO <bounded>`), ignoring
+    /// leading/interspersed `--` and nested `/* ... */` comments. Rejects
+    /// `-- no-transaction` migrations (where `SET LOCAL` is a no-op), `0`,
+    /// `'0ms'`, `DEFAULT`, sub-millisecond values that PostgreSQL rounds down
+    /// to `0` (unbounded), and any non-positive or malformed value.
     fn starts_with_bounded_lock_timeout(sql: &str) -> bool {
+        if sql
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("-- no-transaction"))
+        {
+            return false;
+        }
         let chars: Vec<char> = sql.chars().collect();
         let mut tokens: Vec<String> = Vec::new();
         let mut i = 0;
@@ -2805,7 +2813,16 @@ mod postgres_tests {
             return false;
         }
         let unit = unit_part.trim().to_ascii_lowercase();
-        matches!(unit.as_str(), "" | "us" | "ms" | "s" | "min" | "h" | "d")
+        let ms = match unit.as_str() {
+            "" | "ms" => amount,
+            "us" => amount / 1_000.0,
+            "s" => amount * 1_000.0,
+            "min" => amount * 60_000.0,
+            "h" => amount * 3_600_000.0,
+            "d" => amount * 86_400_000.0,
+            _ => return false,
+        };
+        ms.is_finite() && ms >= 1.0
     }
 
     #[test]
@@ -2814,6 +2831,8 @@ mod postgres_tests {
             ("SET LOCAL lock_timeout = '5s'; SELECT 1;", true),
             ("set local lock_timeout to '500ms';", true),
             ("SET LOCAL lock_timeout = 5000;", true),
+            ("SET LOCAL lock_timeout = '1ms';", true),
+            ("SET LOCAL lock_timeout = '1000us';", true),
             (
                 "/* block header\n /* nested comment */ */\n-- line comment\nSET LOCAL lock_timeout = '5s';\nALTER TABLE t ADD COLUMN x INT;",
                 true,
@@ -2823,10 +2842,17 @@ mod postgres_tests {
             ("SET LOCAL lock_timeout = '0';", false),
             ("SET LOCAL lock_timeout = '0ms';", false),
             ("SET LOCAL lock_timeout = '0s';", false),
+            ("SET LOCAL lock_timeout = '1us';", false),
+            ("SET LOCAL lock_timeout = '500us';", false),
+            ("SET LOCAL lock_timeout = '0.4ms';", false),
             ("SET LOCAL lock_timeout = DEFAULT;", false),
             ("SET LOCAL lock_timeout TO default;", false),
             ("SET LOCAL lock_timeout = '-5s';", false),
             ("SET lock_timeout = '5s';", false),
+            (
+                "-- no-transaction\nSET LOCAL lock_timeout = '5s';",
+                false,
+            ),
             ("ALTER TABLE t ADD COLUMN x INT;\nSET LOCAL lock_timeout = '5s';", false),
             ("/* only a comment */", false),
         ];
