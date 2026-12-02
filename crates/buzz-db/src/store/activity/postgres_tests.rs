@@ -2095,6 +2095,9 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     assert!(f.conversation().await.unread);
     assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
     assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+    // My own post, whose write lands after the rewind, leaves it standing.
+    f.post(&f.me, "while rewound", 35).await;
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
     // Reading through clears it all.
     assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
     assert!(!f.conversation().await.unread);
