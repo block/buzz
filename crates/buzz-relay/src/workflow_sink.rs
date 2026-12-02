@@ -1999,7 +1999,7 @@ mod postgres_tests {
             let channel = state
                 .db
                 .create_channel(
-                    community,
+                    Scope::Home(community),
                     name,
                     ChannelType::Stream,
                     ChannelVisibility::Open,
