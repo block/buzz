@@ -18,6 +18,7 @@ buzz-search = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 hex = { workspace = true }
+metrics = { workspace = true }
 nostr = { workspace = true }
 redis = { workspace = true }
 serde = { workspace = true }
@@ -35,5 +36,7 @@ libc = "0.2"
 [dev-dependencies]
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.
+metrics-util = { workspace = true }
 sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
 url = { workspace = true }

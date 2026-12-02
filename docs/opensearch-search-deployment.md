@@ -219,11 +219,8 @@ fail, and the outbox grows. To move to a new version:
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
-  Similarly, if a timed-out indexer bulk request is applied by OpenSearch
-  after a community deletion's 90-second verification settle window, its
-  documents can remain in the index after deletion verifies empty (a
-  retention gap rather than exposure, since search queries filter by
-  communities the caller belongs to and a deleted community has no members).
+  For a deleted community, the deletion drain's late re-sweep removes such
+  documents (see [Community deletion](#community-deletion)).
 - **Lease drop during index deletion.** The indexer re-checks its lease
   between steps and batches, but a single bulk batch already in flight when
   the lease drops during an index deletion could still land on a newly
@@ -246,7 +243,23 @@ the executor scans and bulk-deletes the community's documents with monotonic
 versions, then verifies that zero documents remain after a 90-second settle
 window and a second purge pass so late in-flight bulk writes become
 searchable before counting. If any documents remain, the executor logs a
-warning, records the error on the deletion request, and retries.
+warning, records the error on the deletion request, and retries. Each bulk
+delete that removes documents counts as progress, so a large community whose
+purge keeps timing out part-way is retried rather than blocked after eight
+attempts.
+
+A timed-out indexer bulk request that OpenSearch applies after that
+verification would bring documents back, and nothing else removes them. So
+once a request has been `retention_pending` for 15 minutes, the next drain
+purges the community's documents once more and records the count in the
+request's `search_index_resweep` checkpoint (`buzz-admin deletions inspect`).
+This runs once per request, after any other drain work, and also covers
+requests that finished before the re-sweep existed. A failed re-sweep is
+recorded on that checkpoint, never blocks the request, and is retried by a
+later drain. A re-sweep that removes documents logs `community deletion
+search re-sweep removed documents written after verification` at warn level
+and adds them to `buzz_deletion_search_resweep_deleted_documents_total`. The
+drain process exports no metrics, so alert on that log line.
 
 ## Local run
 
