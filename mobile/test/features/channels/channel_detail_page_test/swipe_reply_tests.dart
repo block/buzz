@@ -54,6 +54,31 @@ void swipeReplyTests() {
     expect(find.text('Reply'), findsNothing);
   });
 
+  for (final author in ['self', 'alice']) {
+    testWidgets('long-press Reply starts a thread on a message by $author', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildTestable(
+          signingPubkey: 'self',
+          messages: [
+            _textMsg(id: threadIdRoot, pubkey: author, content: 'Start here'),
+          ],
+          home: ChannelDetailPage(channel: _testChannel),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('Start here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reply'));
+      await tester.pumpAndSettle();
+      final thread = tester.widget<ThreadDetailPage>(
+        find.byType(ThreadDetailPage),
+      );
+      expect(thread.threadHead.id, threadIdRoot);
+    });
+  }
+
   testWidgets('own message without replies offers a semantic Reply', (
     tester,
   ) async {
@@ -781,10 +806,6 @@ void swipeReplyTests() {
                 .first,
           );
           await tester.pumpAndSettle();
-          if (own) {
-            expect(find.text('Reply'), findsNothing);
-            return;
-          }
           await tester.tap(find.text('Reply'));
           await tester.pumpAndSettle();
           expect(navigator.canPop(), isFalse);
