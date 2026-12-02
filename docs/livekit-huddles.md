@@ -327,23 +327,19 @@ admission denied while required authority is unavailable. The eviction task is
 cancelled and drained on shutdown, including listener failure. Sweep concurrency
 is bounded at eight; this is not evidence of the T1 timing bound under load.
 
-For local development, `docker compose --profile huddles up -d --build livekit`
-builds the pinned commit using its upstream Dockerfile. The configuration in
-`deploy/livekit/dev.yaml` enables `token_revocation` and sends webhooks to the
-host relay on port 3000. Set the host relay environment to:
+From the repository root, start a local relay and LiveKit with:
 
 ```sh
-BUZZ_LIVEKIT_URL=ws://localhost:7880
-BUZZ_LIVEKIT_API_URL=http://localhost:7880
-BUZZ_LIVEKIT_API_KEY=devkey
-BUZZ_LIVEKIT_API_SECRET=buzz-local-livekit-secret-change-me
+docker compose --profile huddles up -d --build
 ```
 
-Start LiveKit before the relay so the startup probe succeeds. The service binds
-only loopback ports and advertises loopback media addresses; it is intended for
-clients on the same machine. These development credentials and addresses are
-not production configuration. If the relay uses a different port or only serves
-named community hosts, adjust the webhook URL to an address it accepts.
+The first build compiles the relay and the pinned LiveKit revision with token
+revocation. Follow startup with `docker compose logs -f relay livekit`. The
+relay migrates the development database and keeps its generated signing key in
+the relay data volume. Clients on this machine connect to `ws://localhost:3000`
+and receive grants for `ws://localhost:7880`. RoomService and webhooks use
+Compose service DNS. Signaling and media ports bind to loopback. Stop the stack
+with `docker compose --profile huddles down`; named volumes retain the data.
 
 ## Trace and conformance
 
