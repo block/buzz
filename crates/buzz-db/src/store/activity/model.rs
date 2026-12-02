@@ -129,7 +129,7 @@ pub struct Row {
     pub state: &'static str,
     /// Arrival in microseconds: the exact sort key, for cursors.
     #[serde(skip)]
-    pub(super) sort_at: i64,
+    pub sort_at: i64,
 }
 
 impl Row {

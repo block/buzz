@@ -847,3 +847,156 @@ async fn accessory_signed_kind5_deletion_clears_another_readers_unread_count() {
 async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count() {
     signed_activity_deletion(9005).await;
 }
+
+/// Pages continue from `next`, a `since` read returns what changed after its
+/// marker, and the mention feed pages and narrows to unread, all through the
+/// signed HTTP routes.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_cursors_markers_and_the_mention_feed_round_trip() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
+    let state = Arc::new(state);
+    let host = format!("bff-pages-{}.local", uuid::Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let actor = Keys::generate();
+    let other = Keys::generate();
+    let mut channels = Vec::new();
+    for name in ["first", "second", "third"] {
+        let channel = state
+            .db
+            .create_channel(
+                Scope::Home(community),
+                name,
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &actor.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        channels.push(channel);
+    }
+    start_before_everything(&state, community, &actor).await;
+    let base = nostr::Timestamp::now().as_secs() - 600;
+    let mut offset = 0;
+    let mut post = |channel: uuid::Uuid, tagged: bool| {
+        offset += 1;
+        let state = state.clone();
+        let mut tags = vec![Tag::parse(["h", &channel.to_string()]).unwrap()];
+        if tagged {
+            tags.push(Tag::public_key(actor.public_key()));
+        }
+        let event = EventBuilder::new(Kind::Custom(9), "page")
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(base + offset))
+            .sign_with_keys(&other)
+            .unwrap();
+        async move {
+            state
+                .db
+                .insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            state
+                .db
+                .insert_mentions(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            event.id.to_hex()
+        }
+    };
+    // One message per channel, oldest first, the last two tagging the actor.
+    let mut tagged = Vec::new();
+    for (i, &channel) in channels.iter().enumerate() {
+        let id = post(channel, i > 0).await;
+        if i > 0 {
+            tagged.push(id);
+        }
+    }
+    let get = |path: String| {
+        let (state, host, auth) = (
+            state.clone(),
+            host.clone(),
+            proof(&actor, &host, &path, "GET", None),
+        );
+        async move {
+            let (status, body) = request(state, &host, &path, "GET", Some(&auth), b"").await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+    };
+    let ids = |body: &Value| -> Vec<String> {
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let channel_ids: Vec<String> = channels.iter().rev().map(|c| c.to_string()).collect();
+
+    // Two pages of the list, newest first, joined by `next`.
+    let first = get("/buzz/v1/me/activity?kinds=channel&limit=2".into()).await;
+    assert_eq!(ids(&first), channel_ids[..2]);
+    let next = first["next"].as_str().unwrap();
+    let second = get(format!(
+        "/buzz/v1/me/activity?kinds=channel&limit=2&before={next}"
+    ))
+    .await;
+    assert_eq!(ids(&second), channel_ids[2..]);
+    assert!(second["next"].is_null(), "{second}");
+    assert!(second["totals"].is_null(), "only a first page has totals");
+
+    // A `since` read returns the conversation that changed, now first, with
+    // its new preview and fresh totals. (Rows changed within 30 seconds of
+    // the marker may come again.)
+    let marker = first["marker"].as_str().unwrap();
+    let newest = post(channels[0], false).await;
+    let since = get(format!("/buzz/v1/me/activity?kinds=channel&since={marker}")).await;
+    assert_eq!(since["rows"][0]["id"], channels[0].to_string(), "{since}");
+    assert_eq!(since["rows"][0]["preview"]["id"], newest, "{since}");
+    assert_eq!(since["totals"]["channel"], 3, "{since}");
+    assert_eq!(since["reset"], false, "{since}");
+    assert!(since["marker"].is_string() && since["marker"] != first["marker"]);
+
+    // The mention feed, one row a page, then unread only.
+    let newest_first: Vec<String> = tagged.iter().rev().cloned().collect();
+    let feed = get("/buzz/v1/me/mentions?limit=1".into()).await;
+    assert_eq!(ids(&feed), newest_first[..1]);
+    let next = feed["next"].as_str().unwrap();
+    let rest = get(format!("/buzz/v1/me/mentions?limit=1&before={next}")).await;
+    assert_eq!(ids(&rest), newest_first[1..]);
+    let unread = get("/buzz/v1/me/mentions?unread=true".into()).await;
+    assert_eq!(ids(&unread), newest_first);
+    // A cursor of the full feed does not continue the unread one.
+    let path = format!("/buzz/v1/me/mentions?unread=true&before={next}");
+    let auth = proof(&actor, &host, &path, "GET", None);
+    let (status, _) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Marking the newest tagged channel read takes its mention off the unread feed.
+    let write_path = "/buzz/v1/me/read-state";
+    let body = serde_json::to_vec(&json!({"intents":[{"type":"mark_through",
+        "target":{"channel_id":channels[2]},"message_id":tagged[1]}]}))
+    .unwrap();
+    let auth = proof(&actor, &host, write_path, "POST", Some(&body));
+    let (status, result) =
+        request(state.clone(), &host, write_path, "POST", Some(&auth), &body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], false, "{result}");
+    let unread = get("/buzz/v1/me/mentions?unread=true".into()).await;
+    assert_eq!(ids(&unread), newest_first[1..]);
+}
