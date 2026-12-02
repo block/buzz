@@ -31,3 +31,6 @@ reqwest           = { workspace = true, optional = true }
 
 # NO default tokio, NO sqlx, NO redis, NO axum — zero default I/O dependencies
 # (`http-client` is opt-in for crates that already depend on reqwest)
+
+[dev-dependencies]
+tokio = { workspace = true }
