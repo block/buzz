@@ -1867,8 +1867,7 @@ impl AppState {
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
-        let shared_read_wait =
-            db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
             db,
@@ -3135,12 +3134,12 @@ async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::Ne
 /// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
 /// community refuses for good.
 fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    let database_error = match error {
-        buzz_audit::AuditError::Database(sqlx::Error::Database(e))
-        | buzz_audit::AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Database(e))) => e,
-        _ => return false,
-    };
-    matches!(database_error.code().as_deref(), Some("55P03" | "57014"))
+    match error {
+        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
+            e.is_lock_timeout() || e.is_statement_cancelled()
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -3859,9 +3858,9 @@ pub(crate) mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3975,7 +3974,7 @@ pub(crate) mod tests {
             detail: serde_json::json!({"test": "lock-timeout-retry"}),
         };
 
-        // Mirrors buzz_audit::service::AUDIT_LOCK_NAMESPACE.
+        // Mirrors buzz_db::audit_log::AUDIT_LOCK_NAMESPACE.
         let lock_key = format!("buzz_audit:{community_id}");
         let mut holder = observer.acquire().await.expect("acquire lock holder");
         match held {
@@ -3996,7 +3995,7 @@ pub(crate) mod tests {
         }
         .expect("hold lock");
 
-        let audit = Arc::new(AuditService::new(audit_pool));
+        let audit = Arc::new(AuditService::new(buzz_db::AuditLog::from_pool(audit_pool)));
         let worker = tokio::spawn({
             let audit = Arc::clone(&audit);
             async move { log_audit_entry(&audit, entry).await }
@@ -5504,7 +5503,7 @@ pub(crate) mod tests {
         }
         assert_eq!(not_run_count(Ok(false)).await, 1, "inactive arm");
         assert_eq!(
-            not_run_count(Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))).await,
+            not_run_count(Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut))).await,
             1,
             "check-error arm"
         );
@@ -5555,7 +5554,7 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(error_cancel.clone()),
-                        || async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)) },
+                        || async { Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)) },
                         move |_| async move { started.store(true, Ordering::SeqCst) },
                         || async {},
                     )

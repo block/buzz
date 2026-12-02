@@ -4894,7 +4894,7 @@ mod postgres_tests {
             insert_event(&pool, community, &event, Some(channel))
                 .await
                 .unwrap();
-            crate::insert_mentions(&pool, community, &event, Some(channel))
+            crate::runtime::insert_mentions(&pool, community, &event, Some(channel))
                 .await
                 .unwrap();
             events.push((created, event.id.as_bytes().to_vec()));

@@ -1,10 +1,9 @@
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
+use buzz_db::{AuditAppendError, AuditLog, AuditLogRow};
 
 use crate::{
     action::AuditAction,
@@ -22,20 +21,21 @@ fn log_timestamp() -> DateTime<Utc> {
     to_storage_precision(Utc::now())
 }
 
-/// Append-only, per-community hash-chain audit log backed by Postgres.
+/// Append-only, per-community hash-chain audit log.
 ///
-/// Each community has an independent chain keyed `(community_id, seq)`. Writes
-/// for one community are serialized by a per-community advisory lock so the chain
-/// stays consistent across relay processes; different communities proceed in
+/// Each community has an independent chain keyed `(community_id, seq)`. This
+/// type builds and checks the chain hashes; [`AuditLog`] in `buzz-db` stores
+/// the rows and serializes appends per community, so the chain stays
+/// consistent across relay processes while different communities proceed in
 /// parallel.
 pub struct AuditService {
-    pool: PgPool,
+    log: AuditLog,
 }
 
 impl AuditService {
-    /// Creates a new `AuditService` using the given connection pool.
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    /// Creates a new `AuditService` over the given audit log store.
+    pub fn new(log: AuditLog) -> Self {
+        Self { log }
     }
 
     /// Append a new entry to the calling community's chain.
@@ -49,11 +49,40 @@ impl AuditService {
         fields(action = %entry.action)
     )]
     pub async fn log(&self, entry: NewAuditEntry) -> Result<AuditEntry, AuditError> {
-        let db = buzz_db::Db::from_pool(self.pool.clone());
-        let mut tx = db.begin_event_write_transaction(entry.community_id).await?;
-        let result = Self::log_in_transaction(&mut tx, entry).await?;
-        tx.commit().await?;
-        Ok(result)
+        let community = entry.community_id;
+        let row = self
+            .log
+            .append(community, |head| {
+                let (prev_seq, prev_hash) = match head {
+                    Some(head) => (head.seq, Some(head.hash)),
+                    None => (0, None), // community's first entry
+                };
+                let seq = prev_seq + 1;
+                let mut audit_entry = AuditEntry {
+                    // The stored row keys on the raw UUID; the typed
+                    // `CommunityId` on the input is the provenance fence.
+                    community_id: *community.as_uuid(),
+                    seq,
+                    hash_version: CURRENT_HASH_VERSION,
+                    hash: Vec::new(),
+                    prev_hash,
+                    action: entry.action,
+                    actor_pubkey: entry.actor_pubkey,
+                    object_id: entry.object_id,
+                    detail: entry.detail,
+                    created_at: log_timestamp(),
+                };
+                audit_entry.hash = compute_hash(&audit_entry)?.to_vec();
+                debug!(seq, "writing audit entry");
+                Ok::<_, AuditError>(AuditLogRow::from(audit_entry))
+            })
+            .await
+            .map_err(|error| match error {
+                AuditAppendError::Admission(e) => AuditError::Admission(e),
+                AuditAppendError::Db(e) => AuditError::Database(e),
+                AuditAppendError::Build(e) => e,
+            })?;
+        audit_entry_from_row(row)
     }
 
     /// Append to an already-admitted transaction, committing with its caller.
@@ -142,20 +171,7 @@ impl AuditService {
         from_seq: i64,
         to_seq: i64,
     ) -> Result<bool, AuditError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT community_id, seq, hash, prev_hash, action, actor_pubkey,
-                   object_id, detail, created_at, hash_version
-            FROM audit_log
-            WHERE community_id = $1 AND seq BETWEEN $2 AND $3
-            ORDER BY seq ASC
-            "#,
-        )
-        .bind(community.as_uuid())
-        .bind(from_seq)
-        .bind(to_seq)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self.log.range(community, from_seq, to_seq).await?;
 
         if rows.is_empty() {
             return Ok(false);
@@ -163,8 +179,8 @@ impl AuditService {
 
         let mut expected_prev: Option<Vec<u8>> = None;
 
-        for row in &rows {
-            let entry = row_to_audit_entry(row)?;
+        for row in rows {
+            let entry = audit_entry_from_row(row)?;
 
             if let Some(ref expected) = expected_prev {
                 // The previous entry's hash must equal this entry's prev_hash.
@@ -229,44 +245,49 @@ impl AuditService {
         from_seq: i64,
         limit: i64,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT community_id, seq, hash, prev_hash, action, actor_pubkey,
-                   object_id, detail, created_at, hash_version
-            FROM audit_log
-            WHERE community_id = $1 AND seq >= $2
-            ORDER BY seq ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(community.as_uuid())
-        .bind(from_seq)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter().map(row_to_audit_entry).collect()
+        self.log
+            .page(community, from_seq, limit)
+            .await?
+            .into_iter()
+            .map(audit_entry_from_row)
+            .collect()
     }
 }
 
-fn row_to_audit_entry(row: &sqlx::postgres::PgRow) -> Result<AuditEntry, AuditError> {
-    let action_str: String = row.get("action");
-    let action: AuditAction = action_str.parse().map_err(|_| {
+impl From<AuditEntry> for AuditLogRow {
+    fn from(entry: AuditEntry) -> Self {
+        Self {
+            community_id: entry.community_id,
+            seq: entry.seq,
+            hash_version: entry.hash_version,
+            hash: entry.hash,
+            prev_hash: entry.prev_hash,
+            action: entry.action.as_str().to_owned(),
+            actor_pubkey: entry.actor_pubkey,
+            object_id: entry.object_id,
+            detail: entry.detail,
+            created_at: entry.created_at,
+        }
+    }
+}
+
+fn audit_entry_from_row(row: AuditLogRow) -> Result<AuditEntry, AuditError> {
+    let action: AuditAction = row.action.parse().map_err(|_| {
         warn!("unknown action in audit log");
         AuditError::UnknownAction
     })?;
 
     Ok(AuditEntry {
-        community_id: row.get::<Uuid, _>("community_id"),
-        seq: row.get("seq"),
-        hash_version: row.get("hash_version"),
-        hash: row.get("hash"),
-        prev_hash: row.get("prev_hash"),
+        community_id: row.community_id,
+        seq: row.seq,
+        hash_version: row.hash_version,
+        hash: row.hash,
+        prev_hash: row.prev_hash,
         action,
-        actor_pubkey: row.get("actor_pubkey"),
-        object_id: row.get("object_id"),
-        detail: row.get("detail"),
-        created_at: row.get("created_at"),
+        actor_pubkey: row.actor_pubkey,
+        object_id: row.object_id,
+        detail: row.detail,
+        created_at: row.created_at,
     })
 }
 
@@ -275,7 +296,9 @@ mod postgres_tests {
     use super::*;
     use crate::action::AuditAction;
     use crate::entry::NewAuditEntry;
+    use buzz_db::AuditLog;
     use chrono::SubsecRound;
+    use sqlx::{Connection, PgPool};
     use std::sync::OnceLock;
     use tokio::sync::Mutex;
     use uuid::Uuid;
@@ -356,16 +379,31 @@ mod postgres_tests {
                 .execute(&pool)
                 .await
                 .expect("disable ordinary triggers");
-            let error = AuditService::new(pool.clone())
-                .log(new_entry(id, AuditAction::EventCreated))
+            // Hold the community's chain lock on another session. Admission
+            // runs first, so the refusal must arrive without waiting on it.
+            let mut chain_holder = sqlx::PgConnection::connect(&url)
                 .await
-                .expect_err("fenced audit append must reject before chain lock");
+                .expect("connect chain lock holder");
+            sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                .bind(format!("buzz_audit:{id}"))
+                .execute(&mut chain_holder)
+                .await
+                .expect("hold chain lock");
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                AuditService::new(AuditLog::from_pool(pool.clone()))
+                    .log(new_entry(id, AuditAction::EventCreated)),
+            )
+            .await
+            .expect("admission must refuse before waiting on the chain lock")
+            .expect_err("fenced audit append must reject before chain lock");
             assert!(
                 matches!(error, AuditError::Admission(buzz_db::DbError::AccessDenied(message)) if message.contains("write-fenced")),
                 "expected application admission failure"
             );
+            chain_holder.close().await.expect("release chain lock");
         }
-        let entry = AuditService::new(pool.clone())
+        let entry = AuditService::new(AuditLog::from_pool(pool.clone()))
             .log(new_entry(active, AuditAction::EventCreated))
             .await
             .expect("active audit append succeeds");
@@ -387,7 +425,7 @@ mod postgres_tests {
             .unwrap();
         assert_eq!(row.seq, 1);
         tx.rollback().await.unwrap();
-        let service = AuditService::new(pool);
+        let service = AuditService::new(AuditLog::from_pool(pool));
         assert!(service
             .get_entries(community, 1, 10)
             .await
@@ -426,7 +464,7 @@ mod postgres_tests {
             AuditError::Admission(buzz_db::DbError::AccessDenied(_))
         ));
         tx.commit().await.unwrap();
-        let service = AuditService::new(pool);
+        let service = AuditService::new(AuditLog::from_pool(pool));
         assert!(service
             .get_entries(community, 1, 10)
             .await
@@ -464,7 +502,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let c = make_community(&pool).await;
 
         let e = svc
@@ -485,7 +523,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let c = make_community(&pool).await;
 
         let mut e1 = svc
@@ -542,7 +580,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let a = make_community(&pool).await;
         let b = make_community(&pool).await;
 
@@ -603,7 +641,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let c = make_community(&pool).await;
 
         svc.log(new_entry(c, AuditAction::EventCreated))
@@ -640,7 +678,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let a = make_community(&pool).await;
         let b = make_community(&pool).await;
 
@@ -682,7 +720,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let c = make_community(&pool).await;
         let community = CommunityId::from_uuid(c);
         assert_eq!(svc.verify_from_genesis(community).await.unwrap(), None);
@@ -745,7 +783,7 @@ mod postgres_tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let svc = AuditService::new(pool.clone());
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
         let c = make_community(&pool).await;
         // No entries for this fresh community.
         assert!(!svc

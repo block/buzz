@@ -120,9 +120,7 @@ impl Fixture {
 
 fn is_lock_timeout(result: Result<impl std::fmt::Debug>) -> bool {
     match result {
-        Err(crate::DbError::Sqlx(sqlx::Error::Database(error))) => {
-            error.code().as_deref() == Some("55P03")
-        }
+        Err(error) => error.is_lock_timeout(),
         other => panic!("expected a lock timeout, got {other:?}"),
     }
 }

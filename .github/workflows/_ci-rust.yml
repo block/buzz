@@ -44,6 +44,8 @@ jobs:
         run: just desktop-tauri-fmt-check
       - name: Clippy
         run: just clippy
+      - name: SQLx boundary
+        run: just sqlx-boundary-check
 
   unit-tests:
     name: Unit Tests

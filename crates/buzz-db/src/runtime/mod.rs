@@ -36,7 +36,7 @@ use buzz_core::{CommunityId, StoredEvent};
 ///
 /// Duplicate inserts are silently skipped with `INSERT ... ON CONFLICT DO
 /// NOTHING`.
-pub async fn insert_mentions(
+pub(crate) async fn insert_mentions(
     pool: &PgPool,
     community_id: CommunityId,
     event: &nostr::Event,
@@ -608,6 +608,33 @@ struct ReaderWarmReport {
     failed: u32,
 }
 
+/// Which database a session reached and its read-only session settings,
+/// from [`Db::session_identity`].
+///
+/// The read-only flags are session settings. They do not show what the role
+/// is allowed to write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionIdentity {
+    /// `current_database()`.
+    pub database: String,
+    /// `current_user`.
+    pub user: String,
+    /// `current_schema()`.
+    pub schema: String,
+    /// Whether new transactions on the session start read-only.
+    pub default_transaction_read_only: bool,
+    /// Whether the session's current transaction is read-only.
+    pub transaction_read_only: bool,
+}
+
+impl SessionIdentity {
+    /// Whether both read-only settings are on: new transactions start
+    /// read-only, and so does the current one.
+    pub fn is_read_only(&self) -> bool {
+        self.default_transaction_read_only && self.transaction_read_only
+    }
+}
+
 /// Snapshot of Postgres connection pool utilisation.
 #[derive(Debug, Clone, Copy)]
 pub struct DbPoolStats {
@@ -758,7 +785,7 @@ pub struct DbConfig {
     /// Whether every new writer-pool connection defaults all transactions to
     /// read-only. Intended for operator audit commands, never the relay pool.
     pub default_transaction_read_only: bool,
-    /// `pool_role` label for metrics of the pool [`Db::connect_writer_pool`]
+    /// `pool_role` label for metrics of the pool `Db::connect_writer_pool`
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
     /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
     /// retirements do not count as the serving writer's.
@@ -924,7 +951,7 @@ impl Db {
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.
-    pub async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
+    pub(crate) async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
         use connection_observability::{
             classify_pool_outcome, record_milestone, DbConnectionStep, DbConnectionStepAttempt,
         };
@@ -1474,10 +1501,12 @@ impl Db {
         Self::read_pool_boot_ping_once(read_pool, self.reader_aurora_identity.clone()).await;
     }
 
-    /// Creates a `Db` from an existing `PgPool` (useful in tests).
+    /// Creates a `Db` from an existing `PgPool`. Tests only: needs the
+    /// `test-support` feature outside this crate.
     ///
     /// Does not start a push producer or configure sessions. Serving writers
     /// that need push must use [`Db::new`] with `push_enabled` instead.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1494,13 +1523,14 @@ impl Db {
         }
     }
 
-    /// Creates a `Db` from distinct writer and read pools (useful in tests,
-    /// where a second database stands in for a lagged replica).
+    /// Creates a `Db` from distinct writer and read pools. Tests only: a
+    /// second database stands in for a lagged replica.
     ///
     /// The fence starts closed; tests that want cursor pages served by the
     /// fake replica must open it via
     /// [`replica_fence::ReplicaFence::force_open_for_tests`] (see
     /// [`Db::fence`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1520,7 +1550,7 @@ impl Db {
     }
 
     /// Test hook: set the head-fetch routing budget (Predicate A), which
-    /// [`Db::from_pools`] leaves disabled.
+    /// `Db::from_pools` leaves disabled.
     pub fn set_replica_read_max_age_for_tests(&mut self, budget: Option<Duration>) {
         self.replica_read_max_age = budget;
     }
@@ -1866,12 +1896,60 @@ impl Db {
 
     /// Return a reference to the writer pool.
     ///
-    /// Callers that need a pool handle for standalone free functions (e.g.,
-    /// `buzz_db::insert_mentions`) can use this. Prefer the `Db` method
-    /// equivalents when they exist; use `pool()` only for functions that have
-    /// no `Db` wrapper yet.
+    /// Tests only (the `test-support` feature outside this crate): they use
+    /// it to seed and inspect rows directly. Production code goes through a
+    /// named `Db` method.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// How long a writer-pool acquire waits for a connection before it fails.
+    pub fn acquire_timeout(&self) -> Duration {
+        self.pool.options().get_acquire_timeout()
+    }
+
+    /// Index `event`'s `p`-tag mentions in a new admitted transaction, after
+    /// the event itself has committed.
+    ///
+    /// Writes that must commit the event and its mentions together use
+    /// the event write transaction instead.
+    pub async fn insert_mentions(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+    ) -> Result<()> {
+        insert_mentions(&self.pool, community_id, event, channel_id).await
+    }
+
+    /// Start writing search outbox rows on admission, for the life of the
+    /// process. See [`crate::search_outbox`] for when to call it.
+    pub async fn enable_search_outbox(&self) -> Result<()> {
+        crate::search_outbox::enable(&self.pool).await
+    }
+
+    /// Report the database, role, schema, and read-only session settings of
+    /// a writer-pool session.
+    ///
+    /// Operator tools use this to show which database they reached and to
+    /// refuse to run unless [`SessionIdentity::is_read_only`] holds.
+    pub async fn session_identity(&self) -> Result<SessionIdentity> {
+        let (database, user, schema, default_transaction_read_only, transaction_read_only) =
+            sqlx::query_as(
+                "SELECT current_database()::text, current_user::text, current_schema()::text, \
+                        current_setting('default_transaction_read_only') = 'on', \
+                        current_setting('transaction_read_only') = 'on'",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(SessionIdentity {
+            database,
+            user,
+            schema,
+            default_transaction_read_only,
+            transaction_read_only,
+        })
     }
 
     /// Refresh all expected operation-specific waiter gauges, including zero.
@@ -2182,7 +2260,7 @@ impl Db {
     /// retryable error.
     fn reject_history_read(path: &'static str, reason: &'static str) -> DbError {
         Self::record_route(path, "rejected", reason);
-        DbError::Sqlx(sqlx::Error::PoolTimedOut)
+        DbError::from(sqlx::Error::PoolTimedOut)
     }
 }
 
@@ -2649,7 +2727,10 @@ mod span_route_tests {
 
         // The client still gets the retryable pool timeout.
         assert!(
-            matches!(result, Err(crate::DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+            matches!(
+                result.as_ref().err().and_then(crate::DbError::driver),
+                Some(sqlx::Error::PoolTimedOut)
+            ),
             "{result:?}"
         );
         let span = "history_admission_test";
