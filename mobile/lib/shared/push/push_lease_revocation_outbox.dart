@@ -494,14 +494,18 @@ void Function() _scheduleTimer(Duration delay, void Function() wake) {
   return timer.cancel;
 }
 
+/// The relay's push origin, as `wss://host[:port]` or `ws://host[:port]`,
+/// with the scheme's default port dropped: a relay advertises its origin
+/// without one, and a join link may carry it.
 String canonicalBuzzPushRelayOrigin(String relayUrl) {
   final uri = _buzzPushRelayUri(relayUrl);
-  final scheme = switch (uri.scheme) {
-    'https' || 'wss' => 'wss',
-    'http' || 'ws' => 'ws',
+  final (scheme, httpScheme) = switch (uri.scheme) {
+    'https' || 'wss' => ('wss', 'https'),
+    'http' || 'ws' => ('ws', 'http'),
     _ => throw StateError('Validated relay URL has an unsupported scheme.'),
   };
-  return '$scheme://${uri.authority}';
+  // Dart drops a default port from an http(s) URI, but keeps it on ws(s).
+  return '$scheme://${uri.replace(scheme: httpScheme).authority}';
 }
 
 String canonicalBuzzPushRelayHttpUrl(String relayUrl) {

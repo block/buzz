@@ -1,5 +1,7 @@
 //! Run the installed harness/helper personalities across a real process boundary.
 #![cfg(unix)]
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use base64::Engine;
 use std::os::unix::fs::PermissionsExt;

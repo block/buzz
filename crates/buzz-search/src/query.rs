@@ -86,6 +86,26 @@ pub enum SearchSort {
     Newest,
 }
 
+/// The kind of author a search keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorKind {
+    /// Authors with no agent owner, other than the relay itself.
+    Person,
+    /// Authors with an agent owner (`users.agent_owner_pubkey`), and the
+    /// relay, which signs workflow output.
+    Agent,
+}
+
+/// Keep only the messages one kind of author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorFilter {
+    /// The kind of author to keep.
+    pub kind: AuthorKind,
+    /// The relay's own public key. Workflow output is signed with it and
+    /// counts as an agent's.
+    pub relay: [u8; 32],
+}
+
 /// A community-scoped FTS query.
 ///
 /// The community is REQUIRED at the type level — there is no construction path
@@ -119,6 +139,8 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     /// Result ordering. Paging is over this order.
     pub sort: SearchSort,
+    /// Keep only one kind of author. None = every author.
+    pub from: Option<AuthorFilter>,
 }
 
 /// A single FTS hit. The relay refetches the canonical `StoredEvent` and
@@ -358,7 +380,7 @@ pub(crate) fn normalized_search_text(q: &str) -> Option<String> {
 ///
 /// `community_id = $ctx` is the first predicate and is non-negotiable. There
 /// is no code path through this function that omits it.
-#[datastore_span(name = "search", system = "postgresql")]
+#[datastore_span(name = "search", system = "postgresql", pool = "search")]
 pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, SearchError> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
@@ -461,6 +483,26 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
         }
     }
 
+    if let Some(from) = query.from {
+        // A primary-key probe per candidate; a pubkey with no users row is a
+        // person.
+        let agent = "EXISTS (SELECT 1 FROM users u WHERE u.community_id = events.community_id \
+                     AND u.pubkey = events.pubkey AND u.agent_owner_pubkey IS NOT NULL)";
+        qb.push(match from.kind {
+            AuthorKind::Person => " AND pubkey <> ",
+            AuthorKind::Agent => " AND (pubkey = ",
+        });
+        qb.push_bind(from.relay.to_vec());
+        qb.push(match from.kind {
+            AuthorKind::Person => " AND NOT ",
+            AuthorKind::Agent => " OR ",
+        });
+        qb.push(agent);
+        if from.kind == AuthorKind::Agent {
+            qb.push(")");
+        }
+    }
+
     if let Some(since) = query.since {
         qb.push(" AND created_at >= to_timestamp(");
         qb.push_bind(since);
@@ -555,7 +597,7 @@ pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 /// Each person yields their current kind:0, when they have one, then, with
 /// `verified_by`, their current verified profile, when they have one,
 /// whichever of the two matched.
-#[datastore_span(name = "search_profile_names", system = "postgresql")]
+#[datastore_span(name = "search_profile_names", system = "postgresql", pool = "search")]
 pub async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,

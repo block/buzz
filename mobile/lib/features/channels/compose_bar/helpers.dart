@@ -1,5 +1,25 @@
 part of '../compose_bar.dart';
 
+class _ComposerAccessibilityObserver extends WidgetsBindingObserver {
+  _ComposerAccessibilityObserver(this.onChange);
+  final VoidCallback onChange;
+  @override
+  void didChangeAccessibilityFeatures() => onChange();
+}
+
+bool _useComposerReducedMotion(BuildContext context) {
+  final dispatcher = View.of(context).platformDispatcher;
+  final reduceMotion = useState(dispatcher.accessibilityFeatures.reduceMotion);
+  useEffect(() {
+    final observer = _ComposerAccessibilityObserver(() {
+      reduceMotion.value = dispatcher.accessibilityFeatures.reduceMotion;
+    });
+    WidgetsBinding.instance.addObserver(observer);
+    return () => WidgetsBinding.instance.removeObserver(observer);
+  }, [dispatcher]);
+  return MediaQuery.disableAnimationsOf(context) || reduceMotion.value;
+}
+
 String _composerDraftIdentity(WidgetRef ref) =>
     '${ref.watch(relayConfigProvider).baseUrl}'
     ':${ref.watch(myPubkeyProvider) ?? 'anon'}';
@@ -136,8 +156,26 @@ void _useComposerKeyboardMetrics({
   required ObjectRef<Timer?> androidImeFallbackTimer,
   required ValueNotifier<bool> androidImeTransitionStarted,
   required VoidCallback collapseComposer,
+  required ValueNotifier<_AttachmentSurface> attachmentSurface,
+  required ValueNotifier<bool> expanded,
   bool Function()? keepKeyboardSpace,
 }) {
+  final dismissedBehindMenu = useRef(false);
+  useEffect(() {
+    void finishDismissal() {
+      if (!dismissedBehindMenu.value ||
+          attachmentSurface.value != _AttachmentSurface.closed) {
+        return;
+      }
+      dismissedBehindMenu.value = false;
+      if (View.of(context).viewInsets.bottom != 0) return;
+      expanded.value = false;
+      focusNode.unfocus();
+    }
+
+    attachmentSurface.addListener(finishDismissal);
+    return () => attachmentSurface.removeListener(finishDismissal);
+  }, [attachmentSurface, focusNode]);
   final appView = View.of(context);
   useEffect(() {
     final observer = _ComposerKeyboardMetricsObserver(
@@ -151,6 +189,9 @@ void _useComposerKeyboardMetrics({
         if (defaultTargetPlatform == TargetPlatform.android) {
           androidImeTransitionStarted.value = false;
         }
+        dismissedBehindMenu.value =
+            defaultTargetPlatform == TargetPlatform.android &&
+            attachmentSurface.value == _AttachmentSurface.menu;
         if (keepKeyboardSpace?.call() ?? false) return;
         voiceNote.onKeyboardHidden();
         collapseComposer();
@@ -261,6 +302,7 @@ void _chooseComposerAttachment(
   ValueNotifier<_InputTool?>? inputTool,
   String? errorMessage,
 }) {
+  if (defaultTargetPlatform == TargetPlatform.android) inputTool?.value = null;
   attachmentSurface.value = _AttachmentSurface.closed;
   unawaited(() async {
     try {
@@ -801,7 +843,16 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   required String channelId,
   required List<MentionCandidate> selectedMentions,
   required String? currentPubkey,
+  List<ChannelMember>? draftMembers,
 }) async {
+  if (draftMembers != null) {
+    return _NonMemberMentionScan.draft(
+      channelId,
+      selectedMentions,
+      draftMembers,
+    );
+  }
+
   final none = _NonMemberMentionScan(
     channelId: channelId,
     outside: const [],

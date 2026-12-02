@@ -187,7 +187,7 @@ impl Fixture {
                 .expect("timestamp"),
             content: content.into(),
             channel_type: Some("stream".into()),
-            author_is_agent: false,
+            author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
         };
@@ -916,6 +916,7 @@ async fn prefix_searches_follow_the_flag() {
         per_page: 10,
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
+        from: None,
     };
     let found = |hits: buzz_search::SearchResult| {
         hits.hits.iter().map(|hit| hit.event_id).collect::<Vec<_>>()
@@ -988,6 +989,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         per_page: 10,
         mode,
         sort: buzz_search::SearchSort::Relevance,
+        from: None,
     };
     let found = |query: buzz_search::SearchQuery| {
         let search = Arc::clone(&f.state.search);

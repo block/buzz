@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'queued_event_journal.dart';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -125,21 +127,63 @@ class SendMessage {
     _ensureDeliveryValid();
     NostrEvent? localMessage;
     try {
-      await _signedEventRelay.submit(
-        kind: EventKind.streamMessage,
-        content: content,
-        tags: tags,
-        onSigned: (event) async {
-          await beforePublish?.call(event);
+      final journal = QueuedEventJournal.current;
+      final saved = journal?.event;
+      Future<void> insert(NostrEvent event) async {
+        await beforePublish?.call(event);
+        _ensureDeliveryValid();
+        validateDelivery?.call();
+        localMessage = event;
+        _markLocalMessageForAnimation(channelId, event.id);
+        _addLocalMessage(channelId, event);
+        ComposerSendOrigin.didInsertLocalMessage();
+      }
+
+      Future<void> signAndSend() async {
+        await _signedEventRelay.submit(
+          kind: EventKind.streamMessage,
+          content: content,
+          tags: tags,
+          onSigned: (event) async {
+            await journal?.persist(event);
+            await insert(event);
+          },
+          mayPublish: mayPublish,
+        );
+      }
+
+      if (saved == null) {
+        await signAndSend();
+      } else {
+        if (saved.pubkey != authorPubkey ||
+            saved.kind != EventKind.streamMessage ||
+            saved.content != content ||
+            saved.tags.length != tags.length ||
+            !Iterable<int>.generate(
+              tags.length,
+            ).every((i) => listEquals(saved.tags[i], tags[i]))) {
+          throw StateError(
+            'Queued message recipients or content have changed.',
+          );
+        }
+        await insert(saved);
+        try {
+          await _signedEventRelay.publishExisting(
+            saved,
+            mayPublish: mayPublish,
+          );
+        } catch (failure) {
+          if (!failure.toString().contains(
+            'invalid: event timestamp too far from server time',
+          )) {
+            rethrow;
+          }
           _ensureDeliveryValid();
-          validateDelivery?.call();
-          localMessage = event;
-          _markLocalMessageForAnimation(channelId, event.id);
-          _addLocalMessage(channelId, event);
-          ComposerSendOrigin.didInsertLocalMessage();
-        },
-        mayPublish: mayPublish,
-      );
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
+          }
+        }
+      }
       final event = localMessage;
       if (event != null) _completeLocalMessage(channelId, event.id);
     } catch (_) {

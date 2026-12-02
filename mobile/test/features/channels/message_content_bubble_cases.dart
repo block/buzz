@@ -220,19 +220,25 @@ void bubbleContentTests() {
           ),
         );
         await tester.pumpAndSettle();
-        final frame = tester.widget<Container>(
-          find.byKey(
-            const ValueKey(
-              'message-media-image-preview:https://example.com/photo.png',
-            ),
-          ),
+        final frame = tester.widget<DecoratedBox>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('stack-card:0')),
+                matching: find.byWidgetPredicate(
+                  (widget) =>
+                      widget is DecoratedBox &&
+                      widget.decoration is ShapeDecoration,
+                ),
+              )
+              .first,
         );
-        final corners =
-            (frame.decoration! as BoxDecoration).borderRadius! as BorderRadius;
-        expect(corners.topLeft.x, Radii.container);
-        expect(corners.bottomLeft.x, Radii.container);
-        expect(corners.topRight.x, Radii.container);
-        expect(corners.bottomRight.x, Radii.container);
+        final shape =
+            (frame.decoration as ShapeDecoration).shape
+                as RoundedSuperellipseBorder;
+        expect(
+          shape.borderRadius,
+          BorderRadius.circular(Radii.container + Grid.xxs),
+        );
       }
     },
   );

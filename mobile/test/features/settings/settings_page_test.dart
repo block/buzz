@@ -611,7 +611,16 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final nativeBar = tester.widget<UiKitView>(find.byType(UiKitView));
+    final nativeViews = tester.widgetList<UiKitView>(find.byType(UiKitView));
+    final nativeBar = nativeViews.singleWhere(
+      (view) => view.viewType == 'buzz/ios_navigation_bar',
+    );
+    expect(find.text('Follow-up behavior'), findsOneWidget);
+    expect(find.text('Composer'), findsNothing);
+    expect(
+      nativeViews.any((view) => view.viewType == 'buzz/navigation_glass'),
+      isTrue,
+    );
     expect(nativeBar.viewType, 'buzz/ios_navigation_bar');
     final params = nativeBar.creationParams! as Map<String, Object?>;
     expect(params['title'], 'Settings');

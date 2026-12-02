@@ -85,8 +85,9 @@ We review as capacity allows — focused PRs that follow this guide move fastest
 | pnpm | 10+ | Required for desktop app commands and `just ci` |
 | Flutter | 3.47.9+ | Required for mobile app — install via [flutter.dev](https://docs.flutter.dev/get-started/install) |
 | Xcode | 27.1 recommended; 26 supported | Required for iOS builds; see [iOS toolchain setup](mobile/README.md#ios-toolchain) |
-| Docker | 24+ | For Postgres, Redis, MinIO |
+| Docker | 24+ | For Postgres, Redis, MinIO (and opt-in OpenSearch) |
 | `just` | latest | Task runner — `cargo install just` |
+| `cargo-nextest` | 0.9.136+ | Faster unit tests; required for `just test-postgres` and `just test-search` |
 | `lefthook` | 2.1.3 (Hermit-pinned) | Auto-installed by `just hooks` — no manual install needed |
 | `sqlx` migrations | workspace crate | `just migrate` applies embedded migrations from `migrations/` |
 
@@ -179,6 +180,13 @@ just relay        # terminal 1 — relay on ws://localhost:3000
 just desktop-dev  # terminal 2 — Vite dev server only (no Tauri shell)
 ```
 
+To also run the opt-in local OpenSearch message index (auto-starts the
+`buzz-opensearch` container on `:9200`):
+
+```bash
+just search=1 relay   # or `just search=1 dev`
+```
+
 ### Stopping / Resetting
 
 ```bash
@@ -264,11 +272,20 @@ Set `BUZZ_POSTGRES_ADMIN_URL` to that role's maintenance database, and set
 schema bootstrap. PostgreSQL client tools are resolved from `PATH` unless
 `PG_BIN_DIR` is set. Tests that use Redis read `REDIS_URL`.
 
-With native PostgreSQL and Redis running, the complete lane is below. The
-runner bounds compilation to the packages discovered from the current source
-tree and removes the run-scoped desired-state source database on exit.
-Per-test and source-database cleanup retries transient PostgreSQL disconnect
-races and emits a warning if all five attempts fail.
+Against the local Docker Compose stack, the `just` recipes auto-start the
+needed containers and set the local Postgres/OpenSearch environment variables
+for you (requires `cargo-nextest` and PostgreSQL client tools such as `psql` /
+`createdb` / `dropdb`):
+
+```bash
+just test-search                              # Postgres FTS + OpenSearch tests
+just test-postgres                            # full PostgreSQL-backed lane
+just test-postgres -p buzz-db --lib           # a single package or filter
+```
+
+Against native PostgreSQL and Redis (or CI), run the script directly after
+setting `BUZZ_POSTGRES_ADMIN_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+and `REDIS_URL`:
 
 ```bash
 ./scripts/postgres-test-run.sh

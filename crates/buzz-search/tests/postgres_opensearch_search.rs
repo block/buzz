@@ -2,9 +2,12 @@
 //!
 //! The shared [`search_suite`] cases run against OpenSearch, then sync tests
 //! write through the database layer's normal paths and wait for the indexer.
-//! Needs Postgres (run through `scripts/postgres-test-run.sh -p buzz-search
-//! --tests`) and an OpenSearch cluster at `BUZZ_TEST_OPENSEARCH_URL`
-//! (default `http://localhost:9200`; `docker compose up -d opensearch`).
+//! Run locally with `just test-search`, or through `scripts/postgres-test-run.sh
+//! -p buzz-search --tests` with OpenSearch at `BUZZ_TEST_OPENSEARCH_URL`
+//! (default `http://localhost:9200`; `docker compose --profile search up -d opensearch`).
+
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 mod search_suite;
 
@@ -23,6 +26,7 @@ search_suite_tests! {
     fn search_finds_event_in_same_community,
     fn search_does_not_return_other_community_events,
     fn authors_filter_restricts_results,
+    fn author_kind_filter_keeps_people_or_agents,
     fn channel_scope_restricts_results,
     fn channel_scope_of_thousands_of_channels,
     fn empty_query_returns_empty_result_no_roundtrip,
@@ -91,15 +95,22 @@ async fn unsynced_db() -> Db {
 
 /// A new index of the test's own, and its index-name prefix.
 async fn sync_index() -> (SearchIndex, String) {
+    let url = opensearch_url();
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
     let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
+        url: url.clone(),
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
     })
     .expect("OpenSearch client");
-    index.ensure().await.expect("create index");
+    index.ensure().await.unwrap_or_else(|err| {
+        panic!(
+            "create index on OpenSearch at {url}: {err}. \
+             Is OpenSearch running? Run `just test-search` or \
+             `docker compose --profile search up -d opensearch`."
+        )
+    });
     (index, prefix)
 }
 
@@ -161,6 +172,7 @@ async fn search(
             per_page: 10,
             mode: SearchMode::FullText,
             sort: SearchSort::Newest,
+            from: None,
         })
         .await
 }
@@ -863,10 +875,10 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
             .await
             .expect("marker");
     assert!(completed.is_none(), "the backfill is still running");
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, false)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 1);
     assert_eq!(
         find(&service, community, "oldword").await,
         vec![
@@ -882,10 +894,10 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
     assert_eq!(restarted.backfill().await.expect("backfill"), 1);
     drain(&restarted, &index).await;
     assert_eq!(restarted.backfill().await.expect("backfill"), 0);
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, true)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 0);
     let everything = vec![
         id(&live),
         id(&stored[4]),
@@ -977,10 +989,10 @@ async fn the_indexer_backfills_on_its_own() {
     let mut indexer = start();
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());
     wait_until_found(&index, &service, community, "autoword", 5).await;
-    let progress = buzz_db::search_backfill::progress(db.pool())
+    let remaining = buzz_db::search_backfill::remaining(db.pool())
         .await
-        .expect("progress");
-    assert!(progress.contains(&(community, true)), "{progress:?}");
+        .expect("remaining");
+    assert_eq!(remaining, 0);
 
     // The index goes away while the backfill is complete.
     index.delete().await.expect("delete index");
@@ -1006,9 +1018,11 @@ async fn the_indexer_backfills_on_its_own() {
     index.delete().await.expect("delete index");
 }
 
-/// While a new index is backfilled, no community reports a complete
-/// backfill, including one whose progress was already cleared, as by an
-/// operator's `DELETE FROM search_backfill` before deleting the index.
+/// While a backfill runs or is about to, the relay-wide gauge does not
+/// report it complete: while a new index waits to be backfilled, also when
+/// every community's progress was already cleared, as by an operator's
+/// `DELETE FROM search_backfill` before deleting the index, and while a
+/// community created later is backfilled.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
@@ -1016,20 +1030,18 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // What a scrape reports for the community, if anything.
-    let complete = |community: CommunityId| {
-        let series = format!("buzz_search_backfill_complete{{community=\"{community}\"}} ");
-        scrape
-            .render()
-            .lines()
-            .find_map(|line| line.strip_prefix(series.as_str()).map(str::to_owned))
+    // How many communities a scrape reports with a backfill left, if any.
+    let remaining = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix("buzz_search_backfill_remaining_communities ")
+                .map(str::to_owned)
+        })
     };
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
     let proxy = Proxy::start().await;
     let keys = Keys::generate();
-    let mut communities = Vec::new();
     for host in ["first.example", "second.example"] {
         let community = search_suite::mk_community(db.pool(), host).await;
         for n in 0..3 {
@@ -1041,7 +1053,6 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
             .await
             .expect("insert");
         }
-        communities.push(community);
     }
     search_outbox::enable(db.pool())
         .await
@@ -1053,43 +1064,171 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
             .with_new_index_settle(Duration::ZERO)
             .run(),
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !(communities
-            .iter()
-            .all(|community| complete(*community).as_deref() == Some("1"))
-            && search_outbox::depth(db.pool()).await.expect("depth") == 0)
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("both backfills complete and are indexed");
+    // Every backfill completes and is indexed.
+    let settled = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(remaining().as_deref() == Some("0")
+                && search_outbox::depth(db.pool()).await.expect("depth") == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("every backfill completes and is indexed");
+    };
+    settled().await;
 
-    // Rebuild, holding the first write into the new index: the first
-    // community's first batch is queued, the second's not yet. The hold
-    // starts with the create, so a pass before the index delete passes.
-    let (arrived, held) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    proxy
-        .set_create(Create::Then(Bulk::Hold {
-            arrived,
-            release: released,
-        }))
-        .await;
+    // Rebuild, refusing the first create: the progress is cleared, the index
+    // is still missing, and nothing is queued yet.
+    let (refused, stopped) = tokio::sync::oneshot::channel();
+    proxy.set_create(Create::Refuse(refused)).await;
     sqlx::query("DELETE FROM search_backfill")
         .execute(db.pool())
         .await
         .expect("clear backfill progress");
     index.delete().await.expect("delete index");
-    tokio::time::timeout(Duration::from_secs(30), held)
+    tokio::time::timeout(Duration::from_secs(30), stopped)
         .await
-        .expect("the indexer writes into the new index")
-        .expect("hold signal");
-    for community in &communities {
-        assert_eq!(complete(*community).as_deref(), Some("0"), "{community}");
+        .expect("the indexer tries to create the index")
+        .expect("refuse signal");
+    assert_eq!(remaining().as_deref(), Some("2"));
+    settled().await;
+
+    // A community with stored messages not yet queued, as when it was
+    // created after the backfills completed, counts while its backfill runs:
+    // throttling holds the backfill at its first batch.
+    proxy.set(Bulk::Throttle).await;
+    let late = search_suite::mk_community(db.pool(), "third.example").await;
+    for n in 0..3 {
+        db.insert_event(
+            late,
+            &message_at(&keys, &format!("gaugeword {n}"), -n),
+            None,
+        )
+        .await
+        .expect("insert");
     }
-    let _ = release.send(());
+    // Unqueue its writes and forget any backfill a pass already ran, which
+    // may have completed while the community was still empty.
+    sqlx::query(
+        "WITH unqueued AS (DELETE FROM search_outbox WHERE community_id = $1) \
+         DELETE FROM search_backfill WHERE community_id = $1",
+    )
+    .bind(late.as_uuid())
+    .execute(db.pool())
+    .await
+    .expect("unqueue the community's messages");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while remaining().as_deref() != Some("1") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the new community's backfill counts");
+    proxy.set(Bulk::Pass).await;
+    settled().await;
+    assert!(
+        !scrape.render().contains("community="),
+        "no series per community"
+    );
     indexer.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// A backfill that runs out of candidates, because each was fenced for
+/// deletion between being chosen and admitted, does not report every
+/// backfill complete while a later community still has messages to queue.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn backfill_out_of_candidates_still_counts_the_rest() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned backfill records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+
+    let db = unsynced_db().await;
+    let (index, _) = sync_index().await;
+    let keys = Keys::generate();
+    for n in 0..9 {
+        let community = search_suite::mk_community(db.pool(), &format!("c{n}.example")).await;
+        db.insert_event(community, &message(&keys, "pending"), None)
+            .await
+            .expect("insert");
+    }
+    // The communities in the order the backfill chooses them.
+    let order: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM communities c LEFT JOIN search_backfill b ON b.community_id = c.id \
+         WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL AND b.completed_at IS NULL \
+         ORDER BY b.updated_at NULLS FIRST, c.id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("candidates");
+    assert_eq!(order.len(), 9, "only this test's communities are pending");
+    let key = |id: Uuid| buzz_db::deletion::community_deletion_lock_key(CommunityId::from_uuid(id));
+    // Hold a community's deletion lock, as a deletion fencing it does.
+    let hold = |id: Uuid| {
+        let pool = db.pool().clone();
+        let key = key(id);
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .expect("deletion lock");
+            tx
+        }
+    };
+    let waiting_on = |id: Uuid| {
+        let pool = db.pool().clone();
+        let key = key(id);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted \
+                     AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&key)
+                .fetch_one(&pool)
+                .await
+                .expect("lock waiters")
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the backfill waits to admit the community");
+        }
+    };
+
+    let mut held = hold(order[0]).await;
+    let indexer = Indexer::new(db.clone(), index.clone());
+    let backfill = tokio::spawn(async move { indexer.backfill().await });
+    // Fence each of the first eight just after the backfill chose it.
+    for n in 0..8 {
+        waiting_on(order[n]).await;
+        sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+            .bind(order[n])
+            .execute(&mut *held)
+            .await
+            .expect("fence");
+        let next = hold(order[n + 1]).await;
+        held.commit().await.expect("commit fence");
+        held = next;
+    }
+    held.rollback().await.expect("release the ninth");
+    assert_eq!(backfill.await.expect("join").expect("backfill"), 0);
+    let remaining = scrape.render().lines().find_map(|line| {
+        line.strip_prefix("buzz_search_backfill_remaining_communities ")
+            .map(str::to_owned)
+    });
+    assert_eq!(
+        remaining.as_deref(),
+        Some("1"),
+        "the ninth still has messages"
+    );
     index.delete().await.expect("delete index");
 }
 
@@ -1137,8 +1276,6 @@ enum Create {
     /// Create the index, then answer HTTP 503, as when the relay stops
     /// right after the cluster created it.
     Lose(tokio::sync::oneshot::Sender<()>),
-    /// Create the index, and apply this to the bulk requests that follow.
-    Then(Bulk),
 }
 
 /// An HTTP proxy in front of the test cluster that can throttle or hold
@@ -1238,7 +1375,6 @@ async fn proxy_request(
                 return unavailable();
             }
             Some(Create::Lose(done)) => lost = Some(done),
-            Some(Create::Then(next)) => *bulk.lock().await = next,
         }
     }
     if parts.uri.path().ends_with("/_bulk") {
@@ -1471,7 +1607,7 @@ fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocument {
         created_at: signed_at(event),
         content: content.into(),
         channel_type: Some("stream".into()),
-        author_is_agent: false,
+        author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
     }
@@ -2193,7 +2329,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         created_at: chrono::DateTime::from_timestamp(stuck_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: stuck_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
@@ -2275,7 +2411,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         created_at: chrono::DateTime::from_timestamp(fail_msg.created_at.as_secs() as i64, 0)
             .expect("timestamp"),
         content: fail_msg.content.clone(),
-        author_is_agent: false,
+        author_owner: None,
         mentions: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;

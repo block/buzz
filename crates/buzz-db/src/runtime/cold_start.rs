@@ -10,8 +10,8 @@
 //! acquire deadline, so such failures surface here as timeouts and are
 //! retried within the same bounded budget.
 //!
-//! Startup attempts are reported as JSON lines on stderr because these
-//! command-line workers do not install a tracing subscriber.
+//! Startup attempts are reported as JSON lines written directly to stderr,
+//! so they appear whether or not the worker installs a tracing subscriber.
 
 use std::future::Future;
 use std::io::ErrorKind;
