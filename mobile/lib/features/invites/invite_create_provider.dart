@@ -15,7 +15,7 @@ import '../../shared/utils/string_utils.dart';
 import '../../shared/relay/relay.dart';
 
 /// The default lifetime of a newly minted community invite link.
-const defaultCommunityInviteTtlSeconds = 3 * 24 * 60 * 60;
+const defaultCommunityInviteTtlSeconds = 30 * 24 * 60 * 60;
 
 /// A labeled value shown in a community invite settings sheet.
 @immutable

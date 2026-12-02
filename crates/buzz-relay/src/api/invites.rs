@@ -63,7 +63,7 @@ pub(crate) const CLAIM_RATE_CACHE_CAPACITY: u64 = 10_000;
 pub struct MintInviteRequest {
     /// Requested lifetime in seconds. Must be between
     /// [`MIN_INVITE_TTL_SECS`] and
-    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 72 h.
+    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 30 days.
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     /// Maximum number of uses before the invite is exhausted. `None` (omitted
