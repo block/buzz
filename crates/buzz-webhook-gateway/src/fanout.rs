@@ -23,19 +23,17 @@ use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSo
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
-use crate::metrics::{record_fanout, record_forwarder_failure, FanoutResult};
+use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
     Store, StoreError,
 };
+use crate::worker::{budget_spent, poll_forever, CLAIM_LEASE};
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
-
-const CLAIM_LEASE: Duration = Duration::seconds(60);
-const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The limits on each subscription expression. A message is capped at the
 /// outbox column's 16 KiB.
@@ -267,7 +265,7 @@ impl Fanout {
             tasks.spawn(async move {
                 let fanned = fan_out(&*store, delivery, retry_max_age, now_fn, &*subscriptions);
                 if let Err(error) = fanned.await {
-                    record_forwarder_failure();
+                    record_fanout_failure();
                     tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
                 }
             });
@@ -278,17 +276,11 @@ impl Fanout {
 
     /// Poll the store until the task is aborted.
     pub async fn run(self) {
-        loop {
-            match self.run_once().await {
-                Ok(0) => tokio::time::sleep(IDLE_POLL).await,
-                Ok(_) => {}
-                Err(error) => {
-                    record_forwarder_failure();
-                    tracing::warn!(%error, "webhook gateway fan-out poll failed");
-                    tokio::time::sleep(IDLE_POLL).await;
-                }
-            }
-        }
+        let failed = |error| {
+            record_fanout_failure();
+            tracing::warn!(%error, "webhook gateway fan-out poll failed");
+        };
+        poll_forever(|| self.run_once(), failed).await
     }
 }
 
@@ -307,7 +299,7 @@ async fn fan_out(
     );
     let outcome = match evaluate_delivery(delivery, subscriptions).await {
         Evaluation::Settled(outcome) => outcome,
-        Evaluation::Retry(error) if received_at + retry_max_age <= now() => {
+        Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
         }
         Evaluation::Retry(error) => {

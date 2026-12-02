@@ -20,4 +20,5 @@ pub mod secrets;
 pub mod signer;
 pub mod store;
 pub mod subscription_artifact;
+mod worker;
 pub use http::{router, router_with_metrics, AppState};
