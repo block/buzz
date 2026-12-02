@@ -83,6 +83,7 @@ class ForumThreadPage extends HookConsumerWidget {
         false;
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       appBar: FrostedAppBar(
         title: const Text('Thread'),
         actions: [

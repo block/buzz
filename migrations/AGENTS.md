@@ -8,7 +8,8 @@ Before changing anything in this directory, read
 - Put no data backfills in migrations: no `UPDATE`, `INSERT`, or `DELETE` over
   existing rows. Use the backfill framework in
   [docs/data-backfills.md](../docs/data-backfills.md), or, until it ships, a
-  reviewed one-off script in `scripts/maintenance/`.
+  reviewed one-off script in `scripts/maintenance/`. CI rejects row writes
+  in migrations; constant seed rows (`INSERT … VALUES`) are allowed.
 - Make each change in every schema location: `migrations/`,
   `schema/tables/public/`, the `schema/` manifest and sibling directories,
   `scripts/reconcile-schema-after-pgschema.sql` where it applies, and, for
@@ -23,7 +24,6 @@ Before changing anything in this directory, read
   then new code, then backfill, then constraints and cleanup. A contract
   migration fails closed if its backfill has not run, and its release notes
   name the writer release that upgrades must not skip.
-- Bound every lock (`SET LOCAL lock_timeout`).
 - Build a missing index inline under the lock and statement budgets, as
   `0049` does. Never refuse a table only because it has rows: that crash-loops
   every auto-migrating deployment with data, however small.

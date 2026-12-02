@@ -47,17 +47,12 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
     .await
 }
 
-/// Migrations that only add a tenant table, applied after the fence
-/// retirement (0090). Append each new one here.
+/// Add later schema required by the deletion catalog to fixtures that retain
+/// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 2] = [106, 107];
-
-/// Create the tenant tables added since the fence retirement, without
-/// recording their migrations. For tests that stop before the retirement but
-/// exercise the whole deletion catalog, and never migrate further.
-#[cfg(test)]
-pub(crate) async fn create_tenant_tables_added_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    for version in TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT {
+pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
+    // Tenant tables (0106, 0107) and upload lease attribution (0111).
+    for version in [106, 107, 111] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -884,11 +879,17 @@ mod postgres_tests {
     /// migrations from adding any.
     const LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 104;
 
+    /// The last migration that writes rows. docs/database.md Rule 3 forbids
+    /// later migrations from writing any.
+    const LAST_MIGRATION_WITH_DATA_WRITES: i64 = 55;
+
     /// The words of `sql` as `(line, WORD)`, read the way PostgreSQL reads
     /// them. `--` and nested `/* */` comments are whitespace. Quoted
     /// identifiers and string literals are data, except a literal passed to
     /// `EXECUTE` or `format(`, which is SQL. Dollar-quoted bodies, such as a
-    /// `DO` block, are SQL.
+    /// `DO` block, are SQL. Each `;` is a word too, and the words of a nested
+    /// body sit between [`BODY_START`] and [`BODY_END`], so a check can find
+    /// where a statement ends and tell top-level SQL from a `DO` block.
     fn sql_words(sql: &str, first_line: usize) -> Vec<(usize, String)> {
         let chars: Vec<char> = sql.chars().collect();
         let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -960,7 +961,9 @@ mod postgres_tests {
                         .last()
                         .is_some_and(|(_, word)| word == "EXECUTE" || word == "FORMAT");
                 if runs_as_sql {
+                    words.push((start_line, BODY_START.to_owned()));
                     words.extend(sql_words(&body, start_line));
+                    words.push((line, BODY_END.to_owned()));
                 }
             } else if c == '$' {
                 // A `$tag$ ... $tag$` body is read as SQL on its own, so a
@@ -976,8 +979,10 @@ mod postgres_tests {
                         .find(|&j| chars[j..].starts_with(delimiter))
                         .unwrap_or(chars.len());
                     let body: String = chars[body_start..body_end].iter().collect();
+                    words.push((line, BODY_START.to_owned()));
                     words.extend(sql_words(&body, line));
                     line += body.matches('\n').count();
+                    words.push((line, BODY_END.to_owned()));
                     i = (body_end + delimiter.len()).min(chars.len());
                 } else {
                     i += 1;
@@ -990,11 +995,20 @@ mod postgres_tests {
                 let word: String = chars[start..i].iter().collect();
                 words.push((line, word.to_ascii_uppercase()));
             } else {
+                if c == ';' {
+                    words.push((line, ";".to_owned()));
+                }
                 i += 1;
             }
         }
         words
     }
+
+    /// The [`sql_words`] marker before the words of a dollar-quoted body or
+    /// an `EXECUTE` string.
+    const BODY_START: &str = "$(";
+    /// The [`sql_words`] marker after them.
+    const BODY_END: &str = "$)";
 
     /// Each `(line, construct)` in `sql` that creates a trigger, function,
     /// procedure, rule or foreign key.
@@ -1026,6 +1040,130 @@ mod postgres_tests {
             found.extend(construct.map(|construct| (*line, construct)));
         }
         found
+    }
+
+    /// Each `(line, statement)` in `sql` that writes rows, which
+    /// docs/database.md Rule 3 forbids in a migration: `UPDATE … SET`,
+    /// `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not
+    /// a `VALUES` list of constants or `DEFAULT VALUES`, and `CREATE TABLE …
+    /// AS`, top-level `SELECT … INTO` or `CREATE MATERIALIZED VIEW`, which
+    /// fill a table from existing rows. Constant seed rows (`INSERT … VALUES`)
+    /// are schema and pass. Privileges (`GRANT UPDATE ON`), row locks (`FOR
+    /// UPDATE`), referential actions (`ON DELETE`) and PL/pgSQL `SELECT …
+    /// INTO` a variable inside a `DO` block are not writes.
+    fn migration_data_writes(sql: &str) -> Vec<(usize, String)> {
+        let tokens = sql_words(sql, 1);
+        let word = |i: usize| tokens.get(i).map_or("", |(_, t)| t.as_str());
+        // The words from `start` to the end of their statement or body.
+        let statement = |start: usize| {
+            (start..tokens.len())
+                .map(word)
+                .take_while(|t| !matches!(*t, ";" | BODY_END))
+        };
+        let mut depth = 0usize;
+        let mut found = Vec::new();
+        for (i, (line, token)) in tokens.iter().enumerate() {
+            match token.as_str() {
+                BODY_START => depth += 1,
+                BODY_END => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            let prev = i.checked_sub(1).map_or("", word);
+            let next = word(i + 1);
+            let write = match token.as_str() {
+                "UPDATE" if !matches!(prev, "ON" | "FOR" | "KEY") => (i + 1..i + 7)
+                    .map(word)
+                    .take_while(|t| !matches!(*t, "" | ";" | "ON" | "TO" | "FROM" | "WHERE"))
+                    .any(|t| t == "SET")
+                    .then(|| "UPDATE".to_owned()),
+                "DELETE" if next == "FROM" => Some("DELETE FROM".to_owned()),
+                "MERGE" if next == "INTO" => Some("MERGE INTO".to_owned()),
+                "TRUNCATE" if prev != "ON" && next != "ON" => Some("TRUNCATE".to_owned()),
+                "INSERT" if next == "INTO" => {
+                    let source = statement(i + 2).find(|t| {
+                        matches!(
+                            *t,
+                            "VALUES" | "DEFAULT" | "SELECT" | "WITH" | "TABLE" | "EXECUTE"
+                        )
+                    });
+                    match source {
+                        Some("VALUES") if statement(i + 2).any(|t| t == "SELECT") => {
+                            Some("INSERT INTO … VALUES (SELECT …)".to_owned())
+                        }
+                        Some("VALUES" | "DEFAULT") => None,
+                        Some(source) => Some(format!("INSERT INTO … {source}")),
+                        None => Some("INSERT INTO".to_owned()),
+                    }
+                }
+                // `INTO` after `INSERT` or `MERGE` is that statement's target,
+                // as in `WITH c AS (SELECT …) INSERT INTO t …`.
+                "SELECT"
+                    if depth == 0
+                        && statement(i).collect::<Vec<_>>().windows(2).any(|pair| {
+                            pair[1] == "INTO" && !matches!(pair[0], "INSERT" | "MERGE")
+                        }) =>
+                {
+                    Some("SELECT … INTO".to_owned())
+                }
+                "CREATE" => {
+                    let mut j = i + 1;
+                    while matches!(
+                        word(j),
+                        "OR" | "REPLACE" | "UNLOGGED" | "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL"
+                    ) {
+                        j += 1;
+                    }
+                    match word(j) {
+                        "MATERIALIZED" if word(j + 1) == "VIEW" => {
+                            Some("CREATE MATERIALIZED VIEW".to_owned())
+                        }
+                        "TABLE" => {
+                            j += 1;
+                            if word(j) == "IF" {
+                                j += 3;
+                            }
+                            // `name AS` or `schema.name AS`.
+                            (word(j + 1) == "AS" || word(j + 2) == "AS")
+                                .then(|| "CREATE TABLE … AS".to_owned())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            found.extend(write.map(|write| (*line, write)));
+        }
+        found
+    }
+
+    /// Every migration file after `version`, as `(name, sql)` in order.
+    fn migrations_after(version: i64) -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .expect("read migrations/")
+            .map(|entry| entry.expect("migrations/ entry").file_name())
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| name.ends_with(".sql"))
+            .collect();
+        names.sort();
+        let number = |name: &str| -> i64 {
+            name.split('_')
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("migration file without a version: {name}"))
+        };
+        assert!(
+            names.iter().any(|name| number(name) == version),
+            "migration {version} is missing"
+        );
+        names
+            .into_iter()
+            .filter(|name| number(name) > version)
+            .map(|name| {
+                let sql = fs::read_to_string(dir.join(&name)).expect("read migration");
+                (name, sql)
+            })
+            .collect()
     }
 
     /// Where `file`, a path under `schema/`, breaks docs/database.md Rules 1,
@@ -1062,7 +1200,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 110);
+        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations[110].version, 111);
+        assert!(migrations[110]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN actor_pubkey"));
         assert_eq!(migrations[109].version, 110);
         assert_eq!(migrations[108].version, 109);
         assert!(strip_sql_comments(migrations[108].sql.as_str()).contains("'submitted'"));
@@ -2461,6 +2604,62 @@ mod postgres_tests {
     }
 
     #[test]
+    fn data_write_lint_reports_each_write_with_its_line() {
+        let sql = "-- A comment may say UPDATE widgets SET x = 1 or DELETE FROM widgets.\n\
+                   UPDATE widgets SET owner = NULL WHERE owner = '';\n\
+                   update only public.widgets as w\n\
+                   set owner = NULL;\n\
+                   DELETE FROM widgets WHERE owner IS NULL;\n\
+                   INSERT INTO widget_counts (community_id, n) SELECT community_id, count(*) FROM widgets GROUP BY 1;\n\
+                   INSERT INTO widget_counts WITH c AS (SELECT 1) SELECT * FROM c;\n\
+                   INSERT INTO _operator_global_tables (table_name, reason) VALUES ('widgets', 'global');\n\
+                   INSERT INTO replica_heartbeat DEFAULT VALUES;\n\
+                   INSERT INTO seeds (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id;\n\
+                   MERGE INTO widgets USING other ON true WHEN MATCHED THEN DELETE;\n\
+                   TRUNCATE widgets;\n\
+                   CREATE TABLE widget_copy AS SELECT * FROM widgets;\n\
+                   CREATE UNLOGGED TABLE IF NOT EXISTS public.widget_copy2 AS TABLE widgets;\n\
+                   CREATE MATERIALIZED VIEW widget_view AS SELECT 1;\n\
+                   DO $$ BEGIN EXECUTE format('UPDATE %I SET owner = NULL', 'widgets'); END $$;\n\
+                   GRANT SELECT, UPDATE, DELETE, TRUNCATE ON widgets TO reader;\n\
+                   GRANT UPDATE (owner) ON widgets TO writer;\n\
+                   SELECT 1 FROM widgets FOR UPDATE;\n\
+                   SELECT 1 FROM widgets FOR NO KEY UPDATE;\n\
+                   ALTER TABLE widgets ALTER COLUMN owner SET DEFAULT '';\n\
+                   CREATE TABLE widget_log (community_id UUID NOT NULL, note text DEFAULT 'DELETE FROM widgets');\n\
+                   CREATE OR REPLACE VIEW widget_names AS SELECT 1;\n\
+                   COMMENT ON TABLE widgets IS 'Never UPDATE widgets SET owner here';\n\
+                   DO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'backfill first'; END IF; END $$;\n\
+                   INSERT INTO seeds (id) VALUES ((SELECT max(id) FROM widgets));\n\
+                   SELECT * INTO widget_backup FROM widgets;\n\
+                   DO $$ DECLARE n int; BEGIN SELECT count(*) INTO n FROM widgets; END $$;\n\
+                   DO $$ DECLARE populated boolean; BEGIN EXECUTE format('SELECT EXISTS(SELECT 1 FROM %I)', 'widgets') INTO populated; END $$;\n\
+                   WITH ids AS (SELECT 1) INSERT INTO seeds SELECT * FROM ids;\n";
+        let found = migration_data_writes(sql);
+        let found: Vec<_> = found.iter().map(|(line, w)| (*line, w.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                (2, "UPDATE"),
+                (3, "UPDATE"),
+                (5, "DELETE FROM"),
+                (6, "INSERT INTO … SELECT"),
+                (7, "INSERT INTO … WITH"),
+                (10, "UPDATE"),
+                (11, "MERGE INTO"),
+                (12, "TRUNCATE"),
+                (13, "CREATE TABLE … AS"),
+                (14, "CREATE TABLE … AS"),
+                (15, "CREATE MATERIALIZED VIEW"),
+                (16, "UPDATE"),
+                (26, "INSERT INTO … VALUES (SELECT …)"),
+                (27, "SELECT … INTO"),
+                (30, "INSERT INTO … SELECT"),
+            ]
+        );
+    }
+
+    #[test]
     fn desired_state_file_check_rejects_forbidden_directories_and_objects() {
         let cases = [
             ("functions/placeholder.sql", "-- empty", 1),
@@ -2505,33 +2704,215 @@ mod postgres_tests {
         );
     }
 
+    /// Returns `true` when the first SQL statement in `sql` is
+    /// `SET LOCAL lock_timeout = <bounded>` (or `TO <bounded>`), ignoring
+    /// leading/interspersed `--` and nested `/* ... */` comments. Rejects
+    /// `-- no-transaction` migrations (where `SET LOCAL` is a no-op), `0`,
+    /// `'0ms'`, `DEFAULT`, sub-millisecond values that PostgreSQL rounds down
+    /// to `0` (unbounded), and any non-positive or malformed value.
+    fn starts_with_bounded_lock_timeout(sql: &str) -> bool {
+        if sql
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("-- no-transaction"))
+        {
+            return false;
+        }
+        let chars: Vec<char> = sql.chars().collect();
+        let mut tokens: Vec<String> = Vec::new();
+        let mut i = 0;
+
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if c.is_whitespace() {
+                i += 1;
+            } else if c == '-' && next == Some('-') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 0;
+                while i < chars.len() {
+                    match (chars[i], chars.get(i + 1)) {
+                        ('/', Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        ('*', Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            } else if c == ';' {
+                break;
+            } else if c == '=' {
+                tokens.push("=".to_owned());
+                i += 1;
+            } else if c == '\'' || c == '"' {
+                let quote = c;
+                let mut body = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote && chars.get(i + 1) == Some(&quote) {
+                        body.push(quote);
+                        i += 2;
+                    } else if chars[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        body.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                tokens.push(body);
+            } else {
+                let start = i;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], ';' | '=' | '\'' | '"')
+                    && !(chars[i] == '-' && chars.get(i + 1) == Some(&'-'))
+                    && !(chars[i] == '/' && chars.get(i + 1) == Some(&'*'))
+                {
+                    i += 1;
+                }
+                tokens.push(chars[start..i].iter().collect());
+            }
+            if tokens.len() > 5 {
+                return false;
+            }
+        }
+
+        if tokens.len() != 5 {
+            return false;
+        }
+        if !tokens[0].eq_ignore_ascii_case("set")
+            || !tokens[1].eq_ignore_ascii_case("local")
+            || !tokens[2].eq_ignore_ascii_case("lock_timeout")
+            || !(tokens[3] == "=" || tokens[3].eq_ignore_ascii_case("to"))
+        {
+            return false;
+        }
+
+        let value = tokens[4].trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("default") {
+            return false;
+        }
+        let num_end = value
+            .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+            .unwrap_or(value.len());
+        let (num_part, unit_part) = value.split_at(num_end);
+        let Ok(amount) = num_part.parse::<f64>() else {
+            return false;
+        };
+        if !amount.is_finite() || amount <= 0.0 {
+            return false;
+        }
+        let unit = unit_part.trim().to_ascii_lowercase();
+        let ms = match unit.as_str() {
+            "" | "ms" => amount,
+            "us" => amount / 1_000.0,
+            "s" => amount * 1_000.0,
+            "min" => amount * 60_000.0,
+            "h" => amount * 3_600_000.0,
+            "d" => amount * 86_400_000.0,
+            _ => return false,
+        };
+        ms.is_finite() && ms >= 1.0
+    }
+
+    #[test]
+    fn lock_timeout_guard_handles_comments_and_rejects_unbounded_values() {
+        let cases = [
+            ("SET LOCAL lock_timeout = '5s'; SELECT 1;", true),
+            ("set local lock_timeout to '500ms';", true),
+            ("SET LOCAL lock_timeout = 5000;", true),
+            ("SET LOCAL lock_timeout = '1ms';", true),
+            ("SET LOCAL lock_timeout = '1000us';", true),
+            (
+                "/* block header\n /* nested comment */ */\n-- line comment\nSET LOCAL lock_timeout = '5s';\nALTER TABLE t ADD COLUMN x INT;",
+                true,
+            ),
+            ("SET /* inline */ LOCAL lock_timeout = '10s';", true),
+            ("SET LOCAL lock_timeout = 0;", false),
+            ("SET LOCAL lock_timeout = '0';", false),
+            ("SET LOCAL lock_timeout = '0ms';", false),
+            ("SET LOCAL lock_timeout = '0s';", false),
+            ("SET LOCAL lock_timeout = '1us';", false),
+            ("SET LOCAL lock_timeout = '500us';", false),
+            ("SET LOCAL lock_timeout = '0.4ms';", false),
+            ("SET LOCAL lock_timeout = DEFAULT;", false),
+            ("SET LOCAL lock_timeout TO default;", false),
+            ("SET LOCAL lock_timeout = '-5s';", false),
+            ("SET lock_timeout = '5s';", false),
+            (
+                "-- no-transaction\nSET LOCAL lock_timeout = '5s';",
+                false,
+            ),
+            ("ALTER TABLE t ADD COLUMN x INT;\nSET LOCAL lock_timeout = '5s';", false),
+            ("/* only a comment */", false),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(
+                starts_with_bounded_lock_timeout(sql),
+                expected,
+                "unexpected result for SQL: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_migrations_start_by_bounding_the_lock_wait() {
+        // A DDL statement queued behind a long transaction blocks every query on
+        // the table until it gets its lock, so a migration without a lock_timeout
+        // can stall the relay fleet during a deploy (docs/database.md rule 6).
+        // The versions listed predate the rule. The push gateway's migrations
+        // follow the same rules.
+        let roots = [
+            ("migrations", 66),
+            ("crates/buzz-push-gateway/migrations", 6),
+        ];
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut missing = Vec::new();
+        for (dir, last_exempt) in roots {
+            for entry in fs::read_dir(repo.join(dir)).expect("read migrations directory") {
+                let path = entry.expect("migrations entry").path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(version) = name
+                    .strip_suffix(".sql")
+                    .and_then(|stem| stem.split('_').next())
+                    .and_then(|version| version.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if version <= last_exempt {
+                    continue;
+                }
+                let sql = fs::read_to_string(&path).expect("read migration");
+                if !starts_with_bounded_lock_timeout(&sql) {
+                    missing.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "start each migration with `SET LOCAL lock_timeout = '5s';` before any other statement:\n{}",
+            missing.join("\n")
+        );
+    }
+
     #[test]
     fn migrations_after_retirement_add_no_triggers_functions_or_foreign_keys() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-        let mut names: Vec<String> = fs::read_dir(&dir)
-            .expect("read migrations/")
-            .map(|entry| entry.expect("migrations/ entry").file_name())
-            .filter_map(|name| name.into_string().ok())
-            .filter(|name| name.ends_with(".sql"))
-            .collect();
-        names.sort();
-        let version = |name: &str| -> i64 {
-            name.split('_')
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| panic!("migration file without a version: {name}"))
-        };
-        assert!(
-            names
-                .iter()
-                .any(|name| version(name) == LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION),
-            "the retirement migration is missing"
-        );
-        let violations: Vec<String> = names
-            .iter()
-            .filter(|name| version(name) > LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION)
-            .flat_map(|name| {
-                let sql = fs::read_to_string(dir.join(name)).expect("read migration");
+        let violations: Vec<String> = migrations_after(LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION)
+            .into_iter()
+            .flat_map(|(name, sql)| {
                 forbidden_schema_objects(&sql)
                     .into_iter()
                     .map(move |(line, construct)| format!("migrations/{name}:{line}: {construct}"))
@@ -2541,6 +2922,28 @@ mod postgres_tests {
             violations.is_empty(),
             "docs/database.md Rules 1 and 2: a migration may not add a trigger, function, \
              procedure, rule or foreign key. Do the work in the owning writer's transaction:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// Community deletion skips a tenant table its release does not list,
+    /// on the premise that only application code fills a new table. A
+    /// migration that writes rows, such as `0007`'s backfill, breaks that
+    /// premise and Rule 3.
+    #[test]
+    fn migrations_after_last_data_write_write_no_rows() {
+        let violations: Vec<String> = migrations_after(LAST_MIGRATION_WITH_DATA_WRITES)
+            .into_iter()
+            .flat_map(|(name, sql)| {
+                migration_data_writes(&sql)
+                    .into_iter()
+                    .map(move |(line, write)| format!("migrations/{name}:{line}: {write}"))
+            })
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "docs/database.md Rule 3: a migration may not write rows. Use a backfill \
+             (docs/data-backfills.md); constant seed rows may use INSERT … VALUES:\n{}",
             violations.join("\n")
         );
     }
@@ -2917,10 +3320,28 @@ mod postgres_tests {
                 .tables
                 .get(table)
                 .unwrap_or_else(|| panic!("schema.sql is missing deletion table {table}"));
+            // 0111 adds upload attribution. Compare the original surface here;
+            // live admin_schema_parity checks all new columns and constraints.
+            let original_schema = if table == "community_serving_write_leases" {
+                let open = in_schema.find('(').expect("table body");
+                let close = find_matching_paren(in_schema, open).expect("table body end");
+                let elements: Vec<_> = split_top_level_csv(&in_schema[open + 1..close])
+                    .into_iter()
+                    .filter(|element| !element.starts_with("actor_pubkey "))
+                    .collect();
+                format!(
+                    "{}({}){}",
+                    &in_schema[..open],
+                    elements.join(", "),
+                    &in_schema[close + 1..]
+                )
+            } else {
+                in_schema.clone()
+            };
             // 0102-0104 dropped every foreign key; the rest must not drift.
             if table != "community_deletion_requests" && table != "community_deletion_approvals" {
                 assert_eq!(
-                    without_foreign_keys(in_schema),
+                    without_foreign_keys(&original_schema),
                     without_foreign_keys(definition),
                     "schema.sql definition of {table} drifted from migration 0029"
                 );
@@ -3529,6 +3950,7 @@ mod postgres_tests {
             .expect("apply migrations for schema parity");
 
         for table in [
+            "community_serving_write_leases",
             "media_uploaders",
             "audit_log",
             "media_publications",
@@ -3621,6 +4043,7 @@ mod postgres_tests {
         for table in [
             "communities",
             "community_auth_upgrades",
+            "community_serving_write_leases",
             "entity_deletion_requests",
             "entity_deletion_stage_history",
             "user_deletion_fences",
@@ -4513,10 +4936,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         let store = crate::deletion::DeletionStore::new(pool.clone());
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new runtime must accept pre-retirement catalog");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4600,10 +5025,12 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         assert_eq!(present(&pool).await, (true, true));
-        store
+        assert!(store
             .validate_serving_catalog()
             .await
-            .expect("new code must boot before the drop");
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet.
         let drift = store
@@ -4625,6 +5052,23 @@ mod postgres_tests {
             .validate_catalog()
             .await
             .expect("deletion must accept the catalog after the drop");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn upload_readiness_requires_migration_0111() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 110).await.unwrap();
+        let store = crate::deletion::DeletionStore::new(pool.clone());
+        assert!(store
+            .validate_serving_catalog()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("migration 0111"));
+        run_migrations_through(&pool, 111).await.unwrap();
+        store.validate_serving_catalog().await.unwrap();
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

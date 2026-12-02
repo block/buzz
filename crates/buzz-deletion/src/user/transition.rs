@@ -41,7 +41,7 @@ fn decide_next(request: &EntityRequest, history: &[EntityStage]) -> Result<Stage
         return Ok(StageTransition::Finished);
     }
     let Some(current) = progress.current.take() else {
-        if request.status != "approved" || !history.is_empty() {
+        if !request.can_initialize() || !history.is_empty() {
             return Err(invalid(
                 "started request has no current stage or terminal outcome",
             ));

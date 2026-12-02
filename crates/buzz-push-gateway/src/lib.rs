@@ -1,4 +1,8 @@
 //! Stateful, capability-gated APNs and FCM last hop for NIP-PL.
+
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod android_attestation;
 pub mod apns;
 pub mod app_attest;

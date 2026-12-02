@@ -24,8 +24,7 @@ completes the community work. A quiescing or fenced community waits until a reru
 A run waiting on community deletion exits with code 3 and prints the outstanding actions. A full
 run that completes exits with code 0. Reaching the per-invocation stage limit exits with code 3 and asks the operator to resume. An interrupted run exits with code 130. An explicit `--next-step` may exit 0 after its requested step.
 
-Follow [Run and verify a read-only user deletion](operator-user-deletion-preview.md)
-for the inventory, approval, full-run, and verification commands.
+Use the [operator runbook](operator-user-deletion.md) for the preview, deletion approval, execution and verification commands.
 
 Both modes accept `--write-row-ids PATH`. If a report ends in a partial row, keep it and resume the same request with a new report path. A valid run creates a private report or appends to an existing report for the same request and mode.
 It records proposals from the stages that actually run, including compound row
@@ -203,13 +202,13 @@ inventories to 1,000 communities.
 ### Starting, branching, and finishing
 
 Claiming saves ownership while preserving the lifecycle status. Thus a crash
-between claim and initialization leaves an `approved` request with no stages.
+between claim and initialization leaves an approved deletion or inventoried preview with no stages.
 The first `get_next_stage` creates the configured initial stage and sets the
 parent to `running` in one transaction. A previously started request with no
 current row and no terminal outcome is an error, not permission to create a
 second gate.
 
-New real requests start at `gate_user`, then inspect media across communities.
+New requests run `gate_user`, `wait_for_draining`, then `purge_media` across communities.
 For each participant the order is `purge_content`, `purge_account`, then
 `purge_profile`. For an owner it is `delete_owned_community`. The worker picks
 the next uncovered community from the frozen inventory. After the last one it
@@ -244,7 +243,7 @@ source of truth. An old non-current stage is never transitioned twice.
 
 | Restart point | Recovery |
 | --- | --- |
-| Before the first transition | Initialize an approved request with empty history |
+| Before the first transition | Initialize an inventoried preview or approved deletion with empty history |
 | During a handler | Resume the unfinished current row after lease takeover |
 | After a saved failure | Wait for the deadline, then retry the same row |
 | After saved success, before transition | Process the completed current row's saved result; do not rerun its handler |
@@ -293,7 +292,13 @@ INVENTORY_DIGEST=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.inventory_digest')
 ```
 
 Approval creates no stages. The first delete step saves `implemented: false`
-for `gate_user` and advances to `purge_media`.
+for `gate_user` and advances to `wait_for_draining`. The second step checks
+current upload tickets for the user and their agents. Active matching tickets
+or tickets with an unknown uploader keep the stage current. The worker records
+counts in `metadata_json.waiting.activity`, releases its lease, and exits with
+code 3. Rerun the same request to check again. When the tickets clear, the
+worker advances to `purge_media`. Requests that already committed the older
+transition to media resume from their saved position.
 
 The routing requires saved gate success before media, and saved media success
 before community cleanup. When a stage fails, fix its reported error and rerun
@@ -419,3 +424,23 @@ The normal sqlx migration-version rollback constraints still apply: recover
 with a corrected binary retaining the migration history, rather than deleting
 migration records or changing checksums. Workflow requests and history are
 retained for inspection; this scaffold has no automatic retention job.
+
+### Uploads between the gate and media cleanup
+
+Apply migration 0111 before upgrading upload-serving relays. Each upgraded relay
+checks for the uploader column at startup. Once every upload server is upgraded,
+allow older tickets with unknown uploaders to finish or expire before starting
+deletions. An active ticket with an unknown uploader holds the workflow at the drain.
+
+When the gate reports success, every upload by the user or their agents that
+can still write must already have a committed ticket visible to the drain.
+The real gate must coordinate closing admission with ticket creation on every
+serving replica. An upload that passed authentication just before the gate
+closed must either have a visible ticket or be refused before writing.
+Disconnecting sessions alone leaves a gap between authentication and ticket
+creation. The dummy gate does not enforce this guarantee.
+
+The drain counts the user's own tickets and tickets from agents they currently
+own in the upload's community, matching media cleanup's ownership rule.
+If a blocking ticket is active, the worker exits with code 3. Keep the gate
+closed and rerun the same request later.

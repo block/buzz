@@ -8,6 +8,8 @@ use uuid::Uuid;
 /// Inspect user data, run account cleanup or execute persisted workflows.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Fail immediately if this user's media uploads have not drained.
+    WaitForDraining(wait_for_draining::Args),
     /// Inspect or delete one human's community content.
     ContentBatches(content_batches::Args),
     /// Run media cleanup directly, without a workflow request.
@@ -30,8 +32,8 @@ pub enum Command {
     },
     /// Save a request. An identical resubmission returns the existing row.
     Submit {
-        /// Keep read-only progress separate from deletion of this subject.
-        #[arg(long, requires = "pubkey")]
+        /// Compatibility with independently submitted previews.
+        #[arg(long, hide = true, requires = "pubkey")]
         read_only: bool,
         /// Human public key, as hex or npub.
         #[arg(long, value_parser = content_batches::parse_pubkey)]
@@ -54,14 +56,14 @@ pub enum Command {
         #[arg(long)]
         inventory_digest: String,
     },
-    /// Run an approved workflow; real handlers require explicit --delete.
+    /// Run a read-only preview or an approved deletion.
     Run {
-        /// Approved request UUID.
+        /// Original request UUID, or the preview UUID to resume a read-only run.
         id: Uuid,
         /// Execute implemented handlers. Never stop or restart a relay. Use isolated test data while account gating is unimplemented.
         #[arg(long)]
         delete: bool,
-        /// Run the same workflow and record progress without applying source deletions.
+        /// Copy the original inventory to a fresh preview and return its ID in the result JSON. Pass a preview ID to resume it.
         #[arg(long, conflicts_with = "delete")]
         read_only: bool,
         /// Write selected row keys and media identifiers as JSON lines. Resume appends to the same request and mode.
@@ -91,7 +93,7 @@ pub enum Command {
     },
     /// Show a saved request by UUID.
     Inspect {
-        /// Request UUID returned by submit.
+        /// Original or preview request UUID.
         id: Uuid,
     },
 }
@@ -99,6 +101,7 @@ pub enum Command {
 /// Run the selected user-deletion command against PostgreSQL.
 pub async fn run(command: Command) -> Result<i32> {
     let command = match command {
+        Command::WaitForDraining(args) => return wait_for_draining::run(args).await,
         Command::ContentBatches(args) => return content_batches::run_command(args).await,
         Command::MediaBatches(args) => return media::run(args).await,
         Command::ProfileBatches(args) => return profile_batches::run(args).await,
@@ -150,7 +153,10 @@ pub async fn run(command: Command) -> Result<i32> {
     };
     let store = db.entity_deletion_store();
     match command {
-        Command::ContentBatches(_) | Command::MediaBatches(_) | Command::ProfileBatches(_) => {
+        Command::WaitForDraining(_)
+        | Command::ContentBatches(_)
+        | Command::MediaBatches(_)
+        | Command::ProfileBatches(_) => {
             bail!("direct cleanup command dispatched above")
         }
         Command::AccountBatches(_) => anyhow::bail!("account command dispatched above"),
@@ -214,25 +220,40 @@ pub async fn run(command: Command) -> Result<i32> {
                     account_batches::configured_signer()?.map(|keys| keys.public_key().to_hex())
                 }
             };
-            let code = worker::run(
-                &store,
-                id,
-                &executor_id.unwrap_or_else(crate::default_executor_id),
-                &worker::RunOptions {
-                    db: buzz_db::Db::from_pool(db.pool().clone()),
-                    media: None,
-                    row_ids: write_row_ids,
-                    delete,
-                    relay_pubkey,
-                    batch_size,
-                    max_items,
-                    next_step,
-                },
-                &crate::shutdown_token(),
-            )
-            .await?;
-            crate::print_json(&store.inspect(id).await?)?;
-            return Ok(code);
+            let id = if read_only && !request.is_user_preview() {
+                db.user_deletion_store().create_preview(id).await?.id
+            } else {
+                id
+            };
+            let result = async {
+                let code = worker::run(
+                    &store,
+                    id,
+                    &executor_id.unwrap_or_else(crate::default_executor_id),
+                    &worker::RunOptions {
+                        db: buzz_db::Db::from_pool(db.pool().clone()),
+                        media: None,
+                        row_ids: write_row_ids,
+                        delete,
+                        relay_pubkey,
+                        batch_size,
+                        max_items,
+                        next_step,
+                    },
+                    &crate::shutdown_token(),
+                )
+                .await?;
+                crate::print_json(&store.inspect(id).await?)?;
+                Ok(code)
+            }
+            .await;
+            return result.map_err(|error: anyhow::Error| {
+                if read_only {
+                    anyhow::anyhow!("preview request {id}: {error:#}")
+                } else {
+                    error
+                }
+            });
         }
         Command::List { limit } => crate::print_json(&store.list(limit).await?)?,
         Command::Inspect { id } => crate::print_json(&store.inspect(id).await?)?,
@@ -254,3 +275,6 @@ pub mod summary;
 mod transition;
 mod worker;
 mod workflow;
+
+/// One-shot observation of outstanding user media uploads after admission is blocked.
+pub mod wait_for_draining;

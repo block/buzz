@@ -1,4 +1,4 @@
-//! NIP-50 search through the `search.backend` switch: Postgres (0), shadow
+//! NIP-50 search through the `buzz.relay.search.backend` switch: Postgres (0), shadow
 //! (1) and OpenSearch (2), against real Postgres, Redis and OpenSearch.
 //!
 //! Index documents are written straight into each test's own index, not
@@ -31,7 +31,7 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
-/// The relay's `search.backend` value, changeable while the relay runs, like
+/// The relay's `buzz.relay.search.backend` value, changeable while the relay runs, like
 /// a LaunchDarkly flag. It answers only the process context: the switch must
 /// not be evaluated for the searched community.
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl FlagEvaluator for BackendFlags {
         assert_eq!(
             *context,
             EvaluationContext::for_process(),
-            "search.backend is one value for the whole relay"
+            "buzz.relay.search.backend is one value for the whole relay"
         );
         self.0.load(Ordering::SeqCst)
     }
@@ -187,7 +187,7 @@ impl Fixture {
                 .expect("timestamp"),
             content: content.into(),
             channel_type: Some("stream".into()),
-            author_is_agent: false,
+            author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
         };
@@ -916,6 +916,7 @@ async fn prefix_searches_follow_the_flag() {
         per_page: 10,
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
+        from: None,
     };
     let found = |hits: buzz_search::SearchResult| {
         hits.hits.iter().map(|hit| hit.event_id).collect::<Vec<_>>()
@@ -988,6 +989,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         per_page: 10,
         mode,
         sort: buzz_search::SearchSort::Relevance,
+        from: None,
     };
     let found = |query: buzz_search::SearchQuery| {
         let search = Arc::clone(&f.state.search);

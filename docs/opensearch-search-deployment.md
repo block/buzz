@@ -3,7 +3,7 @@
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
-`search.backend` flag says otherwise.
+`buzz.relay.search.backend` flag says otherwise.
 
 | Variable | Meaning |
 | --- | --- |
@@ -12,7 +12,7 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE`, in an open transaction, for the length of a bulk request, so the relay refuses to start with more workers than half the pool. |
-| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL for now, because deleting a community leaves its messages in the index. Use it only on relays without real data. |
+| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL while OpenSearch indexing is in preview (see known gaps below for late writes and Postgres failover). |
 
 ## AWS request signing
 
@@ -55,8 +55,19 @@ not enough: the backfill reads only live messages, so it would leave the
 documents of messages deleted in the meantime. Deleting one community's row
 backfills that community again.
 
-To turn indexing off, unset the URL and restart the relays. Queued rows stay
-until it is back on.
+To pause indexing, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
+rows stay until it is back on. Keep `BUZZ_OPENSEARCH_URL` (and its auth or
+SigV4 settings) configured on `buzz-admin deletions` while the index still
+exists: once indexing has ever run, the database marks the index as maintained
+and community deletion fails closed if `BUZZ_OPENSEARCH_URL` is unset.
+
+To permanently decommission OpenSearch after stopping every indexing relay and
+deleting the cluster or index, clear the queues and mark the version sequence
+uncalled (preserving its high-water mark in case indexing is ever re-enabled):
+
+```sh
+psql -c "TRUNCATE search_outbox, search_backfill; SELECT setval('search_index_version', (SELECT last_value FROM search_index_version), false);"
+```
 
 ## Operating
 
@@ -102,11 +113,24 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
-| `buzz_search_backfill_complete` | `1` means every stored message of the community is queued, not yet indexed. Move searches to OpenSearch once it is `1` for every community, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). |
+| `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. |
-| `buzz_search_backend_flag_invalid_total` | It is not zero: `search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+| `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+
+None of these metrics has a community label except `buzz_search_outbox_parked`,
+which has a series only for a community with parked rows (one whose rows
+cleared reads `0` until the exporter drops it as idle): acting on a parked row
+needs its community, and few communities have any. Logs name the community
+of each rejection, version conflict, and completed backfill. To see which
+communities are still backfilling and how far each has got:
+
+```sh
+psql -c "SELECT c.id, b.cursor_created_at, b.enqueued FROM communities c LEFT JOIN search_backfill b ON b.community_id = c.id WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL AND b.completed_at IS NULL"
+```
+
+A community with no `search_backfill` row has not started.
 
 Only the relay that holds the indexer lease samples the lag and depth, every 15 seconds. The exporter drops a gauge that stops updating after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so a relay that lost the lease stops reporting them, and so does the lease holder while its sample query fails. A missing series is not an empty queue.
 
@@ -127,7 +151,7 @@ message is edited or deleted), the relay indexes the row on its own and
 
 ## Choosing the search backend
 
-The integer flag `search.backend` holds one value for the whole relay, so a
+The integer flag `buzz.relay.search.backend` holds one value for the whole relay, so a
 relay never serves some communities from one backend and some from the
 other:
 
@@ -142,7 +166,7 @@ Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkl
 provider is read at startup, so a change there takes a restart:
 
 ```sh
-BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_SEARCH_BACKEND=1 just relay
+BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=1 just relay
 ```
 
 Searches that name a kind other than a message kind (people search) or no
@@ -166,12 +190,12 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v2`), and a relay
+The index name carries its mapping version (`buzz-messages-v3`), and a relay
 never writes into an index of another version: if the alias `buzz-messages`
 points elsewhere, every indexing pass fails, searches through OpenSearch
 fail, and the outbox grows. To move to a new version:
 
-1. Set `search.backend` to `0`.
+1. Set `buzz.relay.search.backend` to `0`.
 2. Upgrade every relay. A relay still on the old version that holds the
    indexer lease would recreate the old index behind the alias, and every
    upgraded relay would then fail its indexing passes.
@@ -179,14 +203,13 @@ fail, and the outbox grows. To move to a new version:
    a deploy or relay restart, so an in-flight lease handoff cannot race with
    rebuilding the index. The relay creates the new index, clears the backfill
    progress and backfills every community again.
-4. Wait until `buzz_search_backfill_complete` is `1` for every community and
-   `search_outbox` is empty, then move to `1` and later `2`.
+4. Wait until `buzz_search_backfill_remaining_communities` is `0`, active
+   `search_outbox` rows (`parked_at IS NULL`) have emptied, and
+   `buzz_search_outbox_parked` is `0` (or any parked rows are understood),
+   then move to `1` and later `2`.
 
 ## Known gaps
 
-- **Deleted communities.** Deleting a community does not remove its
-  documents from the index. No search can return them, but their words stay
-  in the index.
 - **Postgres crash or failover.** The version sequence can hand out values
   again after a Postgres crash or the promotion of an asynchronous replica.
   Rows then stay queued until the sequence passes the versions the index
@@ -196,6 +219,11 @@ fail, and the outbox grows. To move to a new version:
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
+  Similarly, if a timed-out indexer bulk request is applied by OpenSearch
+  after a community deletion's 90-second verification settle window, its
+  documents can remain in the index after deletion verifies empty (a
+  retention gap rather than exposure, since search queries filter by
+  communities the caller belongs to and a deleted community has no members).
 - **Lease drop during index deletion.** The indexer re-checks its lease
   between steps and batches, but a single bulk batch already in flight when
   the lease drops during an index deletion could still land on a newly
@@ -208,10 +236,36 @@ In the two cases before this one, a search can match text a message no longer ha
 hit is re-read from Postgres before it is returned, so that text is never
 shown.
 
+## Community deletion
+
+When OpenSearch indexing is enabled, pass the same `BUZZ_OPENSEARCH_URL`
+(and basic-auth or AWS SigV4) environment variables to `buzz-admin deletions
+drain` / `run`. Community deletion fails closed if the database has a
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. During deletion,
+the executor scans and bulk-deletes the community's documents with monotonic
+versions, then verifies that zero documents remain after a 90-second settle
+window and a second purge pass so late in-flight bulk writes become
+searchable before counting. If any documents remain, the executor logs a
+warning, records the error on the deletion request, and retries.
+
 ## Local run
 
+Start the relay with local OpenSearch in one command (auto-starts the
+`buzz-opensearch` container, waits for health, and sets
+`BUZZ_OPENSEARCH_URL=http://localhost:9200` and `BUZZ_OPENSEARCH_PREVIEW=true`):
+
 ```sh
-docker compose --profile search up -d opensearch
-BUZZ_OPENSEARCH_URL=http://localhost:9200 BUZZ_OPENSEARCH_PREVIEW=true just relay
+just search=1 relay           # or `just search=1 dev` with the desktop app
+```
+
+Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` and
+`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` and `just dev` will
+then start `buzz-opensearch` automatically.
+
+Inspect the index or run the full Postgres + OpenSearch search test suite:
+
+```sh
 curl -s 'localhost:9200/buzz-messages/_search?pretty'
+just test-search              # runs Postgres FTS + OpenSearch tests
+just test-search -E 'binary(postgres_opensearch_search)'
 ```

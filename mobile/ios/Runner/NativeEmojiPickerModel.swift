@@ -11,6 +11,10 @@ struct NativeEmojiPickerAppearance {
   let divider: UIColor
   let isDark: Bool
 
+  var neutral4: UIColor {
+    UIColor(white: isDark ? 35.0 / 255 : 218.0 / 255, alpha: 1)
+  }
+
   init(arguments: [String: Any]) {
     surface = Self.color(arguments["surfaceColor"], fallback: .systemBackground)
     control = Self.color(
@@ -259,8 +263,8 @@ enum NativeEmojiPickerDataLoader {
     switch id {
     case "people": return "face.smiling"
     case "nature": return "leaf"
-    case "foods": return "fork.knife"
-    case "activity": return "figure.run"
+    case "foods": return "cup.and.saucer"
+    case "activity": return "volleyball"
     case "places": return "airplane"
     case "objects": return "lightbulb"
     case "symbols": return "heart"
