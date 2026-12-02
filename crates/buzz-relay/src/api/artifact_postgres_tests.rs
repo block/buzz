@@ -217,6 +217,7 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
     let newest = &body["summaries"][0];
     assert_eq!(newest["revision"], deletion.id.to_hex());
     assert_eq!(newest["deleted"], true);
+    assert_eq!(newest["title"], Value::Null);
     assert!(newest.get("content").is_none());
     let restored = f.revision(task_id, "restore", Some(&deletion));
     f.publish(&restored).await;
@@ -225,6 +226,7 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(body["summaries"][0]["revision"], task.id.to_hex());
     assert_eq!(body["summaries"][0]["deleted"], false);
+    assert_eq!(body["summaries"][0]["title"], "Review task");
 
     let private_history = json!([{"artifact":"summary","query":{
         "artifact":"history","#h":[f.private],"#d":[doc_id]}}]);

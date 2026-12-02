@@ -224,9 +224,10 @@ impl Db {
         let history = query.view == ArtifactView::History;
         let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
         if history {
+            // Match the ordered envelope tag. JSONB containment ignores array order.
             qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='d' LIMIT 1)::uuid AS artifact_id, \
                      e.channel_id, (SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='type' LIMIT 1) AS artifact_type, \
-                     e.tags @> '[ [ \"op\", \"delete\" ] ]'::jsonb AS deleted, \
+                     EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"delete\"]'::jsonb) AS deleted, \
                      NULL::text AS preview, ");
         } else {
             qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
