@@ -462,6 +462,8 @@ test-unit:
         cargo test -p buzz-auth --doc
         cargo test -p buzz-db --doc
     else
+        # Shared Huddle transport, codec, and loopback authentication regressions.
+        cargo test -p buzz-audio-client
         ./scripts/run-tests.sh unit
     fi
 
