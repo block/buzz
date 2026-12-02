@@ -196,8 +196,13 @@ fresh `totals`, and nothing else: the feed is read on its own.
 
 It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
-days or too much changed (more than 1,000 conversations and threads): discard
-the list and read page one. `since` honours `kinds`.
+days, more than 1,000 rows changed (conversations of every type if `kinds`
+names any, plus threads if it names them, counted together), or the changes
+would not fit in a 1 MiB response: discard the list and read page one.
+
+`kinds` filters `rows` and the threads in `removed`. `removed` names the
+conversations you left whatever `kinds` asks for, so a view of threads alone
+can still drop that channel's threads. `totals` covers every kind.
 
 A `since` read costs what the person's own list costs, not what the community
 did meanwhile: it walks the person's memberships and thread rows, looks each
