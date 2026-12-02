@@ -32,6 +32,8 @@ mod dm_growth_postgres_tests;
 mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
+#[cfg(test)]
+mod git_grant_postgres_tests;
 mod governance;
 #[cfg(test)]
 mod governance_postgres_tests;

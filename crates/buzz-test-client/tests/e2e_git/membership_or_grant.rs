@@ -9,6 +9,9 @@
 use std::path::Path;
 use std::process::Output;
 
+use buzz_core::governance::{
+    grant_command_builder, revoke_command_builder, GrantAction, GrantScope,
+};
 use buzz_test_client::BuzzTestClient;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp, ToBech32};
 
@@ -55,21 +58,45 @@ async fn link_agent(ws_url: &str, owner: &Keys, agent: &Keys) {
         .expect("link agent to owner over NIP-42");
 }
 
-fn grant(owner: &Keys, agent: &Keys, coordinate: &str, level: &str, expires: u64) -> String {
-    buzz_sdk::nip_oa::compute_git_grant(
-        owner,
-        &agent.public_key(),
-        &format!("repo={coordinate}&git={level}&created_at<{expires}"),
-    )
-    .unwrap()
+/// Record `owner`'s grant to `agent` in `scope`; returns its ID.
+async fn grant(
+    client: &mut BuzzTestClient,
+    community: uuid::Uuid,
+    owner: &Keys,
+    agent: &Keys,
+    scope: &GrantScope,
+    level: GrantAction,
+) -> String {
+    let until = Timestamp::now().as_secs() + 1_800;
+    let event = grant_command_builder(community, scope, &agent.public_key(), level, Some(until))
+        .unwrap()
+        .sign_with_keys(owner)
+        .unwrap();
+    let id = event.id.to_hex();
+    let result = client.send_event(event).await.unwrap();
+    assert!(result.accepted, "grant: {}", result.message);
+    id
 }
 
-fn run(args: &[&str], cwd: &Path, actor: &Keys, tag: Option<&str>) -> Output {
-    let mut command = git_command(args, cwd, &actor.secret_key().to_bech32().unwrap());
-    if let Some(tag) = tag {
-        command.env("BUZZ_AUTH_TAG", tag);
-    }
-    command.output().expect("spawn git")
+async fn revoke(
+    client: &mut BuzzTestClient,
+    community: uuid::Uuid,
+    owner: &Keys,
+    scope: &GrantScope,
+    id: &str,
+) {
+    let event = revoke_command_builder(community, scope, id)
+        .unwrap()
+        .sign_with_keys(owner)
+        .unwrap();
+    let result = client.send_event(event).await.unwrap();
+    assert!(result.accepted, "revoke: {}", result.message);
+}
+
+fn run(args: &[&str], cwd: &Path, actor: &Keys) -> Output {
+    git_command(args, cwd, &actor.secret_key().to_bech32().unwrap())
+        .output()
+        .expect("spawn git")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +151,6 @@ impl Repo<'_> {
         label: &str,
         cwd: &Path,
         actor: &Keys,
-        tag: Option<&str>,
         expected: Expected,
     ) -> bool {
         check(
@@ -135,27 +161,14 @@ impl Repo<'_> {
                 &["clone", "--quiet", "-b", "main", self.url, label],
                 cwd,
                 actor,
-                tag,
             ),
         )
     }
 
-    fn push_as(
-        &self,
-        failures: &mut Vec<String>,
-        branch: &str,
-        actor: &Keys,
-        tag: Option<&str>,
-        expected: Expected,
-    ) {
+    fn push_as(&self, failures: &mut Vec<String>, branch: &str, actor: &Keys, expected: Expected) {
         let remote_ref = format!("refs/heads/{branch}");
         let refspec = format!("HEAD:{remote_ref}");
-        let output = run(
-            &["push", "--quiet", self.url, &refspec],
-            self.seed,
-            actor,
-            tag,
-        );
+        let output = run(&["push", "--quiet", self.url, &refspec], self.seed, actor);
         check(failures, &format!("{branch} push"), expected, &output);
         let tip = git(
             &["ls-remote", "--refs", self.url, &remote_ref],
@@ -176,7 +189,7 @@ impl Repo<'_> {
     }
 }
 
-/// Eight cases exercise actual Git requests and verify whether each push landed.
+/// Actual Git requests through each route, verifying whether each push landed.
 #[tokio::test]
 #[ignore = "requires an isolated live relay + MinIO + git"]
 async fn git_membership_or_grant() {
@@ -248,6 +261,12 @@ async fn git_membership_or_grant() {
             Tag::parse(["d", &name]).unwrap(),
             Tag::parse(["buzz-channel", &channel]).unwrap(),
             Tag::parse(["buzz-protect", "refs/heads/admin-only", "push:admin"]).unwrap(),
+            Tag::parse([
+                "buzz-protect",
+                "refs/heads/admin-only-after-revoke",
+                "push:admin",
+            ])
+            .unwrap(),
         ])
         .sign_with_keys(&owner)
         .unwrap();
@@ -281,24 +300,10 @@ async fn git_membership_or_grant() {
         owner_nsec: &owner_nsec,
         seed_oid: seed_oid.trim(),
     };
-    let coordinate = format!("{owner_hex}:{name}");
-    let now = Timestamp::now().as_secs();
-    let push_tag = grant(&owner, &grant_agent, &coordinate, "push", now + 1_800);
-    let read_tag = grant(&owner, &grant_agent, &coordinate, "read", now + 1_800);
-    let outside_tag = grant(
-        &outside_owner,
-        &outsider_agent,
-        &coordinate,
-        "push",
-        now + 1_800,
-    );
-    let expired_tag = grant(
-        &outside_owner,
-        &outsider_agent,
-        &coordinate,
-        "push",
-        now.saturating_sub(60),
-    );
+    let scope = GrantScope::Repo(format!("30617:{owner_hex}:{name}").parse().unwrap());
+    let mut outside_client = BuzzTestClient::connect(ws_url.as_str(), &outside_owner)
+        .await
+        .unwrap();
 
     let mut failures = Vec::new();
     let cloned = repo.clone_as(
@@ -306,7 +311,6 @@ async fn git_membership_or_grant() {
         "member-no-grant",
         temp.path(),
         &member_agent,
-        None,
         Success,
     );
     // Use the seeded checkout if this assertion failed so the baseline run
@@ -336,7 +340,6 @@ async fn git_membership_or_grant() {
             &["fetch", "--quiet", "origin"],
             &member_checkout,
             &member_agent,
-            None,
         ),
     );
     if fetched {
@@ -353,20 +356,22 @@ async fn git_membership_or_grant() {
         &seed,
         &owner_nsec,
     );
-    repo.push_as(
-        &mut failures,
-        "member-no-grant",
-        &member_agent,
-        None,
-        Success,
-    );
+    repo.push_as(&mut failures, "member-no-grant", &member_agent, Success);
 
-    let member_read_tag = grant(&owner, &member_agent, &coordinate, "read", now + 1_800);
+    // A read grant cannot narrow the member's own role.
+    grant(
+        &mut owner_client,
+        community,
+        &owner,
+        &member_agent,
+        &scope,
+        GrantAction::Read,
+    )
+    .await;
     repo.push_as(
         &mut failures,
         "member-with-read-grant",
         &member_agent,
-        Some(&member_read_tag),
         Success,
     );
 
@@ -374,70 +379,136 @@ async fn git_membership_or_grant() {
     check(
         &mut failures,
         "removed member fetch",
-        Hidden,
+        Success,
         &run(
             &["fetch", "--quiet", "origin"],
             &member_checkout,
             &member_agent,
-            None,
         ),
     );
-    repo.push_as(&mut failures, "removed-member", &member_agent, None, Hidden);
-
-    for (label, agent, tag, read, push) in [
-        (
-            "grant-only-push",
-            &grant_agent,
-            Some(push_tag.as_str()),
-            Success,
-            Success,
-        ),
-        (
-            "grant-only-read",
-            &grant_agent,
-            Some(read_tag.as_str()),
-            Success,
-            HookRejected,
-        ),
-        (
-            "outside-owner",
-            &outsider_agent,
-            Some(outside_tag.as_str()),
-            Hidden,
-            Hidden,
-        ),
-        ("neither-route", &grant_agent, None, Hidden, Hidden),
-    ] {
-        repo.clone_as(&mut failures, label, temp.path(), agent, tag, read);
-        repo.push_as(&mut failures, label, agent, tag, push);
-    }
-
-    // The hook must receive the grant's level to enforce the protection.
-    // These requests differ only in grant level and target the same ref.
-    let manage_tag = grant(&owner, &grant_agent, &coordinate, "manage", now + 1_800);
     repo.push_as(
         &mut failures,
-        "admin-only",
-        &grant_agent,
-        Some(&push_tag),
+        "removed-member-read-grant",
+        &member_agent,
         HookRejected,
     );
-    repo.push_as(
+
+    // The grant agent has no membership: before any grant, neither route.
+    repo.clone_as(
         &mut failures,
-        "admin-only",
+        "neither-route",
+        temp.path(),
         &grant_agent,
-        Some(&manage_tag),
+        Hidden,
+    );
+    repo.push_as(&mut failures, "neither-route", &grant_agent, Hidden);
+    let read = grant(
+        &mut owner_client,
+        community,
+        &owner,
+        &grant_agent,
+        &scope,
+        GrantAction::Read,
+    )
+    .await;
+    repo.clone_as(
+        &mut failures,
+        "grant-only-read",
+        temp.path(),
+        &grant_agent,
         Success,
     );
+    repo.push_as(&mut failures, "grant-only-read", &grant_agent, HookRejected);
+    let push = grant(
+        &mut owner_client,
+        community,
+        &owner,
+        &grant_agent,
+        &scope,
+        GrantAction::Push,
+    )
+    .await;
+    repo.push_as(&mut failures, "grant-only-push", &grant_agent, Success);
 
-    // The expired tag leaves the agent's direct membership as its source of authority.
-    // This agent's owner never joined the channel.
+    // The protection sees the level of the live grant, and a revocation
+    // takes effect on the next push.
+    repo.push_as(&mut failures, "admin-only", &grant_agent, HookRejected);
+    let manage = grant(
+        &mut owner_client,
+        community,
+        &owner,
+        &grant_agent,
+        &scope,
+        GrantAction::Manage,
+    )
+    .await;
+    repo.push_as(&mut failures, "admin-only", &grant_agent, Success);
+    revoke(&mut owner_client, community, &owner, &scope, &manage).await;
+    repo.push_as(
+        &mut failures,
+        "admin-only-after-revoke",
+        &grant_agent,
+        HookRejected,
+    );
+    // Revoking the push grant leaves the read grant.
+    revoke(&mut owner_client, community, &owner, &scope, &push).await;
+    repo.push_as(&mut failures, "push-revoked", &grant_agent, HookRejected);
+    repo.clone_as(
+        &mut failures,
+        "push-revoked-read",
+        temp.path(),
+        &grant_agent,
+        Success,
+    );
+    revoke(&mut owner_client, community, &owner, &scope, &read).await;
+    repo.clone_as(
+        &mut failures,
+        "all-revoked",
+        temp.path(),
+        &grant_agent,
+        Hidden,
+    );
+
+    // An owner outside the channel cannot grant this repository, and its
+    // community-wide grant carries no role here.
+    let refused = grant_command_builder(
+        community,
+        &scope,
+        &outsider_agent.public_key(),
+        GrantAction::Push,
+        Some(Timestamp::now().as_secs() + 1_800),
+    )
+    .unwrap()
+    .sign_with_keys(&outside_owner)
+    .unwrap();
+    let refused = outside_client.send_event(refused).await.unwrap();
+    if refused.accepted {
+        failures.push("outside owner recorded a repository grant".into());
+    }
+    grant(
+        &mut outside_client,
+        community,
+        &outside_owner,
+        &outsider_agent,
+        &GrantScope::Community,
+        GrantAction::Push,
+    )
+    .await;
+    repo.clone_as(
+        &mut failures,
+        "outside-owner",
+        temp.path(),
+        &outsider_agent,
+        Hidden,
+    );
+    repo.push_as(&mut failures, "outside-owner", &outsider_agent, Hidden);
+
+    // Its own membership is a route the owner's standing does not limit.
     membership(&mut owner_client, &owner, &channel, &outsider_agent, true).await;
     repo.push_as(
         &mut failures,
-        "expired-grant-member",
+        "outside-owner-member",
         &outsider_agent,
-        Some(&expired_tag),
         Success,
     );
 
@@ -453,19 +524,17 @@ async fn git_membership_or_grant() {
         "banned-owner",
         temp.path(),
         &outsider_agent,
-        None,
         Banned,
     );
-    repo.push_as(&mut failures, "banned-owner", &outsider_agent, None, Banned);
+    repo.push_as(&mut failures, "banned-owner", &outsider_agent, Banned);
 
     repo.clone_as(
         &mut failures,
         "person-member",
         temp.path(),
         &person,
-        None,
         Success,
     );
-    repo.push_as(&mut failures, "person-member", &person, None, Success);
+    repo.push_as(&mut failures, "person-member", &person, Success);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

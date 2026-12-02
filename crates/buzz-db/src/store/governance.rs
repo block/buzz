@@ -2,7 +2,7 @@
 //! A caller commits the signed state and its audit entry in one admitted tx.
 use crate::{AdmittedTx, Db, DbError, Result};
 use buzz_core::governance::{
-    Body, Command, Document, DocumentId, ExpectedHead, GitGrant, GrantAction, RepoCoordinate,
+    Body, Command, Document, DocumentId, ExpectedHead, GrantAction, RepoCoordinate,
 };
 use buzz_core::kind::KIND_GOVERNANCE_STATE;
 use buzz_core::CommunityId;
@@ -25,7 +25,7 @@ pub struct Prepared {
     /// An exact accepted command retry: the head and audit remain unchanged.
     /// The caller's repository fence may still bump its authority version.
     pub replay: bool,
-    /// Expiry of the agent's Git grant this decision relied on.
+    /// When the agent's Git grants this decision relied on lapse, if they do.
     pub valid_until: Option<i64>,
 }
 
@@ -245,7 +245,7 @@ fn reader(role: Option<&str>) -> bool {
 fn admin(role: Option<&str>) -> bool {
     matches!(role, Some("owner" | "admin"))
 }
-async fn community_admin(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
+pub(crate) async fn community_admin(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
     let community = tx.community();
     let role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM relay_members WHERE community_id=$1 AND pubkey=encode($2,'hex') FOR SHARE",
@@ -256,12 +256,14 @@ async fn community_admin(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
     .await?;
     Ok(active(tx, key).await? && admin(role.as_deref()))
 }
+/// Whether `key` administers `repo` in channel `ch`: directly, or, when
+/// `delegated`, through a live manage grant from an owner who does.
 async fn repo_admin(
     tx: &mut AdmittedTx,
     repo: &RepoCoordinate,
     key: &[u8],
     ch: Uuid,
-    grant: Option<&GitGrant>,
+    delegated: bool,
     open: bool,
 ) -> Result<bool> {
     let facts = crate::git_land::key_facts(tx, ch, key).await?;
@@ -271,38 +273,24 @@ async fn repo_admin(
     let own_admin = admin(facts.key.channel_role.as_deref());
     if let Some((owner, owner_facts)) = &facts.owner {
         return Ok(own_admin
-            || (admin(owner_facts.channel_role.as_deref())
-                && live_grant_level(tx, grant, repo, owner).await? == Some(GrantAction::Manage)));
+            || (delegated
+                && admin(owner_facts.channel_role.as_deref())
+                && live_grant_level(tx, repo, key, owner).await? == Some(GrantAction::Manage)));
     }
     Ok(own_admin)
 }
 
-/// The level of the grant presented for this repository, if live: signed by
-/// the recorded owner, covering the repo, within its window and the floor's
-/// lifetime cap. Callers separately cap this level by the owner's channel role.
+/// The highest live grant level `owner` gave `agent` for `repo`. Callers
+/// separately cap it by the owner's channel role.
 pub async fn live_grant_level(
     tx: &mut AdmittedTx,
-    grant: Option<&GitGrant>,
     repo: &RepoCoordinate,
+    agent: &[u8],
     owner: &[u8],
 ) -> Result<Option<GrantAction>> {
-    let Some(grant) = grant
-        .filter(|g| g.owner.to_bytes()[..] == *owner && g.repo.as_ref().is_none_or(|r| r == repo))
-    else {
-        return Ok(None);
-    };
-    let now = clock(tx).await?;
-    if grant.after.is_some_and(|f| f >= now) || grant.before.is_some_and(|t| t <= now) {
-        return Ok(None);
-    }
-    let within_cap = match body(tx, &DocumentId::Floor).await?.map(|d| d.body) {
-        None => true,
-        Some(Body::Floor {
-            max_grant_seconds, ..
-        }) => grant.window().is_some_and(|w| w <= max_grant_seconds),
-        Some(_) => return Err(invalid("invalid floor")),
-    };
-    Ok(within_cap.then(|| grant.level.clone()))
+    Ok(crate::git_grants::highest(
+        &crate::git_grants::live(tx, repo, agent, owner).await?,
+    ))
 }
 
 async fn clock(tx: &mut AdmittedTx) -> Result<u64> {
@@ -319,7 +307,6 @@ pub async fn authorize(
     tx: &mut AdmittedTx,
     command: &Command,
     actor: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
 ) -> Result<Option<Uuid>> {
     let community = tx.community();
@@ -369,9 +356,9 @@ pub async fn authorize(
             if first != second {
                 crate::git_land::hold_channel(tx, second).await?;
             }
-            let mut allowed = repo_admin(tx, repo, actor, current, grant, open).await?;
+            let mut allowed = repo_admin(tx, repo, actor, current, true, open).await?;
             if let Some(next) = next {
-                allowed &= repo_admin(tx, repo, actor, next, None, open).await?;
+                allowed &= repo_admin(tx, repo, actor, next, false, open).await?;
             }
             allowed
         }
@@ -390,7 +377,6 @@ pub async fn authorize_read(
     tx: &mut AdmittedTx,
     id: &DocumentId,
     actor: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
 ) -> Result<()> {
     if !active(tx, actor).await? {
@@ -406,7 +392,7 @@ pub async fn authorize_read(
         let allowed = if let Some((owner, owner_facts)) = &facts.owner {
             own_read
                 || (reader(owner_facts.channel_role.as_deref())
-                    && live_grant_level(tx, grant, repo, owner).await?.is_some())
+                    && live_grant_level(tx, repo, actor, owner).await?.is_some())
         } else {
             own_read
         };
@@ -463,17 +449,15 @@ impl Db {
     /// Prepare a command under an already-admitted and authority-fenced tx.
     /// No state is published until the caller appends the private audit entry with `command`, `previous`
     /// and `state`, then commits; any error must drop/rollback the transaction.
-    /// `grant` is the Git grant the command's signer presented, verified.
     pub async fn prepare_governance_command(
         &self,
         tx: &mut AdmittedTx,
         event: &Event,
-        grant: Option<&GitGrant>,
         keys: &Keys,
         open: bool,
     ) -> Result<Prepared> {
         let command = Command::parse(event).map_err(invalid)?;
-        let channel = authorize(tx, &command, event.pubkey.as_bytes(), grant, open).await?;
+        let channel = authorize(tx, &command, event.pubkey.as_bytes(), open).await?;
         let community = tx.community();
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 39010))")
             .bind(format!("{}:{}", community, command.document))
@@ -514,8 +498,8 @@ impl Db {
             }
         }
         validate_against_floor(tx, &command).await?;
-        // Only a command that needs delegated authority depends on the
-        // grant's expiry. A member's own admin role survives an expired grant.
+        // Only a command that needs delegated authority depends on when the
+        // grants lapse. A member's own admin role survives an expired grant.
         // Rebinding needs authority in both the old and the new channel.
         let mut needs_grant = false;
         if matches!(command.document, DocumentId::Rules(_) | DocumentId::Bind(_)) {
@@ -533,11 +517,17 @@ impl Db {
                 );
             }
         }
-        let valid_until = grant
-            .filter(|_| needs_grant)
-            .and_then(|g| g.before)
-            .map(|before| i64::try_from(before).map_err(|_| invalid("invalid grant expiry")))
-            .transpose()?;
+        let valid_until = match (needs_grant, command.document.repo()) {
+            (true, Some(repo)) => {
+                let actor = event.pubkey.as_bytes();
+                let owner = owner(tx, actor).await?.ok_or_else(denied)?;
+                let grants = crate::git_grants::live(tx, repo, actor, &owner).await?;
+                crate::git_grants::deadline(&grants, &GrantAction::Manage)
+                    .ok_or_else(denied)?
+                    .map(|at| at.timestamp())
+            }
+            _ => None,
+        };
         // A bind moves the pin, the one binding every Git path reads, in the
         // transaction that records it, under the repository's exclusive fence.
         if let (DocumentId::Bind(repo), Body::Bind { channel }) =
@@ -602,16 +592,16 @@ impl Db {
         })
     }
 
-    /// [`live_grant_level`] in its own transaction, for gates outside a land.
+    /// [`live_grant_level`] in its own transaction, for the hook outside a land.
     pub async fn git_live_grant_level(
         &self,
         community: CommunityId,
-        grant: Option<&GitGrant>,
         repo: &RepoCoordinate,
+        agent: &[u8],
         owner: &[u8],
     ) -> Result<Option<GrantAction>> {
         let mut tx = self.begin_event_write_transaction(community).await?;
-        let level = live_grant_level(&mut tx, grant, repo, owner).await?;
+        let level = live_grant_level(&mut tx, repo, agent, owner).await?;
         tx.rollback().await?;
         Ok(level)
     }
@@ -622,11 +612,10 @@ impl Db {
         community: CommunityId,
         id: &DocumentId,
         actor: &[u8],
-        grant: Option<&GitGrant>,
         open: bool,
     ) -> Result<Option<Event>> {
         let mut tx = self.begin_event_write_transaction(community).await?;
-        let result = read_head(&mut tx, id, actor, grant, open).await?;
+        let result = read_head(&mut tx, id, actor, open).await?;
         // Commit: resolving the repository may have pinned its channel.
         tx.commit().await?;
         Ok(result)
@@ -638,11 +627,10 @@ pub async fn read_head(
     tx: &mut AdmittedTx,
     id: &DocumentId,
     actor: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
 ) -> Result<Option<Event>> {
     fence_authority_read(tx, id).await?;
-    authorize_read(tx, id, actor, grant, open).await?;
+    authorize_read(tx, id, actor, open).await?;
     head(tx, id).await
 }
 

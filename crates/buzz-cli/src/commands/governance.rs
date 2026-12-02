@@ -118,6 +118,16 @@ pub async fn dispatch(command: GovCmd, client: &BuzzClient) -> Result<(), CliErr
     }
 }
 
+/// The community the relay serves, from its signed-for floor head.
+pub(super) async fn community_id(client: &BuzzClient) -> Result<uuid::Uuid, CliError> {
+    let raw = client
+        .query(
+            &serde_json::json!({"governance_head": 1, "document": DocumentId::Floor.to_string()}),
+        )
+        .await?;
+    Ok(parse_head(&raw, &DocumentId::Floor)?.community_id)
+}
+
 pub async fn repo(
     kind: &str,
     args: RepoGovernanceArgs,

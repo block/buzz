@@ -52,13 +52,7 @@ async fn floor_at_document_byte_limit_can_be_read_and_replaced() {
     tx.rollback().await.expect("finish body read transaction");
 
     let read_head = db
-        .governance_head(
-            community,
-            &document,
-            admin.public_key().as_bytes(),
-            None,
-            false,
-        )
+        .governance_head(community, &document, admin.public_key().as_bytes(), false)
         .await
         .expect("read floor head")
         .expect("floor head exists");
@@ -76,13 +70,7 @@ async fn floor_at_document_byte_limit_can_be_read_and_replaced() {
     )
     .await;
     let current = db
-        .governance_head(
-            community,
-            &document,
-            admin.public_key().as_bytes(),
-            None,
-            false,
-        )
+        .governance_head(community, &document, admin.public_key().as_bytes(), false)
         .await
         .expect("read replacement floor head")
         .expect("replacement floor head exists");
@@ -150,7 +138,7 @@ async fn apply_floor(
         .await
         .expect("fence floor write");
     let prepared = db
-        .prepare_governance_command(&mut tx, &command, None, relay, false)
+        .prepare_governance_command(&mut tx, &command, relay, false)
         .await
         .expect("prepare floor command");
     let (seq, prev_hash) = audit::lock_head(&mut tx)

@@ -1,51 +1,38 @@
-use nostr::{Keys, Timestamp};
+use nostr::Keys;
 use std::process::Command;
 
+fn buzz(owner: &Keys, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_buzz"))
+        .env_clear()
+        .env("BUZZ_PRIVATE_KEY", owner.secret_key().to_secret_hex())
+        .args(["--relay", "http://127.0.0.1:1", "repos"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 #[test]
-fn grant_command_prints_a_verifiable_tag_without_a_relay() {
+fn grant_commands_refuse_a_bad_scope_or_duration_before_the_relay() {
     let owner = Keys::generate();
-    let agent = Keys::generate();
+    let agent = Keys::generate().public_key().to_hex();
     let repo = format!("30617:{}:example", owner.public_key().to_hex());
-    for (scope, value) in [("--all", None), ("--repo", Some(repo.as_str()))] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz"));
-        command
-            .env_clear()
-            .env("BUZZ_PRIVATE_KEY", owner.secret_key().to_secret_hex())
-            .args([
-                "--relay",
-                "http://127.0.0.1:1",
-                "repos",
-                "grant",
-                "--agent",
-                &agent.public_key().to_hex(),
-                "--git",
-                "push",
-                "--for",
-                "7d",
-                scope,
-            ]);
-        if let Some(value) = value {
-            command.arg(value);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let json = String::from_utf8(output.stdout).unwrap();
-        let grant = buzz_sdk::nip_oa::verify_git_grant(
-            &json,
-            &agent.public_key(),
-            Timestamp::now().as_secs(),
-        )
-        .unwrap();
-        assert_eq!(grant.owner, owner.public_key());
-        assert_eq!(grant.window(), Some(604800));
-        assert_eq!(
-            grant.repo.as_ref().map(ToString::to_string).as_deref(),
-            value
-        );
-        assert!(buzz_sdk::nip_oa::verify_auth_tag(&json, &agent.public_key()).is_err());
+    let grant = ["grant", "--agent", &agent, "--git", "push"];
+    for (extra, says) in [
+        (vec![], "--repo"),
+        (vec!["--all", "--repo", &repo], "cannot be used with"),
+        (
+            vec!["--all", "--for", "0m"],
+            "--for must be a positive duration",
+        ),
+        (vec!["--repo", "nope"], "invalid repository coordinate"),
+    ] {
+        let output = buzz(&owner, &[&grant[..], &extra[..]].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{extra:?}");
+        assert!(stderr.contains(says), "{extra:?}: {stderr}");
+        assert!(!stderr.contains("127.0.0.1"), "{extra:?} reached the relay");
     }
+    let output = buzz(&owner, &["revoke", "--all", "--grant", "not-an-id"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--grant must be"));
 }

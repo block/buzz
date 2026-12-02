@@ -394,7 +394,6 @@ async fn unrecorded_governance() {
             tenant.community(),
             &document.parse().unwrap(),
             keys.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -455,7 +454,6 @@ async fn announcer_rebinds() {
             tenant.community(),
             &id,
             keys.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -689,7 +687,6 @@ async fn channel_tags_protect() {
             tenant.community(),
             &id,
             keys.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -725,7 +722,6 @@ async fn channel_tags_protect() {
             tenant.community(),
             &id,
             keys.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -773,7 +769,6 @@ async fn receipts_page_real_actions_and_recheck_current_access() {
             &repo,
             keys.public_key().as_bytes(),
             None,
-            None,
             2,
             !state.config.require_relay_membership,
         )
@@ -787,7 +782,6 @@ async fn receipts_page_real_actions_and_recheck_current_access() {
             tenant.community(),
             &repo,
             keys.public_key().as_bytes(),
-            None,
             first.next_before,
             2,
             !state.config.require_relay_membership,
@@ -806,7 +800,6 @@ async fn receipts_page_real_actions_and_recheck_current_access() {
                 tenant.community(),
                 &repo,
                 outsider.public_key().as_bytes(),
-                None,
                 None,
                 2,
                 !state.config.require_relay_membership
@@ -827,7 +820,6 @@ async fn receipts_page_real_actions_and_recheck_current_access() {
                 tenant.community(),
                 &repo,
                 keys.public_key().as_bytes(),
-                None,
                 None,
                 2,
                 !state.config.require_relay_membership
@@ -952,7 +944,6 @@ async fn receipt_read_persists_pin_for_later_reads_and_evidence() {
             &repo,
             keys.public_key().as_bytes(),
             None,
-            None,
             30,
             !state.config.require_relay_membership,
         )
@@ -993,7 +984,6 @@ async fn receipt_read_persists_pin_for_later_reads_and_evidence() {
             &repo,
             keys.public_key().as_bytes(),
             None,
-            None,
             30,
             !state.config.require_relay_membership,
         )
@@ -1006,7 +996,6 @@ async fn receipt_read_persists_pin_for_later_reads_and_evidence() {
                 tenant.community(),
                 &repo,
                 outsider.public_key().as_bytes(),
-                None,
                 None,
                 30,
                 !state.config.require_relay_membership
@@ -1283,7 +1272,6 @@ async fn community_documents_are_readable_by_every_key_they_govern() {
                     tenant.community(),
                     &id,
                     key.public_key().as_bytes(),
-                    None,
                     !state.config.require_relay_membership,
                 )
                 .await;
@@ -1509,9 +1497,9 @@ async fn evidence_records_verified_owner_and_refuses_owner_switch() {
     );
 }
 
-/// On a members-only relay, an agent whose only admission is its Git grant's
-/// owner submits a governance command over HTTP as it reads one: the door
-/// admits it through that owner, and the handler judges the grant.
+/// On a members-only relay, an agent whose only admission is its owner
+/// submits a governance command over HTTP as it reads one: the door admits
+/// it through that owner, and the handler judges the owner's stored grant.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn http_governance_commands_are_admitted_like_their_reads() {
@@ -1535,18 +1523,7 @@ async fn http_governance_commands_are_admitted_like_their_reads() {
     config.allow_nip_oa_auth = true;
     let state = std::sync::Arc::new(configured);
     let agent = Keys::generate();
-    let now = chrono::Utc::now().timestamp();
-    let grant = buzz_sdk::nip_oa::compute_git_grant(
-        &owner,
-        &agent.public_key(),
-        &format!(
-            "repo={}&git=manage&created_at>{}&created_at<{}",
-            subject.repo.trim_start_matches("30617:"),
-            now - 60,
-            now + 600
-        ),
-    )
-    .unwrap();
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
     let post = |path: &'static str, body: Vec<u8>, tag: Option<String>| {
         let state = state.clone();
         let tenant = tenant.clone();
@@ -1588,23 +1565,52 @@ async fn http_governance_commands_are_admitted_like_their_reads() {
     let document = format!("rules:{}", subject.repo);
     let read = serde_json::to_vec(&serde_json::json!([{"governance_head":1,"document":document}]))
         .unwrap();
-    let (status, body) = post("/query", read, Some(grant.clone())).await;
+    let repo = subject.repo.parse().unwrap();
+    let (pool, community, repo) = (state.db.pool().clone(), tenant.community(), &repo);
+    let (from, to) = (owner.public_key(), agent.public_key());
+    let give = |level: &'static str| {
+        let pool = pool.clone();
+        async move {
+            crate::api::git::authority::test_grants::give(
+                &pool,
+                community,
+                from.as_bytes(),
+                to.as_bytes(),
+                Some(repo),
+                level,
+                Some(600),
+            )
+            .await
+        }
+    };
+    give("read").await;
+    let (status, body) = post("/query", read, Some(tag.clone())).await;
     assert_eq!(status, 200, "the read is admitted: {body}");
-    for (tag, status) in [(None, 403), (Some(grant.clone()), 200)] {
-        let mut builder = buzz_core::governance::command_builder(
+    let command = || {
+        buzz_core::governance::command_builder(
             *tenant.community().as_uuid(),
             &document.parse().unwrap(),
             &buzz_core::governance::ExpectedHead::Absent,
             RULES,
         )
-        .unwrap();
-        if let Some(tag) = &tag {
-            let parts: Vec<String> = serde_json::from_str(tag).unwrap();
-            builder = builder.tags([Tag::parse(parts).unwrap()]);
-        }
-        let event = builder.sign_with_keys(&agent).unwrap();
-        let tagged = tag.is_some();
-        let (actual, body) = post("/events", serde_json::to_vec(&event).unwrap(), tag).await;
-        assert_eq!(actual, status, "tagged={tagged}: {body}");
-    }
+        .unwrap()
+        .tags([Tag::parse(serde_json::from_str::<Vec<String>>(&tag).unwrap()).unwrap()])
+        .sign_with_keys(&agent)
+        .unwrap()
+    };
+    let (status, body) = post(
+        "/events",
+        serde_json::to_vec(&command()).unwrap(),
+        Some(tag.clone()),
+    )
+    .await;
+    assert_eq!(status, 403, "admitted, but no grant to manage: {body}");
+    give("manage").await;
+    let (status, body) = post(
+        "/events",
+        serde_json::to_vec(&command()).unwrap(),
+        Some(tag.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "the stored grant manages: {body}");
 }

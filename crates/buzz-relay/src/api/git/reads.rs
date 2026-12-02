@@ -17,10 +17,7 @@
 //! first refuses the read; either one committing later waits for it. A
 //! state door selects what it shows in the decision's transaction.
 use buzz_audit::{AuditAction, AuditError, AuditService, NewAuditEntry};
-use buzz_core::{
-    governance::{GitGrant, RepoCoordinate},
-    CommunityId,
-};
+use buzz_core::{governance::RepoCoordinate, CommunityId};
 use buzz_db::git_land;
 
 /// What a door shows.
@@ -53,7 +50,6 @@ pub(crate) async fn decide(
     community: CommunityId,
     repo: &RepoCoordinate,
     reader: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
     door: Door,
     manifest: Option<&str>,
@@ -61,7 +57,7 @@ pub(crate) async fn decide(
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
     let mut tx = db.begin_event_write_transaction(community).await?;
-    let decision = decide_in(&mut tx, repo, reader, grant, open, manifest).await?;
+    let decision = decide_in(&mut tx, repo, reader, open, manifest).await?;
     if decision != Decision::Shown {
         tx.rollback().await?;
         return Ok(decision);
@@ -82,7 +78,6 @@ pub(crate) async fn decide_in(
     tx: &mut buzz_db::AdmittedTx,
     repo: &RepoCoordinate,
     reader: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
     manifest: Option<&str>,
 ) -> Result<Decision, buzz_db::DbError> {
@@ -107,7 +102,7 @@ pub(crate) async fn decide_in(
         },
     };
     let facts = git_land::key_facts(tx, channel, reader).await?;
-    let credited = super::authority::credited(tx, &facts, repo, grant, open).await?;
+    let credited = super::authority::credited(tx, &facts, repo, reader, open).await?;
     Ok(match credited {
         Ok(_) => Decision::Shown,
         Err(_) => Decision::Refused,

@@ -25,7 +25,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::state::AppState;
 
-mod authority;
+pub(crate) mod authority;
 pub mod binding;
 pub mod cas_publish;
 pub(crate) mod gate;

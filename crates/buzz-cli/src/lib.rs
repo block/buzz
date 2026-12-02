@@ -1832,19 +1832,32 @@ pub struct RepoGrantArgs {
     /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
     #[arg(long, required_unless_present = "all", conflicts_with = "all")]
     repo: Option<String>,
-    /// Cover every repository the owner can reach
+    /// Every repository in this community you can act in
     #[arg(long)]
     all: bool,
-    /// Agent's lowercase hexadecimal public key
+    /// Agent's lowercase hexadecimal public key (you must be its recorded owner)
     #[arg(long)]
     agent: String,
     /// Maximum Git authority (each level includes the levels below it)
     #[arg(long, value_parser = ["read", "push", "manage"])]
     git: String,
-    /// Signed window such as 30m, 2h, 7d or 1w; omit for no time bounds.
-    /// Must exceed 60s. Starts 60s ago for clock skew, so remaining lifetime is 60s shorter.
+    /// Duration such as 30m, 2h, or 7d; omit for no expiry (a floor
+    /// max_grant_seconds requires one within it)
     #[arg(long = "for")]
     duration: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct RepoRevokeArgs {
+    /// The coordinate the grant covers
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// The grant covers every repository in this community
+    #[arg(long)]
+    all: bool,
+    /// The grant's ID: its granting event ID, as listed
+    #[arg(long)]
+    grant: String,
 }
 
 #[derive(Subcommand)]
@@ -1871,8 +1884,16 @@ pub enum ReposCmd {
     Rules(RepoGovernanceArgs),
     /// Read or replace protected labels (community admin required)
     Labels(RepoGovernanceArgs),
-    /// Print an owner-signed Git grant tag JSON (no relay write)
+    /// Grant your agent Git access to one repository, or every one here
     Grant(RepoGrantArgs),
+    /// Revoke a grant (its issuer, a repository admin, or for --all a community admin)
+    Revoke(RepoRevokeArgs),
+    /// List live grants that reach a repository
+    Grants {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
     /// Announce a git repository (NIP-34)
     Create {
         /// Repository identifier: [a-zA-Z0-9._-]{1,64}
@@ -3340,10 +3361,12 @@ mod tests {
                 "effective",
                 "get",
                 "grant",
+                "grants",
                 "labels",
                 "list",
                 "protect",
                 "receipts",
+                "revoke",
                 "rules"
             ]
         );
@@ -3426,7 +3449,7 @@ mod tests {
             ("projects", 8),
             ("raw", 2),
             ("reactions", 3),
-            ("repos", 11),
+            ("repos", 13),
             ("gov", 2),
             ("social", 7),
             ("upload", 1),

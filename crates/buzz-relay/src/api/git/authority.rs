@@ -4,28 +4,37 @@
 //! Announcing a repository grants no authority.
 
 use buzz_core::channel::MemberRole;
-use buzz_core::governance::{GitGrant, GrantAction, RepoCoordinate};
+use buzz_core::governance::{GrantAction, RepoCoordinate};
 use tracing::warn;
 use uuid::Uuid;
 
 /// Why a key is credited with nothing.
 pub(crate) const NOT_A_MEMBER: &str = "not a channel member";
 
-/// Resolve the hook's channel roles. Its HMAC authenticates the grant level;
-/// the final land rechecks the grant's owner, repo, clock and floor.
+/// Resolve the hook's channel roles with the agent's stored grants. The
+/// final land rechecks them all under its locks.
 pub(crate) async fn channel_role(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     channel: Uuid,
+    repo: &RepoCoordinate,
     key: &[u8],
-    grant: Option<MemberRole>,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     let own = db.get_member_role(community, channel, key).await?;
-    let owner = match db.get_agent_channel_policy(community, key).await? {
-        Some((_, Some(owner))) => Some(db.get_member_role(community, channel, &owner).await?),
-        _ => None,
+    let (owner, grant) = match db.get_agent_channel_policy(community, key).await? {
+        Some((_, Some(owner))) => (
+            Some(db.get_member_role(community, channel, &owner).await?),
+            db.git_live_grant_level(community, repo, key, &owner)
+                .await?,
+        ),
+        _ => (None, None),
     };
-    Ok(credit(own.as_deref(), owner.as_ref().map(|r| r.as_deref()), grant).ok_or(NOT_A_MEMBER))
+    let role = credit(
+        own.as_deref(),
+        owner.as_ref().map(|r| r.as_deref()),
+        grant.map(grant_role),
+    );
+    Ok(role.ok_or(NOT_A_MEMBER))
 }
 
 /// Resolve read authority with current community and recorded-owner admission.
@@ -35,30 +44,30 @@ pub(crate) async fn credited_role(
     channel: Uuid,
     repo: &RepoCoordinate,
     key: &[u8],
-    grant: Option<&GitGrant>,
     open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     let mut tx = db.begin_event_write_transaction(community).await?;
     let facts = buzz_db::git_land::key_facts_for_read(&mut tx, channel, key).await?;
-    let role = credited(&mut tx, &facts, repo, grant, open).await?;
+    let role = credited(&mut tx, &facts, repo, key, open).await?;
     tx.rollback().await?;
     Ok(role)
 }
 
-/// The role `facts` earn in `repo`: their admission, then the greater of
-/// direct membership and a live grant capped by the recorded owner's role.
+/// The role `facts`, the facts of `key`, earn in `repo`: their admission,
+/// then the greater of direct membership and a live grant capped by the
+/// recorded owner's role.
 pub(crate) async fn credited(
     tx: &mut buzz_db::AdmittedTx,
     facts: &buzz_db::git_land::KeyFacts,
     repo: &RepoCoordinate,
-    grant: Option<&GitGrant>,
+    key: &[u8],
     open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
     if !facts.git_admitted(open) {
         return Ok(Err(NOT_A_MEMBER));
     }
     let level = match &facts.owner {
-        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, grant, repo, owner).await?,
+        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, repo, key, owner).await?,
         None => None,
     };
     let role = credit(
@@ -189,6 +198,60 @@ mod tests {
     }
 }
 
+/// Record grants as an accepted grant command would, for tests that judge
+/// what a stored grant authorizes rather than how it is issued.
+#[cfg(test)]
+pub(crate) mod test_grants {
+    use buzz_core::governance::RepoCoordinate;
+
+    /// Record `owner`'s grant of `level` to `agent` over `repo` (`None`:
+    /// every repository), lapsing `expires_in` seconds from now (`None`:
+    /// never). Returns its ID.
+    pub(crate) async fn give(
+        pool: &sqlx::PgPool,
+        community: buzz_core::CommunityId,
+        owner: &[u8],
+        agent: &[u8],
+        repo: Option<&RepoCoordinate>,
+        level: &str,
+        expires_in: Option<i64>,
+    ) -> String {
+        let id = hex::encode(nostr::Keys::generate().public_key().to_bytes());
+        sqlx::query(
+            "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
+             repo_owner, repo_id, level, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() - interval '20 seconds', \
+             clock_timestamp() + make_interval(secs => $8::bigint))",
+        )
+        .bind(community.as_uuid())
+        .bind(&id)
+        .bind(owner)
+        .bind(agent)
+        .bind(repo.map(|r| &r.owner))
+        .bind(repo.map(|r| &r.name))
+        .bind(level)
+        .bind(expires_in)
+        .execute(pool)
+        .await
+        .expect("record grant");
+        id
+    }
+
+    /// Revoke grant `id`, as its issuer would.
+    pub(crate) async fn revoke(pool: &sqlx::PgPool, community: buzz_core::CommunityId, id: &str) {
+        let revoked = sqlx::query(
+            "UPDATE git_grants SET revoked_at = clock_timestamp(), revoked_by = owner_pubkey, \
+             revoke_event_id = $2 || 'r' WHERE community_id = $1 AND grant_event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("revoke grant");
+        assert_eq!(revoked.rows_affected(), 1);
+    }
+}
+
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
@@ -233,7 +296,6 @@ mod postgres_tests {
             channel,
             &repo,
             agent.public_key().as_bytes(),
-            None,
             false,
         )
         .await
@@ -269,7 +331,6 @@ mod postgres_tests {
                 channel,
                 &repo,
                 agent.public_key().as_bytes(),
-                None,
                 open,
             )
             .await
@@ -297,7 +358,6 @@ mod postgres_tests {
                 channel,
                 &repo,
                 agent.public_key().as_bytes(),
-                None,
                 true,
             ),
         )

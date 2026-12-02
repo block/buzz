@@ -1225,7 +1225,6 @@ mod postgres_tests {
             channel,
             &super::super::super::land::coordinate(&agent.public_key().to_hex(), "repo"),
             agent.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -1344,7 +1343,6 @@ mod postgres_tests {
             channel,
             &super::super::super::land::coordinate(&agent.public_key().to_hex(), "repo"),
             agent.public_key().as_bytes(),
-            None,
             !state.config.require_relay_membership,
         )
         .await
@@ -1435,7 +1433,6 @@ mod postgres_tests {
                 kind: "push",
                 repo: &repo,
                 actor: agent.public_key().as_bytes(),
-                grant: None,
                 seen: None,
                 new: "review-manifest",
                 updates: &[],
@@ -1498,7 +1495,6 @@ mod postgres_tests {
                 kind: "default_branch",
                 repo: &repo,
                 actor: agent.public_key().as_bytes(),
-                grant: None,
                 seen: Some("review-manifest"),
                 new: "owner-left-manifest",
                 updates: &[],
@@ -1723,7 +1719,6 @@ mod external_infra {
                     &self.state,
                     &serving_write,
                     &self.owner.public_key().to_bytes(),
-                    None,
                     request,
                 )
                 .await;
@@ -1814,14 +1809,13 @@ mod external_infra {
             push: &super::super::super::hydrate::HydratedRepo,
             parent: &super::super::super::cas_publish::ParentState,
         ) -> super::super::super::land::Verdict {
-            self.land_push_as(&self.owner, None, push, parent).await
+            self.land_push_as(&self.owner, push, parent).await
         }
 
         /// As `land_push`, as `pusher`, judged as receive-pack judges.
         async fn land_push_as(
             &self,
             pusher: &Keys,
-            grant: Option<&buzz_core::governance::GitGrant>,
             push: &super::super::super::hydrate::HydratedRepo,
             parent: &super::super::super::cas_publish::ParentState,
         ) -> super::super::super::land::Verdict {
@@ -1868,7 +1862,6 @@ mod external_infra {
                     kind: "push",
                     repo: &repo,
                     actor: &pusher,
-                    grant,
                     seen: parent.parent_digest.as_deref(),
                     new: prepared.digest(),
                     updates: &updates,
@@ -1943,8 +1936,8 @@ mod external_infra {
         }
 
         /// Publish the community's floor, as its admin, so grants can be
-        /// issued under its lifetime cap.
-        async fn floor(&self) {
+        /// issued under its lifetime cap. Returns its head.
+        async fn floor(&self) -> nostr::EventId {
             let admin = self.owner.public_key().to_hex();
             sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin') ON CONFLICT (community_id,pubkey) DO UPDATE SET role='admin'")
                 .bind(self.tenant.community().as_uuid()).bind(&admin).execute(&self.pool).await.unwrap();
@@ -1954,25 +1947,34 @@ mod external_infra {
                 &buzz_core::governance::ExpectedHead::Absent,
                 r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#,
             )
-            .await;
+            .await
         }
 
-        /// As `owner`, a Git grant tag for `agent` at `level` on the fixture
-        /// repo, signed now, from a minute ago until `seconds` from now.
-        fn grant(&self, owner: &Keys, agent: &Keys, level: &str, seconds: i64) -> String {
-            let now = chrono::Utc::now().timestamp();
-            buzz_sdk::nip_oa::compute_git_grant(
-                owner,
-                &agent.public_key(),
-                &format!(
-                    "repo={}:{}&git={level}&created_at>{}&created_at<{}",
-                    self.owner.public_key().to_hex(),
-                    self.repo,
-                    now - 60,
-                    now + seconds
-                ),
+        /// Record `owner`'s grant of `level` to `agent` on the fixture repo,
+        /// lapsing `seconds` from now. Returns its ID.
+        async fn grant(&self, owner: &Keys, agent: &Keys, level: &str, seconds: i64) -> String {
+            super::super::super::authority::test_grants::give(
+                &self.pool,
+                self.tenant.community(),
+                owner.public_key().as_bytes(),
+                agent.public_key().as_bytes(),
+                Some(&super::super::super::land::coordinate(
+                    &self.owner.public_key().to_hex(),
+                    &self.repo,
+                )),
+                level,
+                Some(seconds),
             )
-            .unwrap()
+            .await
+        }
+
+        async fn revoke(&self, id: &str) {
+            super::super::super::authority::test_grants::revoke(
+                &self.pool,
+                self.tenant.community(),
+                id,
+            )
+            .await;
         }
 
         /// The doors of every recorded read of the fixture repo by `key`, in order.
@@ -2372,11 +2374,8 @@ mod external_infra {
             StatusCode::FORBIDDEN,
             "direct membership reads and pushes, but cannot manage"
         );
-        let read = f.grant(&f.owner, &bot, "read", 1800);
-        assert_eq!(
-            f.set(&bot, "main", Some(&read)).await.0,
-            StatusCode::FORBIDDEN
-        );
+        f.grant(&f.owner, &bot, "read", 1800).await;
+        assert_eq!(f.set(&bot, "main", None).await.0, StatusCode::FORBIDDEN);
         // Direct admin authority does not need its owner's channel role.
         // Once removed, the same agent relies on capped delegation.
         let agent = Keys::generate();
@@ -2399,20 +2398,22 @@ mod external_infra {
             )
             .await
             .unwrap();
-        let push = f.grant(&f.maintainer, &agent, "push", 1800);
-        let manage = f.grant(&f.maintainer, &agent, "manage", 1800);
+        let manage = f.grant(&f.maintainer, &agent, "manage", 1800).await;
         assert_eq!(
-            f.set(&agent, "main", Some(&manage)).await.0,
+            f.set(&agent, "main", None).await.0,
             StatusCode::FORBIDDEN,
             "its owner is only a member"
         );
+        f.revoke(&manage).await;
+        let push = f.grant(&f.maintainer, &agent, "push", 1800).await;
         put(&f.maintainer, MemberRole::Owner).await;
         assert_eq!(
-            f.set(&agent, "main", Some(&push)).await.0,
+            f.set(&agent, "main", None).await.0,
             StatusCode::FORBIDDEN,
             "a push grant does not manage"
         );
-        assert_eq!(f.set(&agent, "main", Some(&manage)).await.0, StatusCode::OK);
+        let manage = f.grant(&f.maintainer, &agent, "manage", 1800).await;
+        assert_eq!(f.set(&agent, "main", None).await.0, StatusCode::OK);
         // The floor's grant cap admitted that grant, so the receipt names it.
         let (floor_in_force, floor_named): (Option<String>, Option<String>) = sqlx::query_as(
             "SELECT (SELECT g.detail->'state'->>'id' FROM audit_log g WHERE g.community_id = $1 \
@@ -2430,13 +2431,24 @@ mod external_infra {
             floor_named, floor_in_force,
             "a grant-reliant default-branch receipt names the floor that capped it"
         );
+        // Revoking both grants leaves no route, not even a read.
+        f.revoke(&manage).await;
+        f.revoke(&push).await;
         assert_eq!(
             f.set(&agent, "legacy", None).await.0,
             StatusCode::NOT_FOUND,
-            "a grant lives in the request: without it, not even a read"
+            "a revoked grant authorizes nothing"
         );
-        // Another owner's grant is refused at the door.
-        let foreign = f.grant(&f.owner, &agent, "manage", 1800);
+        // Only the recorded owner's grants count.
+        f.grant(&f.owner, &agent, "manage", 1800).await;
+        assert_eq!(
+            f.set(&agent, "legacy", None).await.0,
+            StatusCode::NOT_FOUND,
+            "another key's grant to this agent counts for nothing"
+        );
+        // Presenting another owner is refused at the door.
+        let foreign =
+            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &agent.public_key(), "").unwrap();
         assert_eq!(
             f.set(&agent, "legacy", Some(&foreign)).await,
             (
@@ -3403,10 +3415,10 @@ mod external_infra {
             )
             .await
             .unwrap());
-        f.floor().await;
+        let floor = f.floor().await;
         // Reconcile the legacy fixture manifest before a governed land.
         let _ = f.snapshot().await;
-        let push = |branch: &'static str, grant: Option<buzz_core::governance::GitGrant>| {
+        let push = |branch: &'static str| {
             let f = &f;
             let agent = agent.clone();
             async move {
@@ -3425,31 +3437,46 @@ mod external_infra {
                 .await
                 .unwrap();
                 git(push.path(), &["update-ref", branch, "refs/heads/main"]).await;
-                f.land_push_as(&agent, grant.as_ref(), &push, &parent).await
+                f.land_push_as(&agent, &push, &parent).await
             }
         };
         let refused = |v: &Verdict| matches!(v, Verdict::Refused(_));
-        let now = chrono::Utc::now().timestamp() as u64;
         let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
-        let grant =
-            |level, after: Option<u64>, before: Option<u64>| buzz_core::governance::GitGrant {
-                owner: f.owner.public_key(),
-                repo: Some(repo.clone()),
-                level,
-                after,
-                before,
-            };
-        use buzz_core::governance::GrantAction::{Manage, Push, Read};
-        let live = grant(Push, Some(now - 60), Some(now + 1800));
+        let elsewhere =
+            super::super::super::land::coordinate(&f.owner.public_key().to_hex(), "other");
+        // Replace the agent's grants with exactly one, recorded 20s ago.
+        let only = |issuer: &Keys,
+                    scope: Option<&buzz_core::governance::RepoCoordinate>,
+                    level: &'static str,
+                    expires_in: Option<i64>| {
+            let (pool, community) = (f.pool.clone(), f.tenant.community());
+            let (issuer, agent) = (issuer.public_key(), agent.public_key());
+            let scope = scope.cloned();
+            async move {
+                sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
+                    .bind(community.as_uuid())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                super::super::super::authority::test_grants::give(
+                    &pool,
+                    community,
+                    issuer.as_bytes(),
+                    agent.as_bytes(),
+                    scope.as_ref(),
+                    level,
+                    expires_in,
+                )
+                .await
+            }
+        };
 
-        assert_eq!(push("refs/heads/member", None).await, Verdict::Landed);
+        assert_eq!(push("refs/heads/member").await, Verdict::Landed);
+        only(&f.owner, Some(&repo), "push", Some(-1)).await;
         assert_eq!(
-            push(
-                "refs/heads/member-expired",
-                Some(grant(Push, Some(now - 120), Some(now - 60)))
-            )
-            .await,
-            Verdict::Landed
+            push("refs/heads/member-expired").await,
+            Verdict::Landed,
+            "a lapsed grant leaves direct membership"
         );
         f.state
             .db
@@ -3461,80 +3488,86 @@ mod external_infra {
             )
             .await
             .unwrap();
-        let v = push("refs/heads/a", None).await;
-        assert!(refused(&v), "no membership or grant: {v:?}");
-        let v = push(
-            "refs/heads/b",
-            Some(grant(Read, Some(now - 60), Some(now + 1800))),
-        )
-        .await;
-        assert!(refused(&v), "a read grant does not push: {v:?}");
-        let other = buzz_core::governance::GitGrant {
-            owner: Keys::generate().public_key(),
-            ..live.clone()
-        };
-        let v = push("refs/heads/b", Some(other)).await;
-        assert!(refused(&v), "only the recorded owner's grant counts: {v:?}");
-        let elsewhere = buzz_core::governance::GitGrant {
-            repo: Some(super::super::super::land::coordinate(
-                &f.owner.public_key().to_hex(),
-                "other",
-            )),
-            ..live.clone()
-        };
-        let v = push("refs/heads/b", Some(elsewhere)).await;
-        assert!(refused(&v), "another repository's grant: {v:?}");
-        let v = push(
-            "refs/heads/b",
-            Some(grant(Push, Some(now - 120), Some(now - 60))),
-        )
-        .await;
-        assert!(refused(&v), "lapsed: {v:?}");
-        let v = push(
-            "refs/heads/b",
-            Some(grant(Push, Some(now + 60), Some(now + 120))),
-        )
-        .await;
-        assert!(refused(&v), "not yet valid: {v:?}");
-        // The floor caps the window it may sign: both bounds, at most 3600s.
-        let v = push("refs/heads/b", Some(grant(Push, None, Some(now + 60)))).await;
-        assert!(refused(&v), "no lower bound under a cap: {v:?}");
-        let v = push("refs/heads/b", Some(grant(Push, None, None))).await;
-        assert!(refused(&v), "no bounds under a cap: {v:?}");
-        let v = push(
-            "refs/heads/b",
-            Some(grant(Push, Some(now - 60), Some(now + 3541))),
-        )
-        .await;
-        assert!(refused(&v), "one second over the cap: {v:?}");
-        let v = push(
-            "refs/heads/b",
-            Some(grant(Push, Some(now - 60), Some(now + 3540))),
-        )
-        .await;
-        assert_eq!(v, Verdict::Landed, "exactly the cap");
+        let v = push("refs/heads/a").await;
+        assert!(refused(&v), "lapsed grant, no membership: {v:?}");
+        for (issuer, scope, level, expires_in, why) in [
+            (
+                &f.owner,
+                Some(&repo),
+                "read",
+                Some(1800),
+                "a read grant does not push",
+            ),
+            (
+                &f.member,
+                Some(&repo),
+                "push",
+                Some(1800),
+                "only the recorded owner's grant counts",
+            ),
+            (
+                &f.owner,
+                Some(&elsewhere),
+                "push",
+                Some(1800),
+                "another repository's grant",
+            ),
+            // The floor caps the lifetime from when the relay recorded it.
+            (&f.owner, Some(&repo), "push", None, "unbounded under a cap"),
+            (
+                &f.owner,
+                Some(&repo),
+                "push",
+                Some(3581),
+                "one second over the cap",
+            ),
+        ] {
+            only(issuer, scope, level, expires_in).await;
+            let v = push("refs/heads/b").await;
+            assert!(refused(&v), "{why}: {v:?}");
+        }
+        only(&f.owner, Some(&repo), "push", Some(3580)).await;
         assert_eq!(
-            push("refs/heads/c", Some(live.clone())).await,
-            Verdict::Landed
+            push("refs/heads/b").await,
+            Verdict::Landed,
+            "exactly the cap"
         );
+        only(&f.owner, Some(&repo), "manage", Some(60)).await;
         assert_eq!(
-            push(
-                "refs/heads/d",
-                Some(grant(Manage, Some(now - 60), Some(now + 60)))
-            )
-            .await,
+            push("refs/heads/d").await,
             Verdict::Landed,
             "manage includes push"
         );
-        let all = buzz_core::governance::GitGrant {
-            repo: None,
-            ..live.clone()
-        };
+        only(&f.owner, None, "push", Some(1800)).await;
         assert_eq!(
-            push("refs/heads/e", Some(all)).await,
+            push("refs/heads/e").await,
             Verdict::Landed,
-            "repo=*"
+            "every repository"
         );
+        // Tightening the floor's cap ends a grant recorded under the old one.
+        f.govern(
+            &f.owner,
+            "floor",
+            &buzz_core::governance::ExpectedHead::Event(floor.to_hex()),
+            r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":600}}"#,
+        )
+        .await;
+        let v = push("refs/heads/f").await;
+        assert!(refused(&v), "a 1820s grant under a 600s cap: {v:?}");
+        only(&f.owner, None, "push", Some(500)).await;
+        assert_eq!(
+            push("refs/heads/f").await,
+            Verdict::Landed,
+            "within the new cap"
+        );
+
+        // Revoking a grant before the land commits refuses it; the land
+        // that committed first stands.
+        let grant = only(&f.owner, Some(&repo), "push", Some(500)).await;
+        super::super::super::authority::test_grants::revoke(&f.pool, f.tenant.community(), &grant)
+            .await;
+        let v = push("refs/heads/g").await;
+        assert!(refused(&v), "revoked: {v:?}");
 
         // A grant live at decision time must still be live at the swap.
         let before = f
@@ -3543,63 +3576,89 @@ mod external_infra {
             .git_repo_manifest(f.tenant.community(), &repo)
             .await
             .unwrap();
-        let serving = buzz_deletion::acquire_serving_write(
-            &f.state.db,
-            f.tenant.community(),
-            "expiry-review",
-        )
-        .await
-        .unwrap();
-        let ending = grant(
-            Push,
-            Some(now - 60),
-            Some(chrono::Utc::now().timestamp() as u64 + 2),
-        );
-        let verdict = super::super::super::land::land(
-            &f.state,
-            serving.lease(),
-            super::super::super::land::Change {
-                kind: "push",
-                repo: &repo,
-                actor: agent.public_key().as_bytes(),
-                grant: Some(&ending),
-                seen: before.as_deref(),
-                new: "expired-candidate",
-                updates: &[],
-                brought: Some(&[]),
-            },
-            async |_tx, authority| {
-                assert!(
-                    authority.valid_until.is_some(),
-                    "live grant carries expiry into swap"
-                );
-                let permitted = authority
-                    .role
-                    .is_some_and(|r| r.has_at_least(MemberRole::Member));
-                if permitted {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                }
-                Ok(super::super::super::gate::Decision {
-                    verdict: if permitted {
-                        Ok(())
-                    } else {
-                        Err(vec![buzz_core::git_perms::Denial {
-                            ref_name: "HEAD".into(),
-                            reason: "membership required".into(),
-                        }])
-                    },
-                    counted: Default::default(),
-                    heads: None,
-                })
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            verdict,
-            Verdict::Superseded,
-            "expiry after decision must prevent swap"
-        );
+        // Manage until soon, push until later: a change that needs only push
+        // is credited to the push grant, and outlives the manage grant; one
+        // that needs admin lapses with the manage grant.
+        sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        for (level, expires_in) in [("manage", 2), ("push", 500)] {
+            super::super::super::authority::test_grants::give(
+                &f.pool,
+                f.tenant.community(),
+                f.owner.public_key().as_bytes(),
+                agent.public_key().as_bytes(),
+                Some(&repo),
+                level,
+                Some(expires_in),
+            )
+            .await;
+        }
+        for (needs, verdict, credited) in [
+            (MemberRole::Admin, Verdict::Superseded, None),
+            (MemberRole::Member, Verdict::Landed, Some("member")),
+        ] {
+            let serving = buzz_deletion::acquire_serving_write(
+                &f.state.db,
+                f.tenant.community(),
+                "expiry-review",
+            )
+            .await
+            .unwrap();
+            let landed = super::super::super::land::land(
+                &f.state,
+                serving.lease(),
+                super::super::super::land::Change {
+                    kind: "push",
+                    repo: &repo,
+                    actor: agent.public_key().as_bytes(),
+                    seen: before.as_deref(),
+                    new: before.as_deref().unwrap(),
+                    updates: &[],
+                    brought: Some(&[]),
+                },
+                async |_tx, authority| {
+                    let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                    if permitted {
+                        assert!(
+                            authority.valid_until.is_some(),
+                            "a bounded grant carries its expiry into the swap"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    Ok(super::super::super::gate::Decision {
+                        verdict: if permitted {
+                            Ok(())
+                        } else {
+                            Err(vec![buzz_core::git_perms::Denial {
+                                ref_name: "HEAD".into(),
+                                reason: "role required".into(),
+                            }])
+                        },
+                        counted: Default::default(),
+                        heads: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(landed, verdict, "needs {needs:?}");
+            if let Some(credited) = credited {
+                let role: Option<String> = sqlx::query_scalar(
+                    "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+                     AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(f.tenant.community().as_uuid())
+                .bind(repo.to_string())
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+                assert_eq!(role.as_deref(), Some(credited), "the covering grant's role");
+            }
+            serving.finish().await.unwrap();
+        }
         assert_eq!(
             f.state
                 .db
@@ -3608,7 +3667,6 @@ mod external_infra {
                 .unwrap(),
             before
         );
-        serving.finish().await.unwrap();
 
         // A manage grant raises member authority, but this push only needs
         // member. Let the grant expire after deciding: the direct route wins.
@@ -3630,11 +3688,7 @@ mod external_infra {
         )
         .await
         .unwrap();
-        let ending = grant(
-            Manage,
-            Some(now - 60),
-            Some(chrono::Utc::now().timestamp() as u64 + 2),
-        );
+        only(&f.owner, Some(&repo), "manage", Some(2)).await;
         let verdict = super::super::super::land::land(
             &f.state,
             serving.lease(),
@@ -3642,7 +3696,6 @@ mod external_infra {
                 kind: "push",
                 repo: &repo,
                 actor: agent.public_key().as_bytes(),
-                grant: Some(&ending),
                 seen: before.as_deref(),
                 new: before.as_deref().unwrap(),
                 updates: &[],
@@ -3650,6 +3703,7 @@ mod external_infra {
             },
             async |_tx, authority| {
                 assert_eq!(authority.role, Some(MemberRole::Member));
+                assert_eq!(authority.valid_until, None, "membership has no deadline");
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 Ok(super::super::super::gate::Decision {
                     verdict: Ok(()),
@@ -3690,7 +3744,6 @@ mod external_infra {
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn an_unbounded_grant_is_credited_only_where_it_is_needed() {
         use super::super::super::land::Verdict;
-        use buzz_core::governance::GrantAction::Manage;
         let f = Fixture::new().await;
         let agent = Keys::generate();
         f.add(&agent).await;
@@ -3723,13 +3776,16 @@ mod external_infra {
             .git_repo_manifest(f.tenant.community(), &repo)
             .await
             .unwrap();
-        let unbounded = buzz_core::governance::GitGrant {
-            owner: f.owner.public_key(),
-            repo: Some(repo.clone()),
-            level: Manage,
-            after: None,
-            before: None,
-        };
+        super::super::super::authority::test_grants::give(
+            &f.pool,
+            f.tenant.community(),
+            f.owner.public_key().as_bytes(),
+            agent.public_key().as_bytes(),
+            Some(&repo),
+            "manage",
+            None,
+        )
+        .await;
         for (needs, credited) in [(MemberRole::Member, "member"), (MemberRole::Admin, "admin")] {
             let serving = buzz_deletion::acquire_serving_write(
                 &f.state.db,
@@ -3745,7 +3801,6 @@ mod external_infra {
                     kind: "push",
                     repo: &repo,
                     actor: agent.public_key().as_bytes(),
-                    grant: Some(&unbounded),
                     seen: before.as_deref(),
                     new: before.as_deref().unwrap(),
                     updates: &[],
@@ -4219,7 +4274,7 @@ mod external_infra {
         .await;
         let stranger = Keys::generate();
         assert!(matches!(
-            f.land_push_as(&stranger, None, &push, &parent).await,
+            f.land_push_as(&stranger, &push, &parent).await,
             Verdict::Refused(_)
         ));
         assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
@@ -4437,14 +4492,14 @@ mod external_infra {
         let x = commit(push.path().into(), base.clone(), "x").await;
         git(push.path(), &["update-ref", "refs/heads/feat", &x]).await;
         assert_eq!(
-            f.land_push_as(&f.maintainer, None, &push, &parent).await,
+            f.land_push_as(&f.maintainer, &push, &parent).await,
             Verdict::Landed
         );
 
         let (push, parent) = hydrate().await;
         git(push.path(), &["update-ref", "refs/heads/staging", &x]).await;
         assert_eq!(
-            f.land_push_as(&f.member, None, &push, &parent).await,
+            f.land_push_as(&f.member, &push, &parent).await,
             Verdict::Landed
         );
 
@@ -4453,7 +4508,7 @@ mod external_infra {
         for prior in [&f.member, &f.maintainer] {
             approve(prior, &x, &base).await;
             assert!(matches!(
-                f.land_push_as(&f.owner, None, &push, &parent).await,
+                f.land_push_as(&f.owner, &push, &parent).await,
                 Verdict::Refused(_)
             ));
         }
@@ -4491,13 +4546,13 @@ mod external_infra {
             .unwrap();
         approve(&legacy, &x, &base).await;
         assert!(matches!(
-            f.land_push_as(&f.owner, None, &push, &parent).await,
+            f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Refused(_)
         ));
         let reviewer = add_reviewer().await;
         approve(&reviewer, &x, &base).await;
         assert_eq!(
-            f.land_push_as(&f.owner, None, &push, &parent).await,
+            f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Landed
         );
         // Five new commits exceed the test walk budget even on promotion.
@@ -4508,7 +4563,7 @@ mod external_infra {
         }
         git(push.path(), &["update-ref", "refs/heads/large", &tip]).await;
         assert_eq!(
-            f.land_push_as(&reviewer, None, &push, &parent).await,
+            f.land_push_as(&reviewer, &push, &parent).await,
             Verdict::Landed
         );
         let recorded: bool = sqlx::query_scalar(
@@ -4522,13 +4577,13 @@ mod external_infra {
         for prior in [&reviewer, &f.member] {
             approve(prior, &tip, &x).await;
             assert!(matches!(
-                f.land_push_as(&f.owner, None, &push, &parent).await,
+                f.land_push_as(&f.owner, &push, &parent).await,
                 Verdict::Refused(_)
             ));
         }
         approve(&add_reviewer().await, &tip, &x).await;
         assert_eq!(
-            f.land_push_as(&f.owner, None, &push, &parent).await,
+            f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Landed
         );
     }
@@ -4625,7 +4680,7 @@ mod external_infra {
         // Seed no-receipt-on-refusal: unapproved, refused, receipted.
         let before = f.snapshot().await.digest;
         assert!(matches!(
-            f.land_push_as(&f.owner, None, &push, &parent).await,
+            f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Refused(_)
         ));
         assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
@@ -4650,7 +4705,7 @@ mod external_infra {
             .await
             .unwrap();
         assert_eq!(
-            f.land_push_as(&f.owner, None, &push, &parent).await,
+            f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Landed
         );
         let landed = tracer.take();
@@ -5215,7 +5270,6 @@ mod external_infra {
                 f.tenant.community(),
                 &labels_id,
                 f.owner.public_key().as_bytes(),
-                None,
                 !f.state.config.require_relay_membership,
             )
             .await

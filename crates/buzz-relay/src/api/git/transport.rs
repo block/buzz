@@ -82,8 +82,6 @@ pub struct GitAuth {
     pub pubkey: nostr::PublicKey,
     /// Server-resolved tenant bound from the request Host before auth checks.
     pub tenant: TenantContext,
-    /// The Git grant the request carries, verified for `pubkey`.
-    pub grant: Option<buzz_core::governance::GitGrant>,
 }
 
 impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
@@ -243,31 +241,21 @@ impl GitAuth {
                 legacy
             }
         };
-        // One owner, and one grant, per request; see `git_owner`.
-        let (owner, grant) = crate::api::relay_members::git_owner(
-            &pubkey,
-            auth_tag,
-            Some(signed_auth_created_at),
-            token_owner,
-        )
-        .map_err(|refusal| {
-            warn!(pubkey = %pubkey.to_hex(), refusal, "git: auth tag refused");
-            let reason = match refusal {
-                crate::api::relay_members::OWNER_MISMATCH => {
-                    crate::access::AuthReason::OwnerMismatch
-                }
-                _ => crate::access::AuthReason::Restricted,
-            };
-            slot.finish(AuthResult::Denied(reason));
-            denied((StatusCode::FORBIDDEN, refusal).into_response())
-        })?;
+        let owner = token_owner.or_else(|| {
+            crate::api::relay_members::extract_nip_oa_owner(
+                pubkey.as_bytes(),
+                auth_tag,
+                Some(signed_auth_created_at),
+            )
+        });
         #[cfg(test)]
         crate::nip_fi_test_hooks::before_git_membership(tenant.community()).await;
-        match crate::api::relay_members::check_git_membership(
+        match crate::api::relay_members::check_relay_membership(
             state,
             tenant.community(),
             pubkey.as_bytes(),
-            owner,
+            auth_tag,
+            Some(signed_auth_created_at),
             token_owner,
         )
         .await
@@ -358,11 +346,7 @@ impl GitAuth {
         }
 
         slot.finish(AuthResult::Success);
-        Ok(GitAuth {
-            pubkey,
-            tenant,
-            grant,
-        })
+        Ok(GitAuth { pubkey, tenant })
     }
 }
 
@@ -795,7 +779,6 @@ pub(super) async fn authorize_git_read(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
     caller: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     owner_hex: &str,
     repo_name: &str,
     open: bool,
@@ -883,7 +866,6 @@ pub(super) async fn authorize_git_read(
         channel_id,
         &repo,
         &caller.to_bytes(),
-        grant,
         open,
     )
     .await
@@ -913,7 +895,6 @@ pub(super) async fn read_picked<T, F>(
     community: buzz_core::CommunityId,
     repo: &buzz_core::governance::RepoCoordinate,
     caller: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     open: bool,
     door: super::reads::Door,
     mut pick: impl FnMut() -> F,
@@ -931,7 +912,6 @@ where
             community,
             repo,
             &caller.to_bytes(),
-            grant,
             open,
             door,
             Some(&digest),
@@ -1166,7 +1146,6 @@ pub async fn info_refs(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
-        auth.grant.as_ref(),
         &params.owner,
         repo_name,
         !state.config.require_relay_membership,
@@ -1182,7 +1161,6 @@ pub async fn info_refs(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        auth.grant.as_ref(),
         !state.config.require_relay_membership,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(&state, &auth.tenant, &repo),
@@ -1424,7 +1402,6 @@ pub async fn upload_pack(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
-        auth.grant.as_ref(),
         &params.owner,
         repo_name,
         !state.config.require_relay_membership,
@@ -1440,7 +1417,6 @@ pub async fn upload_pack(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        auth.grant.as_ref(),
         !state.config.require_relay_membership,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
@@ -1576,10 +1552,6 @@ pub async fn receive_pack(
             auth.tenant.community().as_uuid().to_string(),
         ),
         ("BUZZ_PUSHER_PUBKEY", pusher_hex.clone()),
-        (
-            "BUZZ_PUSH_GRANT",
-            grant_level(auth.grant.as_ref(), &coordinate).into(),
-        ),
     ];
     hook_env.extend(receive_pack_git_config(hooks_dir));
 
@@ -1603,24 +1575,10 @@ pub async fn receive_pack(
         repo: params.repo.clone(),
         repo_id: repo_name.to_string(),
         pusher: auth.pubkey,
-        grant: auth.grant,
         tenant: auth.tenant,
         repo_handle: repo,
     };
     Ok(finalize_push(&state, ctx).await)
-}
-
-/// The hook receives the grant's repo-scoped level; final land rechecks its
-/// owner and liveness. A member's own role remains independent of this value.
-fn grant_level(
-    grant: Option<&buzz_core::governance::GitGrant>,
-    repo: &buzz_core::governance::RepoCoordinate,
-) -> &'static str {
-    grant
-        .filter(|g| g.allows(repo, buzz_core::governance::GrantAction::Read))
-        .map_or("none", |g| {
-            super::authority::grant_role(g.level.clone()).as_str()
-        })
 }
 
 /// Per-process git configuration for the hydrated receive-pack workspace.
@@ -2175,8 +2133,6 @@ pub(crate) struct PushContext {
     /// `d` exactly.
     pub repo_id: String,
     pub pusher: nostr::PublicKey,
-    /// The Git grant the push carries; the land judges it.
-    pub grant: Option<buzz_core::governance::GitGrant>,
     /// Server-resolved tenant that selected the pointer namespace and owns
     /// any derived kind:30618 event from this push.
     pub tenant: TenantContext,
@@ -2431,7 +2387,6 @@ async fn finalize_push_inner(
             kind: "push",
             repo: &repo,
             actor: &pusher,
-            grant: ctx.grant.as_ref(),
             seen: ctx.parent_state.parent_digest.as_deref(),
             new: prepared.digest(),
             updates: &updates,
@@ -2683,40 +2638,6 @@ mod track_c_tests {
             "{operation} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    /// A grant names the repository, and the URL's `.git` form is the same
-    /// one: the hook reads it as granted, and a grant for another is not.
-    #[test]
-    fn a_push_grant_covers_the_dot_git_url() {
-        use buzz_core::governance::{GitGrant, GrantAction};
-        let owner = "ab".repeat(32);
-        let grant = |name: &str, level| GitGrant {
-            owner: nostr::Keys::generate().public_key(),
-            repo: Some(super::super::land::coordinate(&owner, name)),
-            level,
-            after: None,
-            before: None,
-        };
-        let id = validate_repo_id(&owner, "x.git").unwrap();
-        let url = super::super::land::coordinate(&owner, id);
-        assert_eq!(
-            grant_level(Some(&grant("x", GrantAction::Push)), &url),
-            "member"
-        );
-        assert_eq!(
-            grant_level(Some(&grant("x", GrantAction::Manage)), &url),
-            "admin"
-        );
-        assert_eq!(
-            grant_level(Some(&grant("x", GrantAction::Read)), &url),
-            "guest"
-        );
-        assert_eq!(
-            grant_level(Some(&grant("y", GrantAction::Push)), &url),
-            "none"
-        );
-        assert_eq!(grant_level(None, &url), "none");
     }
 
     /// The URL strips one `.git` and no more: a name that still ends in
@@ -3251,7 +3172,6 @@ mod track_c_tests {
                 repo: "snapshot-limit".into(),
                 repo_id: "snapshot-limit".into(),
                 pusher: Keys::generate().public_key(),
-                grant: None,
                 tenant,
                 repo_handle: hydrated,
             },
@@ -3531,7 +3451,6 @@ mod track_c_tests {
             repo: repo.clone(),
             repo_id: repo,
             pusher,
-            grant: None,
             tenant,
             repo_handle: hydrated,
         }
@@ -4617,34 +4536,18 @@ mod sec005_postgres_tests {
         // Current member: allowed.
         let member = f.member_keys.public_key();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_ok(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_ok(),
             "current member must be allowed to read"
         );
 
         // Never-a-member caller: denied.
         let stranger = Keys::generate().public_key();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &stranger,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &stranger, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_err(),
             "non-member must be denied"
         );
 
@@ -4654,17 +4557,9 @@ mod sec005_postgres_tests {
             .await
             .expect("self-remove");
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_err(),
             "removed member must be denied"
         );
 
@@ -4672,17 +4567,9 @@ mod sec005_postgres_tests {
         // member and must be denied too.
         let owner = f.owner_keys.public_key();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &owner,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &owner, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_err(),
             "repo owner outside the channel must be denied (no owner bypass)"
         );
     }
@@ -4695,16 +4582,7 @@ mod sec005_postgres_tests {
         let f = setup_repo(Binding::Missing).await;
         let member = f.member_keys.public_key();
         let (status, body) = denial_parts(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await,
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true).await,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -4721,16 +4599,7 @@ mod sec005_postgres_tests {
         let g = setup_repo(Binding::Malformed).await;
         let g_owner = g.owner_keys.public_key();
         let (status, body) = denial_parts(
-            authorize_git_read(
-                &g.db,
-                g.community,
-                &g_owner,
-                None,
-                &g.owner_hex,
-                &g.repo,
-                true,
-            )
-            .await,
+            authorize_git_read(&g.db, g.community, &g_owner, &g.owner_hex, &g.repo, true).await,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -4747,16 +4616,7 @@ mod sec005_postgres_tests {
         let u = setup_repo(Binding::UnknownChannel).await;
         let u_owner = u.owner_keys.public_key();
         let (status, body) = denial_parts(
-            authorize_git_read(
-                &u.db,
-                u.community,
-                &u_owner,
-                None,
-                &u.owner_hex,
-                &u.repo,
-                true,
-            )
-            .await,
+            authorize_git_read(&u.db, u.community, &u_owner, &u.owner_hex, &u.repo, true).await,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -4771,7 +4631,6 @@ mod sec005_postgres_tests {
                 &f.db,
                 f.community,
                 &member,
-                None,
                 &f.owner_hex,
                 "no-such-repo",
                 true,
@@ -4788,33 +4647,17 @@ mod sec005_postgres_tests {
         // Owner-mismatch: URL owner differs from announcement author → deny.
         let impostor_hex = Keys::generate().public_key().to_hex();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &impostor_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &member, &impostor_hex, &f.repo, true,)
+                .await
+                .is_err(),
             "URL owner that never announced this repo must deny"
         );
 
         // Invalid owner hex in URL → deny (never panics).
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                "zz-not-hex",
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &member, "zz-not-hex", &f.repo, true,)
+                .await
+                .is_err(),
             "malformed owner hex must deny"
         );
     }
@@ -4830,17 +4673,9 @@ mod sec005_postgres_tests {
         let f = setup_repo(Binding::Missing).await;
         let author = f.owner_keys.public_key();
 
-        let response = authorize_git_read(
-            &f.db,
-            f.community,
-            &author,
-            None,
-            &f.owner_hex,
-            &f.repo,
-            true,
-        )
-        .await
-        .expect_err("unbound repo must still deny its author");
+        let response = authorize_git_read(&f.db, f.community, &author, &f.owner_hex, &f.repo, true)
+            .await
+            .expect_err("unbound repo must still deny its author");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         // Guard against a future "tidy" into Json(...) or a custom
         // IntoResponse: git prints `remote:` lines only for text/plain
@@ -4868,16 +4703,7 @@ mod sec005_postgres_tests {
         // who is not the author still gets the generic body.
         let member = f.member_keys.public_key();
         let (_, body) = denial_parts(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await,
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true).await,
         )
         .await;
         assert_eq!(body, GENERIC_DENIAL, "remediation is author-only");
@@ -4894,17 +4720,9 @@ mod sec005_postgres_tests {
 
         let member = f.member_keys.public_key();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_ok(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_ok(),
             "precondition: member allowed while announcement is live"
         );
 
@@ -4924,17 +4742,9 @@ mod sec005_postgres_tests {
         assert!(deleted, "precondition: a live announcement row was deleted");
 
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_err(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_err(),
             "deleted announcement must deny reads even for channel members"
         );
     }
@@ -4948,17 +4758,9 @@ mod sec005_postgres_tests {
         let f = setup_repo(Binding::Channel).await;
         let member = f.member_keys.public_key();
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_ok(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_ok(),
             "precondition: the pinned channel's member reads"
         );
 
@@ -4987,7 +4789,6 @@ mod sec005_postgres_tests {
                 &f.db,
                 f.community,
                 &outsider.public_key(),
-                None,
                 &f.owner_hex,
                 &f.repo,
                 true,
@@ -4997,17 +4798,9 @@ mod sec005_postgres_tests {
             "a re-announcement must not hand the repo to another channel"
         );
         assert!(
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-            .await
-            .is_ok(),
+            authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
+                .await
+                .is_ok(),
             "a re-announcement must not lock the pinned channel out"
         );
     }
@@ -5039,17 +4832,8 @@ mod sec005_postgres_tests {
         for binding in [Binding::Missing, Binding::Malformed] {
             let f = setup_repo(binding).await;
             let member = f.member_keys.public_key();
-            let read = || {
-                authorize_git_read(
-                    &f.db,
-                    f.community,
-                    &member,
-                    None,
-                    &f.owner_hex,
-                    &f.repo,
-                    true,
-                )
-            };
+            let read =
+                || authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true);
             assert!(read().await.is_err(), "nothing pinned, nothing read");
             reannounce(&f, f.channel, 5).await;
             assert!(read().await.is_ok(), "the first valid tag pins");
@@ -5063,17 +4847,7 @@ mod sec005_postgres_tests {
     async fn read_gate_pin_survives_delete_and_reannounce() {
         let f = setup_repo(Binding::Channel).await;
         let member = f.member_keys.public_key();
-        let read = || {
-            authorize_git_read(
-                &f.db,
-                f.community,
-                &member,
-                None,
-                &f.owner_hex,
-                &f.repo,
-                true,
-            )
-        };
+        let read = || authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true);
         assert!(
             read().await.is_ok(),
             "precondition: pinned by the first read"

@@ -12,7 +12,6 @@ pub(super) async fn query(
     state: &AppState,
     tenant: &TenantContext,
     actor: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     filters: &[Value],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let invalid = || {
@@ -46,15 +45,15 @@ pub(super) async fn query(
     let open = !state.config.require_relay_membership;
     let head = match id.repo() {
         Some(repo) => {
-            read_state(state, tenant, repo, actor, grant, async |tx| {
-                let head = buzz_db::governance::read_head(tx, &id, actor.as_bytes(), grant, open);
+            read_state(state, tenant, repo, actor, async |tx| {
+                let head = buzz_db::governance::read_head(tx, &id, actor.as_bytes(), open);
                 head.await.map_err(denied)
             })
             .await?
         }
         None => state
             .db
-            .governance_head(tenant.community(), &id, actor.as_bytes(), grant, open)
+            .governance_head(tenant.community(), &id, actor.as_bytes(), open)
             .await
             .map_err(denied)?,
     };
@@ -74,7 +73,6 @@ pub(super) async fn read_state<T>(
     tenant: &TenantContext,
     repo: &buzz_core::governance::RepoCoordinate,
     actor: &nostr::PublicKey,
-    grant: Option<&buzz_core::governance::GitGrant>,
     select: impl AsyncFnOnce(&mut buzz_db::AdmittedTx) -> Result<T, (StatusCode, Json<Value>)>,
 ) -> Result<T, (StatusCode, Json<Value>)> {
     use crate::api::git::reads;
@@ -91,7 +89,7 @@ pub(super) async fn read_state<T>(
         .await
         .map_err(|e| unavailable(&e))?;
     let open = !state.config.require_relay_membership;
-    let decided = reads::decide_in(&mut tx, repo, actor.as_bytes(), grant, open, None)
+    let decided = reads::decide_in(&mut tx, repo, actor.as_bytes(), open, None)
         .await
         .map_err(|e| unavailable(&e))?;
     if decided != reads::Decision::Shown {

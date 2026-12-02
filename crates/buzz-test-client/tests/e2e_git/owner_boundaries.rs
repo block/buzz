@@ -16,7 +16,10 @@
 //! as membership_or_grant):
 //! `cargo test -p buzz-test-client --test e2e_git git_owner_boundaries -- --ignored --nocapture`.
 
-use buzz_core::governance::{command_builder, Evidence, EvidenceBody, ExpectedHead};
+use buzz_core::governance::{
+    command_builder, grant_command_builder, Evidence, EvidenceBody, ExpectedHead, GrantAction,
+    GrantScope,
+};
 use buzz_test_client::BuzzTestClient;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp, ToBech32};
 
@@ -58,15 +61,27 @@ fn auth_tag(owner: &Keys, agent: &Keys) -> Tag {
     Tag::parse(serde_json::from_str::<Vec<String>>(&json).unwrap()).unwrap()
 }
 
-fn grant_tag(owner: &Keys, agent: &Keys, coordinate: &str, level: &str) -> Tag {
+/// Record a grant from `owner` to `agent` over the owner's connection.
+async fn grant(
+    client: &mut BuzzTestClient,
+    community: uuid::Uuid,
+    owner: &Keys,
+    agent: &Keys,
+    repo: &str,
+    level: GrantAction,
+) {
     let until = Timestamp::now().as_secs() + 1_800;
-    let json = buzz_sdk::nip_oa::compute_git_grant(
-        owner,
+    let event = grant_command_builder(
+        community,
+        &GrantScope::Repo(repo.parse().unwrap()),
         &agent.public_key(),
-        &format!("repo={coordinate}&git={level}&created_at<{until}"),
+        level,
+        Some(until),
     )
+    .unwrap()
+    .sign_with_keys(owner)
     .unwrap();
-    Tag::parse(serde_json::from_str::<Vec<String>>(&json).unwrap()).unwrap()
+    submit(client, event).await.expect("record grant");
 }
 
 fn bind(
@@ -75,7 +90,6 @@ fn bind(
     next: &str,
     prev: &ExpectedHead,
     signer: &Keys,
-    tag: Option<Tag>,
 ) -> nostr::Event {
     let body = serde_json::json!({"version":1,"body":{"type":"bind","channel":next}}).to_string();
     let builder = command_builder(
@@ -85,7 +99,7 @@ fn bind(
         &body,
     )
     .unwrap();
-    builder.tags(tag).sign_with_keys(signer).unwrap()
+    builder.sign_with_keys(signer).unwrap()
 }
 
 async fn pinned(pool: &sqlx::PgPool, community: uuid::Uuid, name: &str) -> Option<uuid::Uuid> {
@@ -306,18 +320,20 @@ async fn git_owner_boundaries() {
     // admins neither. The source may use the grant; the destination must not.
     // The control uses a second repo so the cases cannot see each other.
     let mut mc = BuzzTestClient::connect(&ws, &manager).await.unwrap();
-    let manage = |coordinate: &str| Some(grant_tag(&owner, &manager, coordinate, "manage"));
+    let mut oc = BuzzTestClient::connect(&ws, &owner).await.unwrap();
+    grant(
+        &mut oc,
+        community,
+        &owner,
+        &manager,
+        &repo,
+        GrantAction::Manage,
+    )
+    .await;
     let before = pinned(&pool, community, &name).await;
     let refused = submit(
         &mut mc,
-        bind(
-            community,
-            &repo,
-            &ch2,
-            &ExpectedHead::Absent,
-            &manager,
-            manage(&coordinate),
-        ),
+        bind(community, &repo, &ch2, &ExpectedHead::Absent, &manager),
     )
     .await;
     let after = pinned(&pool, community, &name).await;
@@ -329,6 +345,15 @@ async fn git_owner_boundaries() {
     let (other, _, _, _) = announce(&root, &ch1, temp.path()).await;
     let other_coordinate = format!("{root_hex}:{other}");
     let other_repo = format!("30617:{other_coordinate}");
+    grant(
+        &mut oc,
+        community,
+        &owner,
+        &manager,
+        &other_repo,
+        GrantAction::Manage,
+    )
+    .await;
     submit(&mut rc, signed(&root, 9000, add(&ch2, &manager, "admin")))
         .await
         .unwrap();
@@ -340,7 +365,6 @@ async fn git_owner_boundaries() {
             &ch2,
             &ExpectedHead::Absent,
             &manager,
-            manage(&other_coordinate),
         ),
     )
     .await;

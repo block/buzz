@@ -151,5 +151,8 @@ pub mod governance;
 /// Git approval and check evidence.
 pub mod git_evidence;
 
+/// Git grants an owner issues its agents, held by the community.
+pub mod git_grants;
+
 /// Authorized Git decision receipt pages.
 pub mod git_receipts;

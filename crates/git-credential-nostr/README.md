@@ -43,18 +43,21 @@ git clone https://relay.example.com/git/owner/repo.git
 An agent proves its owner with a NIP-OA tag that the helper signs into each
 request. It reads the tag from `$BUZZ_AUTH_TAG`, else from git config
 `nostr.authtag`. An agent in the repo's channel needs nothing more: its own
-role there decides. An agent outside it can act under a Git grant from its
-owner, a tag naming the repo and level, capped by the owner's own role in the
-repo's channel. The owner mints one with `buzz repos grant`, signing with the
-owner's key, and the agent passes it to the command it is for:
+role there decides. An agent outside it can act under a grant its recorded
+owner stores in the community, naming one repo or every repo, a level, and
+optionally an end time. A grant never exceeds the owner's current role in the
+repo's channel:
 
 ```bash
-BUZZ_AUTH_TAG="$(buzz repos grant --agent <agent-hex> --repo 30617:<owner-hex>:<repo> --git push --for 2h)" \
-  git push origin feature
+buzz repos grant --agent <agent-hex> --repo 30617:<owner-hex>:<repo> --git push --for 2h
+git push origin feature
 ```
 
-A grant is good only for the window it states. To stop it early, an admin
-bans the agent's key; a ban on the owner stops it too.
+`buzz repos grants --repo <coordinate>` lists the live grants that reach a
+repo, and `buzz repos revoke --repo <coordinate> --grant <id>` ends one on the
+next request. The issuer can revoke any grant they made; a repo admin can
+revoke grants on that repo, and a community admin can revoke `--all` grants.
+A ban on the agent or its owner stops it too.
 
 ## How It Works
 

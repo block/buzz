@@ -2,8 +2,10 @@
 
 mod document;
 mod evidence;
+mod grant;
 pub use document::*;
 pub use evidence::{Evidence, EvidenceBody};
+pub use grant::{grant_command_builder, revoke_command_builder, GrantCommand, GrantOp, GrantScope};
 
 use crate::kind::KIND_GOVERNANCE_COMMAND;
 use nostr::{Event, EventBuilder, Kind, Tag};
@@ -106,37 +108,6 @@ impl std::fmt::Display for DocumentId {
             Self::Rules(r) => write!(f, "rules:{r}"),
             Self::Bind(r) => write!(f, "bind:{r}"),
         }
-    }
-}
-
-/// The Git authority an owner signed for an agent in a NIP-OA Git grant: one
-/// repository or all of them, up to one level, within an optional window.
-/// Its fields are public: callers build one only from
-/// `buzz_sdk::nip_oa::verify_git_grant`, a convention the type does not enforce.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitGrant {
-    /// The owner who signed it.
-    pub owner: nostr::PublicKey,
-    /// The repository, or `None` for every repository (`repo=*`).
-    pub repo: Option<RepoCoordinate>,
-    /// The highest action allowed; each level includes the ones below it.
-    pub level: GrantAction,
-    /// `created_at>` bound, if signed.
-    pub after: Option<u64>,
-    /// `created_at<` bound, if signed.
-    pub before: Option<u64>,
-}
-
-impl GitGrant {
-    /// Whether this grant covers `action` on `repo`.
-    pub fn allows(&self, repo: &RepoCoordinate, action: GrantAction) -> bool {
-        self.repo.as_ref().is_none_or(|r| r == repo) && action <= self.level
-    }
-
-    /// The signed window `before - after` in seconds, when both are bounded
-    /// and it is not empty.
-    pub fn window(&self) -> Option<u64> {
-        self.before?.checked_sub(self.after?).filter(|w| *w > 0)
     }
 }
 

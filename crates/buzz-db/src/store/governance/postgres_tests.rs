@@ -92,18 +92,53 @@ impl Fixture {
         }
     }
 
-    fn grant(&self, level: GrantAction) -> GitGrant {
-        let now = Timestamp::now().as_secs();
-        GitGrant {
-            owner: self.owner.public_key(),
-            repo: Some(self.repo.clone()),
-            level,
-            after: Some(now - 10),
-            before: Some(now + 600),
-        }
+    /// Record a grant from `issuer` to the agent, as an accepted command
+    /// would, lapsing `expires_in` seconds from now (negative: already
+    /// lapsed; `None`: never). Returns when it lapses.
+    async fn give(
+        &self,
+        issuer: &Keys,
+        level: &str,
+        repo: Option<&RepoCoordinate>,
+        expires_in: Option<i64>,
+    ) -> Option<i64> {
+        sqlx::query_scalar(
+            "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
+             repo_owner, repo_id, level, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() - interval '20 seconds', \
+             clock_timestamp() + make_interval(secs => $8::bigint)) \
+             RETURNING floor(extract(epoch from expires_at))::bigint",
+        )
+        .bind(self.community.as_uuid())
+        .bind(hex::encode(Keys::generate().public_key().to_bytes()))
+        .bind(issuer.public_key().as_bytes())
+        .bind(self.agent.public_key().as_bytes())
+        .bind(repo.map(|r| &r.owner))
+        .bind(repo.map(|r| &r.name))
+        .bind(level)
+        .bind(expires_in)
+        .fetch_one(self.db.pool())
+        .await
+        .expect("grant")
     }
 
-    async fn check(&self, grant: Option<&GitGrant>, read: bool, manage: bool) {
+    /// Give the agent exactly this one grant from its owner.
+    async fn only(&self, level: &str, repo: Option<&RepoCoordinate>, expires_in: i64) -> i64 {
+        self.clear().await;
+        self.give(&self.owner, level, repo, Some(expires_in))
+            .await
+            .expect("bounded")
+    }
+
+    async fn clear(&self) {
+        sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
+            .bind(self.community.as_uuid())
+            .execute(self.db.pool())
+            .await
+            .expect("clear grants");
+    }
+
+    async fn check(&self, read: bool, manage: bool, why: &str) {
         let mut tx = self
             .db
             .begin_event_write_transaction(self.community)
@@ -111,17 +146,11 @@ impl Fixture {
             .expect("tx");
         let id = DocumentId::Rules(self.repo.clone());
         assert_eq!(
-            authorize_read(
-                &mut tx,
-                &id,
-                self.agent.public_key().as_bytes(),
-                grant,
-                true
-            )
-            .await
-            .is_ok(),
+            authorize_read(&mut tx, &id, self.agent.public_key().as_bytes(), true)
+                .await
+                .is_ok(),
             read,
-            "read {grant:?}"
+            "read: {why}"
         );
         assert_eq!(
             repo_admin(
@@ -129,13 +158,13 @@ impl Fixture {
                 &self.repo,
                 self.agent.public_key().as_bytes(),
                 self.channel,
-                grant,
+                true,
                 true,
             )
             .await
             .expect("admin"),
             manage,
-            "manage {grant:?}"
+            "manage: {why}"
         );
         tx.rollback().await.expect("rollback");
     }
@@ -147,7 +176,6 @@ impl Fixture {
                 self.community,
                 &DocumentId::Rules(self.repo.clone()),
                 self.agent.public_key().as_bytes(),
-                None,
                 open,
             )
             .await
@@ -158,7 +186,6 @@ impl Fixture {
                 self.community,
                 &self.repo,
                 self.agent.public_key().as_bytes(),
-                None,
                 None,
                 10,
                 open,
@@ -194,7 +221,7 @@ impl Fixture {
             fence_authority_write(&mut tx, &id).await.expect("fence");
             writes.push(
                 self.db
-                    .prepare_governance_command(&mut tx, &event, None, &self.owner, open)
+                    .prepare_governance_command(&mut tx, &event, &self.owner, open)
                     .await
                     .is_ok(),
             );
@@ -203,7 +230,7 @@ impl Fixture {
         [read, receipts, writes[0], writes[1]]
     }
 
-    async fn prepare(&self, grant: Option<&GitGrant>, bind: bool) -> Result<Prepared> {
+    async fn prepare(&self, bind: bool) -> Result<Prepared> {
         let (id, body) = if bind {
             (
                 DocumentId::Bind(self.repo.clone()),
@@ -233,7 +260,7 @@ impl Fixture {
         fence_authority_write(&mut tx, &id).await.expect("fence");
         let prepared = self
             .db
-            .prepare_governance_command(&mut tx, &event, grant, &self.owner, true)
+            .prepare_governance_command(&mut tx, &event, &self.owner, true)
             .await;
         tx.rollback().await.expect("rollback");
         prepared
@@ -252,61 +279,67 @@ async fn membership_and_delegation_independently_authorize_repo_documents() {
         (Some("admin"), true, true),
     ] {
         f.role(f.channel, &f.agent, role).await;
-        f.check(None, read, manage).await;
+        f.check(read, manage, &format!("own {role:?}")).await;
     }
-    let manage = f.grant(GrantAction::Manage);
-    let read = f.grant(GrantAction::Read);
-    let mut expired = manage.clone();
-    expired.before = Some(Timestamp::now().as_secs() - 1);
-    let mut wrong_repo = manage.clone();
-    wrong_repo.repo.as_mut().expect("repo").name = "elsewhere".into();
-    // A narrower, expired or unrelated grant cannot revoke independent admin.
-    for grant in [&read, &expired, &wrong_repo] {
-        f.check(Some(grant), true, true).await;
-        assert_eq!(
-            f.prepare(Some(grant), false)
-                .await
-                .expect("rules")
-                .valid_until,
-            None
-        );
+    let repo = f.repo.clone();
+    let elsewhere = RepoCoordinate {
+        name: "elsewhere".into(),
+        ..repo.clone()
+    };
+    // A narrower, lapsed or unrelated grant cannot revoke independent admin.
+    for (level, scope, expires_in) in [
+        ("read", Some(&repo), 600),
+        ("manage", Some(&repo), -1),
+        ("manage", Some(&elsewhere), 600),
+    ] {
+        f.only(level, scope, expires_in).await;
+        f.check(true, true, level).await;
+        assert_eq!(f.prepare(false).await.expect("rules").valid_until, None);
     }
     // Removing membership leaves only delegation, capped by the owner.
     f.role(f.channel, &f.agent, None).await;
-    f.check(Some(&manage), false, false).await;
+    let manage = f.only("manage", Some(&repo), 600).await;
+    f.check(false, false, "owner absent").await;
     f.role(f.channel, &f.owner, Some("guest")).await;
-    f.check(Some(&manage), true, false).await;
+    f.check(true, false, "owner guest").await;
     f.role(f.channel, &f.owner, Some("admin")).await;
-    f.check(Some(&read), true, false).await;
-    f.check(Some(&f.grant(GrantAction::Push)), true, false)
-        .await;
-    f.check(Some(&manage), true, true).await;
+    f.only("read", Some(&repo), 600).await;
+    f.check(true, false, "read grant").await;
+    f.only("push", Some(&repo), 600).await;
+    f.check(true, false, "push grant").await;
+    f.only("manage", Some(&repo), 600).await;
+    f.check(true, true, "manage grant").await;
     assert_eq!(
-        f.prepare(Some(&manage), false)
-            .await
-            .expect("delegated rules")
-            .valid_until,
-        manage.before.map(|at| at as i64)
+        f.prepare(false).await.expect("delegated rules").valid_until,
+        Some(manage)
     );
-    for grant in [&expired, &wrong_repo] {
-        f.check(Some(grant), false, false).await;
+    for (scope, expires_in) in [(Some(&repo), -1), (Some(&elsewhere), 600)] {
+        f.only("manage", scope, expires_in).await;
+        f.check(false, false, "lapsed or elsewhere").await;
     }
-    let mut wrong_owner = manage.clone();
-    wrong_owner.owner = Keys::generate().public_key();
-    f.check(Some(&wrong_owner), false, false).await;
+    // Only the recorded owner's grants count.
+    f.clear().await;
+    f.give(&Keys::generate(), "manage", Some(&repo), Some(600))
+        .await;
+    f.check(false, false, "another issuer").await;
+    // An unbounded grant counts while the community sets no lifetime cap.
+    f.clear().await;
+    f.give(&f.owner, "manage", Some(&repo), None).await;
+    f.check(true, true, "unbounded").await;
+    assert_eq!(f.prepare(false).await.expect("unbounded").valid_until, None);
     // A wildcard still needs the recorded owner's channel role.
-    let mut wildcard = manage.clone();
-    wildcard.repo = None;
-    f.check(Some(&wildcard), true, true).await;
+    f.only("manage", None, 600).await;
+    f.check(true, true, "wildcard").await;
     f.role(f.channel, &f.owner, None).await;
-    f.check(Some(&wildcard), false, false).await;
+    f.check(false, false, "wildcard, owner absent").await;
 
     // Owner bans override both routes, including the agent's independent role.
+    f.role(f.channel, &f.owner, Some("admin")).await;
     f.role(f.channel, &f.agent, Some("admin")).await;
     sqlx::query("INSERT INTO community_bans (community_id,pubkey,banned,actor_pubkey) VALUES ($1,$2,true,$2)")
         .bind(f.community.as_uuid()).bind(f.owner.public_key().as_bytes())
         .execute(f.db.pool()).await.expect("ban");
-    f.check(Some(&manage), false, false).await;
+    f.check(false, false, "owner banned").await;
 }
 
 #[tokio::test]
@@ -315,39 +348,36 @@ async fn rebind_requires_direct_destination_admin_and_allows_delegated_source_ad
     let f = Fixture::new().await;
     f.role(f.channel, &f.agent, Some("admin")).await;
     f.role(f.next, &f.owner, Some("admin")).await;
-    let manage = f.grant(GrantAction::Manage);
-    let mut wildcard = manage.clone();
-    wildcard.repo = None;
-    for grant in [&manage, &wildcard] {
+    let repo = f.repo.clone();
+    for scope in [Some(&repo), None] {
+        f.only("manage", scope, 600).await;
         assert!(
-            matches!(
-                f.prepare(Some(grant), true).await,
-                Err(DbError::AccessDenied(_))
-            ),
-            "destination admin must be held directly with {grant:?}"
+            matches!(f.prepare(true).await, Err(DbError::AccessDenied(_))),
+            "destination admin must be held directly with {scope:?}"
         );
     }
 
+    f.clear().await;
     f.role(f.channel, &f.agent, None).await;
     f.role(f.channel, &f.owner, Some("admin")).await;
     f.role(f.next, &f.agent, Some("admin")).await;
     assert!(matches!(
-        f.prepare(None, true).await,
+        f.prepare(true).await,
         Err(DbError::AccessDenied(_))
     ));
+    let manage = f.only("manage", Some(&repo), 600).await;
     assert_eq!(
-        f.prepare(Some(&manage), true)
+        f.prepare(true)
             .await
             .expect("delegated source with direct destination")
             .valid_until,
-        manage.before.map(|at| at as i64)
+        Some(manage)
     );
 
     f.role(f.channel, &f.agent, Some("admin")).await;
-    let mut expired = manage;
-    expired.before = Some(Timestamp::now().as_secs() - 1);
+    f.only("manage", Some(&repo), -1).await;
     assert_eq!(
-        f.prepare(Some(&expired), true)
+        f.prepare(true)
             .await
             .expect("direct admin of both channels")
             .valid_until,

@@ -115,6 +115,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "community_nip_fi_issuers",
     "event_mentions",
     "events",
+    "git_grants",
     "git_repo_names",
     "join_policy_acceptances",
     "media_uploaders",
@@ -239,6 +240,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "artifact_revisions",
     "events",
     "parameterized_event_watermarks",
+    "git_grants",
     "git_repo_names",
     "archived_identities",
     "audit_log",
@@ -10674,6 +10676,61 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 0);
         assert_eq!(backfill(community).await, 0);
         assert_eq!(backfill(bystander).await, 1);
+    }
+
+    /// Once a community is fenced for deletion it takes no new grant, and
+    /// the purge removes its grants and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn git_grants_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id;
+        let grant = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, \
+                     agent_pubkey, level, created_at) VALUES ($1, $2, $3, $4, 'push', now())",
+                )
+                .bind(owner.as_uuid())
+                .bind(Uuid::new_v4().simple().to_string())
+                .bind([1u8; 32].as_slice())
+                .bind([2u8; 32].as_slice())
+                .execute(&pool)
+                .await
+                .expect("grant")
+            }
+        };
+        let grants = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM git_grants WHERE community_id = $1",
+                )
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count grants")
+            }
+        };
+        for owner in [community, bystander] {
+            grant(owner).await;
+        }
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(
+            db.begin_event_write_transaction(community).await.is_err(),
+            "a fenced community admits no grant command"
+        );
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("git_grants"), Some(&1));
+        assert_eq!(grants(community).await, 0);
+        assert_eq!(grants(bystander).await, 1);
     }
 
     /// Approve, claim, fence, drain and remove bindings, leaving the request

@@ -1,18 +1,11 @@
-use crate::{client::BuzzClient, credentials::Credentials, error::CliError, RepoGrantArgs};
-use buzz_core::governance::RepoCoordinate;
+use crate::{client::BuzzClient, error::CliError, RepoGrantArgs, RepoRevokeArgs};
+use buzz_core::governance::{
+    grant_command_builder, revoke_command_builder, GrantAction, GrantScope, RepoCoordinate,
+};
 use nostr::{PublicKey, Timestamp};
 
-pub(super) fn grant(args: RepoGrantArgs, client: &BuzzClient) -> Result<(), CliError> {
-    println!(
-        "{}",
-        mint(&args, client.credentials(), Timestamp::now().as_secs())?
-    );
-    Ok(())
-}
-
-fn duration_seconds(value: &str) -> Result<u64, CliError> {
-    let bad =
-        || CliError::Usage("--for must be a positive duration such as 30m, 2h, 7d or 1w".into());
+fn parse_duration_seconds(value: &str) -> Result<u64, CliError> {
+    let bad = || CliError::Usage("--for must be a positive duration such as 30m, 2h, or 7d".into());
     if !value.is_ascii() {
         return Err(bad());
     }
@@ -36,168 +29,89 @@ fn duration_seconds(value: &str) -> Result<u64, CliError> {
         .ok_or_else(bad)
 }
 
-fn mint(args: &RepoGrantArgs, credentials: &Credentials, now: u64) -> Result<String, CliError> {
-    let agent = PublicKey::from_hex(&args.agent).map_err(|_| {
+fn parse_level(s: &str) -> Result<GrantAction, CliError> {
+    match s {
+        "read" => Ok(GrantAction::Read),
+        "push" => Ok(GrantAction::Push),
+        "manage" => Ok(GrantAction::Manage),
+        _ => Err(CliError::Usage(
+            "--git must be read, push, or manage".into(),
+        )),
+    }
+}
+
+fn parse_agent(hex: &str) -> Result<PublicKey, CliError> {
+    let key = PublicKey::from_hex(hex).map_err(|_| {
         CliError::Usage("--agent must be a lowercase hexadecimal public key".into())
     })?;
-    if agent.to_hex() != args.agent {
+    if key.to_hex() != hex {
         return Err(CliError::Usage(
             "--agent must be a lowercase hexadecimal public key".into(),
         ));
     }
-    let scope = match (&args.repo, args.all) {
-        (Some(repo), false) => {
-            let repo: RepoCoordinate = repo.parse().map_err(CliError::Usage)?;
-            format!("{}:{}", repo.owner, repo.name)
-        }
-        (None, true) => "*".into(),
-        _ => {
-            return Err(CliError::Usage(
-                "choose exactly one of --repo or --all".into(),
-            ))
-        }
-    };
-    let mut conditions = format!("repo={scope}&git={}", args.git);
-    if let Some(duration) = &args.duration {
-        let seconds = duration_seconds(duration)?;
-        let from = now.saturating_sub(60);
-        let until = from
-            .checked_add(seconds)
-            .filter(|t| *t <= u32::MAX as u64)
-            .ok_or_else(|| CliError::Usage("--for exceeds the NIP-OA timestamp range".into()))?;
-        if until <= now {
-            return Err(CliError::Usage(
-                "--for must exceed 60s to leave a usable lifetime after clock skew".into(),
-            ));
-        }
-        conditions.push_str(&format!("&created_at>{from}&created_at<{until}"));
-    }
-    credentials.compute_git_grant(&agent, &conditions)
+    Ok(key)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Cli, Cmd, ReposCmd};
-    use clap::Parser;
-    use nostr::Keys;
-
-    #[test]
-    fn cli_grants_round_trip_through_sdk() {
-        let owner = Keys::generate();
-        let agent = Keys::generate().public_key();
-        let credentials = Credentials::from_keys(owner.clone());
-        let repo = format!("30617:{}:example", owner.public_key().to_hex());
-        for (scope, value, level, duration) in [
-            ("--repo", Some(repo.as_str()), "read", Some("7d")),
-            ("--all", None, "push", None),
-            ("--all", None, "manage", Some("2h")),
-        ] {
-            let agent_hex = agent.to_hex();
-            let mut argv = vec![
-                "buzz", "repos", "grant", "--agent", &agent_hex, "--git", level, scope,
-            ];
-            if let Some(value) = value {
-                argv.push(value);
-            }
-            if let Some(duration) = duration {
-                argv.extend(["--for", duration]);
-            }
-            let cli = Cli::try_parse_from(argv).unwrap();
-            let Cmd::Repos(ReposCmd::Grant(args)) = cli.command else {
-                panic!("grant command");
-            };
-            let json = mint(&args, &credentials, 1_800_000_000).unwrap();
-            assert!(buzz_sdk::nip_oa::verify_git_grant(&json, &agent, 1_800_000_000).is_ok());
-            assert!(buzz_sdk::nip_oa::verify_auth_tag(&json, &agent).is_err());
-            assert!(buzz_sdk::nip_oa::verify_git_grant(
-                &json,
-                &Keys::generate().public_key(),
-                1_800_000_000
-            )
-            .is_err());
-            let tag: Vec<String> = serde_json::from_str(&json).unwrap();
-            assert_eq!(tag[1], owner.public_key().to_hex());
-            let expected_scope = value
-                .map(|r| r.strip_prefix("30617:").unwrap())
-                .unwrap_or("*");
-            let suffix = match duration {
-                Some("7d") => "&created_at>1799999940&created_at<1800604740",
-                Some("2h") => "&created_at>1799999940&created_at<1800007140",
-                None => "",
-                _ => unreachable!(),
-            };
-            assert_eq!(tag[2], format!("repo={expected_scope}&git={level}{suffix}"));
-        }
+fn scope(repo: Option<String>, all: bool) -> Result<GrantScope, CliError> {
+    match (repo, all) {
+        (Some(repo), false) => Ok(GrantScope::Repo(repo.parse().map_err(CliError::Usage)?)),
+        (None, true) => Ok(GrantScope::Community),
+        _ => Err(CliError::Usage(
+            "pass exactly one of --repo or --all".into(),
+        )),
     }
+}
 
-    #[test]
-    fn grant_flags_require_one_scope_and_one_level() {
-        let key = Keys::generate().public_key().to_hex();
-        for tail in [
-            vec!["--git", "read"],
-            vec!["--all"],
-            vec!["--all", "--git", "admin"],
-            vec!["--all", "--repo", "30617:owner:repo", "--git", "read"],
-            vec!["--all", "--git", "read", "set", "--file", "grant.json"],
-        ] {
-            let mut argv = vec!["buzz", "repos", "grant", "--agent", &key];
-            argv.extend(tail);
-            assert!(Cli::try_parse_from(argv).is_err());
-        }
-    }
+async fn submit(
+    builder: nostr::EventBuilder,
+    client: &BuzzClient,
+    refused: &str,
+) -> Result<(), CliError> {
+    let event = client.sign_event(builder).await?;
+    let result = client.submit_event(event).await?;
+    println!("{}", super::parse_write_response(&result, refused)?);
+    Ok(())
+}
 
-    #[test]
-    fn unsupported_signer_returns_an_error() {
-        let keys = Keys::generate();
-        let credentials =
-            Credentials::from_signer(std::sync::Arc::new(keys.clone()), keys.public_key());
-        let error = credentials
-            .compute_git_grant(&Keys::generate().public_key(), "repo=*&git=read")
-            .unwrap_err();
-        assert!(error.to_string().contains("this signer does not support"));
-    }
+pub(super) async fn grant(args: RepoGrantArgs, client: &BuzzClient) -> Result<(), CliError> {
+    let scope = scope(args.repo, args.all)?;
+    let agent = parse_agent(&args.agent)?;
+    let level = parse_level(&args.git)?;
+    let expires_at = args
+        .duration
+        .as_deref()
+        .map(|d| {
+            Timestamp::now()
+                .as_secs()
+                .checked_add(parse_duration_seconds(d)?)
+                .ok_or_else(|| CliError::Usage("--for overflows Unix timestamp".into()))
+        })
+        .transpose()?;
+    let community = super::governance::community_id(client).await?;
+    let builder = grant_command_builder(community, &scope, &agent, level, expires_at)
+        .map_err(CliError::Usage)?;
+    submit(builder, client, "grant rejected").await
+}
 
-    #[test]
-    fn invalid_grants_do_not_mint() {
-        let keys = Keys::generate();
-        let credentials = Credentials::from_keys(keys.clone());
-        let mut args = RepoGrantArgs {
-            repo: None,
-            all: true,
-            agent: Keys::generate().public_key().to_hex(),
-            git: "read".into(),
-            duration: None,
-        };
-        for duration in [
-            "",
-            "0s",
-            "1s",
-            "60s",
-            "-1h",
-            "1",
-            "1.5h",
-            "1h2m",
-            "18446744073709551615w",
-            "💥",
-        ] {
-            args.duration = Some(duration.into());
-            assert!(
-                mint(&args, &credentials, 1_800_000_000).is_err(),
-                "{duration}"
-            );
-        }
-        args.duration = Some("61s".into());
-        assert!(mint(&args, &credentials, u32::MAX as u64).is_err());
-        args.duration = None;
-        args.agent = keys.public_key().to_hex();
-        assert!(mint(&args, &credentials, 1_800_000_000).is_err());
-        args.agent = Keys::generate().public_key().to_hex();
-        args.repo = Some(format!(
-            "30617:{}:bad&git=manage",
-            keys.public_key().to_hex()
+pub(super) async fn revoke(args: RepoRevokeArgs, client: &BuzzClient) -> Result<(), CliError> {
+    let scope = scope(args.repo, args.all)?;
+    let id = args.grant.as_bytes();
+    if id.len() != 64 || !id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(CliError::Usage(
+            "--grant must be the grant's lowercase event ID".into(),
         ));
-        args.all = false;
-        assert!(mint(&args, &credentials, 1_800_000_000).is_err());
     }
+    let community = super::governance::community_id(client).await?;
+    let builder =
+        revoke_command_builder(community, &scope, &args.grant).map_err(CliError::Usage)?;
+    submit(builder, client, "revoke rejected").await
+}
+
+pub(super) async fn list(repo: String, client: &BuzzClient) -> Result<(), CliError> {
+    let repo: RepoCoordinate = repo.parse().map_err(CliError::Usage)?;
+    let raw = client
+        .query(&serde_json::json!({"git_grants": 1, "repo": repo.to_string()}))
+        .await?;
+    println!("{raw}");
+    Ok(())
 }

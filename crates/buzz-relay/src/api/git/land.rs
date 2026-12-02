@@ -30,7 +30,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use buzz_core::channel::MemberRole;
 use buzz_core::git_perms::{parse_protection_tags, Denial, ProtectionRule, RefUpdate, UpdateKind};
-use buzz_core::governance::RepoCoordinate;
+use buzz_core::governance::{GrantAction, RepoCoordinate};
 use buzz_core::TenantContext;
 use buzz_db::git_land;
 use serde_json::json;
@@ -70,6 +70,17 @@ pub(super) struct Authority {
     pub grant: Option<MemberRole>,
     /// When the authority relied on lapses with no write, if it does.
     pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Every way the actor may act, weakest first; the last is the one above.
+    routes: Vec<Route>,
+}
+
+/// One way to act: direct membership, or a grant level and when the grants
+/// that reach it lapse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    grant: Option<MemberRole>,
+    role: Option<MemberRole>,
+    valid_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One change to land.
@@ -80,8 +91,6 @@ pub(super) struct Change<'a> {
     pub repo: &'a RepoCoordinate,
     /// The key the change is credited to.
     pub actor: &'a [u8],
-    /// The Git grant the actor presented, for an agent.
-    pub grant: Option<&'a buzz_core::governance::GitGrant>,
     /// The committed manifest the change was built on.
     pub seen: Option<&'a str>,
     /// The manifest it installs.
@@ -104,8 +113,8 @@ pub(super) enum Verdict {
 
 /// Land `change` if `decide` allows it under the authority read in the land.
 /// Every verdict commits a receipt; an error commits nothing.
-/// `decide` must only read: it may run twice to determine whether acceptance
-/// depends on a grant.
+/// `decide` must only read: it runs once per route until one permits the
+/// change, so the receipt names the weakest authority that sufficed.
 pub(super) async fn land(
     state: &AppState,
     lease: &buzz_db::deletion::ServingWriteLease,
@@ -128,30 +137,31 @@ pub(super) async fn land(
             (Verdict::Refused(denials), None, None)
         }
         Judged::Held(mut authority, version) => {
-            // When a grant raises the role, direct membership is tried first
-            // under the same locks: if it permits this exact change, the land
-            // credits it and survives the grant's expiry, bounded or not.
-            let direct_role = admitted_role(
-                &authority.facts,
-                !state.config.require_relay_membership,
-                None,
-            );
-            let decision = if authority.role != direct_role {
-                let grant = authority.grant.take();
-                let delegated_role = std::mem::replace(&mut authority.role, direct_role);
-                let direct = decide.clone()(&mut tx, &authority).await?;
-                if direct.verdict.is_ok() {
-                    // The receipt names the authority used: the direct role,
-                    // with no grant and so no deadline.
-                    authority.valid_until = None;
-                    direct
-                } else {
-                    authority.grant = grant;
-                    authority.role = delegated_role;
+            // Each route is tried weakest first under the same locks: the
+            // land credits the first that permits this exact change, so it
+            // relies on no more authority, and no earlier deadline, than it
+            // needs. Direct membership comes first and has no deadline.
+            let routes = std::mem::take(&mut authority.routes);
+            let (last, weaker) = routes.split_last().expect("a direct route");
+            let mut chosen = None;
+            for route in weaker {
+                authority.grant = route.grant;
+                authority.role = route.role;
+                authority.valid_until = route.valid_until;
+                let tried = decide.clone()(&mut tx, &authority).await?;
+                if tried.verdict.is_ok() {
+                    chosen = Some(tried);
+                    break;
+                }
+            }
+            let decision = match chosen {
+                Some(decision) => decision,
+                None => {
+                    authority.grant = last.grant;
+                    authority.role = last.role;
+                    authority.valid_until = last.valid_until;
                     decide(&mut tx, &authority).await?
                 }
-            } else {
-                decide(&mut tx, &authority).await?
             };
             counted = decision.counted;
             heads = decision.heads;
@@ -297,46 +307,58 @@ async fn judge(
     let facts = git_land::key_facts(tx, channel, change.actor)
         .await
         .map_err(unavailable)?;
-    let grant = match &facts.owner {
-        Some((owner, _)) => {
-            buzz_db::governance::live_grant_level(tx, change.grant, change.repo, owner)
-                .await
-                .map_err(unavailable)?
-                .map(super::authority::grant_role)
-        }
-        None => None,
+    let grants = match &facts.owner {
+        Some((owner, _)) => buzz_db::git_grants::live(tx, change.repo, change.actor, owner)
+            .await
+            .map_err(unavailable)?,
+        None => Vec::new(),
     };
-    let open = !state.config.require_relay_membership;
-    let role = admitted_role(&facts, open, grant);
-    // No clock fence is needed when delegation adds no authority at all.
-    let needs_grant = role != admitted_role(&facts, open, None);
-    let valid_until = if needs_grant {
-        change
-            .grant
-            .and_then(|g| g.before)
-            .map(|at| {
-                i64::try_from(at)
-                    .ok()
-                    .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
-                    .ok_or_else(|| {
-                        unavailable(buzz_db::DbError::InvalidData("invalid grant expiry".into()))
-                    })
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let routes = routes(&facts, !state.config.require_relay_membership, &grants);
+    let last = routes.last().expect("a direct route").clone();
     Ok(Judged::Held(
         Authority {
-            role,
+            role: last.role,
             rules,
             channel,
             facts,
-            grant,
-            valid_until,
+            grant: last.grant,
+            valid_until: last.valid_until,
+            routes,
         },
         held.version,
     ))
+}
+
+/// The ways `facts` may act, weakest first: direct membership, then each
+/// grant level that raises the credited role, with the latest expiry among
+/// the grants that reach it. A level that credits no more than a weaker one
+/// adds nothing, so a change never relies on a stronger grant than it needs.
+fn routes(
+    facts: &git_land::KeyFacts,
+    open: bool,
+    grants: &[buzz_db::git_grants::Grant],
+) -> Vec<Route> {
+    let mut routes = vec![Route {
+        grant: None,
+        role: admitted_role(facts, open, None),
+        valid_until: None,
+    }];
+    for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
+        let Some(valid_until) = buzz_db::git_grants::deadline(grants, &level) else {
+            continue;
+        };
+        let grant = Some(super::authority::grant_role(level));
+        let role = admitted_role(facts, open, grant);
+        if routes.last().is_some_and(|r| r.role == role) {
+            continue;
+        }
+        routes.push(Route {
+            grant,
+            role,
+            valid_until,
+        });
+    }
+    routes
 }
 
 /// Admission and owner bans apply to both independent access routes.

@@ -11,18 +11,13 @@ async fn tx(f: &Fixture) -> AdmittedTx {
         .expect("begin transaction")
 }
 
-async fn prepare(
-    f: &Fixture,
-    mut tx: AdmittedTx,
-    event: &Event,
-    grant: Option<&GitGrant>,
-) -> Result<Prepared> {
+async fn prepare(f: &Fixture, mut tx: AdmittedTx, event: &Event) -> Result<Prepared> {
     let command = Command::parse(event).expect("parse command");
     fence_authority_write(&mut tx, &command.document)
         .await
         .expect("fence authority");
     let result =
-        f.db.prepare_governance_command(&mut tx, event, grant, &f.owner, true)
+        f.db.prepare_governance_command(&mut tx, event, &f.owner, true)
             .await;
     tx.rollback().await.expect("roll back command");
     result
@@ -44,12 +39,11 @@ async fn assert_waits_for_writer(
     f: &Fixture,
     mut writer: AdmittedTx,
     event: &Event,
-    grant: Option<&GitGrant>,
     revoked: bool,
 ) {
     let mut command_tx = tx(f).await;
     let pid = backend_pid(&mut command_tx).await;
-    let pending = prepare(f, command_tx, event, grant);
+    let pending = prepare(f, command_tx, event);
     tokio::pin!(pending);
     tokio::select! {
         result = &mut pending => {
@@ -127,7 +121,7 @@ async fn assert_floor_waits_for_demotion(demote_owner: bool) {
     let f = Fixture::new().await;
     add_community_admins(&f).await;
     let event = command(&f, &DocumentId::Floor, EMPTY_FLOOR);
-    prepare(&f, tx(&f).await, &event, None)
+    prepare(&f, tx(&f).await, &event)
         .await
         .expect("both keys administer the floor before demotion");
     let mut writer = tx(&f).await;
@@ -141,7 +135,7 @@ async fn assert_floor_waits_for_demotion(demote_owner: bool) {
     .await
     .expect("demote community admin");
     assert_eq!(changed.rows_affected(), 1);
-    assert_waits_for_writer(&f, writer, &event, None, true).await;
+    assert_waits_for_writer(&f, writer, &event, true).await;
 }
 
 #[tokio::test]
@@ -201,7 +195,7 @@ async fn reciprocal_owner_removal_waits_for_governance_command_commit() {
             fence_authority_write(&mut command_tx, &parsed.document)
                 .await
                 .expect("fence authority");
-            authorize(&mut command_tx, &parsed, signer.as_bytes(), None, true)
+            authorize(&mut command_tx, &parsed, signer.as_bytes(), true)
                 .await
                 .expect("authorize floor while both roles remain admins");
         };
@@ -283,13 +277,13 @@ async fn assert_bind_waits_for_demotion(demote_source: bool) {
     let f = Fixture::new().await;
     f.role(f.channel, &f.owner, Some("admin")).await;
     f.role(f.next, &f.agent, Some("admin")).await;
-    let grant = f.grant(GrantAction::Manage);
+    f.only("manage", Some(&f.repo.clone()), 600).await;
     let event = command(
         &f,
         &DocumentId::Bind(f.repo.clone()),
         &serde_json::json!({"version":1,"body":{"type":"bind","channel":f.next}}).to_string(),
     );
-    prepare(&f, tx(&f).await, &event, Some(&grant))
+    prepare(&f, tx(&f).await, &event)
         .await
         .expect("bind is authorized in both channels before demotion");
     let mut writer = tx(&f).await;
@@ -312,7 +306,7 @@ async fn assert_bind_waits_for_demotion(demote_source: bool) {
     .await
     .expect("demote channel admin");
     assert_eq!(changed.rows_affected(), 1);
-    assert_waits_for_writer(&f, writer, &event, Some(&grant), true).await;
+    assert_waits_for_writer(&f, writer, &event, true).await;
 }
 
 #[tokio::test]
@@ -325,7 +319,7 @@ async fn repo_command_waits_for_owner_ban() {
         &DocumentId::Rules(f.repo.clone()),
         r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
     );
-    prepare(&f, tx(&f).await, &event, None)
+    prepare(&f, tx(&f).await, &event)
         .await
         .expect("agent directly administers the repo before its owner is banned");
     let mut writer = tx(&f).await;
@@ -343,7 +337,7 @@ async fn repo_command_waits_for_owner_ban() {
     .await
     .expect("ban agent owner");
     assert_eq!(ban.rows_affected(), 1);
-    assert_waits_for_writer(&f, writer, &event, None, true).await;
+    assert_waits_for_writer(&f, writer, &event, true).await;
 }
 
 #[tokio::test]
@@ -368,7 +362,7 @@ async fn repo_command_fences_channel_row_through_authorization() {
     .await
     .expect("archive channel");
     assert_eq!(archive.rows_affected(), 1);
-    assert_waits_for_writer(&f, writer, &event, None, false).await;
+    assert_waits_for_writer(&f, writer, &event, false).await;
 }
 
 #[tokio::test]
