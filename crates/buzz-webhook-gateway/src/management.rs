@@ -1,7 +1,7 @@
 //! Private management API called by relays over NIP-98 signed HTTP.
 //!
 //! ```text
-//! relay ──PUT /v1/integrations/{id}──▶ authenticate (NIP-98, relay allowlist)
+//! relay ──PUT /v1/integrations/{id}──▶ Relay / RelayJson (NIP-98, relay allowlist)
 //!        Authorization: Nostr …              │
 //!                                            ▼
 //!                               Store::apply(operation_id, revision, mutation)
@@ -28,8 +28,11 @@ use crate::store::{
 };
 use axum::{
     body::Bytes,
-    extract::{rejection::QueryRejection, OriginalUri, Path, Query, State},
-    http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode},
+    extract::{
+        rejection::QueryRejection, FromRequest, FromRequestParts, OriginalUri, Path, Query,
+        Request, State,
+    },
+    http::{header::AUTHORIZATION, request::Parts, Method, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post, put},
     Router,
@@ -40,7 +43,7 @@ use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
     Event, JsonUtil, PublicKey, TagKind, TagStandard, Timestamp,
 };
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use uuid::Uuid;
 
 /// Upper bound on a management request body; integration descriptors and
@@ -114,19 +117,50 @@ fn http_method(method: &Method) -> Option<HttpMethod> {
     }
 }
 
-fn authenticate(
+async fn authenticate(
     state: &AppState,
-    headers: &HeaderMap,
-    method: &Method,
-    uri: &OriginalUri,
+    parts: &mut Parts,
     body: Option<&[u8]>,
 ) -> Result<PublicKey, Reject> {
-    let header = headers
+    let Ok(OriginalUri(uri)) = OriginalUri::from_request_parts(parts, state).await;
+    let header = parts
+        .headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .ok_or(Reject::Unauthorized)?;
-    let method = http_method(method).ok_or(Reject::Unauthorized)?;
+    let method = http_method(&parts.method).ok_or(Reject::Unauthorized)?;
     relay_auth(header, method, uri.path(), body, &state.relay_pubkeys).ok_or(Reject::Unauthorized)
+}
+
+/// A request without a body that a configured relay signed.
+struct Relay;
+
+impl FromRequestParts<AppState> for Relay {
+    type Rejection = Reject;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Reject> {
+        authenticate(state, parts, None).await.map(|_| Self)
+    }
+}
+
+/// The JSON body of a request that a configured relay signed. The signature
+/// covers the body, and it is checked before the body is parsed.
+struct RelayJson<T>(T);
+
+impl<T: DeserializeOwned> FromRequest<AppState> for RelayJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Response> {
+        let (mut parts, body) = request.into_parts();
+        let body = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        authenticate(state, &mut parts, Some(&body))
+            .await
+            .and_then(|_| parse_body(&body))
+            .map(Self)
+            .map_err(IntoResponse::into_response)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,9 +271,16 @@ fn stored_integration_json(
     integration_json(state, view)
 }
 
+/// The one path every mutation takes to the store. An integration's
+/// expressions are checked here, so no caller can store a config unchecked.
 async fn apply(state: &AppState, operation: Operation) -> Response {
     if operation.revision <= 0 {
         return invalid();
+    }
+    if let Mutation::PutIntegration { config, .. } = &operation.mutation {
+        if let Some(refusal) = refuse_config(config).await {
+            return refusal;
+        }
     }
     match state.store.apply(operation, (state.now)()).await {
         Ok(ApplyOutcome::Applied(applied) | ApplyOutcome::Replayed(applied)) => {
@@ -270,18 +311,8 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
 async fn put_integration(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
+    RelayJson(request): RelayJson<PutIntegrationBody>,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, Some(&body)) {
-        return reject.into_response();
-    }
-    let request: PutIntegrationBody = match parse_body(&body) {
-        Ok(request) => request,
-        Err(reject) => return reject.into_response(),
-    };
     if !valid_community_host(&request.community_host) {
         return invalid();
     }
@@ -293,9 +324,6 @@ async fn put_integration(
         group_key_expr: request.group_key_expr,
         group_key_action: request.group_key_action,
     };
-    if let Some(refusal) = refuse_config(&config).await {
-        return refusal;
-    }
     apply(
         &state,
         Operation {
@@ -316,18 +344,8 @@ async fn put_integration(
 async fn put_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
+    RelayJson(request): RelayJson<PutSecretBody>,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, Some(&body)) {
-        return reject.into_response();
-    }
-    let request: PutSecretBody = match parse_body(&body) {
-        Ok(request) => request,
-        Err(reject) => return reject.into_response(),
-    };
     if request.secret.is_empty()
         || request.secret.len() > MAX_SECRET_BYTES
         || request.grace_seconds > MAX_GRACE_SECONDS
@@ -357,19 +375,9 @@ async fn put_secret(
 async fn toggle(
     state: AppState,
     id: Uuid,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: OperationEnvelope,
     mutation: Mutation,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, Some(&body)) {
-        return reject.into_response();
-    }
-    let request: OperationEnvelope = match parse_body(&body) {
-        Ok(request) => request,
-        Err(reject) => return reject.into_response(),
-    };
     apply(
         &state,
         Operation {
@@ -385,35 +393,24 @@ async fn toggle(
 async fn disable(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
+    RelayJson(request): RelayJson<OperationEnvelope>,
 ) -> Response {
-    toggle(state, id, method, uri, headers, body, Mutation::Disable).await
+    toggle(state, id, request, Mutation::Disable).await
 }
 
 async fn enable(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
+    RelayJson(request): RelayJson<OperationEnvelope>,
 ) -> Response {
-    toggle(state, id, method, uri, headers, body, Mutation::Enable).await
+    toggle(state, id, request, Mutation::Enable).await
 }
 
 async fn get_integration(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
+    _: Relay,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, None) {
-        return reject.into_response();
-    }
     let now = (state.now)();
     match state.store.integration_with_secrets(id, now).await {
         Ok(Some((integration, secrets))) => {
@@ -441,14 +438,9 @@ struct DeliveriesQuery {
 async fn list_deliveries(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
+    _: Relay,
     query: Result<Query<DeliveriesQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, None) {
-        return reject.into_response();
-    }
     let Ok(Query(query)) = query else {
         return invalid();
     };
@@ -493,13 +485,8 @@ async fn list_deliveries(
 async fn get_operation(
     State(state): State<AppState>,
     Path(operation_id): Path<Uuid>,
-    method: Method,
-    uri: OriginalUri,
-    headers: HeaderMap,
+    _: Relay,
 ) -> Response {
-    if let Err(reject) = authenticate(&state, &headers, &method, &uri, None) {
-        return reject.into_response();
-    }
     match state.store.applied_operation(operation_id).await {
         Ok(Some(applied)) => match stored_integration_json(&state, applied.response) {
             Ok(response) => Json(serde_json::json!({
