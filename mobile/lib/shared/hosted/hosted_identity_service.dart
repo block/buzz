@@ -400,6 +400,7 @@ class HostedIdentityService {
     return store.releaseUnconfirmed(
       pubkey,
       retainedInCloud: retainedInCloud,
+      refused: refused.contains(pubkey),
       heldElsewhere: deviceIdentities.holds,
       checkCurrent: () {
         _sameAccount(subject);

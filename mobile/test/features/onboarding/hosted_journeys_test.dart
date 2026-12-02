@@ -1564,6 +1564,36 @@ void main() {
     },
   );
 
+  journey('an imported key that is refused stays on the device after release', (
+    tester,
+    f,
+  ) async {
+    // An imported key has no backup and no other copy, so release keeps it
+    // in its pairing slot rather than looping on the refusal.
+    await f.initialize(localIdentity: false, cloudChoice: true);
+    f.rejectedBindings.add(f.secondKeys.public);
+    f.bindStatus = 409;
+    await f.mount(tester);
+    await f.flow.signInAccount(importIdentity: true);
+    await f.settle(tester);
+    await f.tap(tester, 'Import existing identity');
+    await tester.enterText(
+      find.byType(TextField).hitTestable(),
+      f.secondKeys.nsec,
+    );
+    await f.tap(tester, 'Preview identity');
+    await f.tap(tester, 'Import this identity');
+    await f.tap(tester, 'Back up and continue');
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    await f.tap(tester, 'Choose a different identity');
+    expect(f.flow.problem, isNull);
+    expect(
+      (await f.store.forPairing(f.secondKeys.public).read())!.pubkey,
+      f.secondKeys.public,
+    );
+    expect((await f.store.read())?.pubkey, isNot(f.secondKeys.public));
+  });
+
   for (final status in [422, 409]) {
     journey('a rejected paired key ($status) offers no other identity', (
       tester,

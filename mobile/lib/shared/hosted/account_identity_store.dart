@@ -259,10 +259,11 @@ class AccountIdentityStore implements BackupIdentity {
 
   /// Release this slot's unconfirmed copy of [pubkey] so a definitively
   /// rejected choice can be made again. Refuses (false) unless another saved
-  /// slot or [heldElsewhere] holds the same key, or [retainedInCloud] confirms
-  /// the account's backup lists it; only that also releases a receipt. A
-  /// listed backup is never decrypted to check it, so with no other copy on
-  /// the device the key is first kept, without its receipt, in its pairing
+  /// slot or [heldElsewhere] holds the same key, [retainedInCloud] confirms
+  /// the account's backup lists it, or the account [refused] the key; only
+  /// [retainedInCloud] also releases a receipt. A listed backup is never
+  /// decrypted to check it, so in those last two cases, with no other copy on
+  /// the device, the key is first kept, without its receipt, in its pairing
   /// slot.
   /// An already-empty slot counts as released, so a retry after a partial
   /// failure or restart converges.
@@ -271,6 +272,7 @@ class AccountIdentityStore implements BackupIdentity {
     required Future<bool> Function(String nsec) heldElsewhere,
     required void Function() checkCurrent,
     bool retainedInCloud = false,
+    bool refused = false,
   }) => _serialized(() async {
     final record = await _read();
     if (record == null) return true;
@@ -286,7 +288,7 @@ class AccountIdentityStore implements BackupIdentity {
       }
     }
     if (!kept && !await heldElsewhere(record.nsec)) {
-      if (!retainedInCloud) return false;
+      if (!retainedInCloud && !refused) return false;
       final pairing = forPairing(pubkey);
       final String? occupied;
       try {
