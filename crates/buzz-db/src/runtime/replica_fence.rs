@@ -525,9 +525,9 @@ impl crate::error::DatastoreSpanError for ProbeError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
         match self {
-            Self::Writer(e) => Some(e),
+            Self::Writer(e) => e.span_driver_error(),
             _ => None,
         }
     }

@@ -225,6 +225,27 @@ impl DbError {
 
 /// A database driver failure. Only `buzz-db` sees the driver error inside;
 /// callers match on the [`DbError`] variant that holds it.
+///
+/// ```
+/// fn conflict(error: &buzz_db::DbError) -> bool {
+///     matches!(error, buzz_db::DbError::Conflict(_))
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     match error {
+///         buzz_db::DbError::Conflict(driver) => Some(&driver.0),
+///         _ => None,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     error.driver()
+/// }
+/// ```
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct DriverError(pub(crate) sqlx::Error);
@@ -339,12 +360,43 @@ pub trait DatastoreSpanError {
         None
     }
 
-    /// The driver error underneath. Only `buzz-db` overrides this, for its
-    /// own spans over raw driver calls; everyone else implements
-    /// [`DatastoreSpanError::span_db_error`].
+    /// The driver error underneath, as an opaque handle. Only `buzz-db`
+    /// overrides this, for its own spans over raw driver calls; everyone
+    /// else implements [`DatastoreSpanError::span_db_error`].
     #[doc(hidden)]
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        self.span_db_error().and_then(DbError::driver)
+    fn span_driver_error(&self) -> Option<SpanDriverError<'_>> {
+        self.span_db_error()
+            .and_then(DbError::driver)
+            .map(SpanDriverError)
+    }
+}
+
+/// A driver error that a datastore span reads its SQLSTATE and constraint
+/// name from. Only `buzz-db` can build one or see inside it.
+///
+/// Code outside the crate can get the handle but not the driver error:
+///
+/// ```
+/// use buzz_db::error::DatastoreSpanError;
+///
+/// fn handle(error: &buzz_db::DbError) -> bool {
+///     error.span_driver_error().is_some()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use buzz_db::error::DatastoreSpanError;
+///
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     error.span_driver_error().map(|driver| driver.0)
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct SpanDriverError<'a>(pub(crate) &'a sqlx::Error);
+
+impl std::fmt::Debug for SpanDriverError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpanDriverError")
     }
 }
 
@@ -353,8 +405,8 @@ impl DatastoreSpanError for sqlx::Error {
         sqlx_error_type(self)
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        Some(self)
+    fn span_driver_error(&self) -> Option<SpanDriverError<'_>> {
+        Some(SpanDriverError(self))
     }
 }
 
@@ -511,7 +563,7 @@ mod tests {
         );
         assert_eq!(error.kind(), "database:55P03");
         assert!(matches!(
-            error.span_sqlx_error(),
+            error.span_driver_error().map(|driver| driver.0),
             Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03")
         ));
         assert!(matches!(error.into_driver(), Ok(sqlx::Error::Database(_))));
@@ -521,7 +573,7 @@ mod tests {
         assert_eq!(cancelled.span_error_type(), "database");
 
         let domain = DbError::LastOperator;
-        assert!(domain.span_sqlx_error().is_none());
+        assert!(domain.span_driver_error().is_none());
         assert!(matches!(domain.into_driver(), Err(DbError::LastOperator)));
     }
 }

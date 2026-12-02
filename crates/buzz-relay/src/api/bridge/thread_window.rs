@@ -296,3 +296,29 @@ async fn query(
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::database_error;
+
+    #[test]
+    fn unreachable_database_is_a_retryable_timeout() {
+        // Any unreachable-database failure is retryable, not only an acquire
+        // timeout. The PostgreSQL statement-timeout case runs against a real
+        // server in `postgres_tests`.
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let (status, body) = database_error("pool", buzz_db::DbError::from(error));
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body.0,
+                serde_json::json!({"error":"thread database timeout; retry window"})
+            );
+        }
+        let (status, _) = database_error("pool", buzz_db::DbError::from(sqlx::Error::RowNotFound));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

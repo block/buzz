@@ -329,20 +329,6 @@ async fn thread_window_database_timeout_classification_uses_sqlstate() {
         let (status, body) = database_error("test", error.into());
         assert_eq!(status, expected, "{body:?}");
     }
-    // Any unreachable-database failure is retryable, not only an acquire
-    // timeout.
-    for error in [
-        sqlx::Error::PoolTimedOut,
-        sqlx::Error::PoolClosed,
-        sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
-    ] {
-        let (status, body) = database_error("pool", buzz_db::DbError::from(error));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            body.0,
-            json!({"error":"thread database timeout; retry window"})
-        );
-    }
 }
 
 #[tokio::test]
