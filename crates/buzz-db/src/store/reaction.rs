@@ -570,6 +570,7 @@ impl Db {
     /// [`Scope::Home`] when it has none. The event is written in that channel.
     /// A cross-scope read: the target event is looked up by id, and
     /// `thread_meta` names its own parent rows, in whatever channel they are.
+    /// It also writes one mention row per p-tagged user ([`Scope::User`]).
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(
         name = "insert_reaction_event_with_thread_metadata",

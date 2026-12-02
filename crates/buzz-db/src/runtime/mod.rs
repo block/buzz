@@ -40,7 +40,8 @@ use buzz_core::{CommunityId, StoredEvent};
 /// NOTHING`.
 ///
 /// Scope: [`Scope::Channel`] for an event in a channel, or [`Scope::Home`]
-/// for an event with no channel.
+/// for an event with no channel. A cross-scope write: it writes one mention
+/// row per p-tagged user ([`Scope::User`]).
 pub(crate) async fn insert_mentions(
     pool: &PgPool,
     scope: Scope,

@@ -1488,7 +1488,8 @@ impl Db {
 
     /// Complete matcher jobs from one claimed batch while the fence holds.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write: the jobs are found by
+    /// event id, and the batch's events can be in any channel.
     #[datastore_span(name = "complete_push_match_batch", system = "postgresql")]
     pub async fn complete_push_match_batch(
         &self,
@@ -1502,7 +1503,8 @@ impl Db {
 
     /// Release fenced matcher claims from one batch for retry.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope write: the jobs are found by
+    /// event id, and the batch's events can be in any channel.
     #[datastore_span(name = "retry_push_match_batch", system = "postgresql")]
     pub async fn retry_push_match_batch(
         &self,
@@ -1578,9 +1580,10 @@ impl Db {
 
     /// Exclusively claim due wake jobs for one community.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope read: it joins each wake's
-    /// source event, which can be in any channel, and returns its channel. It
-    /// also joins each wake author's lease row ([`Scope::User`]).
+    /// Scope: [`Scope::Home`]. A cross-scope read and write: it claims due
+    /// wakes for every author in the community and joins each author's lease
+    /// row ([`Scope::User`]). It also joins each wake's source event, which
+    /// can be in any channel, and returns its channel.
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
@@ -1625,7 +1628,9 @@ impl Db {
 
     /// Mark a fenced wake claim delivered.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "complete_push_wake", system = "postgresql")]
     pub async fn complete_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
         let community = scope.home_key()?;
@@ -1634,7 +1639,9 @@ impl Db {
 
     /// Release a fenced wake claim for retry at the supplied time.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "retry_push_wake", system = "postgresql")]
     pub async fn retry_push_wake(
         &self,
@@ -1649,7 +1656,9 @@ impl Db {
 
     /// Mark a fenced wake claim terminally failed.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "fail_push_wake", system = "postgresql")]
     pub async fn fail_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
         let community = scope.home_key()?;
@@ -1681,7 +1690,10 @@ impl Db {
     ///
     /// Scope: [`Scope::User`], the lease author. The author must be the
     /// event's pubkey; the lease is written under the event's author. It also
-    /// replaces the author's channel-less kind:30350 event, a home row.
+    /// replaces the author's channel-less kind:30350 event, a home row. An
+    /// activating lease also takes the community-wide push-gate lock
+    /// exclusively, which serializes it against the community's push enqueue
+    /// worker.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "accept_push_lease_event", system = "postgresql")]
     pub async fn accept_push_lease_event(
