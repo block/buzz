@@ -200,7 +200,7 @@ class _MessageImageStack extends HookConsumerWidget {
                 semanticLabel: items[selected].semanticLabel,
                 previewDecodeWidth: decodeWidth,
                 aspectRatio: items[selected].aspectRatio,
-                galleryItems: items.length == 1 ? null : viewerItems,
+                galleryItems: viewerItems,
                 initialIndex: imageIndices.indexOf(selected),
                 onSelectionChanged: (index) {
                   if (!context.mounted) return;
@@ -317,7 +317,16 @@ class _MessageImageStack extends HookConsumerWidget {
                     key: ValueKey(
                       'message-media-image-preview:${items.single.url}',
                     ),
-                    onTap: open,
+                    onTap: () => openImageViewer(
+                      context,
+                      imageUrl: items.single.url,
+                      heroTag: tags.single,
+                      semanticLabel: items.single.semanticLabel,
+                      previewDecodeWidth: decodeWidth,
+                      aspectRatio: items.single.aspectRatio,
+                      onReply: onReply,
+                      onMore: onMore,
+                    ),
                     child: SizedBox(
                       width: extent,
                       height: extent + Grid.xxs,

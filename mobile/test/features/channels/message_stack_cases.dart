@@ -6,11 +6,11 @@ void stackJourneyTests() {
     (tester) async {
       const zoom = MethodChannel('buzz/native_photo_zoom');
       final messenger = tester.binding.defaultBinaryMessenger;
-      var supportChecks = 0;
-      messenger.setMockMethodCallHandler(zoom, (call) async {
-        expect(call.method, 'isSupported');
-        supportChecks++;
-        return false;
+      final presented = Completer<Object?>();
+      messenger.setMockMethodCallHandler(zoom, (call) {
+        if (call.method == 'isSupported') return Future.value(true);
+        if (call.method == 'present') return presented.future;
+        return Future.value();
       });
       addTearDown(() => messenger.setMockMethodCallHandler(zoom, null));
       final response = Completer<http.Response>();
@@ -33,7 +33,8 @@ void stackJourneyTests() {
       final card = find.byKey(const ValueKey('stack-card:0'));
       final viewer = find.byType(MediaImageViewerPage);
       await tester.tap(card);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
       expect(viewer, findsOneWidget);
       response.complete(
         http.Response.bytes(
@@ -51,7 +52,6 @@ void stackJourneyTests() {
       await tester.pumpAndSettle();
       expect(viewer, findsOneWidget);
       expect(requests, 1);
-      expect(supportChecks, 2);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
