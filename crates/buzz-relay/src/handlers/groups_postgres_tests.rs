@@ -1,0 +1,347 @@
+//! Postgres-backed tests for groups (`channel_type = group`) through the
+//! real ingest and REQ paths: a group is open with `admin_adds` on, holds
+//! only people, and is read only by naming it or with `#t:["group"]`.
+
+use std::sync::Arc;
+
+use buzz_core::TenantContext;
+use nostr::{EventBuilder, Keys, Kind, Tag};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::group_state_postgres_tests::{
+    community, create_channel, edit_channel, group_state_tags, http_auth, metadata_event_id,
+    req_event_ids, state,
+};
+use super::groups::{
+    GROUP_ADMIN_ADDS_REQUIRED, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN, GROUP_NEVER_EXPIRES,
+    GROUP_PEOPLE_ONLY,
+};
+use crate::handlers::ingest::ingest_event;
+use crate::state::AppState;
+
+/// Ingest an event that `keys` signs; `Err` carries the refusal.
+async fn try_publish(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    kind: u16,
+    tags: &[&[&str]],
+) -> Result<(), String> {
+    let tags: Vec<Tag> = tags
+        .iter()
+        .map(|tag| Tag::parse(tag.iter().copied()).expect("tag"))
+        .collect();
+    let event = EventBuilder::new(Kind::Custom(kind), "")
+        .tags(tags)
+        .sign_with_keys(keys)
+        .expect("sign");
+    match ingest_event(state, tenant, event, http_auth(keys)).await {
+        Ok(result) if result.accepted => Ok(()),
+        Ok(result) => Err(result.message),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+/// Try a kind:9007 group create with `extra` tags; returns its channel ID.
+async fn try_create_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    extra: &[&[&str]],
+) -> (Uuid, Result<(), String>) {
+    let id = Uuid::new_v4();
+    let h = id.to_string();
+    let name = format!("group-{}", id.simple());
+    let (h_tag, name_tag) = (["h", h.as_str()], ["name", name.as_str()]);
+    let mut tags: Vec<&[&str]> = vec![&h_tag, &name_tag, &["channel_type", "group"]];
+    tags.extend_from_slice(extra);
+    (id, try_publish(state, tenant, keys, 9007, &tags).await)
+}
+
+/// A person, and an agent whose NIP-OA owner the relay has recorded.
+async fn person_and_agent(state: &AppState, tenant: &TenantContext) -> (Keys, Keys) {
+    let (owner, agent) = (Keys::generate(), Keys::generate());
+    for keys in [&owner, &agent] {
+        state
+            .db
+            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("ensure user");
+    }
+    state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await
+        .expect("set agent owner");
+    (owner, agent)
+}
+
+fn has_marker(tags: &[Vec<String>], name: &str) -> bool {
+    tags.iter()
+        .any(|tag| tag.first().map(String::as_str) == Some(name))
+}
+
+fn refused_with(result: Result<(), String>, reason: &str) {
+    match result {
+        Err(message) => assert!(message.contains(reason), "{message:?} lacks {reason:?}"),
+        Ok(()) => panic!("accepted; expected {reason:?}"),
+    }
+}
+
+/// A group is created open and listed with `admin_adds` on, whatever the
+/// create leaves out, and neither a create nor an edit can make it private
+/// or unlisted, give it a `ttl`, or turn `admin_adds` off. Other edits still
+/// work.
+/// Mutation: drop `create_admin_adds` from ingest, or `tag_error` from the
+/// kind:9002 validation → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_is_always_open_and_admin_adds() {
+    let state = state().await;
+    let tenant = community(&state, "groups-shape").await;
+    let creator = Keys::generate();
+
+    let (group, created) = try_create_group(&state, &tenant, &creator, &[]).await;
+    created.expect("create group");
+    let tags = group_state_tags(&state, &tenant, group, 39000).await;
+    assert!(has_marker(&tags, "public"), "{tags:?}");
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+    assert!(has_marker(&tags, "restricted"), "{tags:?}");
+    assert!(has_marker(&tags, "closed"), "{tags:?}");
+    assert!(!has_marker(&tags, "hidden"), "{tags:?}");
+    let first_t = tags
+        .iter()
+        .find(|tag| tag[0] == "t")
+        .map(|tag| tag[1].as_str());
+    assert_eq!(first_t, Some("group"), "{tags:?}");
+
+    refused_with(
+        try_create_group(&state, &tenant, &creator, &[&["visibility", "private"]])
+            .await
+            .1,
+        GROUP_MUST_BE_OPEN,
+    );
+    for (tag, reason) in [
+        (["admin_adds", "false"], GROUP_ADMIN_ADDS_REQUIRED),
+        (["unlisted", "true"], GROUP_MUST_BE_LISTED),
+        (["ttl", "3600"], GROUP_NEVER_EXPIRES),
+    ] {
+        refused_with(
+            try_create_group(&state, &tenant, &creator, &[&tag]).await.1,
+            reason,
+        );
+    }
+    // A label cannot pose as the group type.
+    let labeled = try_create_group(&state, &tenant, &creator, &[&["t", "group"]]).await;
+    assert!(labeled.1.is_err(), "label `group` is reserved");
+
+    refused_with(
+        edit_channel(
+            &state,
+            &tenant,
+            &creator,
+            group,
+            &[&["visibility", "private"]],
+        )
+        .await,
+        GROUP_MUST_BE_OPEN,
+    );
+    for (tag, reason) in [
+        (["admin_adds", "false"], GROUP_ADMIN_ADDS_REQUIRED),
+        (["unlisted", "true"], GROUP_MUST_BE_LISTED),
+        (["ttl", "3600"], GROUP_NEVER_EXPIRES),
+    ] {
+        refused_with(
+            edit_channel(&state, &tenant, &creator, group, &[&tag]).await,
+            reason,
+        );
+    }
+    edit_channel(
+        &state,
+        &tenant,
+        &creator,
+        group,
+        &[
+            &["name", "design-reviewers"],
+            &["about", "People who review designs"],
+        ],
+    )
+    .await
+    .expect("rename the group");
+    let tags = group_state_tags(&state, &tenant, group, 39000).await;
+    assert!(
+        tags.contains(&vec!["name".into(), "design-reviewers".into()]),
+        "{tags:?}"
+    );
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+}
+
+/// Only people are members: an agent cannot create a group, start one with
+/// an agent in it, or be added with kind:9000, and nobody can be added with
+/// the `bot` role. Only owners and admins add people, and nobody joins on
+/// their own.
+/// Mutation: drop `require_people` from the kind:9007 validation, or
+/// `put_error` from `validate_put_user` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_holds_only_people_added_by_its_admins() {
+    let state = state().await;
+    let tenant = community(&state, "groups-people").await;
+    let (owner, agent) = person_and_agent(&state, &tenant).await;
+    let (person, other) = (Keys::generate(), Keys::generate());
+    let agent_hex = agent.public_key().to_hex();
+
+    refused_with(
+        try_create_group(&state, &tenant, &agent, &[]).await.1,
+        GROUP_PEOPLE_ONLY,
+    );
+    refused_with(
+        try_create_group(&state, &tenant, &owner, &[&["p", &agent_hex]])
+            .await
+            .1,
+        GROUP_PEOPLE_ONLY,
+    );
+
+    let person_hex = person.public_key().to_hex();
+    let (group, created) = try_create_group(&state, &tenant, &owner, &[&["p", &person_hex]]).await;
+    created.expect("create group with a person");
+    let h = group.to_string();
+
+    refused_with(
+        try_publish(
+            &state,
+            &tenant,
+            &owner,
+            9000,
+            &[&["h", &h], &["p", &agent_hex]],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+    let other_hex = other.public_key().to_hex();
+    refused_with(
+        try_publish(
+            &state,
+            &tenant,
+            &owner,
+            9000,
+            &[&["h", &h], &["p", &other_hex, "bot"]],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+    // A member who is not an admin cannot add anyone, and nobody self-joins.
+    assert!(
+        try_publish(
+            &state,
+            &tenant,
+            &person,
+            9000,
+            &[&["h", &h], &["p", &other_hex]]
+        )
+        .await
+        .is_err(),
+        "a plain member added someone"
+    );
+    assert!(
+        try_publish(&state, &tenant, &other, 9021, &[&["h", &h]])
+            .await
+            .is_err(),
+        "a non-member joined on their own"
+    );
+    // The owner adds a person, one at a time or beside a refused agent.
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", &h], &["p", &other_hex], &["p", &agent_hex]],
+    )
+    .await
+    .expect("owner adds a person");
+
+    let members: Vec<String> = group_state_tags(&state, &tenant, group, 39002)
+        .await
+        .into_iter()
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| tag[1].clone())
+        .collect();
+    for (keys, expected) in [
+        (&owner, true),
+        (&person, true),
+        (&other, true),
+        (&agent, false),
+    ] {
+        assert_eq!(
+            members.contains(&keys.public_key().to_hex()),
+            expected,
+            "{members:?}"
+        );
+    }
+}
+
+/// Anyone in the community reads a group by naming it or with
+/// `#t:["group"]`; ordinary reads and the system-channel opt-in leave it
+/// out.
+/// Mutation: drop `groups` from `filter_channel_scope` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn groups_are_read_by_name_or_by_the_group_opt_in() {
+    let state = state().await;
+    let tenant = community(&state, "groups-reads").await;
+    let (creator, stranger) = (Keys::generate(), Keys::generate());
+    let (group, created) = try_create_group(&state, &tenant, &creator, &[]).await;
+    created.expect("create group");
+    let stream = create_channel(&state, &tenant, &creator, &[]).await;
+    let group_metadata = metadata_event_id(&state, &tenant, group).await;
+    let stream_metadata = metadata_event_id(&state, &tenant, stream).await;
+    let me = stranger.public_key().to_hex();
+    let creator_hex = creator.public_key().to_hex();
+
+    for (filter, sees_group) in [
+        (json!({"kinds": [39000]}), false),
+        (json!({"kinds": [39000], "#t": ["system"]}), false),
+        (json!({"kinds": [39000], "#P": [creator_hex]}), false),
+        (json!({"kinds": [39000], "#t": ["group"]}), true),
+        (json!({"kinds": [39000], "#d": [group.to_string()]}), true),
+    ] {
+        let ids = req_event_ids(&state, &tenant, &stranger, filter.clone()).await;
+        assert_eq!(
+            ids.contains(&group_metadata),
+            sees_group,
+            "{filter}: {ids:?}"
+        );
+        if filter.get("#d").is_none() && filter.get("#t") != Some(&json!(["group"])) {
+            // Ordinary reads still see the stream.
+            let sees_stream = filter.get("#t").is_none() || filter.get("#P").is_some();
+            assert_eq!(
+                ids.contains(&stream_metadata),
+                sees_stream,
+                "{filter}: {ids:?}"
+            );
+        }
+    }
+
+    // The creator finds the groups they belong to.
+    let mine = req_event_ids(
+        &state,
+        &tenant,
+        &creator,
+        json!({"kinds": [39002], "#p": [creator_hex], "#t": ["group"]}),
+    )
+    .await;
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    let not_member = req_event_ids(
+        &state,
+        &tenant,
+        &stranger,
+        json!({"kinds": [39002], "#p": [me], "#t": ["group"]}),
+    )
+    .await;
+    assert!(not_member.is_empty(), "{not_member:?}");
+}
