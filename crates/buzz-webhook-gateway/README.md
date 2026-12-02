@@ -241,8 +241,8 @@ a registered integration publishes with its bound agent’s key. The person who
 owns the agent authorizes registration. Their key grants no signing authority
 for channel posts. A future channel-owned agent can use the same routing and
 publishing path once its ownership and management permissions can be verified.
-A locally signed message carries the rendered `message_data_expr` as compact JSON
-in its signed `message-data` tag. The remote signer contract does not carry it yet.
+A message carries the rendered `message_data_expr` as compact JSON in its
+signed `message-data` tag.
 
 ### Remote source-agent signing
 
@@ -263,6 +263,9 @@ The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
 Edits send an `edit` object with `target_event_id`, `content`, and its own
 `operation_id`, and receive the signed event under `edit`.
+When present, either object also carries `message_data_json`. The signed event
+must contain exactly one `message-data` tag with that string. When the field is
+absent, the signed event must omit the tag.
 
 The gateway verifies the returned event and saves it before publication. A
 retry reuses that signed event. If its timestamp expires, the gateway checks
