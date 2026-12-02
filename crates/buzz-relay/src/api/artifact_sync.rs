@@ -256,7 +256,7 @@ async fn execute(
     let candidates = state
         .db
         .artifact_sync_candidates(
-            Scope::Home(tenant.community()),
+            crate::handlers::artifact_sync::query_scope(tenant.community(), &parsed),
             reader.as_bytes(),
             token.since,
             token.at,
@@ -349,7 +349,7 @@ async fn current(
     let events = state
         .db
         .artifact_sync_current(
-            Scope::Home(tenant.community()),
+            crate::handlers::artifact_sync::query_scope(tenant.community(), query),
             reader.as_bytes(),
             query,
             ids,

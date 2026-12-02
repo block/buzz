@@ -4,7 +4,6 @@ use crate::state::AppState;
 use axum::{http::StatusCode, Json};
 use buzz_core::artifact::{route_filter, FilterRoute};
 use buzz_core::TenantContext;
-use buzz_db::Scope;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -74,7 +73,7 @@ async fn execute(
     let (events, n) = state
         .db
         .query_artifacts(
-            Scope::Home(tenant.community()),
+            crate::handlers::artifact_sync::query_scope(tenant.community(), &query),
             reader.as_bytes(),
             &query,
             count,
