@@ -149,6 +149,7 @@ class IosNavigationBar extends HookConsumerWidget {
     this.standaloneLargeTitle = false,
     this.horizontalControls = false,
     this.centerTitleInPane = false,
+    this.fitCompactTitleRow = false,
     this.titleInsets = EdgeInsets.zero,
     this.alignCollapsedTitleToLeading = false,
     this.prefersSoftTopEdge = false,
@@ -194,6 +195,7 @@ class IosNavigationBar extends HookConsumerWidget {
 
   /// Centers compact titles within a pane that already excludes the Duo rail.
   final bool centerTitleInPane;
+  final bool fitCompactTitleRow;
 
   /// Content-area insets for a title whose backdrop spans the whole window.
   final EdgeInsets titleInsets;
@@ -407,6 +409,7 @@ class IosNavigationBar extends HookConsumerWidget {
       'standaloneLargeTitle': standaloneLargeTitle,
       'horizontalControls': horizontalControls || inlinePortrait,
       'centerTitleInPane': centerTitleInPane,
+      'fitCompactTitleRow': fitCompactTitleRow,
       'titleInsetLeft': titleInsets.left,
       'titleInsetRight': titleInsets.right,
       'alignCollapsedTitleToLeading': alignCollapsedTitleToLeading,

@@ -8035,7 +8035,7 @@ void main() {
         final header = tester.widget<IosNavigationBar>(
           find.byType(IosNavigationBar),
         );
-        expect(header.centerTitleInPane, isTrue);
+        expect(header.fitCompactTitleRow, isTrue);
         expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
         expect(
           tester.getRect(find.byType(FrostedAppBar)).height,

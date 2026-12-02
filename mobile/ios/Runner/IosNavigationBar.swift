@@ -202,6 +202,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
   private var titleMaxWidth: CGFloat?
   private var floatingTitleLift: CGFloat = 0
   private var portraitTopPadding: CGFloat = 0
+  private var fitCompactTitleRow = false
   private var centerTitleInPane = false
 
   init(frame: CGRect, id: Int64, args: Any?, messenger: FlutterBinaryMessenger, parent: UIViewController?) {
@@ -338,6 +339,12 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     navigation.view.layoutIfNeeded()
     measureIfNeeded()
     applyScroll()
+    if fitCompactTitleRow, let title = content.navigationItem.titleView, title.window != nil {
+      // UIKit can position its landscape toolbar below the platform-view clip.
+      // Move the row together so Back and the accessible title both fit.
+      let titleCenter = title.convert(title.bounds, to: container).midY
+      navigation.view.frame.origin.y += container.bounds.midY - titleCenter
+    }
     // Glass-backed conversations need only a short status-area fade.
     // Recompute the material bounds after rotation and inset changes.
     let statusHeight = navigation.view.safeAreaInsets.top
@@ -525,6 +532,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     horizontalControls = args["horizontalControls"] as? Bool == true
     portraitLayout = args["portraitLayout"] as? Int ?? 0
     inlinePortrait = args["inlinePortrait"] as? Bool == true
+    fitCompactTitleRow = args["fitCompactTitleRow"] as? Bool == true
     centerTitleInPane = args["centerTitleInPane"] as? Bool == true
     portraitTopPadding = CGFloat((args["portraitTopPadding"] as? NSNumber)?.doubleValue ?? 0)
     paneTitle?.removeFromSuperview()
