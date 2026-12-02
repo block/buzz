@@ -3257,6 +3257,7 @@ mod postgres_tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
             .expect("lazy pool");
+        pool.close().await;
         let db = Db::from_pool(pool);
         let community = CommunityId::from_uuid(Uuid::new_v4());
 
