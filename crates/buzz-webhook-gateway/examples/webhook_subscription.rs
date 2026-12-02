@@ -3,6 +3,7 @@ use buzz_webhook_gateway::subscription_artifact::{id, Content, KIND, RECORD_TYPE
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
 use nostr::nips::nip98::{HttpData, HttpMethod};
 use nostr::{EventBuilder, EventId, JsonUtil, Keys, Kind, PublicKey, Tag, Url};
+use std::time::Duration;
 use uuid::Uuid;
 
 const USAGE: &str = "usage: webhook_subscription <http(s)://relay> <channel-uuid> <agent-pubkey> \
@@ -57,7 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .payload(Sha256Hash::hash(body.as_bytes()))
         .to_authorization(&keys)
         .await?;
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = client
         .post(url)
         .header("authorization", auth)
         .header("content-type", "application/json")
