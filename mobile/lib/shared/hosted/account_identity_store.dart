@@ -396,11 +396,13 @@ class AccountIdentityStore implements BackupIdentity {
       final raw = await _storage.read(key: _key);
       // Preserve the old record. Only a receipt for this exact account can
       // authorize its automatic migration; other keys remain explicit choices.
+      // A key this account refused stays released, never migrated back.
       if (raw == null && _subject != null) {
         final legacy = await AccountIdentityStore(storage: _storage)._read();
         if (legacy?.backup?.subject == _subject &&
-            legacy?.backup?.backend == HostedEnvironment.origin.origin) {
-          await _write(legacy!);
+            legacy?.backup?.backend == HostedEnvironment.origin.origin &&
+            !(await _readRefused()).contains(legacy!.pubkey)) {
+          await _write(legacy);
           return legacy;
         }
       }

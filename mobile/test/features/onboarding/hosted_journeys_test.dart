@@ -1485,6 +1485,17 @@ void main() {
       // Unpairing on the web retires a key for good, but its cloud backup
       // stays, so every sign-in restores the same refused key.
       await f.initialize(localIdentity: false, cloudChoice: true);
+      // An upgraded install also keeps the key in its pre-account slot, with
+      // this account's receipt, which must not migrate back once released.
+      await AccountIdentityStore().create(
+        f.keys.nsec,
+        recoveredBackup: BackupReceipt(
+          backend: BuilderlabAccountClient.origin.origin,
+          subject: 'journey-owner',
+          pubkey: f.keys.public,
+          backupId: 'backup-1',
+        ),
+      );
       f.cloudKeys.add(f.keys);
       f.rejectedBindings.add(f.keys.public);
       f.bindStatus = 409;
