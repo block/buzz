@@ -208,10 +208,7 @@ struct NoSigner(fn() -> SignerError);
 
 #[async_trait]
 impl MessageSigner for NoSigner {
-    async fn signer_for(
-        &self,
-        _target: &SigningTarget<'_>,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
+    async fn identity(&self, _: Option<PublicKey>) -> Result<Identity, SignerError> {
         Err((self.0)())
     }
 }

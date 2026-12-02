@@ -4,7 +4,7 @@
 //!   messages (state = queued, next_attempt_at <= now)
 //!        │ claim_due_messages: lease rows, bump attempts, signed_at ??= now
 //!        ▼
-//!   MessageSigner::signer_for(target) ── the author of the message
+//!   MessageSigner::poster(bound agent) ── the author of the message
 //!        │
 //!        ├─ signed_at fresh ── build event at signed_at: the same id on
 //!        │                     every retry, so the relay dedupes a resend
@@ -32,7 +32,7 @@ pub use event::{
 use crate::config::RelayScheme;
 use crate::metrics::{record_forward, record_forwarder_failure, ForwardResult};
 use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
-use crate::signer::{MessageSigner, SignerError, SigningTarget};
+use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
 use chrono::{DateTime, Duration, Utc};
 use nostr::{NostrSigner, Url};
@@ -180,37 +180,18 @@ impl Sender {
         ) else {
             return failed(None, "community host is not a valid relay URL".to_owned());
         };
-        if let (Some(remote), Some(agent)) = (self.signer.remote(), message.required_author) {
-            return self.remote_attempt(remote, agent, message).await;
-        }
-        let target = SigningTarget {
-            source_agent: message.required_author,
-            community_host: host,
-            integration_id: message.key.integration_id,
-            subscription_id: message.key.subscription_id,
-            channel_id: message.channel_id,
-        };
-        let author = match self.signer.signer_for(&target).await {
-            Ok(author) => author,
+        let (author, pubkey) = match self.signer.poster(message.required_author).await {
+            Ok((Identity::Remote { custodian, agent }, _)) => {
+                return self.remote_attempt(&custodian, agent, message).await
+            }
+            Ok((Identity::Local(author), pubkey)) => (author, pubkey),
             Err(error @ SignerError::Unavailable(_)) => {
                 return self.retry_or_fail(message, None, error.to_string(), None)
             }
             Err(error @ SignerError::Unconfigured(_)) => return failed(None, error.to_string()),
         };
-        if let Some(required) = message.required_author {
-            match author.get_public_key().await {
-                Ok(key) if key != required => {
-                    return failed(
-                        None,
-                        "signer does not match the registered source-agent".into(),
-                    )
-                }
-                Err(error) => return self.retry_or_fail(message, None, error.to_string(), None),
-                Ok(_) => {}
-            }
-        }
         if (self.now)() - message.signed_at >= RESTAMP_AFTER {
-            return self.recover(&query, &author, message).await;
+            return self.recover(&query, &author, pubkey, message).await;
         }
         let event = match &message.signed_event {
             Some(event) => event.clone(),
@@ -273,15 +254,9 @@ impl Sender {
         &self,
         query: &Url,
         author: &Arc<dyn NostrSigner>,
+        pubkey: nostr::PublicKey,
         message: &ClaimedMessage,
     ) -> ForwardOutcome {
-        let pubkey = match author.get_public_key().await {
-            Ok(pubkey) => pubkey,
-            Err(error) => {
-                let error = format!("signer unavailable: {error}");
-                return self.retry_or_fail(message, None, error, None);
-            }
-        };
         let ids = recovery_ids(pubkey, message);
         let checking = |e: String| format!("could not check for an earlier send: {e}");
         match self
