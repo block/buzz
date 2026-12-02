@@ -12,11 +12,35 @@ use crate::{observability, CommunityTx, Db, Result, Scope};
 /// retry, or a second device upgrading after the first.
 const CARRY_AFTER_CLOSE: &str = "buzz_db_carry_unread_after_close_total";
 
-pub(crate) fn event_id(value: &str) -> Option<Vec<u8>> {
-    if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
-        return None;
-    }
-    hex::decode(value).ok()
+/// An intent's ids, decoded before any database work: a malformed one is
+/// `invalid`, never `blocked`, and takes no lock.
+struct Operands {
+    /// The thread root, empty for a channel timeline.
+    root: Vec<u8>,
+    /// The message a `mark_through`, `mark_read` or message `mark_unread`
+    /// names.
+    anchor: Option<[u8; 32]>,
+}
+
+fn operands(intent: &ReadIntent) -> Option<Operands> {
+    let root = match &intent.target().root_id {
+        Some(root) => parse_event_id(root)?.to_vec(),
+        None => Vec::new(),
+    };
+    let anchor = match intent {
+        ReadIntent::MarkThrough { message_id, .. }
+        | ReadIntent::MarkRead { message_id, .. }
+        | ReadIntent::MarkUnread {
+            message_id: Some(message_id),
+            ..
+        } => Some(parse_event_id(message_id)?),
+        ReadIntent::MarkUnread {
+            message_id: None, ..
+        }
+        | ReadIntent::CarryUnread { .. }
+        | ReadIntent::SetState { .. } => None,
+    };
+    Some(Operands { root, anchor })
 }
 
 pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
@@ -33,11 +57,7 @@ pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
 /// first personal write, and return the next value of their change counter.
 /// Holding the row serializes the person's own writes, never shared
 /// conversation rows, so counter order is commit order.
-pub(super) async fn lock_account(
-    tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-) -> Result<i64> {
+async fn lock_account(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "INSERT INTO personal_read_accounts AS a (community_id,actor,started_at,seq)
          VALUES ($1,$2,now(),1)
@@ -134,34 +154,28 @@ async fn message(
     .transpose()
 }
 
-pub(super) async fn valid_target(
+async fn valid_target(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8],
-    target: &ReadTarget,
-) -> Result<Option<Vec<u8>>> {
-    let root = match &target.root_id {
-        Some(root) => match event_id(root) {
-            Some(id) => id,
-            None => return Ok(None),
-        },
-        None => Vec::new(),
-    };
-    if !access(conn, community, actor, target.channel_id).await? {
-        return Ok(None);
+    channel: Uuid,
+    root: &[u8],
+) -> Result<bool> {
+    if !access(conn, community, actor, channel).await? {
+        return Ok(false);
     }
     if !root.is_empty() {
         // Deleted roots still own living replies, and so do roots of a kind
         // that is never unread itself (a diff). Validate actual ancestry, not
         // absence of metadata: a missing index row is not a top-level proof.
-        let Some(msg) = message(conn, community, target.channel_id, &root, None).await? else {
-            return Ok(None);
+        let Some(msg) = message(conn, community, channel, root, None).await? else {
+            return Ok(false);
         };
         if msg.root.as_ref().is_some_and(|r| r != &msg.id) {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    Ok(Some(root))
+    Ok(true)
 }
 
 /// What an applied intent does to the context's row.
@@ -347,14 +361,15 @@ async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8])
     Ok(())
 }
 
-pub(super) async fn apply(
+async fn apply(
     tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
     seq: i64,
     intent: &ReadIntent,
+    operands: &Operands,
 ) -> Result<IntentOutcome> {
-    let outcome = apply_one(tx, community, actor, seq, intent).await?;
+    let outcome = apply_one(tx, community, actor, seq, intent, operands).await?;
     // A state change leaves it open: moving mutes over is the client's other
     // one-time startup step, and a later carry cannot undo a mute (a muted
     // scope never shows unread).
@@ -375,25 +390,15 @@ async fn apply_one(
     actor: &[u8],
     seq: i64,
     intent: &ReadIntent,
+    operands: &Operands,
 ) -> Result<IntentOutcome> {
     let target = intent.target();
-    let anchor_id = match intent {
-        ReadIntent::MarkThrough { message_id, .. }
-        | ReadIntent::MarkRead { message_id, .. }
-        | ReadIntent::MarkUnread {
-            message_id: Some(message_id),
-            ..
-        } => match event_id(message_id) {
-            Some(id) => Some(id),
-            None => return Ok(IntentOutcome::Invalid),
-        },
-        _ => None,
-    };
-    let Some(root) = valid_target(tx.conn(), community, actor, target).await? else {
+    let root = &operands.root;
+    if !valid_target(tx.conn(), community, actor, target.channel_id, root).await? {
         return Ok(IntentOutcome::Blocked);
-    };
-    let msg = match &anchor_id {
-        Some(id) => match anchor(tx.conn(), community, target, &root, id).await? {
+    }
+    let msg = match &operands.anchor {
+        Some(id) => match anchor(tx.conn(), community, target, root, id).await? {
             Some(msg) => Some(msg),
             None => return Ok(IntentOutcome::Blocked),
         },
@@ -402,7 +407,7 @@ async fn apply_one(
     let change = match (intent, msg.as_ref()) {
         (ReadIntent::MarkThrough { .. }, Some(msg)) => Change::Through(msg),
         (ReadIntent::MarkUnread { .. }, Some(msg)) => {
-            before(tx, community, actor, target, &root, seq, msg).await?;
+            before(tx, community, actor, target, root, seq, msg).await?;
             return Ok(IntentOutcome::Applied);
         }
         (ReadIntent::MarkUnread { .. }, None) => Change::Unread,
@@ -423,13 +428,14 @@ async fn apply_one(
         (ReadIntent::SetState { state, .. }, _) => Change::State(*state),
         _ => return Ok(IntentOutcome::Invalid),
     };
-    write(tx, community, actor, target, &root, seq, change).await?;
+    write(tx, community, actor, target, root, seq, change).await?;
     Ok(IntentOutcome::Applied)
 }
 
 impl Db {
-    /// Apply one independent intent. Blocked/invalid intents roll back *all*
-    /// private account changes, the counter included. Retrying after an
+    /// Apply one independent intent. A malformed id is `invalid` before the
+    /// transaction starts. Blocked/invalid intents roll back *all* private
+    /// account changes, the counter included. Retrying after an
     /// ambiguous commit is safe because only fixed operands are used.
     ///
     /// Scope: [`Scope::User`] naming the actor. The intent's channel is part of
@@ -442,6 +448,9 @@ impl Db {
         intent: &ReadIntent,
     ) -> Result<IntentOutcome> {
         let (community, actor) = scope.user_key()?;
+        let Some(operands) = operands(intent) else {
+            return Ok(IntentOutcome::Invalid);
+        };
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -451,7 +460,7 @@ impl Db {
         deadlines(tx.conn()).await?;
         let actor = actor.to_bytes();
         let seq = lock_account(&mut tx, community, &actor).await?;
-        let outcome = apply(&mut tx, community, &actor, seq, intent).await?;
+        let outcome = apply(&mut tx, community, &actor, seq, intent, &operands).await?;
         match outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
