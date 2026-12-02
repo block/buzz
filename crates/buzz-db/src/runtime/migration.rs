@@ -2704,6 +2704,141 @@ mod postgres_tests {
         );
     }
 
+    /// Returns `true` when the first SQL statement in `sql` is
+    /// `SET LOCAL lock_timeout = <positive>` (or `TO <positive>`), ignoring
+    /// leading/interspersed `--` and nested `/* ... */` comments. Rejects `0`,
+    /// `'0ms'`, `DEFAULT`, and any non-positive or malformed value.
+    fn starts_with_bounded_lock_timeout(sql: &str) -> bool {
+        let chars: Vec<char> = sql.chars().collect();
+        let mut tokens: Vec<String> = Vec::new();
+        let mut i = 0;
+
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if c.is_whitespace() {
+                i += 1;
+            } else if c == '-' && next == Some('-') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 0;
+                while i < chars.len() {
+                    match (chars[i], chars.get(i + 1)) {
+                        ('/', Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        ('*', Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            } else if c == ';' {
+                break;
+            } else if c == '=' {
+                tokens.push("=".to_owned());
+                i += 1;
+            } else if c == '\'' || c == '"' {
+                let quote = c;
+                let mut body = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote && chars.get(i + 1) == Some(&quote) {
+                        body.push(quote);
+                        i += 2;
+                    } else if chars[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        body.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                tokens.push(body);
+            } else {
+                let start = i;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], ';' | '=' | '\'' | '"')
+                    && !(chars[i] == '-' && chars.get(i + 1) == Some(&'-'))
+                    && !(chars[i] == '/' && chars.get(i + 1) == Some(&'*'))
+                {
+                    i += 1;
+                }
+                tokens.push(chars[start..i].iter().collect());
+            }
+            if tokens.len() > 5 {
+                return false;
+            }
+        }
+
+        if tokens.len() != 5 {
+            return false;
+        }
+        if !tokens[0].eq_ignore_ascii_case("set")
+            || !tokens[1].eq_ignore_ascii_case("local")
+            || !tokens[2].eq_ignore_ascii_case("lock_timeout")
+            || !(tokens[3] == "=" || tokens[3].eq_ignore_ascii_case("to"))
+        {
+            return false;
+        }
+
+        let value = tokens[4].trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("default") {
+            return false;
+        }
+        let num_end = value
+            .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+            .unwrap_or(value.len());
+        let (num_part, unit_part) = value.split_at(num_end);
+        let Ok(amount) = num_part.parse::<f64>() else {
+            return false;
+        };
+        if !amount.is_finite() || amount <= 0.0 {
+            return false;
+        }
+        let unit = unit_part.trim().to_ascii_lowercase();
+        matches!(unit.as_str(), "" | "us" | "ms" | "s" | "min" | "h" | "d")
+    }
+
+    #[test]
+    fn lock_timeout_guard_handles_comments_and_rejects_unbounded_values() {
+        let cases = [
+            ("SET LOCAL lock_timeout = '5s'; SELECT 1;", true),
+            ("set local lock_timeout to '500ms';", true),
+            ("SET LOCAL lock_timeout = 5000;", true),
+            (
+                "/* block header\n /* nested comment */ */\n-- line comment\nSET LOCAL lock_timeout = '5s';\nALTER TABLE t ADD COLUMN x INT;",
+                true,
+            ),
+            ("SET /* inline */ LOCAL lock_timeout = '10s';", true),
+            ("SET LOCAL lock_timeout = 0;", false),
+            ("SET LOCAL lock_timeout = '0';", false),
+            ("SET LOCAL lock_timeout = '0ms';", false),
+            ("SET LOCAL lock_timeout = '0s';", false),
+            ("SET LOCAL lock_timeout = DEFAULT;", false),
+            ("SET LOCAL lock_timeout TO default;", false),
+            ("SET LOCAL lock_timeout = '-5s';", false),
+            ("SET lock_timeout = '5s';", false),
+            ("ALTER TABLE t ADD COLUMN x INT;\nSET LOCAL lock_timeout = '5s';", false),
+            ("/* only a comment */", false),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(
+                starts_with_bounded_lock_timeout(sql),
+                expected,
+                "unexpected result for SQL: {sql:?}"
+            );
+        }
+    }
+
     #[test]
     fn new_migrations_start_by_bounding_the_lock_wait() {
         // A DDL statement queued behind a long transaction blocks every query on
@@ -2734,14 +2869,7 @@ mod postgres_tests {
                     continue;
                 }
                 let sql = fs::read_to_string(&path).expect("read migration");
-                let first = split_sql_statements(&sql)
-                    .first()
-                    .map(|statement| normalize_sql(statement))
-                    .unwrap_or_default();
-                let sets_lock_timeout = first
-                    .strip_prefix("set local lock_timeout")
-                    .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('='));
-                if !sets_lock_timeout {
+                if !starts_with_bounded_lock_timeout(&sql) {
                     missing.push(format!("{dir}/{name}"));
                 }
             }
