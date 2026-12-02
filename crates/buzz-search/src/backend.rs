@@ -318,17 +318,12 @@ async fn shadow(
     drop(permit);
 
     let (outcome, elapsed, postgres_obs) = match step {
-        ShadowStep::SearchDone { outcome, elapsed } => {
-            let Ok(obs) = postgres.await else {
-                return;
-            };
-            (outcome, elapsed, obs)
-        }
+        ShadowStep::SearchDone { outcome, elapsed } => (outcome, elapsed, None),
         ShadowStep::BothDone {
             outcome,
             elapsed,
             obs,
-        } => (outcome, elapsed, obs),
+        } => (outcome, elapsed, Some(obs)),
         ShadowStep::Cancelled => return,
     };
 
@@ -349,7 +344,17 @@ async fn shadow(
         Err(_) => ("timeout", None, None),
     };
 
+    // Record the completed OpenSearch shadow request before waiting on
+    // Postgres so a late primary cancellation does not drop a real OpenSearch
+    // latency, error, or timeout sample.
     record(Engine::OpenSearch, "shadow", elapsed, opensearch_outcome);
+
+    let Some(postgres_obs) = (match postgres_obs {
+        Some(obs) => Some(obs),
+        None => postgres.await.ok(),
+    }) else {
+        return;
+    };
 
     let mode = mode_label(query.mode);
     let sort = sort_label(query.sort);
@@ -392,7 +397,7 @@ async fn shadow(
     let log_anomaly = comparison_outcome == "pg_only"
         || (query.sort == SearchSort::Newest && overlap.is_some_and(|ratio| ratio < 1.0));
     let (pg_only_ids, min_pg_only_age_secs) = if log_anomaly {
-        match (postgres_hits.as_deref(), opensearch_top_ids) {
+        match (postgres_hits.as_deref(), opensearch_page_ids.as_deref()) {
             (Some(pg), Some(os)) => anomaly_details(pg, os, chrono::Utc::now().timestamp()),
             _ => (None, None),
         }
