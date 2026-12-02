@@ -35,6 +35,7 @@ use crate::metrics::{record_forward, record_forwarder_failure, ForwardResult};
 use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
+use crate::worker::{budget_spent, poll_forever, CLAIM_LEASE};
 use chrono::{DateTime, Duration, Utc};
 use nostr::Url;
 use std::sync::Arc;
@@ -48,8 +49,6 @@ const BACKOFF: [Duration; 6] = [
     Duration::minutes(10),
     Duration::minutes(30),
 ];
-const CLAIM_LEASE: Duration = Duration::seconds(60);
-const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long one `signed_at` is used. The relay refuses an event whose
 /// `created_at` is more than 15 minutes from its clock, duplicates included;
@@ -116,17 +115,11 @@ impl Forwarder {
 
     /// Poll the store until the task is aborted.
     pub async fn run(self) {
-        loop {
-            match self.run_once().await {
-                Ok(0) => tokio::time::sleep(IDLE_POLL).await,
-                Ok(_) => {}
-                Err(error) => {
-                    record_forwarder_failure();
-                    tracing::warn!(%error, "webhook gateway forwarder poll failed");
-                    tokio::time::sleep(IDLE_POLL).await;
-                }
-            }
-        }
+        let failed = |error| {
+            record_forwarder_failure();
+            tracing::warn!(%error, "webhook gateway forwarder poll failed");
+        };
+        poll_forever(|| self.run_once(), failed).await
     }
 }
 
@@ -147,7 +140,7 @@ fn failed(event_id: Option<String>, error: String) -> ForwardOutcome {
 
 impl Sender {
     fn budget_spent(&self, message: &ClaimedMessage, now: DateTime<Utc>) -> bool {
-        message.received_at + self.retry_max_age <= now
+        budget_spent(message.received_at, self.retry_max_age, now)
     }
 
     fn retry_or_fail(
