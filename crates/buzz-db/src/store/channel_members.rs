@@ -2232,13 +2232,9 @@ pub async fn get_accessible_channels(
     );
 
     let sql = if visibility_filter.is_some() {
-        format!(
-            "{base}  AND c.visibility::text = $3\n        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000"
-        )
+        format!("{base}  AND c.visibility::text = $3\n        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
     } else {
-        format!(
-            "{base}        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000"
-        )
+        format!("{base}        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
     };
 
     let query = sqlx::query(sqlx::AssertSqlSafe(sql))

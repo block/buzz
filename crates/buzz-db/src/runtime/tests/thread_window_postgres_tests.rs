@@ -187,19 +187,12 @@ async fn migration_schema_thread_window_prebuild_validation_and_old_ledger() {
     ] {
         sqlx::raw_sql(setup).execute(&pool).await.unwrap();
         let error = migration::run_migrations(&pool).await.unwrap_err();
-        assert!(
-            error.to_string().contains("invalid or wrong definition"),
-            "must reject catalog shape, not merely time out: {error}"
-        );
+        assert!(error.to_string().contains("invalid or wrong definition"),
+            "must reject catalog shape, not merely time out: {error}");
         let version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+            .fetch_one(&pool).await.unwrap();
         assert_eq!(version, 48);
-        sqlx::query("DROP INDEX CONCURRENTLY idx_thread_metadata_window")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query("DROP INDEX CONCURRENTLY idx_thread_metadata_window").execute(&pool).await.unwrap();
     }
     sqlx::query("CREATE INDEX CONCURRENTLY idx_thread_metadata_window ON thread_metadata (community_id,root_event_id,event_created_at DESC,event_id ASC)")
         .execute(&pool).await.unwrap();

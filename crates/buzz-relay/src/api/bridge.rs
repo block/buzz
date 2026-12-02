@@ -5435,9 +5435,7 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!(
-                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
-            );
+            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
         };
 
         // Provision a fresh community so bind_community succeeds.
@@ -5493,9 +5491,7 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!(
-                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
-            );
+            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
         };
 
         let host = {
@@ -5567,9 +5563,7 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!(
-                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
-            );
+            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
         };
 
         let host = {
@@ -5662,9 +5656,7 @@ pub(crate) mod postgres_tests {
             .expect("current_thread runtime");
 
         let Some(state) = rt.block_on(bridge_handler_test_state()) else {
-            panic!(
-                "local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests"
-            );
+            panic!("local Postgres not reachable — start Postgres on 127.0.0.1:5432 before running ignored bridge handler tests");
         };
 
         let (host, channel_id) = rt.block_on(async {

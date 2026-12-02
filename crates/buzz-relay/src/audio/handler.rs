@@ -13828,9 +13828,7 @@ mod tests {
                     &self,
                     _lease: &HuddleLease,
                 ) -> Result<HuddleReleaseOutcome, MeshError> {
-                    unreachable!(
-                        "FakeLocalOwner: lease release must not be called (reuse arm holds no lease)"
-                    )
+                    unreachable!("FakeLocalOwner: lease release must not be called (reuse arm holds no lease)")
                 }
                 async fn validate(
                     &self,

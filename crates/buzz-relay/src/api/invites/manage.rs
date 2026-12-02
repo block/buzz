@@ -154,7 +154,7 @@ pub async fn revoke_invite(
     let request: RevokeInviteRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid revoke request").into_response();
+            return api_error(StatusCode::BAD_REQUEST, "invalid revoke request").into_response()
         }
     };
     let token_hash;
@@ -173,7 +173,7 @@ pub async fn revoke_invite(
                 StatusCode::BAD_REQUEST,
                 "exactly one of id or code is required",
             )
-            .into_response();
+            .into_response()
         }
     };
 

@@ -6017,7 +6017,10 @@ mod postgres_tests {
         assert_eq!(
             counters,
             [
-                (("buzz_db_pool_acquire_started_total".to_owned(), None), 1,),
+                (
+                    ("buzz_db_pool_acquire_started_total".to_owned(), None),
+                    1,
+                ),
                 (
                     (
                         "buzz_db_pool_acquire_attempts_total".to_owned(),

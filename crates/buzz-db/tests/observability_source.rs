@@ -3732,9 +3732,7 @@ fn single_table_policy_requires_inventory_freeze_predicate() {
         "inventory_digest",
         "inventory_frozen_at",
     ] {
-        let source = format!(
-            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = NULL WHERE id = $1\"); }}"
-        );
+        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = NULL WHERE id = $1\"); }}");
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3759,9 +3757,7 @@ fn single_table_policy_requires_destructive_freeze_predicate() {
         "destructive_storage_manifest",
         "destructive_storage_frozen_at",
     ] {
-        let source = format!(
-            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = COALESCE({column}, $2) WHERE id = $1\"); }}"
-        );
+        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = COALESCE({column}, $2) WHERE id = $1\"); }}");
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3810,14 +3806,8 @@ fn single_table_policy_checks_conflict_updates() {
         ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
-        let violations =
-            single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
-        assert!(
-            violations
-                .iter()
-                .any(|violation| violation.contains(reason)),
-            "{sql}: {violations:?}"
-        );
+        let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
+        assert!(violations.iter().any(|violation| violation.contains(reason)), "{sql}: {violations:?}");
     }
     let source = r#"async fn guarded() {
         query("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET host = communities.host WHERE communities.deletion_state = 'active'");
@@ -3880,14 +3870,8 @@ fn single_table_policy_checks_tuple_assignments() {
         ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
-        let violations =
-            single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
-        assert!(
-            violations
-                .iter()
-                .any(|violation| violation.contains(reason)),
-            "{sql}: {violations:?}"
-        );
+        let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
+        assert!(violations.iter().any(|violation| violation.contains(reason)), "{sql}: {violations:?}");
     }
     let guarded = r#"async fn freeze() { query("UPDATE community_deletion_requests SET (inventory_manifest, inventory_digest) = ($2, $3) WHERE id = $1 AND inventory_frozen_at IS NULL"); }"#;
     assert!(
@@ -3899,9 +3883,7 @@ fn single_table_policy_checks_tuple_assignments() {
 #[test]
 fn single_table_policy_rejects_community_lifecycle_bypasses() {
     for column in ["deletion_state", "deletion_fence_generation", "deleted_at"] {
-        let source = format!(
-            "async fn bypass() {{ query(\"UPDATE communities SET {column} = $1 WHERE id = $2 AND deletion_state = 'active'\"); }}"
-        );
+        let source = format!("async fn bypass() {{ query(\"UPDATE communities SET {column} = $1 WHERE id = $2 AND deletion_state = 'active'\"); }}");
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3926,9 +3908,7 @@ fn single_table_policy_rejects_community_lifecycle_bypasses() {
         );
     }
     for column in ["deletion_state", "deletion_fence_generation", "deleted_at"] {
-        let source = format!(
-            "async fn bypass() {{ query(\"INSERT INTO communities (id, {column}) VALUES ($1, $2)\"); }}"
-        );
+        let source = format!("async fn bypass() {{ query(\"INSERT INTO communities (id, {column}) VALUES ($1, $2)\"); }}");
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -3953,9 +3933,7 @@ fn single_table_policy_rejects_request_retargeting() {
         "mediating_operator_pubkey",
         "acknowledgement_version",
     ] {
-        let source = format!(
-            "async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = $1 WHERE id = $2\"); }}"
-        );
+        let source = format!("async fn bypass() {{ query(\"UPDATE community_deletion_requests SET {column} = $1 WHERE id = $2\"); }}");
         assert_eq!(
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default())
                 .len(),
@@ -4046,8 +4024,7 @@ fn single_table_policy_rejects_manifest_content_updates() {
         "INSERT INTO community_deletion_manifest_keys (request_id, chunk_no, keys) VALUES ($1, $2, $3) ON CONFLICT (request_id, chunk_no) DO UPDATE SET keys = EXCLUDED.keys",
         "INSERT INTO community_deletion_manifest_keys (request_id, chunk_no, keys) VALUES ($1, $2, $3) ON CONFLICT(request_id, chunk_no) DO UPDATE SET keys = EXCLUDED.keys",
     ] {
-        let source =
-            format!("async fn append() {{ guard_manifest_chunk_write(); query(\"{sql}\"); }}");
+        let source = format!("async fn append() {{ guard_manifest_chunk_write(); query(\"{sql}\"); }}");
         let violations =
             single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
         assert_eq!(violations.len(), 1, "{sql}: {violations:?}");

@@ -605,9 +605,7 @@ async fn media_reference_full_query_plans() {
                 .fetch_all(&mut *tx)
                 .await
                 .unwrap();
-            println!(
-                "FULL_QUERY_PROBE_{probe}_READABLE_{readable_only}: 24 partitions, 1200000 rows including 300000 live edits across 256 channels"
-            );
+            println!("FULL_QUERY_PROBE_{probe}_READABLE_{readable_only}: 24 partitions, 1200000 rows including 300000 live edits across 256 channels");
             let plan = rows
                 .iter()
                 .map(|row| row.get::<String, _>(0))

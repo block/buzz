@@ -2254,9 +2254,9 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     let assert_a_only = |rows: &[StoredEvent], marker: &str, seam: &str| {
         let got = contents(rows);
         assert!(
-            got.contains(marker),
-            "{seam}: must be replica-served (divergent row `{marker}` absent from writer); got {got:?}"
-        );
+                got.contains(marker),
+                "{seam}: must be replica-served (divergent row `{marker}` absent from writer); got {got:?}"
+            );
         assert!(
             !got.iter().any(|c| c.starts_with("b-")),
             "{seam}: community B rows leaked into a community A read; got {got:?}"

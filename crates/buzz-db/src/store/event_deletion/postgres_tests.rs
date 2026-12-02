@@ -491,9 +491,7 @@ async fn production_known_target_statements_prune_to_one_month() {
         .expect("prepare production SQL");
         let explain = format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE deletion_pruning_probe ('{}', decode('{}', 'hex'), '{}')",
-            community.as_uuid(),
-            ev.id.to_hex(),
-            timestamp(&ev).to_rfc3339()
+            community.as_uuid(), ev.id.to_hex(), timestamp(&ev).to_rfc3339()
         );
         let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
             .fetch_one(tx.conn())

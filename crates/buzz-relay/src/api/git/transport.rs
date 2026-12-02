@@ -5045,7 +5045,8 @@ mod off_mode_precedence_tests {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             assert_eq!(
-                challenge, "Nostr realm=\"buzz\", method=\"GET\"",
+                challenge,
+                "Nostr realm=\"buzz\", method=\"GET\"",
                 "missing-auth 401 must carry exact WWW-Authenticate: Nostr realm=\"buzz\", method=\"GET\"; got {challenge:?}"
             );
         }
@@ -5692,11 +5693,11 @@ mod off_mode_precedence_tests {
                      Falsifying mutation: remove admit_nip_fi_http_on_state from GitAuth \
                      → legacy NIP-98 accepts → reaches validate_repo_id (valid owner) \
                      → authorize_git_read denies → different status/body."
-                    );
+                );
                     assert_eq!(
-                        body.as_ref(),
-                        b"authentication required\n",
-                        "{route}: MissingEvidence body must be exact 'authentication required\\n'. \
+                    body.as_ref(),
+                    b"authentication required\n",
+                    "{route}: MissingEvidence body must be exact 'authentication required\\n'. \
                      [FI-TRACE-DENIAL-ORACLE]"
                     );
                     let ct = headers
@@ -5793,9 +5794,9 @@ mod off_mode_precedence_tests {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     assert_eq!(
-                        inv_ct, "text/plain; charset=utf-8",
-                        "{route}: invalid assertion 403 content-type must be 'text/plain; charset=utf-8'"
-                    );
+                    inv_ct, "text/plain; charset=utf-8",
+                    "{route}: invalid assertion 403 content-type must be 'text/plain; charset=utf-8'"
+                );
                     assert!(
                         inv_headers.get("www-authenticate").is_none(),
                         "{route}: invalid assertion 403 MUST NOT carry WWW-Authenticate \
@@ -5827,13 +5828,13 @@ mod off_mode_precedence_tests {
                         "{route}: missing proof + valid assertion MUST deny 401 MissingEvidence. \
                      A valid assertion does NOT bypass NIP-98 proof requirement. \
                      Falsifying mutation: skip NIP-98 when assertion present → handler reached."
-                    );
+                );
                     assert_eq!(
-                        miss_proof_body.as_ref(),
-                        b"authentication required\n",
-                        "{route}: missing-proof 401 body must be exact 'authentication required\\n'. \
+                    miss_proof_body.as_ref(),
+                    b"authentication required\n",
+                    "{route}: missing-proof 401 body must be exact 'authentication required\\n'. \
                      [FI-TRACE-DENIAL-ORACLE]"
-                    );
+                );
 
                     // ── Case 6: malformed proof + valid assertion → 403 EvidenceRejected ─
                     //
@@ -5856,9 +5857,9 @@ mod off_mode_precedence_tests {
                     )
                     .await;
                     assert_eq!(
-                        mal_proof_status,
-                        axum::http::StatusCode::FORBIDDEN,
-                        "{route}: malformed proof + valid assertion MUST deny 403 EvidenceRejected. \
+                    mal_proof_status,
+                    axum::http::StatusCode::FORBIDDEN,
+                    "{route}: malformed proof + valid assertion MUST deny 403 EvidenceRejected. \
                      Falsifying mutation: skip NIP-98 validation when assertion present → \
                      admission bypassed → not 403."
                     );
@@ -6089,10 +6090,10 @@ mod off_mode_precedence_tests {
                             "info/refs: missing assertion MUST deny 401. Body: {b:?}"
                         );
                         assert_eq!(
-                            b.as_ref(),
-                            b"authentication required\n",
-                            "info/refs: missing assertion 401 body must be 'authentication required\\n'."
-                        );
+                        b.as_ref(),
+                        b"authentication required\n",
+                        "info/refs: missing assertion 401 body must be 'authentication required\\n'."
+                    );
 
                         // ── info/refs Case 5: missing proof + valid assertion → 401 ─
                         let (s5, _, b5) = {
@@ -6115,15 +6116,15 @@ mod off_mode_precedence_tests {
                             (st, (), bd)
                         };
                         assert_eq!(
-                            s5,
-                            axum::http::StatusCode::UNAUTHORIZED,
-                            "info/refs: missing proof + valid assertion MUST deny 401. Body: {b5:?}"
-                        );
+                        s5,
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        "info/refs: missing proof + valid assertion MUST deny 401. Body: {b5:?}"
+                    );
                         assert_eq!(
-                            b5.as_ref(),
-                            b"authentication required\n",
-                            "info/refs: missing-proof 401 body must be 'authentication required\\n'."
-                        );
+                        b5.as_ref(),
+                        b"authentication required\n",
+                        "info/refs: missing-proof 401 body must be 'authentication required\\n'."
+                    );
 
                         // ── info/refs Cases 6/7: malformed / duplicate proof +
                         //    valid same-key assertion → 403 `evidence rejected\n` ─
@@ -6202,11 +6203,11 @@ mod off_mode_precedence_tests {
                             axum::http::StatusCode::NOT_FOUND,
                             "info/refs: same-key admission MUST reach handler → \
                          404 (repo not found). Body: {b4:?}"
-                        );
+                    );
                         assert_eq!(
-                            b4.as_ref(),
-                            b"repository not found",
-                            "info/refs: same-key admitted 404 body must be 'repository not found'. \
+                        b4.as_ref(),
+                        b"repository not found",
+                        "info/refs: same-key admitted 404 body must be 'repository not found'. \
                          Falsifying mutation: key pairing always-deny → 403 body."
                         );
                     }
