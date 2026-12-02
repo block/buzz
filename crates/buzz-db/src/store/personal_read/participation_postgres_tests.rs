@@ -1,6 +1,7 @@
 //! Which replies count: the direct-parent conversation rule, its deletion and
 //! channel edges, and the bounds on the membership lookup.
 use super::*;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -50,7 +51,7 @@ impl World {
     async fn channel(&self) -> Uuid {
         self.db
             .create_channel(
-                self.community,
+                Scope::Home(self.community),
                 &Uuid::new_v4().to_string(),
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -113,10 +114,9 @@ impl World {
     async fn row(&self, channel: Uuid) -> ChannelReadSummary {
         self.db
             .personal_read_sidebar_channels(
-                self.community,
+                Scope::Channels(self.community, [channel].to_vec()),
                 &self.actor.public_key(),
                 DEFAULT_RETENTION_SECONDS,
-                &[channel],
             )
             .await
             .unwrap()
@@ -299,15 +299,14 @@ async fn eligibility_frontier_and_membership_each_leave_replies_out() {
 
     assert_eq!(
         w.db.apply_personal_read_intent(
-            w.community,
-            &w.actor.public_key(),
+            Scope::User(w.community, w.actor.public_key()),
             &ReadIntent::MarkThrough {
                 target: ReadTarget {
                     channel_id: c,
                     root_id: Some(root.id.to_hex()),
                 },
                 message_id: anchor.id.to_hex(),
-            },
+            }
         )
         .await
         .unwrap(),

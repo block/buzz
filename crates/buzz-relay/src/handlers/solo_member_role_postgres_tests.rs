@@ -90,8 +90,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 &admin.public_key().to_bytes(),
                 MemberRole::Admin,
                 Some(&owner.public_key().to_bytes()),
@@ -142,8 +141,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         let active_role = state
             .db
             .get_member_role(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 &target.public_key().to_bytes(),
             )
             .await
@@ -286,8 +284,7 @@ async fn solo_role_change_is_refused_on_an_open_channel() {
     let active_role = state
         .db
         .get_member_role(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &own_agent.public_key().to_bytes(),
         )
         .await
@@ -349,8 +346,7 @@ async fn solo_role_change_rolls_back_if_signed_roster_write_fails() {
     let active_role = state
         .db
         .get_member_role(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &agent.public_key().to_bytes(),
         )
         .await

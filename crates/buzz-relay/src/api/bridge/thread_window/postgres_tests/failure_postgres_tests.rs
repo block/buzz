@@ -242,7 +242,7 @@ async fn assert_aux_access_change(grant: bool) {
     let current = f
         .state
         .db
-        .get_accessible_channel_ids(f.community, &f.keys.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.community, f.keys.public_key()))
         .await
         .unwrap();
     assert!(

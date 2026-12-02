@@ -400,13 +400,13 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         members: &[],
     };
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Created(_)
     ));
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: true }
@@ -419,7 +419,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         .bind(DateTime::from_timestamp(created_at.as_secs() as i64, 0).unwrap())
         .execute(&db.pool).await.unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -436,7 +436,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     .await
     .unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -444,7 +444,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     let mut invalid = event.clone();
     invalid.created_at = Timestamp::from(u64::MAX);
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &invalid)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &invalid)
             .await,
         Err(DbError::InvalidTimestamp(_))
     ));

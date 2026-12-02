@@ -25,6 +25,7 @@
 #[allow(unused_macros, unused_imports)]
 mod search_suite;
 
+use buzz_db::Scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -948,7 +949,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         for _ in 0..rng.random_range(1..3usize) {
             community_channels.push(
                 db.create_channel(
-                    community,
+                    Scope::Home(community),
                     &format!("ch-{}", Uuid::new_v4().simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,

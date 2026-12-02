@@ -1,6 +1,7 @@
 //! App-floor regressions with no enabled floor-trigger clone in the
 //! nextest-provided per-test database, so the DB backstop cannot mask a bypass.
 
+use crate::Scope;
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -338,7 +339,10 @@ async fn member_snapshot_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     let mut snapshot = db
-        .lock_member_snapshot(community, channel, &keys.public_key().to_bytes())
+        .lock_member_snapshot(
+            Scope::Channel(community, channel),
+            &keys.public_key().to_bytes(),
+        )
         .await
         .expect("snapshot");
     rejected(snapshot.replace_member_event(&old).await);

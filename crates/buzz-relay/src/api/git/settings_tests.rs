@@ -1232,8 +1232,7 @@ mod external_infra {
             state
                 .db
                 .create_channel_with_id(
-                    community,
-                    channel,
+                    Scope::Channel(community, channel),
                     &format!("settings-{channel}"),
                     buzz_db::channel::ChannelType::Stream,
                     buzz_db::channel::ChannelVisibility::Open,
@@ -1256,8 +1255,7 @@ mod external_infra {
                 state
                     .db
                     .add_member(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         key.public_key().as_bytes(),
                         role,
                         Some(owner.public_key().as_bytes()),
@@ -1398,8 +1396,7 @@ mod external_infra {
             self.state
                 .db
                 .add_member(
-                    self.tenant.community(),
-                    self.channel,
+                    Scope::Channel(self.tenant.community(), self.channel),
                     key.public_key().as_bytes(),
                     MemberRole::Bot,
                     Some(self.owner.public_key().as_bytes()),
@@ -1721,8 +1718,7 @@ mod external_infra {
         f.state
             .db
             .add_member(
-                f.tenant.community(),
-                f.channel,
+                Scope::Channel(f.tenant.community(), f.channel),
                 f.maintainer.public_key().as_bytes(),
                 MemberRole::Owner,
                 Some(f.owner.public_key().as_bytes()),
@@ -1732,8 +1728,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                f.tenant.community(),
-                f.channel,
+                Scope::Channel(f.tenant.community(), f.channel),
                 f.owner.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )

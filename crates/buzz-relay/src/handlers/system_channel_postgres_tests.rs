@@ -415,7 +415,7 @@ async fn a_system_channel_joined_mid_request_stays_in_its_named_filter() {
     let mut implicit = f
         .state
         .db
-        .get_accessible_channel_ids(f.tenant.community(), &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.tenant.community(), owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -684,7 +684,7 @@ async fn a_named_channel_of_a_later_type_stays_in_its_named_filter() {
     .expect("filters");
     let mut implicit = state
         .db
-        .get_accessible_channel_ids(community, &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(community, owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);

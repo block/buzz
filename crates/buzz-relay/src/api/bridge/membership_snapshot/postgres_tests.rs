@@ -111,7 +111,7 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "private",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -283,7 +283,7 @@ async fn membership_snapshot_router_disabled_malformed_and_legacy_roster_compati
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "legacy",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -432,7 +432,7 @@ async fn public_memberships_router_bindings_scope_flags_and_strict_filters() {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "public",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,

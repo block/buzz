@@ -68,8 +68,7 @@ async fn reply(
 
 async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> ChannelReadSummary {
     db.personal_read_sidebar(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         DEFAULT_RETENTION_SECONDS,
         20,
         None,
@@ -88,7 +87,7 @@ async fn counts(db: &Db, community: CommunityId, actor: &Keys) -> (bool, u32) {
 
 async fn apply(db: &Db, community: CommunityId, actor: &Keys, intent: ReadIntent) {
     let outcome = db
-        .apply_personal_read_intent(community, &actor.public_key(), &intent)
+        .apply_personal_read_intent(Scope::User(community, actor.public_key()), &intent)
         .await
         .unwrap();
     assert_eq!(outcome, IntentOutcome::Applied);

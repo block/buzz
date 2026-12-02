@@ -3,6 +3,7 @@
 
 use axum::{http::StatusCode, Json};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::{json, Value};
 
 use crate::{api::api_error, state::AppState};
@@ -33,7 +34,7 @@ pub(super) async fn query(
     }
     let snapshot = state
         .db
-        .read_state_snapshot(tenant.community(), author)
+        .read_state_snapshot(Scope::User(tenant.community(), *author))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::ReadStateSnapshotTooLarge => api_error(

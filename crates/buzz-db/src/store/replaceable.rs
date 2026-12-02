@@ -817,6 +817,7 @@ mod tests {
 mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
+    use crate::Scope;
     use crate::{event, migration, replaceable};
     use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
@@ -1369,7 +1370,10 @@ mod postgres_tests {
                     let inserted = match path {
                         Path::MemberSnapshot => {
                             let mut snapshot = db
-                                .lock_member_snapshot(community, channel, &relay_pubkey)
+                                .lock_member_snapshot(
+                                    Scope::Channel(community, channel),
+                                    &relay_pubkey,
+                                )
                                 .await
                                 .expect("lock member snapshot");
                             let inserted = snapshot

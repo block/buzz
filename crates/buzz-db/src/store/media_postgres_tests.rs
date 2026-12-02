@@ -1,4 +1,5 @@
 use super::media::MediaAccess;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -70,7 +71,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -270,7 +271,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "popular",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -326,7 +327,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // older partition before the real image-position reference.
     let open = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "preview-decoys",
             ChannelType::Stream,
             ChannelVisibility::Open,

@@ -176,8 +176,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                row.id,
-                channel,
+                Scope::Channel(row.id, channel),
                 "dark-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -266,8 +265,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                row.id,
-                next_channel,
+                Scope::Channel(row.id, next_channel),
                 "fi-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,

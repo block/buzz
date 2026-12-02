@@ -5899,7 +5899,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("second community");
         let channel = db
             .create_channel(
-                first.id,
+                Scope::Home(first.id),
                 "original",
                 crate::channel::ChannelType::Stream,
                 crate::channel::ChannelVisibility::Open,
@@ -5911,20 +5911,18 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("create first-community channel");
         assert!(matches!(
             db.update_channel(
-                second.id,
-                channel.id,
+                Scope::Channel(second.id, channel.id),
                 crate::channel::ChannelUpdate {
                     name: Some("wrong-community".to_string()),
                     ..Default::default()
                 },
-                &[1; 32],
+                &[1; 32]
             )
             .await,
             Err(DbError::ChannelNotFound(_))
         ));
         db.update_channel(
-            first.id,
-            channel.id,
+            Scope::Channel(first.id, channel.id),
             crate::channel::ChannelUpdate {
                 name: Some("same-community".to_string()),
                 ..Default::default()

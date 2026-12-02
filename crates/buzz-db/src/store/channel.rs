@@ -2062,11 +2062,14 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
 
 impl Db {
     /// Creates a new channel, bootstraps the creator as owner, and returns the record.
+    ///
+    /// The channel id is made here, so the call names the community's home.
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_channel", system = "postgresql")]
     pub async fn create_channel(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -2074,6 +2077,7 @@ impl Db {
         created_by: &[u8],
         ttl_seconds: Option<i32>,
     ) -> Result<ChannelRecord> {
+        let community_id = scope.home_key()?;
         create_channel(
             &self.pool,
             community_id,
@@ -2092,12 +2096,12 @@ impl Db {
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.
+    /// Scope: [`Scope::Channel`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_channel_with_id", system = "postgresql")]
     pub async fn create_channel_with_id(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -2105,6 +2109,7 @@ impl Db {
         created_by: &[u8],
         ttl_seconds: Option<i32>,
     ) -> Result<(ChannelRecord, bool)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         create_channel_with_id(
             &self.pool,
             community_id,
@@ -2127,14 +2132,16 @@ impl Db {
     /// A concurrent copy of the same create waits on the first one's channel
     /// insert, then sees either the committed event (`Exists { resent: true }`)
     /// or, if the first rolled back, an untaken UUID.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "create_channel_with_event", system = "postgresql")]
     pub async fn create_channel_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         channel: NewChannel<'_>,
         event: &nostr::Event,
     ) -> Result<ChannelCreate> {
+        let (community_id, channel_id) = scope.channel_key()?;
         create_channel_with_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2151,15 +2158,17 @@ impl Db {
     /// transaction. If any write fails, nothing is stored, so a client can
     /// resend the same event. A resend of a stored event changes nothing and
     /// returns `inserted: false`.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "apply_channel_metadata_event", system = "postgresql")]
     pub async fn apply_channel_metadata_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         event: &nostr::Event,
         edit: ChannelMetadataEdit,
         system_messages: &[nostr::Event],
     ) -> Result<ChannelMetadataWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
         apply_channel_metadata_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2174,11 +2183,13 @@ impl Db {
 
     /// Creates a channel with a relay-chosen UUID, an initial label set and
     /// an initial unlisted flag.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_labeled_channel", system = "postgresql")]
     pub async fn create_labeled_channel(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -2188,6 +2199,7 @@ impl Db {
         labels: &[String],
         unlisted: bool,
     ) -> Result<ChannelRecord> {
+        let community_id = scope.home_key()?;
         create_channel(
             &self.pool,
             community_id,
@@ -2204,23 +2216,21 @@ impl Db {
     }
 
     /// Fetches a channel record by ID.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel", system = "postgresql")]
-    pub async fn get_channel(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<ChannelRecord> {
+    pub async fn get_channel(&self, scope: Scope) -> Result<ChannelRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_channel(&self.pool, community_id, channel_id).await
     }
 
     /// Fetch a channel whose result directly gates an event mutation or
     /// post-commit event side effect.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel_for_event_write", system = "postgresql")]
-    pub async fn get_channel_for_event_write(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<ChannelRecord> {
+    pub async fn get_channel_for_event_write(&self, scope: Scope) -> Result<ChannelRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_channel_with_operation(
             &self.pool,
             community_id,
@@ -2232,77 +2242,81 @@ impl Db {
 
     /// Read a channel's kind:39000 or kind:39001 inputs behind that event's
     /// replacement lock. See [`LockedGroupStateSnapshot`].
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "lock_group_state_snapshot", system = "postgresql")]
     pub async fn lock_group_state_snapshot(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         kind: i32,
         relay_pubkey: &[u8],
     ) -> Result<LockedGroupStateSnapshot> {
+        let (community_id, channel_id) = scope.channel_key()?;
         lock_group_state_snapshot(&self.pool, community_id, channel_id, kind, relay_pubkey).await
     }
 
     /// Returns the canvas content for a channel, if any.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_canvas", system = "postgresql")]
-    pub async fn get_canvas(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<String>> {
+    pub async fn get_canvas(&self, scope: Scope) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_canvas(&self.pool, community_id, channel_id).await
     }
 
     /// Sets or clears the canvas content for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_canvas", system = "postgresql")]
-    pub async fn set_canvas(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        canvas: Option<&str>,
-    ) -> Result<()> {
+    pub async fn set_canvas(&self, scope: Scope, canvas: Option<&str>) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_canvas(&self.pool, community_id, channel_id, canvas).await
     }
 
     /// Lists channels, optionally filtered by visibility.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_channels", system = "postgresql")]
     pub async fn list_channels(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         visibility: Option<&str>,
     ) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_channels(&self.pool, community_id, visibility).await
     }
 
     /// Lists the channels the relay joins new community members into:
     /// `auto_join` set, open, unarchived and not deleted; oldest first.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_auto_join_channels", system = "postgresql")]
-    pub async fn list_auto_join_channels(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<Vec<ChannelRecord>> {
+    pub async fn list_auto_join_channels(&self, scope: Scope) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_auto_join_channels(&self.pool, community_id).await
     }
 
-    /// Lists the effective `auto_join` channels `pubkey` has never been a
-    /// member of, active or removed (see
+    /// Lists the effective `auto_join` channels the scope's user has never
+    /// been a member of, active or removed (see
     /// [`list_never_joined_auto_join_channels`]).
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "list_never_joined_auto_join_channels", system = "postgresql")]
-    pub async fn list_never_joined_auto_join_channels(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        list_never_joined_auto_join_channels(&self.pool, community_id, pubkey).await
+    pub async fn list_never_joined_auto_join_channels(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        list_never_joined_auto_join_channels(&self.pool, community_id, &pubkey.to_bytes()).await
     }
 
     /// Lists channels during startup reconciliation.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_channels_for_bootstrap", system = "postgresql")]
     pub async fn list_channels_for_bootstrap(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         visibility: Option<&str>,
     ) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_channels_with_operation(
             &self.pool,
             community_id,
@@ -2315,44 +2329,43 @@ impl Db {
     /// Applies every field set in `updates`, visibility included. `sender`
     /// must be the authenticated pubkey making the change; it decides the
     /// private-to-open rule.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "update_channel", system = "postgresql")]
     pub async fn update_channel(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         updates: ChannelUpdate,
         sender: &[u8],
     ) -> Result<ChannelRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         update_channel(&self.pool, community_id, channel_id, updates, sender).await
     }
 
     /// Sets the topic for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_topic", system = "postgresql")]
-    pub async fn set_topic(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        topic: &str,
-        set_by: &[u8],
-    ) -> Result<()> {
+    pub async fn set_topic(&self, scope: Scope, topic: &str, set_by: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_topic(&self.pool, community_id, channel_id, topic, set_by).await
     }
 
     /// Sets the purpose for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_purpose", system = "postgresql")]
-    pub async fn set_purpose(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        purpose: &str,
-        set_by: &[u8],
-    ) -> Result<()> {
+    pub async fn set_purpose(&self, scope: Scope, purpose: &str, set_by: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_purpose(&self.pool, community_id, channel_id, purpose, set_by).await
     }
 
     /// Archives a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "archive_channel", system = "postgresql")]
-    pub async fn archive_channel(&self, community_id: CommunityId, channel_id: Uuid) -> Result<()> {
+    pub async fn archive_channel(&self, scope: Scope) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         archive_channel(&self.pool, community_id, channel_id).await
     }
 
@@ -2362,18 +2375,20 @@ impl Db {
     /// nothing was written: authority was lost (rolled back), or the channel
     /// was already archived. Admission uses the same row lock and cannot
     /// interleave.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "archive_channel_if", system = "postgresql")]
     pub async fn archive_channel_if<Fut>(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         authorized: impl Fn() -> Fut + Send,
     ) -> Result<bool>
     where
         Fut: std::future::Future<Output = Result<bool>> + Send,
     {
+        let (community_id, channel_id) = scope.channel_key()?;
         let mut tx = self
-            .begin_event_write_transaction(Scope::Home(community_id))
+            .begin_event_write_transaction(Scope::Channel(community_id, channel_id))
             .await?;
         let mut locked =
             lock_channel_for_settings_write(&mut tx, channel_id, &ChannelUpdate::default()).await?;
@@ -2392,38 +2407,44 @@ impl Db {
     }
 
     /// Unarchives a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "unarchive_channel", system = "postgresql")]
-    pub async fn unarchive_channel(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<()> {
+    pub async fn unarchive_channel(&self, scope: Scope) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         unarchive_channel(&self.pool, community_id, channel_id).await
     }
 
     /// Soft-delete a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_channel", system = "postgresql")]
-    pub async fn soft_delete_channel(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn soft_delete_channel(&self, scope: Scope) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         soft_delete_channel(&self.pool, community_id, channel_id).await
     }
 
     /// See [`soft_delete_channel_capturing_members`].
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_channel_capturing_members", system = "postgresql")]
     pub async fn soft_delete_channel_capturing_members(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
     ) -> Result<Option<DeletedChannel>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
     }
 
     /// Archive ephemeral channels whose TTL deadline has passed.
+    ///
+    /// Scope: [`Scope::Fleet`]: a sweep across communities.
     #[datastore_span(name = "reap_expired_ephemeral_channels", system = "postgresql")]
-    pub async fn reap_expired_ephemeral_channels(&self) -> Result<Vec<ReapedEphemeralChannel>> {
+    pub async fn reap_expired_ephemeral_channels(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<ReapedEphemeralChannel>> {
+        scope.fleet_key()?;
         reap_expired_ephemeral_channels(&self.pool).await
     }
 }
@@ -3020,7 +3041,7 @@ mod postgres_tests {
         let queued_db = Db::from_pool(pool.clone());
         let queued = tokio::spawn(async move {
             queued_db
-                .archive_channel_if(community, channel.id, || async {
+                .archive_channel_if(Scope::Channel(community, channel.id), || async {
                     Ok(authorization.load(std::sync::atomic::Ordering::SeqCst))
                 })
                 .await
@@ -3038,7 +3059,7 @@ mod postgres_tests {
         blocker.rollback().await.unwrap();
         assert!(!queued.await.unwrap().unwrap());
         assert!(db
-            .get_channel(community, channel.id)
+            .get_channel(Scope::Channel(community, channel.id))
             .await
             .unwrap()
             .archived_at
@@ -3046,23 +3067,23 @@ mod postgres_tests {
         let checks = std::sync::atomic::AtomicUsize::new(0);
         // Authority is lost after the update, before commit: it must roll back.
         assert!(!db
-            .archive_channel_if(community, channel.id, || async {
+            .archive_channel_if(Scope::Channel(community, channel.id), || async {
                 Ok(checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
             })
             .await
             .unwrap());
         assert!(db
-            .get_channel(community, channel.id)
+            .get_channel(Scope::Channel(community, channel.id))
             .await
             .unwrap()
             .archived_at
             .is_none());
         assert!(db
-            .archive_channel_if(community, channel.id, || async { Ok(true) })
+            .archive_channel_if(Scope::Channel(community, channel.id), || async { Ok(true) })
             .await
             .unwrap());
         assert!(db
-            .get_channel(community, channel.id)
+            .get_channel(Scope::Channel(community, channel.id))
             .await
             .unwrap()
             .archived_at
@@ -3070,7 +3091,7 @@ mod postgres_tests {
         // Already archived (the creator ended the Huddle first) is terminal:
         // nothing to write, not an error.
         assert!(!db
-            .archive_channel_if(community, channel.id, || async { Ok(true) })
+            .archive_channel_if(Scope::Channel(community, channel.id), || async { Ok(true) })
             .await
             .unwrap());
     }
@@ -3898,5 +3919,56 @@ mod postgres_tests {
                 .await
                 .expect("count channels");
         assert_eq!(rows, 0);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::channel_members::MemberRole;
+
+    /// A store call that gets a scope of the wrong kind fails before any
+    /// statement runs, so a pool that never connects is enough.
+    #[tokio::test]
+    async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
+            .expect("lazy pool");
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let pubkey = nostr::Keys::generate().public_key();
+        let invalid = |result: Result<_>| {
+            assert!(matches!(result, Err(DbError::InvalidData(_))));
+        };
+
+        for wrong in [
+            Scope::Home(community),
+            Scope::User(community, pubkey),
+            Scope::Channels(community, vec![channel]),
+            Scope::Fleet,
+        ] {
+            invalid(db.get_channel(wrong.clone()).await.map(drop));
+            invalid(
+                db.add_member(wrong.clone(), &[1; 32], MemberRole::Member, None)
+                    .await
+                    .map(drop),
+            );
+            invalid(db.get_members(wrong).await.map(drop));
+        }
+        // A channel scope is wrong for a call that lists the community.
+        let in_channel = Scope::Channel(community, channel);
+        invalid(db.list_channels(in_channel.clone(), None).await.map(drop));
+        invalid(
+            db.get_accessible_channel_ids(in_channel.clone())
+                .await
+                .map(drop),
+        );
+        invalid(db.get_members_bulk(in_channel.clone()).await.map(drop));
+        invalid(
+            db.reap_expired_ephemeral_channels(in_channel)
+                .await
+                .map(drop),
+        );
     }
 }

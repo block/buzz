@@ -25,6 +25,7 @@
 //! - HMAC binds callback to the specific push operation
 //! - Fail-closed: any error → 403
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -339,7 +340,7 @@ pub async fn hook_policy_check(
     };
 
     if let Some(ch_id) = channel_id {
-        match state.db.get_channel(community, ch_id).await {
+        match state.db.get_channel(Scope::Channel(community, ch_id)).await {
             Ok(ch) if ch.archived_at.is_some() => {
                 return (StatusCode::FORBIDDEN, "channel is archived (read-only)").into_response();
             }
@@ -392,7 +393,7 @@ pub async fn hook_policy_check(
             Some(ch_id) => {
                 match state
                     .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
+                    .get_member_role(Scope::Channel(community, ch_id), &pusher_bytes)
                     .await
                 {
                     Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {

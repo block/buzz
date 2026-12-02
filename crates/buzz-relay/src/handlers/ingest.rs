@@ -92,7 +92,7 @@ async fn validate_huddle_lifecycle_event(
     let backing_channel_id = huddle_backing_channel_id(event)?;
     let backing = state
         .db
-        .get_channel_for_event_write(tenant.community(), backing_channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), backing_channel_id))
         .await
         .map_err(map_huddle_backing_channel_error)?;
     let signer = event.pubkey.to_bytes();
@@ -990,7 +990,7 @@ pub(crate) async fn check_channel_membership(
         Some(ch) => ch,
         None => match state
             .db
-            .get_channel_for_event_write(community_id, ch_id)
+            .get_channel_for_event_write(Scope::Channel(community_id, ch_id))
             .await
         {
             Ok(ch) => {
@@ -1035,7 +1035,7 @@ pub(crate) async fn may_post(
     }
     let role = state
         .db
-        .get_member_role(community_id, ch_id, pubkey_bytes)
+        .get_member_role(Scope::Channel(community_id, ch_id), pubkey_bytes)
         .await?;
     Ok(role_may_post(role.as_deref()))
 }
@@ -1091,7 +1091,7 @@ async fn load_channel_for_write(
 ) -> Result<Option<buzz_db::channel::ChannelRecord>, IngestError> {
     match state
         .db
-        .get_channel_for_event_write(tenant.community(), ch_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), ch_id))
         .await
     {
         Ok(channel) => Ok(Some(channel)),
@@ -3693,7 +3693,11 @@ async fn ingest_event_inner(
         };
         match state
             .db
-            .create_channel_with_event(tenant.community(), create.channel_id, channel, &event)
+            .create_channel_with_event(
+                Scope::Channel(tenant.community(), create.channel_id),
+                channel,
+                &event,
+            )
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNameTaken(_) => {
@@ -7227,8 +7231,7 @@ mod postgres_tests {
             healthy
                 .db
                 .create_channel_with_id(
-                    community,
-                    channel_id,
+                    Scope::Channel(community, channel_id),
                     &format!("archive-lookup-{}", channel_id.simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -7240,7 +7243,7 @@ mod postgres_tests {
                 .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
             healthy
                 .db
-                .archive_channel(community, channel_id)
+                .archive_channel(Scope::Channel(community, channel_id))
                 .await
                 .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
 
@@ -7345,8 +7348,7 @@ mod postgres_tests {
                 healthy
                     .db
                     .create_channel_with_id(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         &format!("artifact-move-{}", channel.simple()),
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -7448,8 +7450,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                community,
-                channel_id,
+                Scope::Channel(community, channel_id),
                 &format!("canvas-cas-wiring-{}", channel_id.simple()),
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -7585,8 +7586,7 @@ mod postgres_tests {
             state
                 .db
                 .create_channel_with_id(
-                    community,
-                    channel_id,
+                    Scope::Channel(community, channel_id),
                     &format!("scoped-deletion-{}", channel_id.simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -7861,8 +7861,7 @@ mod postgres_tests {
                 state
                     .db
                     .create_channel_with_id(
-                        community,
-                        channel_id,
+                        Scope::Channel(community, channel_id),
                         &format!("{label}-{}", channel_id.simple()),
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -8102,8 +8101,7 @@ mod postgres_tests {
         f.state
             .db
             .create_channel_with_id(
-                f.tenant.community(),
-                private,
+                Scope::Channel(f.tenant.community(), private),
                 &format!("stray-h-private-{}", private.simple()),
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Private,

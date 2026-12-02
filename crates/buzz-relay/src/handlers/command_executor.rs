@@ -9,6 +9,7 @@
 //! 3. Pubkey/auth identity match
 //! 4. Per-kind scope authorization
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -611,7 +612,7 @@ async fn handle_dm_open(
     let (channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &all_refs,
             &self_bytes,
             include_history,
@@ -681,7 +682,13 @@ async fn grow_with_agents(
     let policy = agent_add_policy(actor);
     match state
         .db
-        .grow_dm(tenant.community(), channel_id, actor, &refs, &policy, false)
+        .grow_dm(
+            Scope::Channel(tenant.community(), channel_id),
+            actor,
+            &refs,
+            &policy,
+            false,
+        )
         .await
         .map_err(dm_write_error)?
     {
@@ -744,7 +751,7 @@ async fn handle_dm_add_member(
     // 3. Validate channel is type "dm"
     let existing_channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if existing_channel.channel_type != "dm" {
@@ -755,7 +762,7 @@ async fn handle_dm_add_member(
     //    and the relay joins no other DM.
     let members: Vec<Vec<u8>> = state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| IngestError::Internal(format!("error: get members: {e}")))?
         .into_iter()
@@ -810,8 +817,7 @@ async fn handle_dm_add_member(
             state
                 .db
                 .grow_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     &policy,
@@ -850,8 +856,7 @@ async fn handle_dm_add_member(
             let (channel, created, participants) = state
                 .db
                 .fork_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     include_history,
@@ -885,7 +890,7 @@ async fn handle_dm_add_member(
             // The caller lands in an existing DM; make sure they can see it.
             if let Err(e) = state
                 .db
-                .unhide_dm(tenant.community(), target, &self_bytes)
+                .unhide_dm(Scope::Channel(tenant.community(), target), &self_bytes)
                 .await
             {
                 warn!("DM add: unhide failed: {e}");
@@ -939,7 +944,7 @@ async fn handle_dm_hide(
     // 3. Validate channel is type "dm"
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if channel.channel_type != "dm" {
@@ -961,7 +966,7 @@ async fn handle_dm_hide(
     // 4. Execute: hide_dm
     state
         .db
-        .hide_dm(tenant.community(), channel_id, &self_bytes)
+        .hide_dm(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: db hide_dm: {e}")))?;
 
@@ -1018,7 +1023,7 @@ async fn handle_workflow_def(
     // (`check_owner_authority`), so a later demotion also stops the runs.
     let may_write = state
         .db
-        .get_member_role(tenant.community(), channel_id, &self_bytes)
+        .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?
         .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
@@ -1041,7 +1046,7 @@ async fn handle_workflow_def(
     if def.requires_elevated_authority() {
         let role = state
             .db
-            .get_member_role(tenant.community(), channel_id, &self_bytes)
+            .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
             .await
             .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
         if !matches!(role.as_deref(), Some("owner") | Some("admin")) {
@@ -1124,7 +1129,7 @@ async fn handle_workflow_def(
     let community_id = tenant.community();
     state
         .db
-        .get_channel_for_event_write(community_id, channel_id)
+        .get_channel_for_event_write(Scope::Channel(community_id, channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: workflow channel not found".into()))?;
 

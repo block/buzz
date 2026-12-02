@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -21,7 +22,7 @@ pub(super) async fn fixture() -> (Db, PgPool, CommunityId, Uuid, Keys, nostr::Ev
     let actor = Keys::generate();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "private reads",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -72,8 +73,7 @@ async fn expire(pool: &PgPool, community: CommunityId) {
 
 async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> SidebarPage {
     db.personal_read_sidebar(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         DEFAULT_RETENTION_SECONDS,
         20,
         None,
@@ -137,8 +137,7 @@ async fn personal_read_sidebar_marked_history_past_the_scan_cap_is_read_and_keep
     let last = add_history(&db, community, channel, MAX_UNREAD_SCAN + 44).await;
     let outcome = db
         .apply_personal_read_intent(
-            community,
-            &actor.public_key(),
+            Scope::User(community, actor.public_key()),
             &mark_channel(channel, &last),
         )
         .await
@@ -231,8 +230,7 @@ async fn personal_read_sidebar_is_read_only_and_does_not_wait_for_account() {
             .unwrap();
     assert_eq!(count, 0, "GET must not create private state");
     db.apply_personal_read_intent(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         &mark_channel(channel, &event),
     )
     .await
@@ -407,8 +405,7 @@ async fn personal_read_latest_skips_a_reply_without_ancestry() {
     );
     let outcome = db
         .apply_personal_read_intent(
-            community,
-            &actor.public_key(),
+            Scope::User(community, actor.public_key()),
             &mark_channel(channel, &first),
         )
         .await
@@ -423,7 +420,7 @@ async fn personal_read_latest_old_message_is_not_an_empty_channel() {
     expire(&pool, community).await;
     let empty = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "truly empty",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -470,7 +467,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
         message_id: "not an event id".into(),
     };
     assert_eq!(
-        db.apply_personal_read_intent(community, &actor.public_key(), &invalid)
+        db.apply_personal_read_intent(Scope::User(community, actor.public_key()), &invalid)
             .await
             .unwrap(),
         IntentOutcome::Invalid
@@ -485,7 +482,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
     let intent = mark_channel(channel, &event);
     for _ in 0..2 {
         assert_eq!(
-            db.apply_personal_read_intent(community, &actor.public_key(), &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor.public_key()), &intent)
                 .await
                 .unwrap(),
             IntentOutcome::Applied
@@ -506,8 +503,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
     ] {
         assert_eq!(
             db.apply_personal_read_intent(
-                community,
-                &actor.public_key(),
+                Scope::User(community, actor.public_key()),
                 &mark_channel(channel, anchor)
             )
             .await
@@ -598,7 +594,7 @@ async fn personal_read_first_applied_intent_starts_the_account_once() {
     .is_none());
     for _ in 0..2 {
         assert_eq!(
-            db.apply_personal_read_intent(community, &actor, &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor), &intent)
                 .await
                 .unwrap(),
             IntentOutcome::Applied
@@ -620,12 +616,12 @@ async fn personal_read_first_applied_intent_starts_the_account_once() {
         .await
         .unwrap();
     assert_eq!(started_at(&pool, community, &pending).await, None);
-    db.apply_personal_read_intent(community, &pending, &intent)
+    db.apply_personal_read_intent(Scope::User(community, pending), &intent)
         .await
         .unwrap();
     let pending_start = started_at(&pool, community, &pending).await;
     assert!(pending_start >= first);
-    db.apply_personal_read_intent(community, &pending, &intent)
+    db.apply_personal_read_intent(Scope::User(community, pending), &intent)
         .await
         .unwrap();
     assert_eq!(started_at(&pool, community, &pending).await, pending_start);
@@ -650,7 +646,7 @@ async fn personal_read_counts_only_arrivals_after_the_account_starts() {
     // The first intent, in another channel, starts the account everywhere.
     let other = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "elsewhere",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -668,8 +664,7 @@ async fn personal_read_counts_only_arrivals_after_the_account_starts() {
         .await
         .unwrap();
     db.apply_personal_read_intent(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         &mark_channel(other, &elsewhere),
     )
     .await
@@ -750,7 +745,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
         let db = db.clone();
         let actor = actor.public_key();
         async move {
-            db.apply_personal_read_intent(community, &actor, &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor), &intent)
                 .await
                 .unwrap()
         }
@@ -803,8 +798,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
     }
     let second_actor = Keys::generate();
     db.apply_personal_read_intent(
-        community,
-        &second_actor.public_key(),
+        Scope::User(community, second_actor.public_key()),
         &mark_thread(channel, &root, &reply),
     )
     .await

@@ -1,4 +1,5 @@
 use super::media::latest_message_edit_sql;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -24,7 +25,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "edit",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -88,8 +89,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .await
         .unwrap();
     db.add_member(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         outsider.public_key().as_bytes(),
         crate::channel::MemberRole::Member,
         Some(owner.public_key().as_bytes()),
@@ -107,8 +107,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap()
         .is_some());
     db.remove_member(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         outsider.public_key().as_bytes(),
         owner.public_key().as_bytes(),
     )
@@ -202,7 +201,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
     for name in ["originals", "decoys"] {
         channels.push(
             db.create_channel(
-                community,
+                Scope::Home(community),
                 name,
                 ChannelType::Stream,
                 ChannelVisibility::Private,

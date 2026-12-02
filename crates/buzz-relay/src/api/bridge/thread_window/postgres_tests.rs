@@ -215,8 +215,7 @@ async fn production_db_at(database_url: String, mut config: buzz_db::DbConfig) -
 
 async fn private_channel(db: &buzz_db::Db, community: CommunityId, channel: Uuid, owner: &Keys) {
     db.create_channel_with_id(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         "thread-window",
         ChannelType::Stream,
         ChannelVisibility::Private,

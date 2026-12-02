@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     user_deletion::ExecutionMode,
@@ -35,7 +36,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "content-ownership",
             ChannelType::Stream,
             ChannelVisibility::Private,

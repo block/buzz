@@ -1504,6 +1504,7 @@ mod postgres_tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use buzz_db::Scope;
     use sqlx::Row as _;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -10265,7 +10266,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .is_member(cid, channel_id, &target)
+                .is_member(Scope::Channel(cid, channel_id), &target)
                 .await
                 .expect("is_member"),
             "recovery must NOT remove the re-added membership row"

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
@@ -26,7 +27,7 @@ pub(super) async fn setup() -> (Db, CommunityId, Uuid, Keys, Keys) {
     }
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "scrubbing",
             ChannelType::Stream,
             ChannelVisibility::Open,

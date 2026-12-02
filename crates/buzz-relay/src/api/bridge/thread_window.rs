@@ -98,7 +98,7 @@ async fn access_sets(
 ) -> Result<(Vec<uuid::Uuid>, Vec<uuid::Uuid>), Error> {
     let implicit = state
         .db
-        .get_accessible_channel_ids(tenant.community(), &reader.to_bytes())
+        .get_accessible_channel_ids(Scope::User(tenant.community(), reader))
         .await
         .map_err(|e| database_error(context, e))?;
     let mut named: Vec<uuid::Uuid> = requests
@@ -111,7 +111,10 @@ async fn access_sets(
     let system = if !named.is_empty() {
         state
             .db
-            .get_readable_named_only_channels(tenant.community(), &reader.to_bytes(), &named)
+            .get_readable_named_only_channels(
+                Scope::Channels(tenant.community(), named.to_vec()),
+                &reader.to_bytes(),
+            )
             .await
             .map_err(|e| database_error(context, e))?
             .into_iter()

@@ -138,7 +138,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     let channel = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "cli-edit",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -152,8 +152,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             MemberRole::Member,
             Some(owner.public_key().as_bytes()),
@@ -439,7 +438,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     let open = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "attacker",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -506,8 +505,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )

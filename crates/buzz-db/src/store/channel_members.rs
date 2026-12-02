@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
-use crate::{CommunityTx, Db, ReadAt};
+use crate::{CommunityTx, Db, ReadAt, Scope};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
     CommunityId, StoredEvent,
@@ -2468,26 +2468,30 @@ pub async fn get_member_role(
 
 impl Db {
     /// Capture the active roster while holding the membership-writer lock.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "lock_member_snapshot", system = "postgresql")]
     pub async fn lock_member_snapshot(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         relay_pubkey: &[u8],
     ) -> Result<LockedMemberSnapshot> {
+        let (community_id, channel_id) = scope.channel_key()?;
         lock_member_snapshot(&self.pool, community_id, channel_id, relay_pubkey).await
     }
 
     /// Adds a member to a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "add_member", system = "postgresql")]
     pub async fn add_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         role: MemberRole,
         invited_by: Option<&[u8]>,
     ) -> Result<MemberRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         add_member(
             &self.pool,
             community_id,
@@ -2501,15 +2505,17 @@ impl Db {
 
     /// Adds a member or changes a role, deciding the role from the request
     /// and current channel state (see [`put_member`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_member", system = "postgresql")]
     pub async fn put_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         requested: Option<MemberRole>,
         invited_by: Option<&[u8]>,
     ) -> Result<MemberRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_member(
             &self.pool,
             community_id,
@@ -2523,41 +2529,48 @@ impl Db {
 
     /// Complete one pending default-channel join, preserving leaves since admission.
     /// A stale token or a removed relay member writes nothing.
+    ///
+    /// Scope: [`Scope::Channel`]. The call also reads the community's relay
+    /// roster, which is outside the channel.
     #[datastore_span(name = "put_pending_default_member", system = "postgresql")]
     pub async fn put_pending_default_member(
         &self,
-        community: CommunityId,
-        channel: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         pending: Uuid,
     ) -> Result<Option<MemberRecord>> {
+        let (community, channel) = scope.channel_key()?;
         put_first_member_with_pending(&self.pool, community, channel, pubkey, Some(pending)).await
     }
 
     /// Self-joins `pubkey` with the channel's `join_role` only if they have
     /// never been a member of the channel (see [`put_first_member`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_first_member", system = "postgresql")]
     pub async fn put_first_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Option<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_first_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,
     /// with the event's author as the actor, in one transaction (see
     /// [`put_members_with_event`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_members_with_event", system = "postgresql")]
     pub async fn put_members_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         event: &nostr::Event,
         targets: &[MemberPut<'_>],
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<MemberPutEventWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_members_with_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2573,15 +2586,17 @@ impl Db {
     /// Store a signed Solo role command, its membership change, and both
     /// relay-signed membership lists in one transaction. A duplicate returns
     /// the stored command with no new lists.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "change_solo_member_role_with_event", system = "postgresql")]
     pub async fn change_solo_member_role_with_event(
         &self,
-        community: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         change: SoloMemberRoleChange,
         event: &nostr::Event,
         relay_signer: &nostr::Keys,
     ) -> Result<(StoredEvent, Vec<StoredEvent>)> {
+        let (community, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
         let target = change.target.to_bytes();
         let denied = |reason: &str| DbError::AccessDenied(reason.to_owned());
@@ -2729,28 +2744,32 @@ impl Db {
     }
 
     /// Removes a member from a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "remove_member", system = "postgresql")]
     pub async fn remove_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         remove_member(&self.pool, community_id, channel_id, pubkey, actor_pubkey).await
     }
 
     /// Store a kind:9001 command and its removal together. A locked refusal
     /// rolls back the event; a duplicate never removes a rejoined member.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "remove_member_with_event", system = "postgresql")]
     pub async fn remove_member_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         event: &nostr::Event,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(buzz_core::StoredEvent, bool)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
         // Immutable authorization lookups, before taking a pooled transaction.
         let actor_may_remove_target = pubkey != actor.as_slice()
@@ -2782,13 +2801,11 @@ impl Db {
     }
 
     /// Returns `true` if the pubkey is an active member.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "is_member", system = "postgresql")]
-    pub async fn is_member(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn is_member(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         is_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
@@ -2799,13 +2816,11 @@ impl Db {
     /// **Note:** this function releases the lock before returning. Use
     /// [`Db::membership_removal_fence`] when the advisory lock must remain
     /// held through subscription eviction and workflow-disable.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "verify_member_still_removed", system = "postgresql")]
-    pub async fn verify_member_still_removed(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn verify_member_still_removed(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         verify_member_still_removed(&self.pool, community_id, channel_id, pubkey).await
     }
 
@@ -2821,45 +2836,47 @@ impl Db {
     /// lock). When `false`, the member was re-added and effects must be skipped.
     /// Dropping the guard without committing releases the advisory lock (the
     /// transaction is implicitly rolled back).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "membership_removal_fence", system = "postgresql")]
     pub async fn membership_removal_fence(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<MembershipRemovalFence> {
+        let (community_id, channel_id) = scope.channel_key()?;
         membership_removal_fence(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Return the active (channel, pubkey) membership pairs among the given
     /// sets, in one statement.
+    ///
+    /// Scope: [`Scope::Channels`]; `pubkeys` are the members to look for.
     #[datastore_span(name = "membership_pairs", system = "postgresql")]
     pub async fn membership_pairs(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
     }
 
     /// Returns all active members of a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_members", system = "postgresql")]
-    pub async fn get_members(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_members(&self.pool, community_id, channel_id).await
     }
 
     /// Return a channel roster used to build or validate an event mutation.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_members_for_event_write", system = "postgresql")]
-    pub async fn get_members_for_event_write(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members_for_event_write(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_members_with_operation(
             &self.pool,
             community_id,
@@ -2870,46 +2887,51 @@ impl Db {
     }
 
     /// Returns active members for multiple channels in a single query.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "get_members_bulk", system = "postgresql")]
-    pub async fn get_members_bulk(
-        &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members_bulk(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         get_members_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Get all channel IDs accessible to a pubkey.
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "get_accessible_channel_ids", system = "postgresql")]
-    pub async fn get_accessible_channel_ids(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        get_accessible_channel_ids(&self.pool, community_id, pubkey).await
+    pub async fn get_accessible_channel_ids(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_accessible_channel_ids(&self.pool, community_id, &pubkey).await
     }
 
     /// Bounded active memberships across every channel type for authorization.
     /// `limit` rows may be incomplete; request cap + 1 to detect oversized users.
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "get_active_membership_ids", system = "postgresql")]
     pub async fn get_active_membership_ids_read_at(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         limit: u32,
     ) -> Result<ReadAt<Vec<Uuid>>> {
-        get_active_membership_ids_read_at(&self.pool, community_id, pubkey, limit).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_active_membership_ids_read_at(&self.pool, community_id, &pubkey, limit).await
     }
 
     /// [`Self::get_active_membership_ids_read_at`] for many pubkeys in one
     /// statement, as `(pubkey, channel_id)` rows, up to `limit` per pubkey.
+    ///
+    /// Scope: [`Scope::Home`]: the call reads many users, so no single user scope fits.
     #[datastore_span(name = "get_active_membership_ids_bulk", system = "postgresql")]
     pub async fn get_active_membership_ids_bulk_read_at(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
         limit: u32,
     ) -> Result<ReadAt<PubkeyChannels>> {
+        let community_id = scope.home_key()?;
         get_active_membership_ids_bulk_read_at(&self.pool, community_id, pubkeys, limit).await
     }
 
@@ -2917,99 +2939,108 @@ impl Db {
     /// when its connection was checked out. See [`get_member_channels_read_at`].
     /// The span keeps the name of the read it replaced, so dashboards keep
     /// their history.
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "get_member_channel_ids", system = "postgresql")]
-    pub async fn get_member_channels_read_at(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<ReadAt<ChannelSet>> {
-        get_member_channels_read_at(&self.pool, community_id, pubkey).await
+    pub async fn get_member_channels_read_at(&self, scope: Scope) -> Result<ReadAt<ChannelSet>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_member_channels_read_at(&self.pool, community_id, &pubkey).await
     }
 
     /// Every listed open channel, split by type, with when its connection
     /// was checked out, for caches that bound staleness from the read. See
     /// [`get_listed_open_channels_read_at`]. The span keeps the name of the
     /// read it replaced, so dashboards keep their history.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_listed_open_channel_ids", system = "postgresql")]
     pub async fn get_listed_open_channels_read_at(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
     ) -> Result<ReadAt<ChannelSet>> {
+        let community_id = scope.home_key()?;
         get_listed_open_channels_read_at(&self.pool, community_id).await
     }
 
     /// The channels of non-legacy types a pubkey can read (member, or open
     /// and listed or among `named`), and the unlisted open channels among
     /// `named`. See [`get_readable_named_only_channels`].
+    ///
+    /// Scope: [`Scope::Channels`] naming the channels to resolve; `pubkey` is the reader.
     #[datastore_span(name = "get_readable_named_only_channels", system = "postgresql")]
     pub async fn get_readable_named_only_channels(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
-        named: &[Uuid],
     ) -> Result<Vec<ReadableNamedOnlyChannel>> {
+        let (community_id, named) = scope.channels_key()?;
         get_readable_named_only_channels(&self.pool, community_id, pubkey, named).await
     }
 
     /// The type of channel `channel_id`, deleted or not, or `None` when no
     /// such channel exists.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "channel_type_of", system = "postgresql")]
-    pub async fn channel_type_of(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<String>> {
+    pub async fn channel_type_of(&self, scope: Scope) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         channel_type_of(&self.pool, community_id, channel_id).await
     }
 
     /// The channels in `channel_ids` whose type is not a legacy type, deleted
     /// or not, each with its type.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "named_only_channels_among", system = "postgresql")]
-    pub async fn named_only_channels_among(
-        &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, String)>> {
+    pub async fn named_only_channels_among(&self, scope: Scope) -> Result<Vec<(Uuid, String)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         named_only_channels_among(&self.pool, community_id, channel_ids).await
     }
 
     /// The channels in `channel_ids` the channel directory lists.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "listed_channels_among", system = "postgresql")]
-    pub async fn listed_channels_among(
-        &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>> {
+    pub async fn listed_channels_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         listed_channels_among(&self.pool, community_id, channel_ids).await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.
+    ///
+    /// Scope: [`Scope::Fleet`]: a sweep across communities.
     #[datastore_span(
         name = "list_large_channel_rosters_needing_reconciliation",
         system = "postgresql"
     )]
     pub async fn list_large_channel_rosters_needing_reconciliation(
         &self,
+        scope: Scope,
         minimum_members: i64,
         relay_pubkey: &[u8],
     ) -> Result<Vec<LargeChannelRoster>> {
+        scope.fleet_key()?;
         list_large_channel_rosters_needing_reconciliation(&self.pool, minimum_members, relay_pubkey)
             .await
     }
 
     /// Returns full channel records for all channels a user can access.
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "get_accessible_channels", system = "postgresql")]
     pub async fn get_accessible_channels(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         visibility_filter: Option<&str>,
         member_only: Option<bool>,
     ) -> Result<Vec<AccessibleChannel>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
         get_accessible_channels(
             &self.pool,
             community_id,
-            pubkey,
+            &pubkey,
             visibility_filter,
             member_only,
         )
@@ -3017,28 +3048,37 @@ impl Db {
     }
 
     /// Returns all bot-role members with their aggregated channel names in one community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_bot_members", system = "postgresql")]
-    pub async fn get_bot_members(&self, community_id: CommunityId) -> Result<Vec<BotMemberRecord>> {
+    pub async fn get_bot_members(&self, scope: Scope) -> Result<Vec<BotMemberRecord>> {
+        let community_id = scope.home_key()?;
         get_bot_members(&self.pool, community_id).await
     }
 
     /// Bulk-fetch user records by pubkey.
+    ///
+    /// Scope: [`Scope::Home`]: the users are listed together.
     #[datastore_span(name = "get_users_bulk", system = "postgresql")]
     pub async fn get_users_bulk(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<UserRecord>> {
+        let community_id = scope.home_key()?;
         get_users_bulk(&self.pool, community_id, pubkeys).await
     }
 
     /// Bulk-fetch user names while constructing an event and its mention tags.
+    ///
+    /// Scope: [`Scope::Home`]: the users are listed together.
     #[datastore_span(name = "get_users_bulk_for_event_write", system = "postgresql")]
     pub async fn get_users_bulk_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<UserRecord>> {
+        let community_id = scope.home_key()?;
         get_users_bulk_with_operation(
             &self.pool,
             community_id,
@@ -3049,33 +3089,32 @@ impl Db {
     }
 
     /// Returns the count of active members in a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_member_count", system = "postgresql")]
-    pub async fn get_member_count(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<i64> {
+    pub async fn get_member_count(&self, scope: Scope) -> Result<i64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_member_count(&self.pool, community_id, channel_id).await
     }
 
     /// Bulk-fetch member counts for a set of channel IDs.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "get_member_counts_bulk", system = "postgresql")]
     pub async fn get_member_counts_bulk(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         get_member_counts_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Get the active role of a pubkey in a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_member_role", system = "postgresql")]
-    pub async fn get_member_role(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<Option<String>> {
+    pub async fn get_member_role(&self, scope: Scope, pubkey: &[u8]) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_member_role(&self.pool, community_id, channel_id, pubkey).await
     }
 }
