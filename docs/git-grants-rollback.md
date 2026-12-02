@@ -24,17 +24,17 @@ in place and nothing reads it.
 
 ## Steps
 
-The grant commits on block/buzz#9873 are `29b8ca9f9`, `adb644f56`,
-`9cfea4575`, `1982fdd2e`, `8a1244ddd` and the commit that added this
-document. A squash merge does not put them on `main`, so revert each one's
-patch rather than the squash commit, which also carries the rest of #9873.
-They remain reachable from `refs/pull/9873/head`.
+The grant commits are every commit on block/buzz#9873 after `f47c34b49`
+except the merges of `main`. A squash merge does not put them on `main`, so
+revert each one's patch rather than the squash commit, which also carries
+the rest of #9873. They remain reachable from `refs/pull/9873/head`, and
+`git rev-list` lists them newest first, the order to revert them in.
 
 ```sh
 base=$(git rev-parse HEAD)
 git fetch origin refs/pull/9873/head
-doc=$(git log -1 --format=%h FETCH_HEAD -- docs/git-grants-rollback.md)
-git revert --no-commit "$doc" 8a1244ddd 1982fdd2e 9cfea4575 adb644f56 29b8ca9f9
+git revert --no-commit \
+  $(git rev-list --first-parent --no-merges f47c34b49..FETCH_HEAD)
 ```
 
 If a later change on `main` touched the same lines, `git revert` stops
