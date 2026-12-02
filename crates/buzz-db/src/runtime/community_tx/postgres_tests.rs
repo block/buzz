@@ -168,3 +168,53 @@ async fn admission_records_the_scope_and_rejects_fleet() {
         "a fleet scope names no community to admit: {fleet:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn serving_lease_admission_records_the_scope_and_rejects_another_community() {
+    let db = Db::new(&DbConfig {
+        database_url: crate::test_support::database_url(),
+        ..DbConfig::default()
+    })
+    .await
+    .unwrap();
+    let community = db
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("community-tx-lease-{}.example", Uuid::new_v4().simple()),
+        )
+        .await
+        .unwrap()
+        .id;
+    let store = db.deletion_store();
+    let lease = store
+        .acquire_serving_write_lease(
+            community,
+            "scope_test",
+            "community-tx-lease-scope",
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+    for scope in [
+        Scope::Channel(community, Uuid::new_v4()),
+        Scope::Home(community),
+    ] {
+        let tx = db.pool().begin().await.unwrap();
+        let admitted = CommunityTx::admit_with_serving_lease(tx, &store, &lease, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(admitted.scope(), &scope);
+        assert_eq!(admitted.community(), community);
+        admitted.rollback().await.unwrap();
+    }
+
+    let tx = db.pool().begin().await.unwrap();
+    let other = CommunityId::from_uuid(Uuid::new_v4());
+    let mismatched =
+        CommunityTx::admit_with_serving_lease(tx, &store, &lease, Scope::Home(other)).await;
+    let Err(DbError::InvalidData(_)) = mismatched else {
+        panic!("a scope for another community must not use this lease");
+    };
+}

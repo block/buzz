@@ -2034,19 +2034,16 @@ impl Db {
     /// it may finish during quiescing without admitting any new serving work.
     ///
     /// Scope: [`Scope::Channel`] or [`Scope::Home`] for an event with no
-    /// channel, in the lease's own community.
+    /// channel, in the lease's own community. The transaction records this
+    /// scope. A cross-scope write: it also writes one mention row per
+    /// p-tagged user ([`Scope::User`]).
     pub async fn insert_event_with_serving_write_guard(
         &self,
         scope: Scope,
         lease: &deletion::ServingWriteLease,
         event: &nostr::Event,
     ) -> Result<(StoredEvent, bool)> {
-        let (community, channel_id) = scope.channel_or_home_key()?;
-        if community != lease.community_id {
-            return Err(DbError::InvalidData(
-                "serving write scope is not the lease's community".into(),
-            ));
-        }
+        let (_, channel_id) = scope.channel_or_home_key()?;
         let kind_u16 = event.kind.as_u16();
         let kind_u32 = u32::from(kind_u16);
         if kind_u32 == buzz_core::kind::KIND_AUTH {
@@ -2061,7 +2058,7 @@ impl Db {
                 .await?;
         let tx = sqlx::Transaction::begin(connection, None).await?;
         let mut tx =
-            CommunityTx::admit_with_serving_lease(tx, &self.deletion_store(), lease).await?;
+            CommunityTx::admit_with_serving_lease(tx, &self.deletion_store(), lease, scope).await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
         event::acquire_canvas_event_write_lock_if_needed(&mut tx, event, channel_id).await?;
         let result =

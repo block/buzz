@@ -145,20 +145,25 @@ impl CommunityTx {
     }
 
     /// Validate `lease` on `tx` under the community admission lock and wrap
-    /// it for the lease's community, with that community's [`Scope::Home`]
-    /// scope.
+    /// it with `scope`, which must name the lease's community.
     pub(super) async fn admit_with_serving_lease(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
         lease: &ServingWriteLease,
+        scope: Scope,
     ) -> Result<Self> {
+        if scope.community() != Some(lease.community_id) {
+            return Err(DbError::InvalidData(
+                "serving write scope is not the lease's community".into(),
+            ));
+        }
         store
             .guard_transaction_with_serving_lease(&mut tx, lease)
             .await?;
         Ok(Self {
             tx,
             community: lease.community_id,
-            scope: Scope::Home(lease.community_id),
+            scope,
             ttl_refresh_channels: BTreeSet::new(),
             push_enqueue: None,
             push_events: Vec::new(),

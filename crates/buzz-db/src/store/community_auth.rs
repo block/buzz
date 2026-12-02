@@ -305,6 +305,9 @@ impl Db {
     /// Apply a compare-and-set policy intent; identical committed replay is read-only.
     ///
     /// Scope: [`Scope::Home`], for the community `request` names.
+    /// A cross-scope write: it locks and reads the operation id across all
+    /// communities, and writes a receipt keyed by that id alone, so an id
+    /// keeps one meaning across the deployment.
     pub async fn set_community_nip_fi_policy(
         &self,
         scope: Scope,
