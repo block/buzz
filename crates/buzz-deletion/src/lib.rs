@@ -1558,8 +1558,7 @@ async fn execute_stage(
                     DeletionStage::Approved,
                     heartbeat_lost,
                     || async {
-                        search
-                            .preflight()
+                        preflight_search_indexes(services, search)
                             .await
                             .context("OpenSearch preflight failed before fencing")
                     },
@@ -1925,6 +1924,16 @@ async fn search_index_targets(
         .iter()
         .map(|generation| search.at(generation))
         .collect())
+}
+
+/// Check that the cluster answers for every index the purge will reach. The
+/// configured index is not one of them once a generation is recorded: its
+/// alias `{prefix}messages` then points at the recorded indexes instead.
+async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
+    for index in search_index_targets(services, search).await? {
+        index.preflight().await?;
+    }
+    Ok(())
 }
 
 async fn purge_search_index(
@@ -3906,8 +3915,11 @@ mod postgres_tests {
             }
         });
 
+        // A database of its own: the recorded index generation below is
+        // deployment-wide, and other tests would purge through it.
+        let (scratch, scratch_name) = scratch_test_db("deletion_search_wiring").await;
         let (db, mut services, mut claim) =
-            claimed_test_deletion("deletion-search-stage-wiring").await;
+            claimed_test_deletion_in(scratch, "deletion-search-stage-wiring").await;
         buzz_db::search_outbox::enable(db.pool())
             .await
             .expect("enable search outbox");
@@ -3961,14 +3973,26 @@ mod postgres_tests {
         );
 
         // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
+        // The documents live in a recorded generation, as after a rebuild:
+        // the alias `{prefix}messages` points at it, not at the configured
+        // index, and preflight, purge and verification must all follow it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
-        let index = SearchIndex::new(&OpenSearchConfig {
+        let configured = SearchIndex::new(&OpenSearchConfig {
             url: opensearch_url,
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
         })
         .expect("construct SearchIndex");
+        let generation = buzz_db::search_index::register_first(
+            db.pool(),
+            configured.generation_names(1),
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+            false,
+        )
+        .await
+        .expect("record an index generation");
+        let index = configured.at(&generation);
         index.ensure().await.expect("ensure OpenSearch index");
 
         let target = claim.request.community_id;
@@ -4009,7 +4033,7 @@ mod postgres_tests {
             .failed
             .is_empty());
         index.refresh().await.expect("refresh seeded docs");
-        services.search = Some(index.clone());
+        services.search = Some(configured);
 
         // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
         for expected_next in [
@@ -4077,5 +4101,6 @@ mod postgres_tests {
 
         s3_server.abort();
         index.delete().await.expect("cleanup test index");
+        drop_scratch_test_db(db, &scratch_name).await;
     }
 }
