@@ -911,14 +911,15 @@ mod tests {
         use MemberRole::*;
         let denied = Err(MemberPutDenial::AdminOnlyAdds);
         // (private, actor_role, target_is_actor, target_role, requested, expected with admin_adds)
-        let cases: &[(
+        type Case<'a> = (
             bool,
             Option<MemberRole>,
             bool,
-            Option<&str>,
+            Option<&'a str>,
             Option<MemberRole>,
             Result<MemberRole, MemberPutDenial>,
-        )] = &[
+        );
+        let cases: &[Case] = &[
             // A non-member joining an open channel, with or without a role tag.
             (false, None, true, None, None, denied),
             (false, None, true, None, Some(Guest), denied),

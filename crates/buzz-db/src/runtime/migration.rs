@@ -1057,7 +1057,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, 112);
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
+            .contains("ADD COLUMN admin_adds BOOLEAN NOT NULL DEFAULT FALSE"));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
@@ -3584,6 +3587,16 @@ mod postgres_tests {
                  migration and schema.sql must both use a representable shape."
             );
         }
+        // `channels` columns only: its `idx_channels_id_live` shape already
+        // differs between the two bootstraps (an `INCLUDE` column in
+        // schema.sql, a key column in the migrations), which predates this
+        // check.
+        assert_eq!(
+            columns(&desired, "channels").await,
+            columns(&migrated, "channels").await,
+            "column parity mismatch for channels: schema.sql desired state has drifted \
+             from the migrations; update schema/tables/public/channels.sql to match"
+        );
         // docs/database.md Rules 1 and 2: migrations through
         // LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION dropped every trigger,
         // function and foreign key, and schema/ declares none.

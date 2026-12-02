@@ -121,6 +121,9 @@ mod legacy_channel_types_postgres_tests;
 mod unlisted_channels_postgres_tests;
 
 #[cfg(test)]
+mod admin_adds_postgres_tests;
+
+#[cfg(test)]
 mod channel_name_postgres_tests;
 
 #[cfg(test)]

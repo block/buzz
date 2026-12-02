@@ -744,6 +744,7 @@ async fn require_admin_adds_support(client: &BuzzClient) -> Result<(), CliError>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_create_channel(
     client: &BuzzClient,
     name: &str,
@@ -1708,6 +1709,7 @@ fn validate_ttl_seconds(secs: i64) -> Result<i32, CliError> {
         .map_err(|_| CliError::Usage(format!("--ttl is too large (max {} seconds)", i32::MAX)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_update_channel_fields(
     name: Option<&str>,
     description: Option<&str>,
@@ -2508,6 +2510,7 @@ mod tests {
                 ["topic", "Composer work"],
                 ["purpose", "Track UI for the composer"],
                 ["ttl", "3600"],
+                ["admin_adds"],
                 ["created_at", "1700000000"],
             ],
         });
@@ -2521,6 +2524,7 @@ mod tests {
                 "visibility": "open",
                 "labels": [],
                 "archived": false,
+                "admin_adds": true,
                 "description": "About text",
                 "topic": "Composer work",
                 "purpose": "Track UI for the composer",
@@ -2547,6 +2551,7 @@ mod tests {
                 "visibility": null,
                 "labels": [],
                 "archived": false,
+                "admin_adds": false,
                 "description": null,
                 "topic": null,
                 "purpose": null,

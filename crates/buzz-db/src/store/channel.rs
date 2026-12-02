@@ -1897,7 +1897,8 @@ pub(crate) async fn apply_channel_metadata_event(
         let admin_adds = edit.columns.admin_adds.unwrap_or(locked.admin_adds());
         if auto_join && admin_adds {
             return Err(DbError::AccessDenied(
-                "auto_join is not available while only admins can add members".to_string(),
+                "auto_join is not available while only owners and admins can add people"
+                    .to_string(),
             ));
         }
     }
@@ -2715,6 +2716,28 @@ mod group_metadata_tag_tests {
             assert!(tags.contains(&unlisted), "{visibility}");
             assert!(!tags.contains(&hidden), "{visibility}");
         }
+    }
+
+    /// `admin_adds` is a bare flag that also adds NIP-29 `closed` to an open
+    /// channel, since nobody joins it on their own, and withholds `auto_join`.
+    #[test]
+    fn publishes_admin_adds_as_closed_and_not_auto_join() {
+        let flag = |name: &str| vec![name.to_string()];
+        let mut open = channel("open", "member");
+        open.auto_join = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(!tags.contains(&flag("admin_adds")));
+        assert!(!tags.contains(&flag("closed")));
+        open.admin_adds = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert!(tags.contains(&flag("closed")));
+        assert!(!tags.contains(&flag("auto_join")));
+        let mut private = channel("private", "member");
+        private.admin_adds = true;
+        let tags = group_metadata_tags(&private, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.
