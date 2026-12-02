@@ -12,8 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use buzz_db::search_index;
-use sqlx::PgPool;
+use buzz_db::search_index::SearchIndexStore;
 use tokio::sync::Mutex;
 
 use crate::opensearch::{SearchIndex, MAPPING_VERSION};
@@ -43,17 +42,17 @@ pub(crate) struct Recorded {
     /// The configured client; with no generation recorded yet, its index
     /// (the one from before generations) is searched.
     base: SearchIndex,
-    pool: PgPool,
+    store: SearchIndexStore,
     cached: Mutex<Option<(Instant, SearchIndex)>>,
 }
 
 impl IndexTarget {
-    /// Read the active generation from `pool`, which must be the primary:
-    /// a replica's lag would outlast the cache age deletion waits for.
-    pub(crate) fn recorded(base: SearchIndex, pool: PgPool) -> Self {
+    /// Read the active generation from `store`, which reads the primary: a
+    /// replica's lag would outlast the cache age deletion waits for.
+    pub(crate) fn recorded(base: SearchIndex, store: SearchIndexStore) -> Self {
         Self::Recorded(Arc::new(Recorded {
             base,
-            pool,
+            store,
             cached: Mutex::new(None),
         }))
     }
@@ -92,15 +91,12 @@ impl Recorded {
                 return Ok(index.clone());
             }
         }
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|err| SearchError::Engine(format!("search index registry: {err}")))?;
-        // The answer can be no older than this: stamping after the read
-        // would let a slow read stretch the cache age deletion waits out.
-        let read_at = Instant::now();
-        let read = search_index::active(&mut *conn)
+        // The answer is dated from when its read checked out a connection:
+        // stamping after the read would let a slow read stretch the cache age
+        // deletion waits out.
+        let (read_at, read) = self
+            .store
+            .active_checked_out()
             .await
             .map_err(|err| SearchError::Engine(format!("search index registry: {err}")))?;
         let index = match read {

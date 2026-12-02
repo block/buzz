@@ -39,7 +39,8 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
     match command {
         SearchIndexCommand::List => {
             let mut rows = Vec::new();
-            for generation in buzz_db::search_index::all(db.pool()).await? {
+            let outbox = db.search_outbox_store();
+            for generation in db.search_index_store().all().await? {
                 let mut row = describe(&generation);
                 // Read from Postgres for this generation, unlike the gauge,
                 // which follows the active one only once the indexer has
@@ -47,7 +48,8 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                 row["backfill_remaining"] = if generation.state == IndexState::Retired {
                     serde_json::Value::Null
                 } else {
-                    buzz_db::search_backfill::remaining(db.pool(), generation.generation)
+                    outbox
+                        .backfill_remaining(generation.generation)
                         .await?
                         .into()
                 };

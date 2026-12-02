@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use buzz_db::search_index::{self, IndexGeneration};
-use buzz_db::{search_backfill, search_outbox, Db, DbError};
+use buzz_db::{search_outbox, Db, DbError};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, WriteAlias, BULK_TIMEOUT, MAPPING_VERSION};
@@ -266,7 +266,7 @@ impl Indexer {
     }
 
     async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
-        let pool = self.db.pool();
+        let outbox = self.db.search_outbox_store();
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
@@ -276,8 +276,10 @@ impl Indexer {
         } else {
             self.backfill_bound
         };
-        while search_backfill::outbox_below(pool, bound).await? {
-            let Some(step) = search_backfill::step(pool, self.batch_size, &[], generation).await?
+        while outbox.backfill_outbox_below(bound).await? {
+            let Some(step) = outbox
+                .backfill_step(self.batch_size, &[], generation)
+                .await?
             else {
                 break;
             };
@@ -423,13 +425,11 @@ impl Indexer {
         limit: i64,
         index: &SearchIndex,
     ) -> Result<DrainReport, IndexerError> {
-        let Some(batch) = search_outbox::claim_parked_batch(
-            self.db.pool(),
-            limit,
-            self.parked_retry_interval,
-            &[],
-        )
-        .await?
+        let Some(batch) = self
+            .db
+            .search_outbox_store()
+            .claim_parked_batch(limit, self.parked_retry_interval, &[])
+            .await?
         else {
             return Ok(DrainReport::default());
         };
@@ -466,13 +466,11 @@ impl Indexer {
                     break;
                 }
             }
-            let Some(batch) = search_outbox::claim_batch_share(
-                self.db.pool(),
-                self.batch_size,
-                &skipped,
-                self.workers,
-            )
-            .await?
+            let Some(batch) = self
+                .db
+                .search_outbox_store()
+                .claim_batch_share(self.batch_size, &skipped, self.workers)
+                .await?
             else {
                 break;
             };
@@ -601,7 +599,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match search_outbox::parked_counts(self.db.pool()).await {
+        match self.db.search_outbox_store().parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -649,14 +647,13 @@ impl Indexer {
     /// recorded): on taking the lease, after clearing progress, and after
     /// every backfill.
     async fn publish_backfill_progress(&self) {
-        let remaining = match search_index::active(self.db.pool()).await {
+        let remaining = match self.db.search_index_store().active().await {
             // Generation numbers start at 1, so no progress counts for 0.
             Ok(active) => {
-                search_backfill::remaining(
-                    self.db.pool(),
-                    active.map_or(0, |active| active.generation),
-                )
-                .await
+                self.db
+                    .search_outbox_store()
+                    .backfill_remaining(active.map_or(0, |active| active.generation))
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -672,7 +669,7 @@ impl Indexer {
     /// generations if none is recorded, for the public tool entry points.
     /// Never creates an index or waits.
     async fn tool_target(&self) -> Result<Target, IndexerError> {
-        let generation = match search_index::active(self.db.pool()).await? {
+        let generation = match self.db.search_index_store().active().await? {
             Some(generation) => generation,
             None => self.adopt().await?.ok_or_else(|| {
                 SearchError::Engine("no search index is recorded or found to adopt".into())
@@ -709,7 +706,11 @@ impl Indexer {
         if adopted.write_alias().await? == WriteAlias::Detached {
             adopted.attach_write_alias().await?;
         }
-        let active = search_index::register_first(self.db.pool(), names, version, true).await?;
+        let active = self
+            .db
+            .search_index_store()
+            .register_first(names, version, true)
+            .await?;
         info!(index = %active.index_name, generation = active.generation, "recorded the search index");
         Ok(Some(active))
     }
@@ -742,8 +743,8 @@ impl Indexer {
         lease: &LeaseGuard,
         settled: &mut Option<i64>,
     ) -> Result<Result<Target, PassOutcome>, IndexerError> {
-        let pool = self.db.pool();
-        let mut generation = match search_index::active(pool).await? {
+        let generations = self.db.search_index_store();
+        let mut generation = match generations.active().await? {
             Some(generation) => generation,
             None => {
                 if !lease.is_live().await {
@@ -754,7 +755,7 @@ impl Indexer {
                     None => {
                         // First setup: no index to adopt. Any progress left
                         // from an index that went away described that one.
-                        let reset = search_backfill::reset(pool).await?;
+                        let reset = self.db.search_outbox_store().backfill_reset().await?;
                         info!(
                             communities = reset,
                             "no search index recorded; creating the first and backfilling every community"
@@ -763,13 +764,13 @@ impl Indexer {
                         if !lease.is_live().await {
                             return Ok(Err(PassOutcome::LeaseLost));
                         }
-                        search_index::register_first(
-                            pool,
-                            self.index.generation_names(search_index::FIRST_GENERATION),
-                            MAPPING_VERSION as i32,
-                            false,
-                        )
-                        .await?
+                        generations
+                            .register_first(
+                                self.index.generation_names(search_index::FIRST_GENERATION),
+                                MAPPING_VERSION as i32,
+                                false,
+                            )
+                            .await?
                     }
                 }
             }
@@ -820,7 +821,7 @@ impl Indexer {
         }
         if generation.created_age.is_none() {
             // The index exists now: its settle time starts here.
-            search_index::mark_created(pool, generation.generation).await?;
+            generations.mark_created(generation.generation).await?;
             generation.created_age = Some(Duration::ZERO);
         }
         if *settled != Some(generation.generation) {

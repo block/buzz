@@ -8,6 +8,8 @@ pub mod allowlist;
 pub mod api_token;
 /// Relay-scoped archived identity persistence (NIP-IA).
 pub mod archived_identities;
+/// Per-community hash-chain audit log storage.
+pub mod audit_log;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -86,6 +88,8 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// Postgres full-text message and profile search.
+pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
 /// The deployment's search index generations: which index searches read.

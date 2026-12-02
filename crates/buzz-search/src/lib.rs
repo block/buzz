@@ -17,8 +17,9 @@
 //! mpsc queue, no reindex job, no consistency window to reason about. A
 //! client cannot forge the tsvector out of sync with the content it signed.
 //!
-//! This crate is the **query** side. Indexing is the SQL row insert — owned
-//! by `buzz-db`. The relay refetches canonical events through `buzz-db`'s
+//! This crate is the **query** side. Its SQL lives in [`buzz_db::search`],
+//! which owns the search pool; this crate chooses the backend. Indexing is
+//! the SQL row insert — owned by `buzz-db`. The relay refetches canonical events through `buzz-db`'s
 //! scoped fetcher and runs access checks per hit; search is never the access
 //! boundary (conformance row 50).
 //!
@@ -36,8 +37,6 @@
 mod aws_credentials;
 /// Choosing the relay's search backend, and shadow comparisons.
 pub mod backend;
-#[doc(hidden)]
-pub mod cancel;
 /// Search error types.
 pub mod error;
 /// Operator changes of the search index generation.
@@ -48,36 +47,24 @@ pub mod indexer;
 pub mod opensearch;
 /// Gauges over the indexer's queue.
 pub mod outbox_metrics;
-/// Search query execution.
-pub mod query;
 /// Which physical index searches read.
 pub mod target;
 
 pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG};
 pub use buzz_core::CommunityId;
-pub use error::SearchError;
-pub use query::{
-    search, search_profile_names, AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit,
-    ScoredResult, SearchHit, SearchMode, SearchQuery, SearchResult, SearchSort,
-    PROFILE_NAMES_PER_PAGE_MAX,
+/// Cancelling abandoned Postgres searches; see [`buzz_db::search::cancel`].
+#[doc(hidden)]
+pub use buzz_db::search::cancel;
+pub use buzz_db::search::{
+    AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHit,
+    SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
 };
+pub use error::SearchError;
 
 use std::sync::Arc;
 
+use buzz_db::SearchStore;
 use buzz_feature_flags::FlagEvaluator;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
-
-/// Options for the pool behind [`SearchService`]: every new connection's
-/// session `statement_timeout` is lowered to buzz-db's event-read deadline
-/// ([`buzz_db::event::READ_STATEMENT_TIMEOUT`]) unless it is already
-/// tighter. Searches cancel their statement when abandoned (see
-/// [`cancel`]); this bounds the ones a cancel cannot reach.
-pub fn pool_options() -> PgPoolOptions {
-    PgPoolOptions::new().after_connect(|conn, _meta| {
-        Box::pin(buzz_db::event::tighten_session_read_statement_timeout(conn))
-    })
-}
 
 /// The single entry point for community-scoped message search: a
 /// [`SearchQuery`] in, a [`SearchResult`] of hit keys out.
@@ -88,25 +75,25 @@ pub fn pool_options() -> PgPoolOptions {
 /// search. Profile name search always runs on Postgres.
 #[derive(Debug, Clone)]
 pub struct SearchService {
-    pool: PgPool,
+    store: SearchStore,
     opensearch: Option<backend::OpenSearchBackend>,
 }
 
 impl SearchService {
-    /// Build a search service over an existing Postgres pool, searching with
+    /// Build a search service over the Postgres search store, searching with
     /// Postgres full-text search only.
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(store: SearchStore) -> Self {
         Self {
-            pool,
+            store,
             opensearch: None,
         }
     }
 
     /// Build a search service that answers word-mode message searches from
     /// the OpenSearch `index`, whatever any flag says. For tests and tools.
-    pub fn with_opensearch(pool: PgPool, index: opensearch::SearchIndex) -> Self {
+    pub fn with_opensearch(store: SearchStore, index: opensearch::SearchIndex) -> Self {
         Self::with_selection(
-            pool,
+            store,
             index,
             backend::Selection::Fixed(BackendSetting::OpenSearch),
         )
@@ -116,20 +103,20 @@ impl SearchService {
     /// for the whole relay from [`SEARCH_BACKEND_FLAG`] in `flags`, read on every
     /// search; see [`backend`].
     pub fn with_opensearch_switch(
-        pool: PgPool,
+        store: SearchStore,
         index: opensearch::SearchIndex,
         flags: Arc<dyn FlagEvaluator>,
     ) -> Self {
-        Self::with_selection(pool, index, backend::Selection::Flag(flags))
+        Self::with_selection(store, index, backend::Selection::Flag(flags))
     }
 
     fn with_selection(
-        pool: PgPool,
+        store: SearchStore,
         index: opensearch::SearchIndex,
         selection: backend::Selection,
     ) -> Self {
         Self {
-            pool,
+            store,
             opensearch: Some(backend::OpenSearchBackend::new(index, selection)),
         }
     }
@@ -145,11 +132,14 @@ impl SearchService {
 
     /// Search the index of the active generation recorded in Postgres
     /// ([`buzz_db::search_index`]) rather than the configured one, reading
-    /// the registry from `primary`, which must not be a replica. No effect
-    /// without OpenSearch.
-    pub fn with_index_registry(mut self, primary: PgPool) -> Self {
+    /// the registry from the primary through `registry`. No effect without
+    /// OpenSearch.
+    pub fn with_index_registry(
+        mut self,
+        registry: buzz_db::search_index::SearchIndexStore,
+    ) -> Self {
         if let Some(opensearch) = &mut self.opensearch {
-            opensearch.use_index_registry(primary);
+            opensearch.use_index_registry(registry);
         }
         self
     }
@@ -161,7 +151,11 @@ impl SearchService {
             None => Route::Postgres,
             Some(opensearch) => opensearch.route(query),
         };
-        let postgres = || primary(Engine::Postgres, query, query::search(&self.pool, query));
+        let postgres = || {
+            primary(Engine::Postgres, query, async {
+                Ok(self.store.search(query).await?)
+            })
+        };
         match route {
             Route::Postgres => postgres().await,
             Route::OpenSearch(target) => {
@@ -199,12 +193,12 @@ impl SearchService {
                     .search_scored(query, opensearch::SEARCH_TIMEOUT)
                     .await
             }
-            None => query::search(&self.pool, query).await.map(Into::into),
+            None => Ok(self.store.search(query).await?.into()),
         }
     }
 
     /// Find people by profile name, and by verified profile names signed by
-    /// `verified_by`; see [`search_profile_names`].
+    /// `verified_by`; see [`buzz_db::SearchStore::search_profile_names`].
     pub async fn search_profile_names(
         &self,
         community: CommunityId,
@@ -213,6 +207,9 @@ impl SearchService {
         page: u32,
         per_page: u32,
     ) -> Result<SearchResult, SearchError> {
-        query::search_profile_names(&self.pool, community, q, verified_by, page, per_page).await
+        Ok(self
+            .store
+            .search_profile_names(community, q, verified_by, page, per_page)
+            .await?)
     }
 }

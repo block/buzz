@@ -4,7 +4,7 @@
 //! `docs/opensearch-search-deployment.md`; relays never replace an index on
 //! their own.
 
-use buzz_db::search_index::{self, IndexGeneration, IndexState, Refused};
+use buzz_db::search_index::{IndexGeneration, IndexState, Refused};
 use buzz_db::{Db, DbError};
 
 use crate::opensearch::{SearchIndex, MAPPING_VERSION};
@@ -34,13 +34,14 @@ pub async fn replace(
     index: &SearchIndex,
     active: i64,
 ) -> Result<IndexGeneration, GenerationError> {
-    let replaced = search_index::replace(
-        db.pool(),
-        active,
-        &|number| index.generation_names(number),
-        MAPPING_VERSION as i32,
-    )
-    .await?;
+    let replaced = db
+        .search_index_store()
+        .replace(
+            active,
+            &|number| index.generation_names(number),
+            MAPPING_VERSION as i32,
+        )
+        .await?;
     replaced.map_err(|refused| match refused {
         Refused::NotActive {
             active: Some(current),
@@ -71,7 +72,7 @@ pub async fn retire(
     index: &SearchIndex,
     generation: i64,
 ) -> Result<Retired, GenerationError> {
-    let Some(recorded) = search_index::get(db.pool(), generation).await? else {
+    let Some(recorded) = db.search_index_store().get(generation).await? else {
         return Err(GenerationError::Refused(format!(
             "no generation {generation} is recorded"
         )));
@@ -95,7 +96,7 @@ pub async fn retire(
             recorded.index_name
         )));
     }
-    match search_index::mark_retired(db.pool(), generation).await? {
+    match db.search_index_store().mark_retired(generation).await? {
         Ok(()) => Ok(Retired::Now),
         Err(refused) => Err(GenerationError::Refused(format!(
             "generation {generation} changed while it was retired: {refused:?}"

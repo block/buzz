@@ -291,3 +291,83 @@ pub async fn mark_retired(
     tx.commit().await?;
     Ok(Ok(()))
 }
+
+/// The search index generations, over the writer pool: the primary, so a
+/// read is never behind a replica. Clone is cheap.
+#[derive(Debug, Clone)]
+pub struct SearchIndexStore {
+    pool: PgPool,
+}
+
+impl crate::Db {
+    /// The search index generations, for the indexer, searches and
+    /// `buzz-admin search-index`.
+    pub fn search_index_store(&self) -> SearchIndexStore {
+        SearchIndexStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl SearchIndexStore {
+    /// Create a handle over an existing pool. For tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// See [`active`].
+    pub async fn active(&self) -> Result<Option<IndexGeneration>> {
+        active(&self.pool).await
+    }
+
+    /// [`active`], with the moment its read checked out a connection: the
+    /// answer is no older than that, however long the pool wait was.
+    pub async fn active_checked_out(
+        &self,
+    ) -> Result<(std::time::Instant, Option<IndexGeneration>)> {
+        let mut conn = self.pool.acquire().await?;
+        let read_at = std::time::Instant::now();
+        Ok((read_at, active(&mut *conn).await?))
+    }
+
+    /// See [`all`].
+    pub async fn all(&self) -> Result<Vec<IndexGeneration>> {
+        all(&self.pool).await
+    }
+
+    /// See [`get`].
+    pub async fn get(&self, generation: i64) -> Result<Option<IndexGeneration>> {
+        get(&self.pool, generation).await
+    }
+
+    /// See [`register_first`].
+    pub async fn register_first(
+        &self,
+        names: GenerationNames,
+        mapping_version: i32,
+        adopted: bool,
+    ) -> Result<IndexGeneration> {
+        register_first(&self.pool, names, mapping_version, adopted).await
+    }
+
+    /// See [`mark_created`].
+    pub async fn mark_created(&self, generation: i64) -> Result<()> {
+        mark_created(&self.pool, generation).await
+    }
+
+    /// See [`replace`].
+    pub async fn replace(
+        &self,
+        current: i64,
+        names: &(dyn Fn(i64) -> GenerationNames + Sync),
+        mapping_version: i32,
+    ) -> Result<std::result::Result<IndexGeneration, Refused>> {
+        replace(&self.pool, current, names, mapping_version).await
+    }
+
+    /// See [`mark_retired`].
+    pub async fn mark_retired(&self, generation: i64) -> Result<std::result::Result<(), Refused>> {
+        mark_retired(&self.pool, generation).await
+    }
+}

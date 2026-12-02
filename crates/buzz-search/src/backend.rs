@@ -164,10 +164,10 @@ impl OpenSearchBackend {
         self.shadow_deadline = deadline;
     }
 
-    /// Search the active generation recorded in `pool` instead of the
+    /// Search the active generation recorded in `store` instead of the
     /// configured index.
-    pub(crate) fn use_index_registry(&mut self, pool: sqlx::PgPool) {
-        self.index = IndexTarget::recorded(self.index.base().clone(), pool);
+    pub(crate) fn use_index_registry(&mut self, store: buzz_db::search_index::SearchIndexStore) {
+        self.index = IndexTarget::recorded(self.index.base().clone(), store);
     }
 
     /// The index serving `query`, if the setting is OpenSearch and the
