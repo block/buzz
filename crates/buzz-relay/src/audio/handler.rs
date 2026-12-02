@@ -3897,13 +3897,10 @@ async fn commit_participant_join(
         }
 
         // Best-effort mention insertion — outside the gate, failure is a warn.
-        if let Err(e) = buzz_db::insert_mentions(
-            state.db.pool(),
-            tenant.community(),
-            &event,
-            Some(parent_channel_id),
-        )
-        .await
+        if let Err(e) = state
+            .db
+            .insert_mentions(tenant.community(), &event, Some(parent_channel_id))
+            .await
         {
             warn!(event_id = %event_id_hex, "audio: failed to insert 48101 mentions: {e}");
         }
