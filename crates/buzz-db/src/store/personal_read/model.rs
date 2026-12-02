@@ -9,6 +9,14 @@ pub const DEFAULT_RETENTION_SECONDS: u32 = 30 * 24 * 60 * 60;
 /// (not edits or reactions).
 pub const ELIGIBLE_KINDS: [i32; 4] = [9, 40002, 45001, 45003];
 
+/// The 32 bytes of a 64-character hex event id; `None` for anything else.
+pub fn parse_event_id(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex::decode(value).ok()?.try_into().ok()
+}
+
 /// A channel or canonical thread; absence of a root denotes only the channel timeline.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
