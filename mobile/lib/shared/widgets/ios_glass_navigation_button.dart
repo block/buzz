@@ -37,6 +37,8 @@ enum IosGlassNavigationIcon {
   bell,
 }
 
+const iosGlassNavigationButtonWidth = 48.0;
+
 /// Leading width used by iOS channel-style headers.
 const iosGlassChannelHeaderLeadingWidth = 58.0;
 
@@ -57,7 +59,7 @@ class IosGlassNavigationButton extends HookWidget {
     required this.semanticLabel,
     required this.onPressed,
     this.label,
-    this.width = 48,
+    this.width = iosGlassNavigationButtonWidth,
     this.height = 48,
     this.controlSize = 40,
     this.iconSize = 24,
@@ -131,8 +133,17 @@ class IosGlassNavigationButton extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
-    assert(defaultTargetPlatform == TargetPlatform.iOS);
-    final native = HookBuilder(builder: _buildNative);
+    final native = defaultTargetPlatform == TargetPlatform.android
+        ? IconButton(
+            padding: EdgeInsets.zero,
+            onPressed: onPressed,
+            icon: Semantics(
+              label: semanticLabel,
+              selected: isSelected,
+              child: ExcludeSemantics(child: _buildFallback(context)),
+            ),
+          )
+        : HookBuilder(builder: _buildNative);
     return Tooltip(
       message: semanticLabel,
       excludeFromSemantics: true,
@@ -298,7 +309,9 @@ class IosGlassNavigationButton extends HookWidget {
                 decoration: BoxDecoration(
                   color:
                       backgroundColor ??
-                      context.colors.surface.withValues(alpha: 0.72),
+                      (defaultTargetPlatform == TargetPlatform.android
+                          ? context.colors.surfaceContainerHighest
+                          : context.colors.surface.withValues(alpha: 0.72)),
                   shape: BoxShape.circle,
                   border: Border.all(
                     color: context.colors.inverseSurface.withValues(

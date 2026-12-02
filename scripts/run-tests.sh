@@ -98,6 +98,12 @@ run_unit_tests() {
   run_test_step "buzz-pubsub conn_control tests" \
     cargo test -p buzz-pubsub --lib conn_control::tests:: -- --nocapture
 
+  # Pub/sub keepalive against a scripted fake Redis (infra-free). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-pubsub keepalive tests" \
+    cargo test -p buzz-pubsub --lib -- --nocapture keepalive::tests:: subscriber::tests::keepalive:: \
+      cache_invalidation::tests::subscriber_drops_socket_when_pong_withheld
+
   # Shared Redis connection timeout bounds (loopback fake peers; infra-free).
   # Mirrors `just test-unit`.
   run_test_step "buzz-pubsub connection tests" \
@@ -108,6 +114,11 @@ run_unit_tests() {
   run_test_step "buzz-pubsub full-queue retain test" \
     cargo test -p buzz-pubsub --lib -- --exact --nocapture \
       tests::queue_full_retain_does_not_wait_and_schedules_reconciliation
+
+  # NIP-FI deny-store keys and `until` rounding (infra-free). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-pubsub NIP-FI deny store tests" \
+    cargo test -p buzz-pubsub --lib nip_fi_command_replay::tests:: -- --nocapture
 
   run_test_step "buzz-voice tests" \
     cargo test -p buzz-voice --lib -- --nocapture
@@ -162,6 +173,11 @@ run_unit_tests() {
   run_test_step "buzz-db source-policy tests" \
     cargo test -p buzz-db --test observability_source -- --nocapture
 
+  # Datastore span macro and its error-text privacy tests (no infra).
+  # Mirrors the nextest path in `just test-unit`.
+  run_test_step "buzz-datastore-tracing tests" \
+    cargo test -p buzz-datastore-tracing -- --nocapture
+
   # buzz-search unit tests (no infra); its Postgres suite runs in the
   # PostgreSQL lane.
   run_test_step "buzz-search unit tests" \
@@ -187,6 +203,9 @@ run_unit_tests() {
 
   run_test_step "buzz-admin user-deletion intake command tests" \
     cargo test -p buzz-admin user_deletions::tests -- --nocapture
+
+  run_test_step "buzz-admin deletion warning log subscriber test" \
+    cargo test -p buzz-admin tests::log_subscriber_writes_deletion_warnings_as_json -- --exact --nocapture
 
   # Multi-tenant conformance gate: independent replay checker + golden
   # fixtures (buzz-conformance). Pure in-process trace replay, no infra.
@@ -251,6 +270,9 @@ run_unit_tests() {
 
   run_test_step "buzz-relay storage snapshot tests" \
     cargo test -p buzz-relay --lib storage_sweep::tests:: -- --nocapture
+
+  run_test_step "buzz-relay command persistence span tests" \
+    cargo test -p buzz-relay --lib handlers::command_executor::span_tests:: -- --nocapture
 
   # Mirror the four audio/FI suites from `just test-unit`'s nextest expression.
   # These are infra-free (no DB, no Redis); the `#[ignore]`-gated DB witnesses

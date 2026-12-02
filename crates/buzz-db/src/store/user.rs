@@ -429,6 +429,8 @@ async fn set_agent_owner_with_operation(
         owner_pubkey,
     )
     .await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
+        .await?;
     tx.commit().await?;
     Ok(true)
 }

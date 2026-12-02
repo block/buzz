@@ -15,6 +15,9 @@
 //! - All paths produce an [`AuthContext`] bound to the connection.
 //! - No JWT validation, no token management, no IdP runtime dependency.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Channel access checking trait and helpers.
 pub mod access;
 /// Authentication error types.
@@ -76,13 +79,14 @@ pub use scope::{parse_scopes, Scope};
 
 pub use nip_fi::{
     command_replay_key, validate_nip_fi_config, AssertionKeySet, AssertionPolicyId, BindRefusal,
-    CanonicalCapabilities, ClientSubjectPosture, CommandError, CommandIssuerPolicy,
-    CommandPolicyError, CommandReplayGuard, CommandResult, CommandVerifier, CommunityBinding,
-    CommunityBindingError, ConfidentialAssertion, CrossPodMergeResult, DenialClass, DenySetFull,
-    FederatedAssertionVerifier, FederatedIdentity, FederatedIdentityDiscovery, FreshnessClass,
-    HttpJwksFetcher, IssuerCapacity, IssuerJwksConfig, IssuerKeySource, IssuerPolicy,
-    IssuerPolicyError, IssuerRegistry, JwksFetchError, JwksFetcher, JwksSourceContract,
-    NipFiDenyMap, NipFiMode, NipFiStartupError, ProductionJwksSource, ProvisionBindingError,
+    CanonicalCapabilities, ClaimOutcome, ClientSubjectPosture, CommandClaim, CommandError,
+    CommandIssuerPolicy, CommandPolicyError, CommandReplayGuard, CommandResult, CommandVerifier,
+    CommunityBinding, CommunityBindingError, ConfidentialAssertion, CrossPodMergeResult,
+    DenialClass, DenyEntry, DenyScope, DenySetFull, DenyStatus, FederatedAssertionVerifier,
+    FederatedIdentity, FederatedIdentityDiscovery, FreshnessClass, HttpJwksFetcher, IssuerCapacity,
+    IssuerJwksConfig, IssuerKeySource, IssuerPolicy, IssuerPolicyError, IssuerRegistry,
+    JwksFetchError, JwksFetcher, JwksSourceContract, LoadDenies, LoadDeniesError, NipFiDenyMap,
+    NipFiMode, NipFiStartupError, ProductionJwksSource, ProvisionBindingError,
     ProvisionBindingPolicy, RevalidationDependencies, SubjectClass, SubjectClassContract,
     TokenClass, TransportContractId, VerifiedAssertion, VerifierError, VerifyAssertion,
     CLIENT_ATTACHED_HEADER, COMMAND_JWT_TYP, MAX_COMMAND_AGE_SECONDS, NOSTR_OWNER_PUBKEY_CLAIM,

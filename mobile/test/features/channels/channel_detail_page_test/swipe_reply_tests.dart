@@ -54,6 +54,63 @@ void swipeReplyTests() {
     expect(find.text('Reply'), findsNothing);
   });
 
+  testWidgets('own message without replies offers a semantic Reply', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final events = [
+      _textMsg(id: threadIdRoot, pubkey: 'self', content: 'My message'),
+    ];
+    await tester.pumpWidget(
+      _buildTestable(
+        signingPubkey: 'self',
+        messages: events,
+        home: ChannelDetailPage(channel: _testChannel),
+      ),
+    );
+    await tester.pumpAndSettle();
+    const reply = CustomSemanticsAction(label: 'Reply');
+    final replyId = CustomSemanticsAction.getIdentifier(reply);
+    final nodes = <SemanticsNode>[];
+    void collect(SemanticsNode node) {
+      if (node.getSemanticsData().customSemanticsActionIds?.contains(replyId) ??
+          false) {
+        nodes.add(node);
+      }
+      node.visitChildren((child) {
+        collect(child);
+        return true;
+      });
+    }
+
+    collect(
+      tester
+          .binding
+          .renderViews
+          .single
+          .owner!
+          .semanticsOwner!
+          .rootSemanticsNode!,
+    );
+    expect(nodes, hasLength(1));
+    final node = nodes.single;
+    // One stop: the action sits on the row's own node, with its long press.
+    expect(
+      node.getSemanticsData().hasAction(SemanticsAction.longPress),
+      isTrue,
+    );
+    node.owner!.performAction(node.id, SemanticsAction.customAction, replyId);
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ThreadDetailPage>(find.byType(ThreadDetailPage))
+          .threadHead
+          .id,
+      threadIdRoot,
+    );
+    semantics.dispose();
+  });
+
   testWidgets('Solo thread is read-only', (tester) async {
     final channel = soloChannel();
     final events = [
@@ -696,17 +753,104 @@ void swipeReplyTests() {
                 .id,
             threadIdRoot,
           );
-          // A thread message must push a reply route too, rather than doing nothing.
+          final navigator = Navigator.of(
+            tester.element(find.byType(ThreadDetailPage)),
+          );
+          if (!thread) {
+            expect(navigator.canPop(), isTrue);
+            return;
+          }
+          // A thread head's reply destination is the page already showing:
+          // its composer takes the reply and no copy of the thread stacks.
+          expect(navigator.canPop(), isFalse);
           expect(
-            Navigator.of(
-              tester.element(find.byType(ThreadDetailPage)),
-            ).canPop(),
+            tester
+                .widget<TextField>(find.byType(TextField))
+                .focusNode
+                ?.hasFocus,
+            isTrue,
+          );
+          FocusManager.instance.primaryFocus?.unfocus();
+          await tester.pumpAndSettle();
+          await tester.longPress(
+            find
+                .descendant(
+                  of: row,
+                  matching: find.byType(LocalSendBubbleSurface),
+                )
+                .first,
+          );
+          await tester.pumpAndSettle();
+          if (own) {
+            expect(find.text('Reply'), findsNothing);
+            return;
+          }
+          await tester.tap(find.text('Reply'));
+          await tester.pumpAndSettle();
+          expect(navigator.canPop(), isFalse);
+          expect(
+            tester
+                .widget<TextField>(find.byType(TextField))
+                .focusNode
+                ?.hasFocus,
             isTrue,
           );
         },
       );
     }
   }
+
+  testWidgets('replying to the thread head from its photo focuses the page', (
+    tester,
+  ) async {
+    const url = 'https://example.com/media/head.png';
+    final events = [
+      _textMsg(
+        id: threadIdRoot,
+        pubkey: 'alice',
+        content: 'Look\n![Head]($url)',
+        extraTags: [
+          ['imeta', 'url $url', 'm image/png'],
+        ],
+      ),
+    ];
+    final messages = formatTimeline(events);
+    await tester.pumpWidget(
+      _buildTestable(
+        signingPubkey: 'self',
+        messages: events,
+        home: ThreadDetailPage(
+          threadHead: messages.first,
+          allMessages: messages,
+          channelId: _channelId,
+          currentPubkey: 'self',
+          isMember: true,
+          isArchived: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final navigator = Navigator.of(
+      tester.element(find.byType(ThreadDetailPage)),
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('message-media-image-preview:$url')),
+    );
+    await tester.pumpAndSettle();
+    expect(navigator.canPop(), isTrue);
+    await tester.tap(
+      find.byKey(const ValueKey('message-media-image-viewer-reply-thread')),
+    );
+    await tester.pumpAndSettle();
+    // The viewer closes onto the same thread page, whose composer takes the
+    // reply; no copy of the thread stacks.
+    expect(navigator.canPop(), isFalse);
+    expect(find.byType(ThreadDetailPage), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).focusNode?.hasFocus,
+      isTrue,
+    );
+  });
 
   for (final movement in [
     const Offset(-45, 0),

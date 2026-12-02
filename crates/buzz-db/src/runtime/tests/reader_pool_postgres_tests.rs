@@ -79,7 +79,7 @@ fn release_closes(snapshotter: &Snapshotter) -> std::collections::HashMap<String
 async fn reader_boot_ping_warms_pool_to_min_connections() {
     let (db, _scratch) = same_db_reader("warm_r", 15).await;
     let read_pool = db.read_pool.clone().expect("reader pool configured");
-    let target = Db::reader_min_connections(15);
+    let target = Db::reader_min_connections(15, None);
     assert_eq!(
         target, 3,
         "fixture needs a floor above the ping's one connection"
@@ -120,7 +120,7 @@ async fn reader_boot_ping_warms_pool_to_max_in_background() {
     );
     let read_pool = db.read_pool.clone().expect("reader pool configured");
     assert!(
-        Db::reader_min_connections(max) < max,
+        Db::reader_min_connections(max, None) < max,
         "fixture needs a floor below the ceiling"
     );
 
@@ -216,7 +216,7 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
     let (db, scratch) = same_db_reader("proof_to", 5).await;
     let read_pool = db.read_pool.clone().expect("reader pool configured");
     db.read_pool_boot_ping_for_tests().await;
-    await_idle_floor(&read_pool, Db::reader_min_connections(5)).await;
+    await_idle_floor(&read_pool, Db::reader_min_connections(5, None)).await;
 
     let mut locker = sqlx::PgConnection::connect(scratch.url())
         .await
@@ -603,4 +603,297 @@ async fn reader_spills_are_counted_by_cause() {
         spills.is_empty(),
         "disabled routing is not a spill: {spills:?}"
     );
+}
+
+/// The reader pool retires connections at jittered points on release, as the
+/// writer pool does. A cohort warmed in a burst that then serves a trickle
+/// of reads retires across the jitter window, not in one reaper pass, and
+/// the floor holds. Built through [`Db::connect_read_pool`], so
+/// `max_lifetime_secs`, `max_lifetime_jitter_secs` and `read_min_connections`
+/// reach the reader hook from `DbConfig`.
+///
+/// Mutation oracles: dropping the reader hook's early `Ok(false)` leaves the
+/// cohort to sqlx's reaper, which closes it in one pass (the spread
+/// assertion fails). Dropping its `retire_on_release` call leaves
+/// `buzz_db_pool_lifetime_retired_total{pool_role="reader"}` at zero. A
+/// retiring release closes before `reader_release_check` runs, so it never
+/// counts a `buzz_db_reader_release_closed_total` close. Every session here
+/// is healthy, so that assertion alone cannot tell whether retirement runs
+/// before the release check; see
+/// `retiring_reader_release_skips_the_release_check`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn reader_trickle_cycles_idle_cohort_through_jittered_retirement() {
+    const MAX: u32 = 12;
+    const FLOOR: u32 = 3;
+    let scratch = ScratchDb::create(&crate::test_support::database_url(), "reader_cohort").await;
+    let config = DbConfig {
+        max_lifetime_secs: 4,
+        max_lifetime_jitter_secs: 3,
+        read_min_connections: Some(FLOOR),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), MAX).expect("production reader pool");
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    // Burst-warm the whole cohort. Each acquire has the production 150ms
+    // reader budget, which a cold dial on a loaded test host can miss, so
+    // retry until every slot is held instead of failing on one slow dial.
+    let warm_deadline = Instant::now() + Duration::from_secs(30);
+    let mut held = Vec::new();
+    while held.len() < MAX as usize {
+        assert!(
+            Instant::now() < warm_deadline,
+            "could not warm the reader cohort; held {}",
+            held.len()
+        );
+        if let Ok(mut conn) = read_pool.acquire().await {
+            sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+            held.push(conn);
+        }
+    }
+    drop(held);
+
+    let started = Instant::now();
+    let mut previous = read_pool.size();
+    let mut drops = Vec::new();
+    while started.elapsed() < Duration::from_secs(6) {
+        // One short read every 20ms: far below the pool's capacity.
+        sqlx::query("SELECT 1").execute(&read_pool).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let size = read_pool.size();
+        if size < previous {
+            drops.push(started.elapsed());
+        }
+        previous = size;
+    }
+    eprintln!("reader idle cohort: retirement samples at {drops:?}");
+    assert!(
+        drops.len() >= 3,
+        "the reader cohort must retire over several releases, got {drops:?}"
+    );
+    // Retirement points are random, so a valid run can cluster: assert a
+    // spread well above one reaper pass, not a share of the 3s window.
+    let span = drops[drops.len() - 1] - drops[0];
+    assert!(
+        span >= Duration::from_millis(500),
+        "reader retirements must spread beyond one reaper pass, got {drops:?}"
+    );
+    await_idle_floor(&read_pool, FLOOR).await;
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let counter = |name: &str, label: Option<(&str, &str)>| -> u64 {
+        snapshot
+            .iter()
+            .filter_map(|(key, _, _, value)| {
+                let DebugValue::Counter(n) = value else {
+                    return None;
+                };
+                let key = key.key();
+                let labelled =
+                    label.is_none_or(|(k, v)| key.labels().any(|l| l.key() == k && l.value() == v));
+                (key.name() == name && labelled).then_some(*n)
+            })
+            .sum()
+    };
+    let retired = counter(
+        "buzz_db_pool_lifetime_retired_total",
+        Some(("pool_role", "reader")),
+    );
+    assert!(
+        retired >= 3,
+        "reader retirements must be counted by pool_role=reader, got {retired}"
+    );
+    assert_eq!(
+        counter("buzz_db_reader_release_closed_total", None),
+        0,
+        "a retiring release must close before the release check runs"
+    );
+
+    read_pool.close().await;
+}
+
+/// Reader-pool counters keyed by `(name, reason)`, summed over every drained
+/// snapshot taken so far.
+fn accumulate_counters(
+    snapshotter: &Snapshotter,
+    totals: &mut std::collections::HashMap<(String, String), u64>,
+) {
+    for ((name, _, reason), n) in drain_counters(snapshotter) {
+        *totals.entry((name, reason)).or_default() += n;
+    }
+}
+
+/// Wait until none of `pids` is still a backend, so every release hook that
+/// closes those connections has finished and emitted its counters.
+async fn wait_for_backends_gone(url: &str, pids: &[i32]) {
+    use sqlx::Connection as _;
+    let mut observer = sqlx::PgConnection::connect(url)
+        .await
+        .expect("observer connection");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)")
+                .bind(pids)
+                .fetch_one(&mut observer)
+                .await
+                .expect("count cohort backends");
+        if live == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{live} cohort connections were released but never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    observer.close().await.expect("close observer");
+}
+
+/// Acquire a reader connection, retrying the production 150ms budget, which
+/// a cold dial on a loaded test host can miss.
+async fn acquire_reader(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(conn) = pool.acquire().await {
+            return conn;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "could not acquire a reader connection"
+        );
+    }
+}
+
+/// A reader connection past its retirement point closes before the release
+/// check runs. Each connection here is released inside an open transaction,
+/// which the check would close as `open_transaction`; a retiring release
+/// must instead close it as a lifetime retirement without running the check.
+/// The control pool, with jitter off, shows the check does catch such a
+/// session.
+///
+/// Mutation oracles: running the check before the retirement decision
+/// counts every connection as `open_transaction` and none as retired;
+/// running both counts each retiring connection twice.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn retiring_reader_release_skips_the_release_check() {
+    const COHORT: u32 = 8;
+    const RETIRED: &str = "buzz_db_pool_lifetime_retired_total";
+    const CLOSED: &str = "buzz_db_reader_release_closed_total";
+    let scratch =
+        ScratchDb::create(&crate::test_support::database_url(), "reader_retire_order").await;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut totals = std::collections::HashMap::new();
+    let settle = |totals: &std::collections::HashMap<(String, String), u64>, want: u64| {
+        let retired = totals
+            .get(&(RETIRED.to_owned(), String::new()))
+            .copied()
+            .unwrap_or(0);
+        let open = totals
+            .get(&(CLOSED.to_owned(), "open_transaction".to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (retired, open, retired + open >= want)
+    };
+
+    // Control: with jitter off nothing retires early, so the release check
+    // sees the open transaction and closes the connection.
+    let control_config = DbConfig {
+        max_lifetime_secs: 300,
+        max_lifetime_jitter_secs: 0,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let control =
+        Db::connect_read_pool(&control_config, scratch.url(), 2).expect("control reader pool");
+    let mut conn = acquire_reader(&control).await;
+    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *conn)
+        .await
+        .expect("begin on the control connection");
+    drop(conn);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        accumulate_counters(&snapshotter, &mut totals);
+        let (retired, open, settled) = settle(&totals, 1);
+        if settled {
+            assert_eq!(
+                (retired, open),
+                (0, 1),
+                "the release check must close a session left in a transaction"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control release never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    control.close().await;
+    totals.clear();
+
+    // Jitter equal to the lifetime puts retirement points anywhere in
+    // [0, 10s). Released at an age of about 8s, each connection is past its
+    // point with probability 0.8 (all eight miss with probability 0.2^8),
+    // and still under the 10s ceiling sqlx enforces before the hook runs.
+    let config = DbConfig {
+        max_lifetime_secs: 10,
+        max_lifetime_jitter_secs: 10,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), COHORT).expect("production reader pool");
+    let mut held = Vec::new();
+    for _ in 0..COHORT {
+        held.push(acquire_reader(&read_pool).await);
+    }
+    let warmed = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let mut pids = Vec::new();
+    for conn in &mut held {
+        pids.push(
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("cohort backend pid"),
+        );
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut **conn)
+            .await
+            .expect("begin on a cohort connection");
+    }
+    assert!(
+        warmed.elapsed() < Duration::from_millis(9_500),
+        "the host stalled past the lifetime ceiling; ages are no longer under 10s"
+    );
+    drop(held);
+
+    // Every cohort connection closes on release, by retirement or by the
+    // check, so its backend exits only after its hook has counted it. Wait
+    // for all eight before the final snapshot rather than stopping at a sum
+    // that a double-counting release could reach early.
+    wait_for_backends_gone(scratch.url(), &pids).await;
+    accumulate_counters(&snapshotter, &mut totals);
+    let (retired, open, _) = settle(&totals, u64::from(COHORT));
+    assert!(retired >= 1, "no connection retired; got {totals:?}");
+    assert_eq!(
+        retired + open,
+        u64::from(COHORT),
+        "each release must either retire or run the check, never both; got {totals:?}"
+    );
+
+    read_pool.close().await;
 }

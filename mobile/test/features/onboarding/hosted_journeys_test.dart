@@ -35,7 +35,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
 import '../../helpers/hosted_journey_fixture.dart';
-import '../../helpers/test_assertion.dart';
 
 void main() {
   // Bottom banners over Home must stay above its floating tab bar, which the
@@ -347,44 +346,53 @@ void main() {
     });
   }
 
-  journey('linked account without backup imports its key without replacing it', (
-    tester,
-    f,
-  ) async {
-    await f.initialize(localIdentity: false);
-    f.offerProfile = false;
-    await f.mount(tester);
-    // Account restoration may resume independently of the Add choices.
-    await f.flow.signInAccount();
-    await f.settle(tester);
-    expect(f.flow.stage, HostedFlowStage.setupIdentity);
-    expect(f.probes, isEmpty);
-    expect(find.text('Create my Buzz identity'), findsNothing);
-    expect(find.text('Import existing identity'), findsOneWidget);
-    await f.tap(tester, 'Import existing identity');
-    await tester.enterText(
-      find.byType(TextField).hitTestable(),
-      f.secondKeys.nsec,
+  for (final hasUnrelatedBackup in [false, true]) {
+    journey(
+      'linked account imports its missing key (unrelated backup: $hasUnrelatedBackup)',
+      (tester, f) async {
+        await f.initialize(localIdentity: false);
+        f.offerProfile = false;
+        if (hasUnrelatedBackup) f.cloudKeys.add(f.secondKeys);
+        await f.mount(tester);
+        // Account restoration may resume independently of the Add choices.
+        await f.flow.signInAccount();
+        await f.settle(tester);
+        expect(f.flow.stage, HostedFlowStage.setupIdentity);
+        expect(f.probes, isEmpty);
+        expect(find.text('Create my Buzz identity'), findsNothing);
+        expect(find.text('Import existing identity'), findsOneWidget);
+        await f.tap(tester, 'Import existing identity');
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.secondKeys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(
+          find.text(
+            'This key doesn’t match the identity linked to your Builderlab account.',
+          ),
+          findsOneWidget,
+        );
+        expect(await f.store.read(), isNull);
+        expect(f.bound, f.keys.public);
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.keys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(await f.store.read(), isNull);
+        await f.tap(tester, 'Back up and continue');
+        expect((await f.store.read())!.pubkey, f.keys.public);
+        expect((await f.store.read())!.backup, isNotNull);
+        expect(
+          f.requests.where((r) => r.url.path.endsWith('/recovery')),
+          isEmpty,
+        );
+      },
     );
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(
-      find.text(
-        'This key doesn’t match the identity linked to your Builderlab account.',
-      ),
-      findsOneWidget,
-    );
-    expect(await f.store.read(), isNull);
-    expect(f.bound, f.keys.public);
-    await tester.enterText(find.byType(TextField).hitTestable(), f.keys.nsec);
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(await f.store.read(), isNull);
-    await f.tap(tester, 'Back up and continue');
-    expect((await f.store.read())!.pubkey, f.keys.public);
-    expect((await f.store.read())!.backup, isNotNull);
-    expect(f.requests.where((r) => r.url.path.endsWith('/recovery')), isEmpty);
-  });
+  }
 
   journey('system Back leaves community link entry', (tester, f) async {
     await f.initialize();
@@ -698,7 +706,7 @@ void main() {
       expect(f.socketHeaders.length, greaterThan(connects));
       expect(
         f.socketHeaders.last['Nostr-Federated-Identity'],
-        'Bearer ${testAssertion('organization-assertion')}',
+        f.bearer('organization-assertion'),
       );
       expect(
         f.container.read(relaySessionProvider).status,
@@ -766,8 +774,12 @@ void main() {
 
       // Unreachable discovery fails transiently, never as a denial.
       f.nipFiRequired = null;
+      final connects = f.socketHeaders.length;
       await session.reconnect();
       await f.settle(tester);
+      // A new connection waits for discovery instead of guessing from the
+      // last answer, so no socket opens during the outage.
+      expect(f.socketHeaders, hasLength(connects));
       expect(f.container.read(hostedRelayAuthProvider).failure, isNull);
       // Requests keep the last answer instead of failing with discovery.
       await session.queryRelay(const []);
@@ -781,15 +793,13 @@ void main() {
       await f.settle(tester);
       expect(f.discoveries, greaterThan(discoveries));
       expect(f.socketHeaders.last, {
-        'Nostr-Federated-Identity':
-            'Bearer ${testAssertion('synthetic-assertion')}',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
       expect(f.sent('/identity/assertions'), hasLength(1));
       await session.queryRelay(const []);
       expect(f.sent('/identity/assertions'), hasLength(1));
       expect(auth.cachedHeaders(config), {
-        'Nostr-Federated-Identity':
-            'Bearer ${testAssertion('synthetic-assertion')}',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
     },
     requiresAuthDomain: true,
@@ -898,7 +908,7 @@ void main() {
         expect(
           request.headers['Nostr-Federated-Identity'],
           origin.contains('communities.buzz.xyz')
-              ? 'Bearer ${testAssertion('synthetic-assertion')}'
+              ? f.bearer('synthetic-assertion')
               : isNull,
         );
         if (origin.contains('communities.buzz.xyz')) {

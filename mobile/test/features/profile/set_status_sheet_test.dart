@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:buzz/shared/theme/buzz_icons.dart';
 
 import '../../helpers/widget_helpers.dart';
 
@@ -250,7 +249,8 @@ void main() {
     await tester.pump();
 
     expect(find.text('\u{1F3AF}'), findsNothing);
-    expect(find.byIcon(BuzzIcons.smilePlus), findsOneWidget);
+    expect(find.text('💬'), findsOneWidget);
+    expect(find.byTooltip('Remove status emoji'), findsNothing);
     expect(
       tester.widget<TextField>(find.byType(TextField)).controller?.text,
       'Focusing',
@@ -261,7 +261,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(statusNotifier.savedText, 'Focusing');
-    expect(statusNotifier.savedEmoji, isEmpty);
+    expect(statusNotifier.savedEmoji, '💬');
     expect(statusNotifier.savedExpiresAt, isNotNull);
     expect(
       statusNotifier.savedExpiresAt!.difference(beforeSave).inSeconds,
