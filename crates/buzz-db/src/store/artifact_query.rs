@@ -230,9 +230,12 @@ impl Db {
                      EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"delete\"]'::jsonb) AS deleted, \
                      NULL::text AS preview, ");
         } else {
+            // A carried-forward preview still names the earlier revision's prev.
             qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
                      CASE WHEN NOT a.deleted THEN (SELECT CASE WHEN count(*)=1 THEN max( \
-                         CASE WHEN jsonb_array_length(tag)=2 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
+                         CASE WHEN jsonb_array_length(tag)=3 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
+                         AND tag->>2=COALESCE((SELECT parent->>1 FROM jsonb_array_elements(e.tags) parent \
+                             WHERE parent->>0='prev' LIMIT 1), '') \
                          THEN tag->>1 END) END FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='preview') \
                      END AS preview, ");
         }

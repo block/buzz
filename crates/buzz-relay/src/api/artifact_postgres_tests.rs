@@ -155,7 +155,7 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
             Tag::parse(["type", "sample.doc"]).unwrap(),
             Tag::parse(["op", "create"]).unwrap(),
             Tag::parse(["title", "A document"]).unwrap(),
-            Tag::parse(["preview", "A short excerpt"]).unwrap(),
+            Tag::parse(["preview", "A short excerpt", ""]).unwrap(),
         ])
         .sign_with_keys(&f.owner)
         .unwrap();
@@ -310,14 +310,15 @@ async fn artifact_summary_requires_one_nonempty_bounded_preview() {
     let bounded = "é".repeat(256);
     let oversized = "é".repeat(257);
     let cases = [
-        (vec![vec!["preview", bounded.as_str()]], json!(bounded)),
-        (vec![vec!["preview", ""]], Value::Null),
-        (vec![vec!["preview", oversized.as_str()]], Value::Null),
+        (vec![vec!["preview", bounded.as_str(), ""]], json!(bounded)),
+        (vec![vec!["preview", "", ""]], Value::Null),
+        (vec![vec!["preview", oversized.as_str(), ""]], Value::Null),
         (
-            vec![vec!["preview", "First"], vec!["preview", "Second"]],
+            vec![vec!["preview", "First", ""], vec!["preview", "Second", ""]],
             Value::Null,
         ),
-        (vec![vec!["preview", "Text", "extra"]], Value::Null),
+        (vec![vec!["preview", "Text"]], Value::Null),
+        (vec![vec!["preview", "Text", "", "extra"]], Value::Null),
     ];
     for (preview_tags, expected) in cases {
         let id = Uuid::new_v4();
@@ -341,6 +342,53 @@ async fn artifact_summary_requires_one_nonempty_bounded_preview() {
         let (status, body) = f.request("/query", filter).await;
         assert!(status.is_success(), "{status}: {body}");
         assert_eq!(body["summaries"][0]["revision"], revision.id.to_hex());
+        assert_eq!(body["summaries"][0]["preview"], expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summary_omits_a_preview_carried_forward_by_an_older_editor() {
+    let f = Fixture::new().await;
+    let id = Uuid::new_v4();
+    let id_tag = id.to_string();
+    let home = f.home.to_string();
+    let revision = |content: &str, previous: Option<&Event>, preview: Tag| {
+        let mut tags = vec![
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &id_tag]).unwrap(),
+            Tag::parse(["h", &home]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["title", "Field notes"]).unwrap(),
+            preview,
+        ];
+        if let Some(previous) = previous {
+            tags.push(Tag::parse(["op", "update"]).unwrap());
+            tags.push(Tag::parse(["prev", &previous.id.to_hex()]).unwrap());
+        } else {
+            tags.push(Tag::parse(["op", "create"]).unwrap());
+        }
+        EventBuilder::new(Kind::Custom(45010), content)
+            .tags(tags)
+            .sign_with_keys(&f.owner)
+            .unwrap()
+    };
+    let original_preview = Tag::parse(["preview", "Meet at the gate", ""]).unwrap();
+    let original = revision("Meet at the gate", None, original_preview.clone());
+    let older_edit = revision("Meet by the river", Some(&original), original_preview);
+    let refreshed_preview =
+        Tag::parse(["preview", "Meet at the bridge", &older_edit.id.to_hex()]).unwrap();
+    let newer_edit = revision("Meet at the bridge", Some(&older_edit), refreshed_preview);
+    let filter = json!([{"artifact":"summary","query":{"artifact":"current","#d":[id]}}]);
+    for (event, expected) in [
+        (original, json!("Meet at the gate")),
+        (older_edit, Value::Null),
+        (newer_edit, json!("Meet at the bridge")),
+    ] {
+        f.publish(&event).await;
+        let (status, body) = f.request("/query", filter.clone()).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(body["summaries"][0]["revision"], event.id.to_hex());
         assert_eq!(body["summaries"][0]["preview"], expected);
     }
 }

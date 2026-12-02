@@ -253,7 +253,14 @@ The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `
 
 Only history queries accept `cursor` and only history rows include it. After a full page, pass the last row's opaque `cursor` string as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries return `"preview": null` and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
 
-An artifact writer may include one `["preview", "<plain text>"]` annotation with 1 to 512 UTF-8 bytes of text. When a writer changes `content`, it MUST supply a preview for the new content or omit the annotation, even when it preserves other unfamiliar annotations. A missing, empty, ambiguous, oversized or malformed annotation produces a null preview. A deletion has null title and preview. The relay uses the same permission checks for summaries as for full bodies.
+An artifact writer may include one `["preview", "<plain text>", "<prev>"]` annotation
+with 1 to 512 UTF-8 bytes of text. The third element MUST match this revision's
+`prev` tag value, or be the empty string on creation. When a writer changes
+`content`, it MUST supply a preview for the new content or omit the annotation,
+even when it preserves other unfamiliar annotations. A missing, empty,
+ambiguous, oversized, malformed or mismatched annotation produces a null preview.
+A deletion has null title and preview. The relay uses the same permission checks
+for summaries as for full bodies.
 
 Current and head summary queries accept a `bodyContains` field in the outer filter to match a case-insensitive literal substring in current bodies. The wrapped filter requires `#h` and 1 to 100 values in `#d`. The literal must be nonempty, contain no NUL bytes and take at most 32 KiB of UTF-8. Deleted heads never match. Results still contain summary rows.
 
