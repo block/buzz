@@ -1,149 +1,237 @@
 part of '../compose_bar.dart';
 
-/// Separate attachment and send circles flank the iOS text capsule.
+const _iosComposerRowGap = 4.0;
+
+/// Actions share the glass surface with the message field.
 class _IosComposerControls extends StatelessWidget {
   const _IosComposerControls({
+    required this.isExpanded,
+    required this.expansion,
+    required this.dictationTurns,
+    required this.reducedMotion,
     required this.child,
+    required this.draft,
     required this.showSend,
+    required this.onSend,
     required this.isSending,
-    required this.canSend,
+    required this.hasAttachments,
+    required this.textStyle,
+    required this.onEmoji,
     required this.enabled,
     required this.onAttachments,
     required this.attachmentSurface,
-    required this.onSend,
     required this.onVoiceNote,
   });
   final _AttachmentSurface attachmentSurface;
   final Widget child;
-  final bool showSend, isSending, canSend, enabled;
+  final String draft;
+  final bool showSend;
+  final bool isSending;
+  final VoidCallback? onSend;
+  final bool hasAttachments;
+  final bool isExpanded;
+  final double expansion;
+  final TextStyle textStyle;
+  final VoidCallback onEmoji;
+  final Animation<double> dictationTurns;
+  final bool reducedMotion;
+  final bool enabled;
   final ValueChanged<BuildContext> onAttachments;
-  final VoidCallback onSend, onVoiceNote;
+  final VoidCallback onVoiceNote;
 
   @override
   Widget build(BuildContext context) => TextFieldTapRegion(
-    child: Row(
-      key: const ValueKey('ios-composer-controls'),
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        _AttachmentTrigger(
-          key: const ValueKey('ios-composer-plus'),
-          size: defaultTargetPlatform == TargetPlatform.android ? 32 : 40,
-          enabled: enabled,
-          surface: attachmentSurface,
-          formattingOpen: false,
-          onTap: onAttachments,
-        ),
-        SizedBox(
-          width: defaultTargetPlatform == TargetPlatform.android ? 2 : 8,
-        ),
-        Expanded(child: child),
-        if (defaultTargetPlatform == TargetPlatform.android)
-          TweenAnimationBuilder<double>(
-            tween: Tween(end: showSend ? 1.0 : 0.0),
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 160),
-            curve: Curves.easeInOutCubic,
-            builder: (context, progress, button) => SizedBox(
-              width: (_SendButton.size + 8) * progress,
-              height: _SendButton.size,
-              child: progress == 0
-                  ? null
-                  : Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        Positioned(
-                          right: 0,
-                          child: Transform.scale(
-                            scale: progress,
-                            child: button,
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
-            child: ExcludeSemantics(
-              excluding: !showSend,
-              child: IgnorePointer(
-                ignoring: !showSend,
-                child: _SendButton(
-                  isDisabled: !canSend,
-                  isSending: isSending,
-                  onTap: onSend,
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final transitionDuration = reducedMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 160);
+        const buttonWidth = 32.0;
+        // The smile outline sits 6 pt inside its button. Send fills its circle.
+        const leadingStep = buttonWidth + Grid.xxs;
+        const trailingStep = leadingStep + 6;
+        const leading = leadingStep + buttonWidth + 2;
+        final trailing = buttonWidth + 2 + (showSend ? trailingStep : 0);
+        final fieldWidth = constraints.maxWidth;
+        final inlineWidth = math.max(
+          0.0,
+          fieldWidth - leading - trailing - Grid.half * 2,
+        );
+        return HookBuilder(
+          builder: (context) {
+            final direction = Directionality.of(context);
+            final scaler = MediaQuery.textScalerOf(context);
+            final wraps = useMemoized(
+              () =>
+                  hasAttachments ||
+                  _draftWraps(draft, inlineWidth, direction, scaler, textStyle),
+              [
+                hasAttachments,
+                draft,
+                inlineWidth,
+                direction,
+                scaler,
+                textStyle,
+              ],
+            );
+            final rowProgress = wraps ? 1.0 : expansion;
+            final stacked = isExpanded || rowProgress > 0;
+            final field = Padding(
+              key: useMemoized(() => GlobalKey()),
+              // Lay out at the destination width once. Animating the width
+              // would rewrap the paragraph on every frame of a paste.
+              padding: EdgeInsets.only(
+                left: stacked ? 0 : leading,
+                right: stacked ? 0 : trailing,
+                bottom: (buttonWidth + _iosComposerRowGap) * rowProgress,
+              ),
+              child: Transform.translate(
+                offset: Offset(stacked ? leading * (1 - rowProgress) : 0, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: buttonWidth),
+                  child: Align(alignment: Alignment.centerLeft, child: child),
                 ),
               ),
-            ),
-          )
-        else ...[
-          const SizedBox(width: 8),
-          IosGlassNavigationButton(
-            icon: showSend
-                ? IosGlassNavigationIcon.send
-                : IosGlassNavigationIcon.microphone,
-            semanticLabel:
-                defaultTargetPlatform == TargetPlatform.android && isSending
-                ? 'Sending message'
-                : showSend
-                ? 'Send'
-                : 'Dictate',
-            width: 40,
-            height: 40,
-            controlSize: 40,
-            iconSize: showSend ? 18 : 20,
-            isBusy: isSending,
-            backgroundColor: showSend
-                ? (canSend && !isSending
-                      ? ChatColors.of(context).outgoing
-                      : context.colors.surfaceContainerHighest)
-                : null,
-            foregroundColor: showSend
-                ? (canSend && !isSending
-                      ? ChatColors.of(context).foreground
-                      : context.colors.onSurfaceVariant)
-                : context.colors.onSurface,
-            onPressed: showSend
-                ? (canSend && !isSending ? onSend : null)
-                : (enabled ? onVoiceNote : null),
-          ),
-        ],
-      ],
+            );
+            return Stack(
+              key: const ValueKey('ios-composer-controls'),
+              children: [
+                ClipRect(
+                  child: OverflowBox(
+                    fit: OverflowBoxFit.deferToChild,
+                    alignment: Alignment.topLeft,
+                    minWidth: fieldWidth,
+                    maxWidth: fieldWidth,
+                    child:
+                        reducedMotion ||
+                            MediaQuery.orientationOf(context) ==
+                                Orientation.landscape ||
+                            hasAttachments ||
+                            (expansion > 0 && expansion < 1)
+                        ? field
+                        : AnimatedSize(
+                            duration: const Duration(milliseconds: 240),
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment.topCenter,
+                            child: field,
+                          ),
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: _AttachmentTrigger(
+                      turns: dictationTurns,
+                      key: const ValueKey('ios-composer-plus'),
+                      size: buttonWidth,
+                      enabled: enabled,
+                      surface: attachmentSurface,
+                      formattingOpen: false,
+                      onTap: onAttachments,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: leadingStep,
+                  bottom: 0,
+                  width: buttonWidth,
+                  child: Center(
+                    child: SizedBox.square(
+                      dimension: buttonWidth,
+                      child: IconButton(
+                        tooltip: 'Emoji',
+                        style: _composerIconStyle,
+                        icon: const Icon(BuzzIcons.smile, size: 24),
+                        onPressed: enabled ? onEmoji : null,
+                      ),
+                    ),
+                  ),
+                ),
+                AnimatedPositioned(
+                  duration: transitionDuration,
+                  curve: Curves.easeOutCubic,
+                  right: showSend ? trailingStep : 0,
+                  bottom: 0,
+                  width: buttonWidth,
+                  child: Center(
+                    child: SizedBox.square(
+                      dimension: buttonWidth,
+                      child: IconButton(
+                        tooltip: 'Dictate',
+                        style: _composerIconStyle,
+                        icon: const Icon(BuzzIcons.mic, size: 24),
+                        onPressed: enabled ? onVoiceNote : null,
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: IgnorePointer(
+                    ignoring: !showSend,
+                    child: AnimatedSwitcher(
+                      duration: transitionDuration,
+                      switchInCurve: Curves.easeOutCubic,
+                      transitionBuilder: (child, animation) => FadeTransition(
+                        opacity: animation,
+                        child: ScaleTransition(scale: animation, child: child),
+                      ),
+                      child: showSend
+                          ? IosGlassNavigationButton(
+                              icon: IosGlassNavigationIcon.send,
+                              semanticLabel: 'Send',
+                              width: buttonWidth,
+                              height: buttonWidth,
+                              controlSize: buttonWidth,
+                              iconSize: 24,
+                              backgroundColor: onSend != null
+                                  ? ChatColors.of(context).outgoing
+                                  : context.colors.surfaceContainerHighest,
+                              foregroundColor: onSend != null
+                                  ? ChatColors.of(context).foreground
+                                  : context.colors.onSurfaceVariant,
+                              isBusy: isSending,
+                              onPressed: onSend,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
     ),
   );
 }
 
-class _IosEmptyComposerActions extends StatelessWidget {
-  const _IosEmptyComposerActions({
-    required this.onEmoji,
-    required this.enabled,
-  });
-  final VoidCallback onEmoji;
-  final bool enabled;
+// Most long drafts already wrap in their first few words. Measure the rest
+// only if the prefix fits, including for narrow glyphs and combining marks.
+bool _draftWraps(
+  String draft,
+  double width,
+  TextDirection direction,
+  TextScaler scaler,
+  TextStyle textStyle,
+) {
+  bool wraps(String text) {
+    if (text.contains('\n')) return true;
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: textStyle),
+      textDirection: direction,
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout(maxWidth: width);
+    final result = painter.didExceedMaxLines;
+    painter.dispose();
+    return result;
+  }
 
-  @override
-  Widget build(BuildContext context) => TextFieldTapRegion(
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final action in [('Emoji', BuzzIcons.smilePlus, onEmoji)])
-          SizedBox(
-            width: defaultTargetPlatform == TargetPlatform.android ? 32 : 28,
-            height: defaultTargetPlatform == TargetPlatform.android ? 32 : 28,
-            child: IconButton(
-              tooltip: action.$1,
-              style: defaultTargetPlatform == TargetPlatform.android
-                  ? _composerIconStyle
-                  : null,
-              padding: EdgeInsets.zero,
-              icon: Icon(
-                action.$2,
-                size: defaultTargetPlatform == TargetPlatform.android ? 24 : 20,
-              ),
-              onPressed: enabled ? action.$3 : null,
-            ),
-          ),
-      ],
-    ),
-  );
+  if (draft.length > 256 && wraps(draft.substring(0, 256))) return true;
+  return wraps(draft);
 }
 
 const _composerIconStyle = ButtonStyle(

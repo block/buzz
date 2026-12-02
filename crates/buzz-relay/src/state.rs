@@ -654,6 +654,10 @@ const REDIS_BOOTSTRAP_DRIVER_TIMEOUT: std::time::Duration =
 /// handshake, and PING together.
 pub async fn verify_redis_command_path(redis_url: &str) -> anyhow::Result<()> {
     let ping = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one-shot startup PING with its own driver timeouts, kept off the serving connection"
+        )]
         let client = redis::Client::open(redis_url)
             .map_err(|error| anyhow::anyhow!("{REDIS_BOOTSTRAP_FAILURE}: {error}"))?;
         let config = redis::AsyncConnectionConfig::new()

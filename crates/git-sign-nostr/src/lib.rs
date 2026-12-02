@@ -71,6 +71,9 @@
 //!    process and git is the reader. Blocking on stdout would indicate git itself
 //!    is hung, which is outside our control.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
@@ -84,7 +87,7 @@ use chrono::DateTime;
 use nostr::hashes::sha256::Hash as Sha256Hash;
 use nostr::hashes::{Hash, HashEngine};
 use nostr::secp256k1::schnorr::Signature;
-use nostr::secp256k1::{Keypair, Message};
+use nostr::secp256k1::{Keypair, Message, XOnlyPublicKey};
 use nostr::{FromBech32, PublicKey, SecretKey, SECP256K1};
 use zeroize::Zeroize;
 
@@ -1419,8 +1422,13 @@ fn parse_envelope(json_str: &str) -> Result<Envelope, String> {
             );
         }
 
-        // Validate oa[0] is a valid BIP-340 x-only public key (not just hex)
-        PublicKey::from_hex(owner)
+        // Validate oa[0] is a valid BIP-340 x-only public key (not just hex).
+        // `PublicKey::from_hex` only checks 32-byte hex length; `XOnlyPublicKey`
+        // validates that the x-coordinate is a point on secp256k1 (rejecting
+        // all-zero and other invalid keys).
+        let owner_pk = PublicKey::from_hex(owner)
+            .map_err(|e| format!("oa[0] is not a valid BIP-340 public key: {e}"))?;
+        XOnlyPublicKey::from_slice(&owner_pk.to_bytes())
             .map_err(|e| format!("oa[0] is not a valid BIP-340 public key: {e}"))?;
 
         // Self-attestation is meaningless — owner must differ from signer

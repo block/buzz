@@ -5,7 +5,7 @@
 //! [`SearchService`] answers from one of two backends: Postgres full-text
 //! search, described below, or the [`opensearch`] index, which
 //! [`indexer::Indexer`] keeps in sync from the `search_outbox` queue. With
-//! OpenSearch configured, the `search.backend` flag picks for the whole relay
+//! OpenSearch configured, the `buzz.relay.search.backend` flag picks for the whole relay
 //! between them, or runs OpenSearch as a shadow of Postgres ([`backend`]).
 //!
 //! ## Postgres full-text search
@@ -29,6 +29,9 @@
 //! `community_id = $ctx` as the first predicate; every OpenSearch query
 //! filters on the community first. A query bound to community
 //! A cannot return events stored under community B, by construction.
+
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod aws_credentials;
 /// Choosing the relay's search backend, and shadow comparisons.
