@@ -1400,3 +1400,42 @@ async fn activity_backfill_restores_history_from_before_the_tables() {
     );
     assert_eq!(after, before);
 }
+
+/// A thread in a channel deleted since is not rebuilt by a read: the repair
+/// looks only at threads in channels the read lists.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_read_leaves_a_deleted_channels_threads_alone() {
+    let mut f = fixture().await;
+    let kept = f.channel;
+    f.channel = f.channel().await;
+    let root = f.post(&f.other, "root", 10).await;
+    f.reply(&f.me, &root, "mine", 20).await;
+    assert_eq!(f.row(&root.id.to_hex()).await.kind, RowKind::Thread);
+    sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(f.channel)
+        .execute(&f.pool)
+        .await
+        .expect("delete the channel");
+    sqlx::query("DELETE FROM thread_heads WHERE community_id = $1 AND root_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("drop the thread row");
+    f.channel = kept;
+    assert!(f
+        .list()
+        .await
+        .rows
+        .iter()
+        .all(|row| row.id != root.id.to_hex()));
+    let rebuilt: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM thread_heads WHERE community_id = $1")
+            .bind(f.community.as_uuid())
+            .fetch_one(&f.pool)
+            .await
+            .expect("count rows");
+    assert_eq!(rebuilt, 0);
+}
