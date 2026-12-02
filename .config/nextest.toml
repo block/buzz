@@ -12,6 +12,23 @@ slow-timeout = "60s"
 # Clone or create a unique database for each test process, then drop it on exit.
 command = { command-line = "scripts/postgres-test-wrapper.sh", relative-to = "workspace-root" }
 
+[profile.unit-ci]
+# Declarative unit-test selection for `just test-unit` (`--workspace`).
+# Every non-ignored `#[test]` across the root workspace runs automatically by
+# default; exclusions must be explicit and justified here.
+#
+# - `package(buzz-feature-flags)`: excluded from the unified `--workspace` run
+#   because workspace feature unification enables both rustls `ring` and
+#   `aws-lc-rs`; `just test-unit` runs it separately with `--features launchdarkly`.
+# - `git-sign-nostr::tests::test_parse_envelope_rejects_invalid_oa_pubkey`:
+#   pre-existing failure on main uncovered when switching from an allowlist to
+#   `--workspace`; tracked separately so the other 55 tests in `git-sign-nostr`
+#   start running immediately.
+default-filter = """
+not package(buzz-feature-flags)
+and not (package(git-sign-nostr) and test(=tests::test_parse_envelope_rejects_invalid_oa_pubkey))
+"""
+
 [profile.postgres-ci]
 # This structural convention keeps new PostgreSQL-backed tests discoverable
 # without maintaining an exact list of test names.
