@@ -1,0 +1,213 @@
+//! Rules for groups: channels of type `group` (see NOSTR.md, "Groups").
+//!
+//! A group is a named list of people. The relay keeps three rules for it on
+//! every write that could break them:
+//!
+//! - it is always **open** and **listed**, and never expires, so anyone in
+//!   the community reads its name, description and members (a kind:9007 or
+//!   kind:9002 that would make it private or unlisted, or give it a `ttl`,
+//!   is refused);
+//! - only its owners and admins add people: `admin_adds` is always on (a
+//!   kind:9007 or kind:9002 that turns it off is refused);
+//! - its members are **people**, never agents: a kind:9007 from an agent, or
+//!   one that names an agent, and a kind:9000 that adds an agent or asks for
+//!   the `bot` role, are refused.
+//!
+//! An agent is a pubkey with a recorded NIP-OA owner
+//! (`users.agent_owner_pubkey`), which the relay writes when an agent
+//! authenticates with its owner attestation. The type of a channel never
+//! changes, so these checks run before storage without a lock.
+
+use std::sync::Arc;
+
+use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_core::CommunityId;
+use nostr::Event;
+
+use crate::state::AppState;
+
+/// Refusal for a group that would be private.
+pub(crate) const GROUP_MUST_BE_OPEN: &str = "a group is always open";
+/// Refusal for a group that would be unlisted.
+pub(crate) const GROUP_MUST_BE_LISTED: &str = "a group is always listed";
+/// Refusal for a group that would expire.
+pub(crate) const GROUP_NEVER_EXPIRES: &str = "a group never expires (no ttl)";
+/// Refusal for a group that would let members add people.
+pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
+    "a group always lets only owners and admins add people (admin_adds)";
+/// Refusal for an agent in a group.
+pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
+
+/// Whether `channel_type` (a stored channel type) is a group.
+pub(crate) fn is_group(channel_type: &str) -> bool {
+    channel_type == ChannelType::Group.as_str()
+}
+
+/// The `admin_adds` a new channel gets, or why its kind:9007 is refused.
+/// `admin_adds` is the value its tags ask for, `false` when absent. A group
+/// is open, listed and permanent and has `admin_adds` on, whatever the event
+/// leaves out; a tag that asks otherwise ([`tag_error`]) is refused rather
+/// than ignored. Other types keep what they ask for.
+pub(crate) fn create_admin_adds(
+    channel_type: ChannelType,
+    visibility: ChannelVisibility,
+    event: &Event,
+    admin_adds: bool,
+) -> Result<bool, &'static str> {
+    if channel_type != ChannelType::Group {
+        return Ok(admin_adds);
+    }
+    if let Some(error) = tag_error(event) {
+        return Err(error);
+    }
+    if visibility != ChannelVisibility::Open {
+        return Err(GROUP_MUST_BE_OPEN);
+    }
+    Ok(true)
+}
+
+/// Why a kind:9007 or kind:9002 tag would break a group: it makes the group
+/// private or unlisted, gives it a `ttl`, or turns `admin_adds` off. Values
+/// are validated elsewhere; this only reads the ones that would break a
+/// group. `["unlisted", "false"]` and an empty `ttl` (no expiry) are fine.
+pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
+    for tag in event.tags.iter() {
+        match (tag.kind().to_string().as_str(), tag.content()) {
+            ("visibility", Some("private")) => return Some(GROUP_MUST_BE_OPEN),
+            ("unlisted", Some("true")) => return Some(GROUP_MUST_BE_LISTED),
+            ("ttl", Some(ttl)) if !ttl.is_empty() => return Some(GROUP_NEVER_EXPIRES),
+            ("admin_adds", Some("false")) => return Some(GROUP_ADMIN_ADDS_REQUIRED),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Why one person named by a kind:9000 may not be put in a group: they are
+/// an agent (`agent_owner` is their recorded NIP-OA owner), or the event asks
+/// for the `bot` role.
+pub(crate) fn put_error(
+    requested: Option<MemberRole>,
+    agent_owner: Option<&[u8]>,
+) -> Option<&'static str> {
+    (requested == Some(MemberRole::Bot) || agent_owner.is_some()).then_some(GROUP_PEOPLE_ONLY)
+}
+
+/// Refuses a group create whose creator or initial members include an agent.
+pub(crate) async fn require_people(
+    state: &Arc<AppState>,
+    community: CommunityId,
+    pubkeys: &[Vec<u8>],
+) -> anyhow::Result<()> {
+    let users = state
+        .db
+        .get_agent_channel_policies(community, pubkeys)
+        .await?;
+    if users.values().any(|(_, owner)| owner.is_some()) {
+        anyhow::bail!(GROUP_PEOPLE_ONLY);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    fn event(tags: &[&[&str]]) -> Event {
+        let tags = tags
+            .iter()
+            .map(|tag| Tag::parse(tag.iter().copied()).expect("tag"));
+        EventBuilder::new(Kind::Custom(9002), "")
+            .tags(tags)
+            .sign_with_keys(&Keys::generate())
+            .expect("sign")
+    }
+
+    /// Mutation: return `Ok(admin_adds)` for groups, or drop either refusal
+    /// → RED.
+    #[test]
+    fn a_group_create_is_open_with_admin_adds_on() {
+        let open = ChannelVisibility::Open;
+        let none = event(&[]);
+        let off = event(&[&["admin_adds", "false"]]);
+        let on = event(&[&["admin_adds", "true"]]);
+        let unlisted = event(&[&["unlisted", "true"]]);
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, open, &none, false),
+            Ok(true)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, open, &on, true),
+            Ok(true)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, open, &off, false),
+            Err(GROUP_ADMIN_ADDS_REQUIRED)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, ChannelVisibility::Private, &none, false),
+            Err(GROUP_MUST_BE_OPEN)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, open, &unlisted, false),
+            Err(GROUP_MUST_BE_LISTED)
+        );
+        // Other types keep what they ask for.
+        assert_eq!(
+            create_admin_adds(ChannelType::Stream, open, &none, false),
+            Ok(false)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Stream, open, &off, false),
+            Ok(false)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::System, ChannelVisibility::Private, &on, true),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_group_may_not_be_closed_hidden_expired_or_opened_to_member_adds() {
+        for (tags, expected) in [
+            (
+                &[&["visibility", "private"][..]][..],
+                Some(GROUP_MUST_BE_OPEN),
+            ),
+            (
+                &[&["admin_adds", "false"][..]][..],
+                Some(GROUP_ADMIN_ADDS_REQUIRED),
+            ),
+            (&[&["unlisted", "true"][..]][..], Some(GROUP_MUST_BE_LISTED)),
+            (&[&["ttl", "3600"][..]][..], Some(GROUP_NEVER_EXPIRES)),
+            (
+                &[
+                    &["visibility", "open"][..],
+                    &["admin_adds", "true"][..],
+                    &["unlisted", "false"][..],
+                    &["ttl", ""][..],
+                ][..],
+                None,
+            ),
+            (
+                &[&["name", "design"][..], &["about", "people"][..]][..],
+                None,
+            ),
+        ] {
+            assert_eq!(tag_error(&event(tags)), expected, "{tags:?}");
+        }
+    }
+
+    #[test]
+    fn only_people_may_be_put_in_a_group() {
+        let owner = [7u8; 32];
+        assert_eq!(put_error(None, None), None);
+        assert_eq!(put_error(Some(MemberRole::Admin), None), None);
+        assert_eq!(put_error(None, Some(&owner)), Some(GROUP_PEOPLE_ONLY));
+        assert_eq!(
+            put_error(Some(MemberRole::Bot), None),
+            Some(GROUP_PEOPLE_ONLY)
+        );
+    }
+}

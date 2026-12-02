@@ -1200,7 +1200,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations[112].version, 113);
+        assert!(strip_sql_comments(migrations[112].sql.as_str())
+            .contains("ADD VALUE IF NOT EXISTS 'group'"));
         assert_eq!(migrations[111].version, 112);
         assert!(strip_sql_comments(migrations[111].sql.as_str())
             .contains("ADD COLUMN admin_adds BOOLEAN NOT NULL DEFAULT FALSE"));
