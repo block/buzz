@@ -198,15 +198,15 @@ fn changed_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-        AND (cm.sync_modified_at >= $4 OR h.updated_at >= $4 OR f.seq > $3
-            OR f.through_timestamp >= $4)
+        AND (cm.sync_modified_at >= $4 OR ($6 AND (h.updated_at >= $4 OR f.seq > $3
+            OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
-    WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+    WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
     LIMIT $5)"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
@@ -361,12 +361,15 @@ impl Changed {
     }
 }
 
-/// `None` when more changed than a `since` read returns.
+/// Only the groups the read asked for: a threads-only read still looks for
+/// joined channels, whose threads are new to it. `None` when more changed
+/// than a `since` read returns, across both groups.
 async fn changed(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
     (seq, since): (i64, DateTime<Utc>),
+    (conversations, threads): (bool, bool),
 ) -> Result<Option<Changed>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(changed_sql()))
         .bind(community.as_uuid())
@@ -374,19 +377,21 @@ async fn changed(
         .bind(seq)
         .bind(since)
         .bind(MAX_SINCE_ROWS as i64 + 1)
+        .bind(conversations)
+        .bind(threads)
         .fetch_all(&mut *conn)
         .await?;
     let mut changed = Changed::default();
     for row in rows {
         let channel: Uuid = row.try_get("channel_id")?;
         let root: Vec<u8> = row.try_get("root_id")?;
-        if row.try_get("joined")? {
+        if row.try_get("joined")? && threads {
             changed.joined.push(channel);
         }
-        if root.is_empty() {
-            changed.channels.push(channel);
-        } else {
+        if !root.is_empty() {
             changed.roots.push(root);
+        } else if conversations {
+            changed.channels.push(channel);
         }
     }
     if !changed.joined.is_empty() {
@@ -404,7 +409,7 @@ async fn changed(
             }
         }
     }
-    if changed.channels.len().max(changed.roots.len()) > MAX_SINCE_ROWS {
+    if changed.channels.len() + changed.roots.len() > MAX_SINCE_ROWS {
         return Ok(None);
     }
     Ok(Some(changed))
@@ -537,9 +542,18 @@ impl Db {
             }
             _ => None,
         };
+        let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
         // A `since` read first finds what changed, then reads only those rows.
         let changed = match since {
-            Some(since) => match changed(&mut tx, community, &actor_bytes, since).await? {
+            Some(since) => match changed(
+                &mut tx,
+                community,
+                &actor_bytes,
+                since,
+                (wants(0), wants(1)),
+            )
+            .await?
+            {
                 Some(changed) => Some(changed),
                 None => return Ok(reset()),
             },
@@ -570,7 +584,6 @@ impl Db {
             cursor,
             since,
         };
-        let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
         let conversations = conversations_sql();
         let threads = threads_sql();
         // The rows each group is restricted to; `None` is the whole group.
@@ -638,10 +651,15 @@ impl Db {
         }
         page.rows = rows;
         if let Some((seq, since)) = since {
+            // A conversation's removal is always reported: its threads go
+            // with it.
             page.removed = removed(&mut tx, community, &actor_bytes, since).await?;
-            page.removed.extend(
-                removed_threads(&mut tx, community, &actor_bytes, seq, since, snapshot.now).await?,
-            );
+            if wants(1) {
+                page.removed.extend(
+                    removed_threads(&mut tx, community, &actor_bytes, seq, since, snapshot.now)
+                        .await?,
+                );
+            }
             // More removals than one read returns: the client reads again.
             if page.removed.len() > MAX_SINCE_ROWS {
                 return Ok(reset());

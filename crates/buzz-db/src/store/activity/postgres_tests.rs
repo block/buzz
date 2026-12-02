@@ -950,6 +950,54 @@ async fn activity_since_returns_changes_and_removals() {
         ..marker
     };
     assert!(f.read(&since(ahead)).await.reset);
+
+    // More changed conversations than one read returns: a read of every kind
+    // starts over, but one for threads only never looks at them.
+    sqlx::query(
+        "INSERT INTO channels (community_id, id, name, visibility, channel_type, created_by) \
+         SELECT $1, gen_random_uuid(), 'bulk-' || g, 'open', 'stream', $2 \
+         FROM generate_series(1, $3) g",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind(MAX_SINCE_ROWS as i32 + 1)
+    .execute(&f.pool)
+    .await
+    .expect("create channels");
+    sqlx::query(
+        "INSERT INTO channel_heads (community_id, channel_id, seen_at, updated_at) \
+         SELECT community_id, id, now(), clock_timestamp() FROM channels \
+         WHERE community_id = $1 AND name LIKE 'bulk-%'",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("change their rows");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, sync_modified_at) \
+         SELECT community_id, id, $2, now() - interval '1 day' FROM channels \
+         WHERE community_id = $1 AND name LIKE 'bulk-%'",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("join long ago");
+    // A new database has no statistics, so the planner takes these thousand
+    // memberships for one row and scans every channel once per membership.
+    // A served database is analyzed; give this one the same.
+    sqlx::query("ANALYZE channels, channel_members, channel_heads")
+        .execute(&f.pool)
+        .await
+        .expect("analyze the bulk rows");
+    assert!(f.read(&since(marker)).await.reset);
+    let threads = f
+        .read(&Query {
+            kinds: vec![RowKind::Thread],
+            select: Select::Since(marker),
+        })
+        .await;
+    assert!(!threads.reset);
 }
 
 /// Shared rows are a cache: a read rebuilds what is missing or stale.
