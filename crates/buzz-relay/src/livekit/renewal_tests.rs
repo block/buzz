@@ -143,7 +143,14 @@ pub(super) async fn router_renewal(
         vec![mains.len(), mains.len()],
         "unrelated participants added renewal authority checks"
     );
-    mock.rooms.lock().unwrap().insert(main_room, mains.to_vec());
+    // Drop the unrelated occupants but keep the renewed mains: the sides
+    // now carry the owner's renewed lease, which a stale main would refuse.
+    mock.rooms
+        .lock()
+        .unwrap()
+        .get_mut(&main_room)
+        .unwrap()
+        .truncate(mains.len());
     // Renewal must not depend on a global room enumeration.
     mock.fail_rooms
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -394,7 +401,7 @@ pub(super) async fn router_renewal(
         .unwrap()
         .clone();
     assert!(
-        super::presence::seat(&owner_side, 0, agent_old).is_some(),
+        super::presence::seat(&owner_side, 0, agent_old, true).is_some(),
         "concurrent renewals left the owner's side seat at the agent's old deadline {agent_old}, not {both}"
     );
     mock.rooms.lock().unwrap().get_mut(&sent[0].room).unwrap()[1]

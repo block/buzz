@@ -49,7 +49,7 @@ impl Control {
             .map_err(|_| ControlError::Unavailable)?;
         let mut mains = HashMap::<(String, String), Seat>::new();
         for info in &infos {
-            let Some(candidate) = super::presence::seat(info, community, decided_at) else {
+            let Some(candidate) = super::presence::seat(info, community, decided_at, false) else {
                 continue;
             };
             if info.identity != own

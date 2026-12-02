@@ -75,7 +75,8 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
   Each admission writes only its own deadline, so a side seat ends at the
   earlier of the two and never outlives either one. A single shared
   deadline would need each renewal to read the other's, and two concurrent
-  renewals would then each write the other's old value.
+  renewals would then each write the other's old value. A side seat
+  without it is invalid, and the sweep removes it.
 - `buzz.owner`: agent seats only, the owner pubkey from verified FI delegation
   or the verified NIP-OA tag; this also binds side-room seats.
 - `buzz.parent`: the lifecycle parent validated at admission (the huddle's
@@ -456,7 +457,7 @@ Seeded design errors and the property each must break:
 | `Sweep` | `livekit::sweep` → `RoomClient::remove_participant_with_options`; a side seat’s own expiry or known attribute mismatch is checked before deferring on an unreadable main |
 | `LoseAuthority` | existing ban, membership, role, archive, channel deletion and NIP-FI paths; a definitive missing huddle or parent channel denies authority |
 | `Leave`, `Expire` | the `leave` op; `buzz.deadline` passing without `renew` |
-| `DecideRenew(i)`, `ApplyRenew(i)`, `AbandonRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_decision` in that decision, which writes `buzz.deadline` (possibly after the old one passed) and makes LiveKit refresh; or the plan dropped when the recheck, commit or old-deadline check refuses it |
+| `DecideRenew(i)`, `ApplyRenew(i)`, `AbandonRenew(i)` | the `renew` op's `decide`; `UpdateParticipant` only on dependents that passed `main_seat` and `side_decision` in that decision, which writes the caller's own `buzz.deadline` or `buzz.agent.deadline` (possibly after the old one passed) and makes LiveKit refresh; or the plan dropped when the recheck, commit or old-deadline check refuses it |
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SF_vars(Sweep(p, TRUE))` for each seat in `Minted` | the webhook, hook and tick triggers above, retried for each seat |

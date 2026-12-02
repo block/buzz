@@ -285,6 +285,20 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             "known holder binding must precede unavailable agent deferral"
         );
     }
+    // And a known agent main bounds the side seat's agent lease when the
+    // holder check is unavailable.
+    *mock.control.unavailable_main.lock().unwrap() = Some(owner_main.identity.clone());
+    let mut rooms = baseline.clone();
+    rooms.get_mut(&side_name).unwrap()[0]
+        .attributes
+        .insert("buzz.agent.deadline".into(), (deadline + 1).to_string());
+    *mock.rooms.lock().unwrap() = rooms;
+    assert!(mock.control.sweep(&unavailable_state).await.is_err());
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), owner_side.identity.clone())],
+        "known agent binding must precede unavailable holder deferral"
+    );
     // An absent main dependency is known invalid, so it removes the side
     // seat even when the other dependency is unreadable in the same pass.
     for (absent, unreadable, expected) in [
@@ -603,6 +617,20 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         removals(&mock),
         vec![(side_name.clone(), owner_side.identity.clone())],
         "an unreadable main must not keep a side seat past its agent's lease"
+    );
+    // A side seat without its agent's lease is no seat, even when its
+    // holder's lease is live and the main room is unreadable.
+    let mut keyless = owner_side.clone();
+    keyless.attributes.remove("buzz.agent.deadline");
+    mock.rooms
+        .lock()
+        .unwrap()
+        .insert(side_name.clone(), vec![keyless, agent_side.clone()]);
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), owner_side.identity.clone())],
+        "a side seat without buzz.agent.deadline must fail closed"
     );
     assert_eq!(
         (deletion_result.is_ok(), deleted_removals, expired_removals),

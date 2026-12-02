@@ -140,8 +140,12 @@ impl Control {
                     );
                     // Each exact main dependency is valid, known invalid, or
                     // unknown. Known invalidity removes before unknowns defer.
-                    let seat =
-                        presence::seat(info, *community, chrono::Utc::now().timestamp() as u64);
+                    let seat = presence::seat(
+                        info,
+                        *community,
+                        chrono::Utc::now().timestamp() as u64,
+                        true,
+                    );
                     let holder = (main.clone(), info.identity.clone());
                     let agent = (main.clone(), identity(*agent, *admission));
                     let unknown = |key: &(String, String)| {
@@ -233,7 +237,12 @@ impl Control {
         let (Some(holder), Some(agent), Some(mut seat)) = (
             holder,
             agent,
-            presence::seat(info, *community, chrono::Utc::now().timestamp() as u64),
+            presence::seat(
+                info,
+                *community,
+                chrono::Utc::now().timestamp() as u64,
+                true,
+            ),
         ) else {
             return Ok(None);
         };
@@ -272,8 +281,12 @@ pub(super) async fn main_seat(
     }) {
         return Err(ControlError::Unavailable);
     }
-    let Some(mut seat) = presence::seat(info, community, chrono::Utc::now().timestamp() as u64)
-    else {
+    let Some(mut seat) = presence::seat(
+        info,
+        community,
+        chrono::Utc::now().timestamp() as u64,
+        false,
+    ) else {
         return Ok(None);
     };
     seat.party.authorized =

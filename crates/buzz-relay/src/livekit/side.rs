@@ -41,9 +41,12 @@ impl Control {
         let mut agents = Vec::new();
         for info in &participants {
             // Parse/filter before DB work, but never trust this as authority.
-            let Some(candidate) =
-                super::presence::seat(info, community, chrono::Utc::now().timestamp() as u64)
-            else {
+            let Some(candidate) = super::presence::seat(
+                info,
+                community,
+                chrono::Utc::now().timestamp() as u64,
+                false,
+            ) else {
                 continue;
             };
             let room = Room::Side {

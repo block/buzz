@@ -16,14 +16,15 @@ pub(super) struct Seat {
 }
 
 /// Each admission writes only its own lease on a seat, so no renewal reads
-/// another's. A seat lasts until the earlier of the two.
-pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64) -> Option<Seat> {
+/// another's. A seat lasts until the earlier of the two; a side seat without
+/// its agent's lease is no seat.
+pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64, side: bool) -> Option<Seat> {
     let (key, admission) = parse_identity(&info.identity)?;
     let parse = |raw: &String| raw.parse::<u64>().ok().filter(|d| d.to_string() == *raw);
     let deadline = parse(info.attributes.get("buzz.deadline")?)?;
-    let agent_deadline = match info.attributes.get("buzz.agent.deadline") {
-        Some(raw) => parse(raw)?,
-        None => deadline,
+    let agent_deadline = match side {
+        true => parse(info.attributes.get("buzz.agent.deadline")?)?,
+        false => deadline,
     };
     if deadline.min(agent_deadline) <= now {
         return None;
@@ -355,20 +356,24 @@ mod tests {
             ]),
             ..Default::default()
         };
-        assert!(seat(&info, 3, 99).is_some());
-        assert!(seat(&info, 3, 100).is_none());
-        assert!(seat(&info, 3, 101).is_none());
+        assert!(seat(&info, 3, 99, false).is_some());
+        assert!(seat(&info, 3, 100, false).is_none());
+        assert!(seat(&info, 3, 101, false).is_none());
+        // A side seat without its agent's lease fails closed.
+        assert!(seat(&info, 3, 99, true).is_none());
         info.attributes
             .insert("buzz.deadline".into(), "0100".into());
-        assert!(seat(&info, 3, 99).is_none());
+        assert!(seat(&info, 3, 99, false).is_none());
         info.attributes.insert("buzz.deadline".into(), "200".into());
         info.attributes
             .insert("buzz.agent.deadline".into(), "100".into());
-        assert!(seat(&info, 3, 99)
+        assert!(seat(&info, 3, 99, true)
             .is_some_and(|seat| (seat.deadline, seat.agent_deadline) == (200, 100)));
-        assert!(seat(&info, 3, 100).is_none());
+        assert!(seat(&info, 3, 100, true).is_none());
+        // A main seat has one lease.
+        assert!(seat(&info, 3, 100, false).is_some_and(|seat| seat.agent_deadline == 200));
         info.attributes
             .insert("buzz.agent.deadline".into(), "0100".into());
-        assert!(seat(&info, 3, 99).is_none());
+        assert!(seat(&info, 3, 99, true).is_none());
     }
 }
