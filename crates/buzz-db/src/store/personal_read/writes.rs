@@ -138,15 +138,46 @@ async fn message(
     .transpose()
 }
 
+/// Whose write this is, and the value of their change counter it takes.
+#[derive(Clone, Copy)]
+struct Account<'a> {
+    community: CommunityId,
+    actor: &'a [u8],
+    seq: i64,
+}
+
+/// What an intent changes: a channel's timeline, or one thread of it (`root`
+/// is empty for the timeline).
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    channel: Uuid,
+    root: &'a [u8],
+}
+
+impl Context<'_> {
+    /// Whether the message is one of the context's own: a channel's
+    /// top-level message or broadcast reply, or a thread's root or reply.
+    fn holds(&self, msg: &Message) -> bool {
+        let root = self.root;
+        if root.is_empty() {
+            let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
+            return !is_reply || msg.broadcast;
+        }
+        msg.id == root || msg.root.as_deref() == Some(root)
+    }
+}
+
 /// Whether the person may change the context: a channel they can access, and
 /// for a thread, a root of that channel.
 async fn valid_target(
     conn: &mut PgConnection,
-    community: CommunityId,
-    actor: &[u8],
-    channel: Uuid,
-    root: &[u8],
+    account: Account<'_>,
+    context: Context<'_>,
 ) -> Result<bool> {
+    let Account {
+        community, actor, ..
+    } = account;
+    let Context { channel, root } = context;
     if !access(conn, community, actor, channel).await? {
         return Ok(false);
     }
@@ -176,11 +207,8 @@ enum Change<'a> {
 /// equal arrival keeps the existing anchor.
 async fn write(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-    root: &[u8],
-    seq: i64,
+    account: Account<'_>,
+    context: Context<'_>,
     change: Change<'_>,
 ) -> Result<()> {
     let (through, unread, state) = match change {
@@ -202,15 +230,15 @@ async fn write(
             state=COALESCE($8, f.state),
             seq=EXCLUDED.seq",
     )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .bind(target.channel_id)
-    .bind(root)
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
     .bind(through.map(|msg| msg.received_at))
     .bind(through.map(|msg| msg.id.as_slice()))
     .bind(unread)
     .bind(state)
-    .bind(seq)
+    .bind(account.seq)
     .execute(tx.conn())
     .await?;
     Ok(())
@@ -218,15 +246,15 @@ async fn write(
 
 async fn apply(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    seq: i64,
+    account: Account<'_>,
     intent: &ReadIntent,
     operands: &Operands,
 ) -> Result<IntentOutcome> {
-    let target = intent.target();
-    let root = &operands.root;
-    if !valid_target(tx.conn(), community, actor, target.channel_id, root).await? {
+    let context = Context {
+        channel: intent.target().channel_id,
+        root: &operands.root,
+    };
+    if !valid_target(tx.conn(), account, context).await? {
         return Ok(IntentOutcome::Blocked);
     }
     match intent {
@@ -236,8 +264,8 @@ async fn apply(
             };
             let Some(msg) = message(
                 tx.conn(),
-                community,
-                target.channel_id,
+                account.community,
+                context.channel,
                 id,
                 Some(&ELIGIBLE_KINDS),
             )
@@ -245,40 +273,16 @@ async fn apply(
             else {
                 return Ok(IntentOutcome::Blocked);
             };
-            // A channel is marked through a message of its own timeline: a
-            // top-level message or a broadcast reply. A thread through its
-            // root or one of its replies.
-            let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
-            if (root.is_empty() && is_reply && !msg.broadcast)
-                || (!root.is_empty() && msg.id != *root && msg.root.as_ref() != Some(root))
-            {
+            if !context.holds(&msg) {
                 return Ok(IntentOutcome::Blocked);
             }
-            write(
-                tx,
-                community,
-                actor,
-                target,
-                root,
-                seq,
-                Change::Through(&msg),
-            )
-            .await?;
+            write(tx, account, context, Change::Through(&msg)).await?;
         }
         ReadIntent::MarkUnread { .. } => {
-            write(tx, community, actor, target, root, seq, Change::Unread).await?;
+            write(tx, account, context, Change::Unread).await?;
         }
         ReadIntent::SetState { state, .. } => {
-            write(
-                tx,
-                community,
-                actor,
-                target,
-                root,
-                seq,
-                Change::State(*state),
-            )
-            .await?;
+            write(tx, account, context, Change::State(*state)).await?;
         }
     }
     Ok(IntentOutcome::Applied)
@@ -312,7 +316,12 @@ impl Db {
         deadlines(tx.conn()).await?;
         let actor = actor.to_bytes();
         let seq = lock_account(&mut tx, community, &actor).await?;
-        let outcome = apply(&mut tx, community, &actor, seq, intent, &operands).await?;
+        let account = Account {
+            community,
+            actor: &actor,
+            seq,
+        };
+        let outcome = apply(&mut tx, account, intent, &operands).await?;
         match outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
