@@ -16,6 +16,7 @@ use buzz_core::kind::{
 };
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
+use buzz_db::Scope;
 
 use super::channel_authz::{self, ChannelAuthzError, PutUserDecision, RemoveOtherDecision};
 use super::event::dispatch_persistent_event;
@@ -244,7 +245,10 @@ async fn disable_departed_member_workflows(
 ) {
     match state
         .db
-        .disable_workflows_for_owner_in_channel(tenant.community(), channel_id, target_pubkey)
+        .disable_workflows_for_owner_in_channel(
+            Scope::Channel(tenant.community(), channel_id),
+            target_pubkey,
+        )
         .await
     {
         Ok(0) => {}
@@ -3429,7 +3433,7 @@ pub(crate) async fn persist_workflow_deletion(
         .ok_or_else(|| anyhow::anyhow!("invalid workflow coordinate"))?;
     let (stored, dispatch, channel_id) = state
         .db
-        .insert_workflow_deletion(tenant.community(), event, &owner, d_tag)
+        .insert_workflow_deletion(Scope::Home(tenant.community()), event, &owner, d_tag)
         .await
         .map_err(|e| {
             // The write carries the whole event: log only a fixed kind.

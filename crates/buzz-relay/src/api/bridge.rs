@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use buzz_auth::{LimitType, Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 
 use crate::access::{AccessSlot, AuthResult};
 use crate::handlers::ingest::{IngestAuth, IngestError};
@@ -3046,7 +3047,7 @@ pub async fn workflow_webhook(
 
     let workflow = state
         .db
-        .get_workflow(community_id, id)
+        .get_workflow(Scope::Home(community_id), id)
         .await
         .map_err(|_| not_found("workflow not found"))?;
 
@@ -3131,7 +3132,7 @@ pub async fn workflow_webhook(
     let run_id = state
         .db
         .create_workflow_run(
-            community_id,
+            workflow.scope(),
             id,
             None,
             trigger_ctx_json.as_ref(),
@@ -3144,6 +3145,7 @@ pub async fn workflow_webhook(
     let engine = Arc::clone(&state.workflow_engine);
     let db = state.db.clone();
     let def_value = workflow.definition.clone();
+    let workflow_scope = workflow.scope();
     let trigger_ctx_clone = trigger_ctx.clone();
     tokio::spawn(async move {
         let def: buzz_workflow::WorkflowDef = match serde_json::from_value(def_value) {
@@ -3152,7 +3154,7 @@ pub async fn workflow_webhook(
                 tracing::error!("webhook: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        community_id,
+                        workflow_scope,
                         run_id,
                         buzz_db::workflow::RunStatus::Failed,
                         0,
@@ -5367,8 +5369,7 @@ pub(crate) mod postgres_tests {
         let workflow = state
             .db
             .create_workflow(
-                community,
-                None,
+                Scope::Home(community),
                 owner.public_key().as_bytes(),
                 "channelless",
                 "{}",

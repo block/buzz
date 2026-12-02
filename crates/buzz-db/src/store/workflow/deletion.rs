@@ -1,6 +1,6 @@
 //! Keep the executable workflow and its client-visible definition in sync.
 
-use buzz_core::{kind::KIND_WORKFLOW_DEF, CommunityId, StoredEvent};
+use buzz_core::{kind::KIND_WORKFLOW_DEF, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use nostr::Event;
@@ -26,17 +26,18 @@ impl Db {
     /// retry can remove definitions left behind by older relay versions.
     /// Reports committed changes independently of the optional workflow channel.
     /// No tombstone is retained: clients may intentionally publish backdated definitions.
+    ///
+    /// Scope: any community scope (lookup by owner and `d` tag; the workflow's
+    /// channel is not known yet). The caller passes [`Scope::Home`].
     #[datastore_span(name = "delete_workflow_by_coordinate", system = "postgresql")]
     pub async fn delete_workflow_by_coordinate(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         d_tag: &str,
         deletion_created_at_secs: i64,
     ) -> Result<WorkflowDeletionOutcome> {
-        let mut tx = self
-            .begin_event_write_transaction(Scope::Home(community_id))
-            .await?;
+        let mut tx = self.begin_event_write_transaction(scope).await?;
         let outcome =
             delete_workflow_in_transaction(&mut tx, owner_pubkey, d_tag, deletion_created_at_secs)
                 .await?;
@@ -50,16 +51,18 @@ impl Db {
     /// inserted the request, or it repaired an older relay's incomplete deletion.
     /// Concurrent identical requests cannot split those two outcomes across commits.
     /// Authorization of the coordinate is the caller's responsibility.
+    ///
+    /// Scope: any community scope. The deletion request is a channel-less
+    /// event and the workflow's channel is not known yet, so the caller
+    /// passes [`Scope::Home`].
     pub async fn insert_workflow_deletion(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &Event,
         owner_pubkey: &[u8],
         d_tag: &str,
     ) -> Result<(StoredEvent, bool, Option<Uuid>)> {
-        let mut tx = self
-            .begin_event_write_transaction(Scope::Home(community_id))
-            .await?;
+        let mut tx = self.begin_event_write_transaction(scope).await?;
         let (stored, inserted) =
             crate::event::insert_event_in_transaction(&mut tx, event, None).await?;
         if inserted {

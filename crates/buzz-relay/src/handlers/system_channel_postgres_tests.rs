@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use buzz_core::TenantContext;
 use buzz_db::event::EventQuery;
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -1452,8 +1453,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
             state
                 .db
                 .create_workflow(
-                    community,
-                    Some(channel),
+                    Scope::Channel(community, channel),
                     &owner_bytes,
                     &format!("wf-{}", channel.simple()),
                     "{}",

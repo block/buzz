@@ -353,8 +353,8 @@ async fn workflow_writers_require_application_admission() {
         assert_fenced(
             super::workflow::create_approval(
                 &db.pool,
+                *community,
                 super::workflow::CreateApprovalParams {
-                    community_id: *community,
                     token: "fenced-approval",
                     workflow_id: Uuid::new_v4(),
                     run_id: Uuid::new_v4(),

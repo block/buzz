@@ -288,8 +288,8 @@ async fn create_approval_rejects_missing_workflow_or_run_without_foreign_keys() 
         async move {
             create_approval(
                 &pool,
+                community,
                 CreateApprovalParams {
-                    community_id: community,
                     token,
                     workflow_id,
                     run_id,
