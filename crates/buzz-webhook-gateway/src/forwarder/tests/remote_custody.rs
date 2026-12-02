@@ -196,3 +196,6 @@ async fn custody_refusal_never_falls_back_to_the_local_key() {
     assert!(local.seen.lock().unwrap().is_empty());
     server.abort();
 }
+
+#[path = "shared_socket.rs"]
+mod shared_socket;

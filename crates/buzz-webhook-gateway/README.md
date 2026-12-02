@@ -14,7 +14,7 @@ provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, d
                                            fan-out: channel expression or subscription filters, then render
                                               │ webhook_gateway_messages
                                               ▼
-                                           forwarder: sign message, reply or edit, POST {scheme}://{community_host}/events
+                                           forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
 Trusted relays manage integrations and secrets through the
@@ -267,7 +267,11 @@ Edits send an `edit` object with `target_event_id`, `content`, and its own
 The gateway verifies the returned event and saves it before publication. A
 retry reuses that signed event. If its timestamp expires, the gateway checks
 the relay for its ID before requesting a fresh signature. The same agent
-authenticates the profile and subscription reads. Each socket receives a fresh
+authenticates the profile and subscription reads. Each gateway process shares one
+WebSocket per community and remote source agent across subscription updates,
+message publication and finite queries. Caller-selected delivery opens it on
+demand. Active sockets renew admission within 15 minutes. The local-key
+forwarder uses HTTP `POST /events`. Each new remote socket receives a fresh
 assertion in its `Nostr-Federated-Identity` upgrade header. For a relay that
 uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
 

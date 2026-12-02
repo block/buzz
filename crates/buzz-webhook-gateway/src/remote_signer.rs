@@ -3,7 +3,7 @@
 use crate::{
     forwarder::message_tag,
     relay_client::bounded_body,
-    relay_ws::RelaySession,
+    relay_ws::{shared::SharedSockets, RelaySession},
     signer::SignerError,
     store::{ClaimedMessage, GroupKeyAction},
 };
@@ -25,6 +25,7 @@ pub struct RemoteSigner {
     client: reqwest::Client,
     base: Url,
     assertions: bool,
+    sockets: SharedSockets,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +64,7 @@ impl RemoteSigner {
                 .build()?,
             base,
             assertions,
+            sockets: SharedSockets::default(),
         })
     }
 
@@ -176,9 +178,16 @@ impl RemoteSigner {
         url: &str,
         agent: PublicKey,
     ) -> Result<RelaySession, WsClientError> {
-        let origin =
-            Url::parse(url).map_err(|_| WsClientError::Url("invalid community origin".into()))?;
-        let origin = origin.as_str();
+        Ok(RelaySession::shared(
+            self.sockets.session(self, url, agent).await?,
+        ))
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        origin: &str,
+        agent: PublicKey,
+    ) -> Result<NostrWsConnection, WsClientError> {
         let mut headers = HeaderMap::new();
         if self.assertions {
             #[derive(Deserialize)]
@@ -205,7 +214,7 @@ impl RemoteSigner {
             connection
                 .authenticate_with(|challenge| self.sign_challenge(origin, agent, challenge))
                 .await?;
-            Ok(RelaySession::from_connection(connection))
+            Ok(connection)
         })
         .await
         .map_err(|_| WsClientError::Timeout)?

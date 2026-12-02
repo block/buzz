@@ -29,7 +29,7 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(8);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HEALTHY_SESSION: Duration = Duration::from_secs(60);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// The relay-backed source of candidates for webhook fan-out.
 pub struct ChannelSubscriptions {
@@ -577,7 +577,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub(super) fn test_head(channel: Uuid, agent: PublicKey, filter: &str) -> Box<Event> {
+    pub(crate) fn test_head(channel: Uuid, agent: PublicKey, filter: &str) -> Box<Event> {
         Box::new(
             EventBuilder::new(
                 Kind::Custom(subscription_artifact::KIND),
