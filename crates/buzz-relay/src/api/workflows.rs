@@ -3,6 +3,7 @@
 //! Runs and approvals are relay-owned database rows, not Nostr events. These
 //! endpoints expose those read models without inventing synthetic events.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
