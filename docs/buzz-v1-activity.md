@@ -34,7 +34,7 @@ rebuildable from the log in every case (Limits).
 - **On a message.** The storing transaction only records in memory what it
   stored. After it commits, a background writer in the same process coalesces
   per channel and writes the shared rows about 25 ms later, in its own
-  transaction. A busy channel costs one write per interval per relay process,
+  transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
   moves the author's read position and marks the thread as one the parent's
   author and the people tagged are part of. Only a relay with
@@ -42,8 +42,10 @@ rebuildable from the log in every case (Limits).
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
 - **On shutdown.** Once a relay has stopped serving it waits up to three
-  seconds for the writes still in memory, so a deploy or a restart loses none.
-  Only a process that is killed, or crashes, loses them.
+  seconds for the writes still in memory, so a deploy or a restart normally
+  loses none. The wait is best effort: channels still unwritten when it runs
+  out are counted (below) and left to the next read's rebuild, as are the
+  writes of a process that is killed or crashes.
 - **On a read.** A first page and a `since` read check the person's joined
   channels and live threads and rebuild what is behind. A read rebuilds for at
   most 2.5 seconds, 64 rows per transaction, and four reads rebuild at once
@@ -62,7 +64,7 @@ stay at zero in normal running:
 
 | Counter | Counts |
 |---|---|
-| `buzz_db_activity_write_failures_total` | shared-row writes given up on: a bound was hit or eight attempts failed. The next read rebuilds the row, except for an edit or a thread beyond the per-channel bound of one write interval (32 edits, 256 threads), which is rebuilt only when the row is next rebuilt for another reason. |
+| `buzz_db_activity_write_failures_total` | shared-row writes given up on: a bound was hit or eight attempts failed. The next read rebuilds the row, except for a thread beyond the per-channel bound of one write interval (256 threads), which is rebuilt only when the row is next rebuilt for another reason. An edit beyond its bound (32) marks the channel's row unverified, so the next read rebuilds it. |
 | `buzz_db_activity_people_writes_dropped_total` | writes of people's own rows given up on. Nothing rebuilds these (first limit below). |
 | `buzz_db_activity_unwritten_at_shutdown_total` | channels still unwritten when the shutdown wait ran out. |
 
@@ -179,7 +181,9 @@ Leaving/rejoining does not erase progress; revoked access hides it. Soft-deleted
 channels are inaccessible. None of these tables has a foreign key (migration
 0102 dropped the frontiers' two), so a hard-deleted channel's rows, or a
 deleted account's frontiers, stay until community erasure and are never read,
-because every read starts from current membership. Community erasure
+because every read starts from current membership. Account deletion clears the
+previews `channel_heads` and `thread_heads` keep of the messages it erases or
+scrubs. Community erasure
 inventories these tables, `channel_heads` and `thread_heads` included. They
 are written only through the relay's community-admitted transactions and carry
 no write-fence trigger. There
@@ -190,13 +194,16 @@ both community and actor; never equate the read-time horizon with data erasure.
 There is no down migration, and disabling the API is not a rollback. A relay
 built before 0114 that restarts with `BUZZ_AUTO_MIGRATE=true` (the Helm default)
 refuses to start on the migrated schema. Whole-community deletion run from a
-build before 0114 rejects the two new tables. A deletion approved on the
+build older than #9815 rejects the two new tables. A deletion approved on the
 earlier schema and not yet fenced fails structural revalidation after 0114:
 take pending approvals back through operator review before rollout, and do not
 rewrite them.
 
 Roll out disabled-by-default to controlled accounts after agent and human live
-acceptance. Disabling the API unmounts it and leaves the tables in place. It
+acceptance. Deploy this build to every relay before turning the API on. While
+older relays still run, a read mark one of them handles can leave a read
+position without its message id on a row this build's writer created; the
+person's next mark fills it in. Disabling the API unmounts it and leaves the tables in place. It
 also stops the background writer (On a message, above), so the shared rows
 and people's own rows fall behind while it is off; mention rows are still
 written. A read repairs a missed message only within the 15-minute window
