@@ -1,8 +1,5 @@
 //! Direct, user-signed integration configuration on an operator-configured HTTPS origin.
-use super::{
-    apply, cel_validator::refuse_config, invalid, parse_body, store_error, Reject,
-    MAX_MANAGEMENT_BODY_BYTES,
-};
+use super::{apply, invalid, parse_body, store_error, Reject, MAX_MANAGEMENT_BODY_BYTES};
 use crate::config::RelayScheme;
 use crate::http::{error, AppState};
 use crate::relay_client::NetworkRelayClient;
@@ -240,9 +237,6 @@ async fn configure(
         group_key_expr: request.group_key_expr,
         group_key_action: request.group_key_action.unwrap_or_default(),
     };
-    if let Some(refusal) = refuse_config(&config).await {
-        return refusal;
-    }
     let secret = match request.secret {
         Some(value) => match state.secrets.seal(value.as_bytes()) {
             Ok(sealed) => Some((state.secrets.current_id().to_owned(), sealed)),
