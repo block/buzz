@@ -94,8 +94,16 @@ void voiceNotePreviewTests() {
       await tester.pumpAndSettle();
       expect(tester.getSize(find.byType(TextField)).width, greaterThan(95));
       tester.view.physicalSize = const Size(844, 390);
-      tester.view.viewInsets = const FakeViewPadding(bottom: 250);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 273);
       await tester.pumpAndSettle();
+      final caption = find.byType(EditableText);
+      await tester.tapAt(
+        tester.getRect(caption).centerLeft + const Offset(1, 0),
+      );
+      expect(
+        tester.widget<EditableText>(caption).controller.selection.extentOffset,
+        0,
+      );
       expect(find.byTooltip('Pause voice note').hitTestable(), findsOneWidget);
       expect(players.single.state.position, const Duration(seconds: 1));
       FocusManager.instance.primaryFocus?.unfocus();

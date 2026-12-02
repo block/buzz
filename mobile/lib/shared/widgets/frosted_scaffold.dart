@@ -1,17 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
-
 import 'ios_navigation_bar.dart';
 import 'duo_toolbar.dart';
 import 'ios_scroll_to_top.dart';
-
 import 'package:flutter_hooks/flutter_hooks.dart';
 
 import '../theme/theme.dart';
 import 'directional_transition_scope.dart';
 import 'frosted_app_bar.dart';
 import 'frosted_scroll_under_scope.dart';
-import 'compact_navigation_title.dart';
 
 /// A convenience [Scaffold] that overlays a [FrostedAppBar] on top of its body.
 ///
@@ -28,9 +25,7 @@ class FrostedScaffold extends HookWidget {
       context,
       bottomHeight: bar.bottomHeight,
       titleStyle: bar.titleStyle,
-      titleContentHeight: CompactNavigationTitle.of(context)
-          ? 0
-          : bar.titleContentHeight,
+      titleContentHeight: bar.titleContentHeight,
       nativeLargeTitle: bar.nativeLargeTitle,
       useNativeNavigation: bar.useNativeNavigation,
       alignWithStatusRegion: bar.alignWithStatusRegion,
@@ -43,9 +38,6 @@ class FrostedScaffold extends HookWidget {
   /// Keeps header overlays mounted but out of the way while editing on a
   /// landscape iPhone.
   final bool yieldHeaderToLandscapeKeyboard;
-
-  /// Keeps a required title action reachable in a short keyboard viewport.
-  final bool compactHeaderForLandscapeKeyboard;
 
   /// The primary content of the scaffold. Must handle its own top spacing
   /// using [frostedAppBarHeight] — the scaffold does NOT add automatic padding.
@@ -85,7 +77,6 @@ class FrostedScaffold extends HookWidget {
     super.key,
     required this.appBar,
     this.yieldHeaderToLandscapeKeyboard = false,
-    this.compactHeaderForLandscapeKeyboard = false,
     required this.body,
     this.foreground,
     this.floatingActionButton,
@@ -281,19 +272,13 @@ class FrostedScaffold extends HookWidget {
               // Read the route's insets before Scaffold consumes them for its body.
               final size = MediaQuery.sizeOf(context);
               final keyboard =
-                  (yieldHeaderToLandscapeKeyboard ||
-                          compactHeaderForLandscapeKeyboard) &&
-                      size.width > size.height
+                  yieldHeaderToLandscapeKeyboard && size.width > size.height
                   ? MediaQuery.viewInsetsOf(context).bottom
                   : 0.0;
-              final constrained = keyboard > 0 && size.height - keyboard < 260;
-              return CompactNavigationTitle(
-                compact: compactHeaderForLandscapeKeyboard && constrained,
-                child: _HeaderVisibility(
-                  bar: appBar,
-                  hidden: yieldHeaderToLandscapeKeyboard && constrained,
-                  child: scaffold,
-                ),
+              return _HeaderVisibility(
+                bar: appBar,
+                hidden: keyboard > 0 && size.height - keyboard < 260,
+                child: scaffold,
               );
             },
           )

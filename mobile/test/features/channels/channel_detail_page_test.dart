@@ -8010,13 +8010,13 @@ void main() {
     ) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(844, 390);
-      tester.view.viewInsets = const FakeViewPadding(bottom: 224);
+
       addTearDown(tester.view.reset);
       await tester.pumpWidget(
         _buildTestable(personalChat: true, messages: [], members: []),
       );
       await tester.pumpAndSettle();
-      expect(find.byType(FrostedAppBar), findsOneWidget);
+      final header = tester.element(find.byType(FrostedAppBar));
       await tester.tap(find.byKey(const ValueKey('collapsed-composer-input')));
       await tester.pumpAndSettle();
       final field = find.byType(TextField).first;
@@ -8032,22 +8032,35 @@ void main() {
           tester.widget<EditableText>(editor).controller.selection.extentOffset,
           0,
         );
-        final header = tester.widget<IosNavigationBar>(
-          find.byType(IosNavigationBar),
-        );
-        expect(header.fitCompactTitleRow, isTrue);
-        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+        expect(find.byType(FrostedAppBar), findsNothing);
         expect(
-          tester.getRect(find.byType(FrostedAppBar)).height,
-          lessThanOrEqualTo(44),
+          tester.element(find.byType(FrostedAppBar, skipOffstage: false)),
+          same(header),
         );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
       }
-      expect(
-        tester
-            .widget<FrostedAppBar>(find.byType(FrostedAppBar))
-            .onNativeTitlePressed,
-        isNotNull,
-      );
+      tester
+          .widget<IosGlassNavigationButton>(
+            find.byWidgetPredicate(
+              (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Send',
+            ),
+          )
+          .onPressed!();
+      await tester.pumpAndSettle();
+      final picker = find.byType(MeAssistantPickerSheet);
+      expect(picker, findsOneWidget);
+      Navigator.of(tester.element(picker)).pop();
+      await tester.pumpAndSettle();
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(
+          find.byKey(const ValueKey('collapsed-composer-input')),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(tester.widget<TextField>(field).controller!.text, 'Sounds good');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.element(find.byType(FrostedAppBar)), same(header));
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     for (final (size, inset) in [

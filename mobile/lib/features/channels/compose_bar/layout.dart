@@ -388,6 +388,11 @@ class _ComposeBarLayout extends HookWidget {
             ? 1.0
             : recordingTransition.value;
         // Both draft presentations include four points around the text.
+        final size = MediaQuery.sizeOf(context);
+        final landscapeVoiceNote =
+            usesIosConcentricSurface &&
+            hasVoiceNoteAttachment &&
+            size.width > size.height;
         final messageInsets =
             !usesIosConcentricSurface &&
             (hasDraft || (!keyboardToolbar && isExpanded)) &&
@@ -423,7 +428,7 @@ class _ComposeBarLayout extends HookWidget {
                       : usesIosConcentricSurface
                       ? 5
                       : Grid.xxs) +
-                  Grid.half * voiceNoteInsetProgress,
+                  (landscapeVoiceNote ? 0 : Grid.half * voiceNoteInsetProgress),
             ),
             child: showIosControls
                 ? _IosComposerControls(

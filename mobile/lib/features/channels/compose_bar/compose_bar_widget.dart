@@ -11,6 +11,7 @@ class ComposeBar extends HookConsumerWidget {
   final String channelName;
   final String? hintText;
   final ComposeBarOnSend onSend;
+  final Future<void> Function()? onMissingRecipient;
 
   /// Temporarily freezes composition while its destination is being changed.
   final bool interactionLocked;
@@ -64,6 +65,7 @@ class ComposeBar extends HookConsumerWidget {
     this.prefillScopeMessages,
     this.textStyle,
     required this.onSend,
+    this.onMissingRecipient,
   });
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -594,25 +596,13 @@ class ComposeBar extends HookConsumerWidget {
       final channelActions = ref.read(channelActionsProvider);
       final _NonMemberMentionScan scan;
       try {
-        scan = draftMembers != null
-            ? _NonMemberMentionScan(
-                channelId: channelId,
-                outside: selectedMentions
-                    .where(
-                      (candidate) => !draftMembers!.any(
-                        (member) => member.pubkey == candidate.pubkey,
-                      ),
-                    )
-                    .toList(),
-                canAddMembers: false,
-                isDm: true,
-              )
-            : await _scanNonMemberMentions(
-                ref,
-                channelId: channelId,
-                selectedMentions: selectedMentions,
-                currentPubkey: currentPubkey,
-              );
+        scan = await _scanNonMemberMentions(
+          ref,
+          channelId: channelId,
+          selectedMentions: selectedMentions,
+          currentPubkey: currentPubkey,
+          draftMembers: draftMembers,
+        );
       } catch (_) {
         // Nothing was sent and the draft is untouched, so Retry sends it again.
         if (context.mounted) {
@@ -643,6 +633,12 @@ class ComposeBar extends HookConsumerWidget {
         );
         if (choice == null) return; // Dismissed — keep the draft, send nothing.
         outgoing.resolveOutsideChoice(choice, scan.outside);
+      }
+
+      if (!context.mounted) return;
+      if (outgoing.pubkeys.isEmpty && onMissingRecipient != null) {
+        await onMissingRecipient!();
+        return;
       }
 
       final queuedAttachments = List<_PendingAttachment>.of(attachments.value);

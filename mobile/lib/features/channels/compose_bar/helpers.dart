@@ -802,7 +802,23 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   required String channelId,
   required List<MentionCandidate> selectedMentions,
   required String? currentPubkey,
+  List<ChannelMember>? draftMembers,
 }) async {
+  if (draftMembers != null) {
+    return _NonMemberMentionScan(
+      channelId: channelId,
+      outside: selectedMentions
+          .where(
+            (candidate) => !draftMembers.any(
+              (member) => member.pubkey == candidate.pubkey,
+            ),
+          )
+          .toList(),
+      canAddMembers: false,
+      isDm: true,
+    );
+  }
+
   final none = _NonMemberMentionScan(
     channelId: channelId,
     outside: const [],

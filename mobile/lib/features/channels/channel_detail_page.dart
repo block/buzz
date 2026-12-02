@@ -792,6 +792,9 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       ValueChanged<String>? onEditChanged,
       VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
+      onMissingRecipient: personalChat && assistant.selected == null
+          ? () async => await assistant.openPicker?.call()
+          : null,
       onQueuedEditChanged: onEditChanged,
       removeEmptyEdit: removeEmptyEdit,
       queuedEditText: editText,
@@ -819,11 +822,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       onSend: submit,
     );
     return FrostedScaffold(
-      yieldHeaderToLandscapeKeyboard:
-          (showsComposer || resolvedChannel.isForum) &&
-          (!personalChat || assistant.selected != null),
-      compactHeaderForLandscapeKeyboard:
-          showsComposer && personalChat && assistant.selected == null,
+      yieldHeaderToLandscapeKeyboard: showsComposer || resolvedChannel.isForum,
       extendHeaderUnderRail: true,
       foreground:
           !resolvedChannel.isForum &&
