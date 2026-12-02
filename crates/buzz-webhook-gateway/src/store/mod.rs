@@ -3,15 +3,18 @@
 #[cfg(test)]
 pub(crate) mod grouping_tests;
 mod integration_config;
+#[cfg(test)]
 mod memory;
 mod outbox;
 
 pub use integration_config::{DeliveryMode, GroupKeyAction, IntegrationConfig};
 
-pub use memory::{MemoryStore, StoredDelivery, StoredMessage};
+#[cfg(test)]
+pub(crate) use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
-    storable, ClaimedMessage, FanoutCommit, FanoutOutcome, MessageKey, NewMessage, OutboxStore,
+    storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
+    NewMessage, OutboxStore,
 };
 
 use crate::config::RelayScheme;
@@ -312,10 +315,6 @@ impl DeliveryCursor {
             self.received_at.timestamp_micros(),
             self.delivery_id
         )
-    }
-
-    fn position(&self) -> (DateTime<Utc>, &str) {
-        (self.received_at, self.delivery_id.as_str())
     }
 }
 
