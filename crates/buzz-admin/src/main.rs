@@ -28,7 +28,6 @@ mod nip_fi;
 mod nip_fi_policy;
 mod user_deletions;
 
-use buzz_db::Scope;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

@@ -8,6 +8,7 @@ mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -3608,7 +3609,6 @@ mod typing_postgres_tests;
 #[cfg(test)]
 pub(crate) mod postgres_tests {
     use super::*;
-    use buzz_db::Scope;
     use nostr::{Alphabet, EventBuilder, Keys, Kind, SingleLetterTag, Tag};
     use std::sync::Mutex;
 
