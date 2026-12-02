@@ -587,10 +587,6 @@ class HomePage extends HookConsumerWidget {
         AppShortcut.activity => openInbox,
         AppShortcut.settings => openSettings,
         AppShortcut.focusComposer => shortcutComposerFocus(),
-        AppShortcut.back => () {
-          final route = ModalRoute.of(context);
-          if (route != null) popCompactConversationDestination(route);
-        },
         AppShortcut.previousConversation => step(forward: false),
         AppShortcut.nextConversation => step(forward: true),
         AppShortcut.previousUnreadConversation => step(
@@ -603,8 +599,10 @@ class HomePage extends HookConsumerWidget {
         ),
         AppShortcut.previousCommunity => stepCommunity(-1),
         AppShortcut.nextCommunity => stepCommunity(1),
-        AppShortcut.help => null,
+        AppShortcut.help || AppShortcut.back => null,
       },
+      // Mod+[ closes a phone-sized conversation, back to the list.
+      onBack: popCompactConversationDestination,
       onCommunity: (index) {
         if (OrganizationEnvironment.enabled) return false;
         final communities = ref.read(communityListProvider).value ?? const [];

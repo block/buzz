@@ -28,24 +28,40 @@ SingleActivator modifierActivator(SingleActivator activator) =>
 /// Hardware keyboard shortcuts for the app's workspace.
 ///
 /// Each keeps desktop Buzz's default binding for the same action, so the keys
-/// people learn on one client work on the other.
+/// people learn on one client work on the other. Only conversation stepping
+/// repeats while its keys are held; a held Mod+K opens one Search.
 enum AppShortcut {
   search('Search', [
-    SingleActivator(LogicalKeyboardKey.keyK, meta: true),
-    SingleActivator(LogicalKeyboardKey.keyT, meta: true),
+    SingleActivator(LogicalKeyboardKey.keyK, meta: true, includeRepeats: false),
+    SingleActivator(LogicalKeyboardKey.keyT, meta: true, includeRepeats: false),
   ]),
-  newChat('New chat', [SingleActivator(LogicalKeyboardKey.keyN, meta: true)]),
+  newChat('New chat', [
+    SingleActivator(LogicalKeyboardKey.keyN, meta: true, includeRepeats: false),
+  ]),
   activity('Open Activity', [
-    SingleActivator(LogicalKeyboardKey.keyA, meta: true, shift: true),
+    SingleActivator(
+      LogicalKeyboardKey.keyA,
+      meta: true,
+      shift: true,
+      includeRepeats: false,
+    ),
   ]),
   settings('Open Settings', [
-    SingleActivator(LogicalKeyboardKey.comma, meta: true),
+    SingleActivator(
+      LogicalKeyboardKey.comma,
+      meta: true,
+      includeRepeats: false,
+    ),
   ]),
   focusComposer('Focus message box', [
-    SingleActivator(LogicalKeyboardKey.keyL, meta: true),
+    SingleActivator(LogicalKeyboardKey.keyL, meta: true, includeRepeats: false),
   ]),
   back('Go back', [
-    SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true),
+    SingleActivator(
+      LogicalKeyboardKey.bracketLeft,
+      meta: true,
+      includeRepeats: false,
+    ),
   ]),
   previousConversation('Previous conversation', [
     SingleActivator(LogicalKeyboardKey.arrowUp, alt: true),
@@ -60,15 +76,39 @@ enum AppShortcut {
     SingleActivator(LogicalKeyboardKey.arrowDown, alt: true, shift: true),
   ]),
   previousCommunity('Switch to previous community', [
-    SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true, shift: true),
-    SingleActivator(LogicalKeyboardKey.braceLeft, meta: true, shift: true),
+    SingleActivator(
+      LogicalKeyboardKey.bracketLeft,
+      meta: true,
+      shift: true,
+      includeRepeats: false,
+    ),
+    SingleActivator(
+      LogicalKeyboardKey.braceLeft,
+      meta: true,
+      shift: true,
+      includeRepeats: false,
+    ),
   ]),
   nextCommunity('Switch to next community', [
-    SingleActivator(LogicalKeyboardKey.bracketRight, meta: true, shift: true),
-    SingleActivator(LogicalKeyboardKey.braceRight, meta: true, shift: true),
+    SingleActivator(
+      LogicalKeyboardKey.bracketRight,
+      meta: true,
+      shift: true,
+      includeRepeats: false,
+    ),
+    SingleActivator(
+      LogicalKeyboardKey.braceRight,
+      meta: true,
+      shift: true,
+      includeRepeats: false,
+    ),
   ]),
   help('Show keyboard shortcuts', [
-    SingleActivator(LogicalKeyboardKey.slash, meta: true),
+    SingleActivator(
+      LogicalKeyboardKey.slash,
+      meta: true,
+      includeRepeats: false,
+    ),
   ]);
 
   const AppShortcut(this.title, this.bindings);
@@ -98,7 +138,7 @@ const communityShortcutKeys = [
 int? communityShortcutIndex(KeyEvent event, HardwareKeyboard keyboard) {
   for (final (index, key) in communityShortcutKeys.indexed) {
     if (modifierActivator(
-      SingleActivator(key, meta: true),
+      SingleActivator(key, meta: true, includeRepeats: false),
     ).accepts(event, keyboard)) {
       return index;
     }
@@ -160,12 +200,17 @@ class AppKeyboardShortcuts extends StatefulWidget {
   const AppKeyboardShortcuts({
     required this.actionFor,
     required this.child,
+    this.onBack,
     this.onCommunity,
     this.onBackWhenCovered,
     super.key,
   });
 
   final AppShortcutAction actionFor;
+
+  /// Go back within this widget's route, which it passes so callers need not
+  /// look it up (and depend on it) themselves.
+  final void Function(Route<dynamic> route)? onBack;
 
   /// Selects the community at a switcher index; returns whether one exists.
   final bool Function(int index)? onCommunity;
@@ -220,9 +265,15 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
     }
     for (final shortcut in AppShortcut.values) {
       if (!shortcut.accepts(event, keyboard)) continue;
-      final action = shortcut == AppShortcut.help
-          ? () => showKeyboardShortcutsHelp(context)
-          : widget.actionFor(shortcut);
+      final route = ModalRoute.of(context);
+      final action = switch (shortcut) {
+        AppShortcut.help => () => showKeyboardShortcutsHelp(context),
+        AppShortcut.back => switch ((widget.onBack, route)) {
+          (final onBack?, final route?) => () => onBack(route),
+          _ => null,
+        },
+        _ => widget.actionFor(shortcut),
+      };
       if (action == null) return KeyEventResult.ignored;
       action();
       return KeyEventResult.handled;
