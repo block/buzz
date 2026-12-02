@@ -16,8 +16,8 @@
 //! stalls for a full lease. The worker abandons a handler call before its
 //! lease ends, so it never finishes an item another claim may hold.
 //!
-//! The crate holds no SQL. [`Queue`] is the storage seam; [`buzz_db::Db`]
-//! implements it over `buzz_db::outbox`.
+//! The crate holds no SQL. [`Queue`] is the storage seam;
+//! [`buzz_db::outbox::OutboxStore`], from `Db::outbox_store`, implements it.
 //!
 //! Metrics:
 //! - `buzz_outbox_items_total{kind, outcome}`: items by how their claim
@@ -34,7 +34,8 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 pub use buzz_db::outbox::{
-    AbandonReason, AbandonedItem, Claim, ClaimedItem, Finish, Finished, NewOutboxItem, Scope,
+    AbandonReason, AbandonedItem, Claim, ClaimedItem, Finish, Finished, NewOutboxItem, OutboxStore,
+    Scope,
 };
 pub use buzz_db::DbError;
 
@@ -83,9 +84,9 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, item: &ClaimedItem) -> impl Future<Output = Outcome> + Send;
 }
 
-/// Durable storage for the outbox. [`buzz_db::Db`] is the production
-/// implementation; the methods have the meaning of the `buzz_db::outbox`
-/// functions of the same names.
+/// Durable storage for the outbox. [`buzz_db::outbox::OutboxStore`] is the
+/// production implementation; the methods have the meaning of its methods
+/// of the same names.
 pub trait Queue: Send + Sync + 'static {
     /// Up to `limit` scopes with due items of `kind`, outside `skip`.
     fn due_scopes(
@@ -134,14 +135,16 @@ pub trait Queue: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, DbError>> + Send;
 }
 
-impl Queue for buzz_db::Db {
+// The calls name `OutboxStore` so they reach its inherent methods, never
+// these trait methods of the same names.
+impl Queue for OutboxStore {
     async fn due_scopes(
         &self,
         kind: &'static str,
         skip: &[CommunityId],
         limit: i64,
     ) -> Result<Vec<Scope>, DbError> {
-        buzz_db::outbox::due_scopes(self.pool(), &[kind], skip, limit).await
+        OutboxStore::due_scopes(self, &[kind], skip, limit).await
     }
 
     async fn claim(
@@ -151,11 +154,11 @@ impl Queue for buzz_db::Db {
         limit: i64,
         lease: Duration,
     ) -> Result<Claim, DbError> {
-        buzz_db::outbox::claim_due(self.pool(), community, channel_id, &[kind], limit, lease).await
+        OutboxStore::claim_due(self, community, channel_id, &[kind], limit, lease).await
     }
 
     async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished, DbError> {
-        buzz_db::outbox::finish(self.pool(), item, finish).await
+        OutboxStore::finish(self, item, finish).await
     }
 
     async fn finished_scopes(
@@ -166,7 +169,7 @@ impl Queue for buzz_db::Db {
         skip: &[CommunityId],
         limit: i64,
     ) -> Result<Vec<Scope>, DbError> {
-        buzz_db::outbox::finished_scopes(self.pool(), kind, done_age, failed_age, skip, limit).await
+        OutboxStore::finished_scopes(self, kind, done_age, failed_age, skip, limit).await
     }
 
     async fn prune(
@@ -177,14 +180,8 @@ impl Queue for buzz_db::Db {
         failed_age: Duration,
         limit: i64,
     ) -> Result<u64, DbError> {
-        buzz_db::outbox::prune(
-            self.pool(),
-            community,
-            channel_id,
-            kind,
-            done_age,
-            failed_age,
-            limit,
+        OutboxStore::prune(
+            self, community, channel_id, kind, done_age, failed_age, limit,
         )
         .await
     }

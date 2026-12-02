@@ -2,16 +2,17 @@
 //!
 //! A writer queues an item with [`enqueue_in_transaction`] in the admitted
 //! transaction that makes the change, so the change and its follow-up work
-//! commit or roll back together. A worker for the item's `kind` finds scopes
-//! with due items with [`due_scopes`], leases a scope's due items with
-//! [`claim_due`], does the work, and ends each claim with [`finish`].
-//! [`finished_scopes`] and [`prune`] remove finished items once they are old
+//! commit or roll back together. A worker holds an [`OutboxStore`] from
+//! [`Db::outbox_store`](crate::Db::outbox_store). A worker for the item's `kind` finds scopes
+//! with due items with [`due_scopes`](OutboxStore::due_scopes), leases a scope's due items with
+//! [`claim_due`](OutboxStore::claim_due), does the work, and ends each claim with [`finish`](OutboxStore::finish).
+//! [`finished_scopes`](OutboxStore::finished_scopes) and [`prune`](OutboxStore::prune) remove finished items once they are old
 //! enough.
 //!
 //! Every item belongs to one [`Scope`]: a community and one of its channels.
-//! [`claim_due`], [`finish`] and [`prune`] each read and write one scope, so
-//! they stay on the shard that holds it. [`due_scopes`] and
-//! [`finished_scopes`] are the only reads across scopes: plain scans of this
+//! [`claim_due`](OutboxStore::claim_due), [`finish`](OutboxStore::finish) and [`prune`](OutboxStore::prune) each read and write one scope, so
+//! they stay on the shard that holds it. [`due_scopes`](OutboxStore::due_scopes) and
+//! [`finished_scopes`](OutboxStore::finished_scopes) are the only reads across scopes: plain scans of this
 //! table, with no admission and no other table, that a worker runs on each
 //! shard to find work.
 //!
@@ -21,7 +22,7 @@
 //! worker stalls for a full lease. A claim leases its items: it moves each item's
 //! `next_attempt_at` to the end of the lease and stamps it with a new claim
 //! id. A worker that dies leaves its items due again when the lease ends.
-//! [`finish`] changes an item only while it still carries the claim id the
+//! [`finish`](OutboxStore::finish) changes an item only while it still carries the claim id the
 //! worker was given and its lease has not ended, so a worker whose lease ran
 //! out changes nothing, whether or not another claim has taken the item. The
 //! one exception is a release, which reports no work: it hands back an item
@@ -336,6 +337,116 @@ fn scope(community: Uuid, channel: Uuid) -> Scope {
     )
 }
 
+/// The outbox worker's handle to the queue, over the writer pool. Clone is
+/// cheap. Writers queue items with [`enqueue_in_transaction`] instead.
+#[derive(Debug, Clone)]
+pub struct OutboxStore {
+    pool: PgPool,
+}
+
+impl crate::Db {
+    /// The generic outbox, for its workers.
+    pub fn outbox_store(&self) -> OutboxStore {
+        OutboxStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl OutboxStore {
+    /// Up to `limit` scopes with due items of `kinds`, outside the communities
+    /// in `skip`, the scope with the oldest due item first.
+    ///
+    /// This is the one read across scopes on the claim path: a plain scan of
+    /// this table, which a worker runs on each shard. It applies no admission,
+    /// so it may return a scope whose community deletion has fenced; claiming
+    /// that scope returns nothing. It reads at most 10 000 due rows, oldest
+    /// first, so a caller passes communities whose claims came back empty in
+    /// `skip` to see past them.
+    pub async fn due_scopes(
+        &self,
+        kinds: &[&str],
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>> {
+        due_scopes(&self.pool, kinds, skip, limit).await
+    }
+
+    /// Up to `limit` scopes holding done items of `kind` finished more than
+    /// `done_age` ago or failed items finished more than `failed_age` ago,
+    /// outside the communities in `skip`, the scope with the oldest such item
+    /// first.
+    ///
+    /// This is the one read across scopes on the prune path, a plain scan like
+    /// [`Self::due_scopes`] with the same 10 000-row bound.
+    pub async fn finished_scopes(
+        &self,
+        kind: &str,
+        done_age: Duration,
+        failed_age: Duration,
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>> {
+        finished_scopes(&self.pool, kind, done_age, failed_age, skip, limit).await
+    }
+
+    /// Lease up to `limit` due items of `kinds` in one scope, oldest due first,
+    /// for `lease`. Due items another claim has locked are passed over. Due
+    /// items that expired or used every attempt are failed instead and reported
+    /// in [`Claim::abandoned`].
+    ///
+    /// Returns an empty claim when the scope has no due items free to claim,
+    /// and an empty claim marked [`Claim::refused`] when the community's
+    /// deletion has started.
+    ///
+    /// A lease that ends without a finish or release counts as an attempt, the
+    /// same as a crash; the worker releases a late batch at once, so this
+    /// happens only when the release itself is delayed past the lease.
+    pub async fn claim_due(
+        &self,
+        community: CommunityId,
+        channel_id: Option<Uuid>,
+        kinds: &[&str],
+        limit: i64,
+        lease: Duration,
+    ) -> Result<Claim> {
+        claim_due(&self.pool, community, channel_id, kinds, limit, lease).await
+    }
+
+    /// End `item`'s claim as `finish` says, in one admitted transaction.
+    ///
+    /// Changes nothing and returns [`Finished::Lost`] when the item no longer
+    /// carries `item.claim_id` or is no longer pending, or when the community's
+    /// deletion has started. Every finish but [`Finish::Release`] is also lost
+    /// when its lease has ended by the database clock at the moment the item's
+    /// row is locked. A release reports no work, so it may hand an item back
+    /// after its lease ended, as long as no other claim took it; its attempt
+    /// is then not counted.
+    pub async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished> {
+        self::finish(&self.pool, item, finish).await
+    }
+
+    /// Delete up to `limit` finished items of `kind` in one scope: done items
+    /// finished more than `done_age` ago and failed items finished more than
+    /// `failed_age` ago, oldest first. Returns how many it deleted, which is 0
+    /// when the community's deletion has started; call it again while that
+    /// equals `limit`.
+    pub async fn prune(
+        &self,
+        community: CommunityId,
+        channel_id: Option<Uuid>,
+        kind: &str,
+        done_age: Duration,
+        failed_age: Duration,
+        limit: i64,
+    ) -> Result<u64> {
+        prune(
+            &self.pool, community, channel_id, kind, done_age, failed_age, limit,
+        )
+        .await
+    }
+}
+
 /// Queue `item` in `tx`'s community. Returns `false`, queuing nothing, when
 /// an item of the same channel and kind already holds its dedup key.
 ///
@@ -392,16 +503,8 @@ async fn scan_scopes(
         .collect())
 }
 
-/// Up to `limit` scopes with due items of `kinds`, outside the communities
-/// in `skip`, the scope with the oldest due item first.
-///
-/// This is the one read across scopes on the claim path: a plain scan of
-/// this table, which a worker runs on each shard. It applies no admission,
-/// so it may return a scope whose community deletion has fenced; claiming
-/// that scope returns nothing. It reads at most 10 000 due rows, oldest
-/// first, so a caller passes communities whose claims came back empty in
-/// `skip` to see past them.
-pub async fn due_scopes(
+/// See [`OutboxStore::due_scopes`].
+pub(crate) async fn due_scopes(
     pool: &PgPool,
     kinds: &[&str],
     skip: &[CommunityId],
@@ -445,14 +548,8 @@ fn push_finished(
     qb.push("))");
 }
 
-/// Up to `limit` scopes holding done items of `kind` finished more than
-/// `done_age` ago or failed items finished more than `failed_age` ago,
-/// outside the communities in `skip`, the scope with the oldest such item
-/// first.
-///
-/// This is the one read across scopes on the prune path, a plain scan like
-/// [`due_scopes`] with the same 10 000-row bound.
-pub async fn finished_scopes(
+/// See [`OutboxStore::finished_scopes`].
+pub(crate) async fn finished_scopes(
     pool: &PgPool,
     kind: &str,
     done_age: Duration,
@@ -485,19 +582,8 @@ type DueRow = (
     bool,              // expired
 );
 
-/// Lease up to `limit` due items of `kinds` in one scope, oldest due first,
-/// for `lease`. Due items another claim has locked are passed over. Due
-/// items that expired or used every attempt are failed instead and reported
-/// in [`Claim::abandoned`].
-///
-/// Returns an empty claim when the scope has no due items free to claim,
-/// and an empty claim marked [`Claim::refused`] when the community's
-/// deletion has started.
-///
-/// A lease that ends without a finish or release counts as an attempt, the
-/// same as a crash; the worker releases a late batch at once, so this
-/// happens only when the release itself is delayed past the lease.
-pub async fn claim_due(
+/// See [`OutboxStore::claim_due`].
+pub(crate) async fn claim_due(
     pool: &PgPool,
     community: CommunityId,
     channel_id: Option<Uuid>,
@@ -619,16 +705,8 @@ async fn claim_in_scope(
     Ok(claim)
 }
 
-/// End `item`'s claim as `finish` says, in one admitted transaction.
-///
-/// Changes nothing and returns [`Finished::Lost`] when the item no longer
-/// carries `item.claim_id` or is no longer pending, or when the community's
-/// deletion has started. Every finish but [`Finish::Release`] is also lost
-/// when its lease has ended by the database clock at the moment the item's
-/// row is locked. A release reports no work, so it may hand an item back
-/// after its lease ended, as long as no other claim took it; its attempt
-/// is then not counted.
-pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result<Finished> {
+/// See [`OutboxStore::finish`].
+pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result<Finished> {
     let Some(mut tx) = crate::begin_community_sweep_transaction(
         pool,
         item.community,
@@ -723,12 +801,8 @@ pub async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) -> Result
     Ok(finished)
 }
 
-/// Delete up to `limit` finished items of `kind` in one scope: done items
-/// finished more than `done_age` ago and failed items finished more than
-/// `failed_age` ago, oldest first. Returns how many it deleted, which is 0
-/// when the community's deletion has started; call it again while that
-/// equals `limit`.
-pub async fn prune(
+/// See [`OutboxStore::prune`].
+pub(crate) async fn prune(
     pool: &PgPool,
     community: CommunityId,
     channel_id: Option<Uuid>,
