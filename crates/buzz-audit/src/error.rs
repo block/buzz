@@ -16,9 +16,10 @@ pub enum AuditError {
     #[error(transparent)]
     Database(#[from] buzz_db::DbError),
 
-    /// Community write admission failed before the chain lock was taken:
+    /// Community write admission failed: before the chain lock was taken,
     /// the community refused the write ([`buzz_db::DbError::AccessDenied`],
-    /// quiescing or fenced), or the admission query failed. The text is fixed
+    /// quiescing or fenced) or the admission query failed; or, at the insert,
+    /// the governance authority had expired. The text is fixed
     /// because the admission query reads `communities`; the inner error keeps
     /// the type, so a lock or statement timeout can still be retried.
     #[error("audit write admission failed")]

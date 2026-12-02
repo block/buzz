@@ -101,7 +101,9 @@ impl AuditService {
         valid_until: Option<i64>,
     ) -> Result<AuditEntry, AuditError> {
         if entry.community_id != tx.community() {
-            return Err(buzz_db::DbError::AccessDenied("audit community mismatch".into()).into());
+            return Err(AuditError::Admission(buzz_db::DbError::AccessDenied(
+                "audit community mismatch".into(),
+            )));
         }
         // The stored row keys on the raw UUID; the typed `CommunityId` on the
         // input is the provenance fence, dereferenced here at the DB boundary.
@@ -149,7 +151,12 @@ impl AuditService {
                 valid_until,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // The insert refused: the governance authority expired first.
+            buzz_db::DbError::AccessDenied(_) => AuditError::Admission(error),
+            error => AuditError::Database(error),
+        })?;
 
         Ok(audit_entry)
     }
