@@ -2131,6 +2131,63 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     assert!(f.mention_ids(true).await.is_empty());
     assert!(f.row(&root.id.to_hex()).await.unread);
 
+    // A mention in a thread no longer on my list (the tag pulled me in, but
+    // longer ago than the list reaches back) is read with the thread as its
+    // target too: another device learns of it through the conversation, and
+    // never sees a thread it did not list removed.
+    let theirs = f.post(&f.other, "their root", 72).await;
+    let aside = f.event(
+        &f.other,
+        9,
+        "you might like this",
+        74,
+        vec![
+            Tag::parse(["e", &theirs.id.to_hex(), "", "root"]).expect("tag"),
+            f.tag_me(),
+        ],
+    );
+    f.store(&aside, f.channel, Some((&theirs, false))).await;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET engaged_at = now() - make_interval(secs => $4) \
+         WHERE community_id = $1 AND actor = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(theirs.id.as_bytes().as_slice())
+    .bind((HORIZON_SECONDS + 60) as f64)
+    .execute(&f.pool)
+    .await
+    .expect("age my part in it");
+    f.quiet().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert_eq!(
+        f.intent(mark_read(Some(&theirs), &aside)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    let changed = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(changed.removed.is_empty(), "{:?}", changed.removed);
+    assert!(changed
+        .rows
+        .iter()
+        .any(|row| row.id == f.channel.to_string()));
+    let stamped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND root_id = $3 AND seq > 0",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(theirs.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("thread row");
+    assert_eq!(stamped, 0, "the thread row is not stamped");
+
     // Mark unread from here unreads every mention its context can read on
     // its own: a broadcast reply on the channel, and a thread's own root.
     let unread = |root: Option<&Event>, message: &Event| ReadIntent::MarkUnread {
