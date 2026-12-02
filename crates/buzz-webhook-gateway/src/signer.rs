@@ -1,20 +1,21 @@
 //! Choose the agent responsible for a delivery. A remote custodian signs for
 //! bound agents. A local key can sign both the event and its NIP-98 HTTP submission.
+use crate::remote_signer::RemoteSigner;
 use async_trait::async_trait;
-use nostr::{Keys, NostrSigner};
+use nostr::{Keys, NostrSigner, PublicKey};
 use std::sync::Arc;
 use thiserror::Error;
-use uuid::Uuid;
 
-/// Where a message is going.
-#[derive(Debug, Clone, Copy)]
-pub struct SigningTarget<'a> {
-    /// Bound agent whose key must sign. Relay-provisioned integrations may have no binding.
-    pub source_agent: Option<nostr::PublicKey>,
-    pub community_host: &'a str,
-    pub integration_id: Uuid,
-    pub subscription_id: Uuid,
-    pub channel_id: Uuid,
+/// Who posts for an integration.
+#[derive(Clone)]
+pub enum Identity {
+    /// The gateway's own key signs.
+    Local(Arc<dyn NostrSigner>),
+    /// The custody service signs for this agent.
+    Remote {
+        custodian: RemoteSigner,
+        agent: PublicKey,
+    },
 }
 
 /// Why no signer is available for a target.
@@ -28,39 +29,41 @@ pub enum SignerError {
     Unconfigured(String),
 }
 
-/// Resolves the identity that authors a message and signs its submission.
+/// Resolves the identity that authors an integration's messages and reads
+/// its channel subscriptions.
 #[async_trait]
 pub trait MessageSigner: Send + Sync {
-    /// Remote custody for bound source agents, when configured.
-    fn remote(&self) -> Option<&crate::remote_signer::RemoteSigner> {
-        None
-    }
+    /// The identity for an integration bound to `bound_agent`, or for an
+    /// unbound one.
+    async fn identity(&self, bound_agent: Option<PublicKey>) -> Result<Identity, SignerError>;
 
-    /// Resolve the posting identity before a destination channel is known.
-    /// Relay-backed subscription routing needs the same identity for all
-    /// destinations of an integration.
-    async fn signer_for_integration(
+    /// Resolve the identity and its public key. A signer that is not the
+    /// bound agent is refused, so no key posts with another agent's rights.
+    async fn poster(
         &self,
-        _community_host: &str,
-        _integration_id: Uuid,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        Err(SignerError::Unconfigured(
-            "relay-backed subscriptions require an integration-wide signer".into(),
-        ))
+        bound_agent: Option<PublicKey>,
+    ) -> Result<(Identity, PublicKey), SignerError> {
+        let identity = self.identity(bound_agent).await?;
+        let key = match &identity {
+            Identity::Remote { agent, .. } => *agent,
+            Identity::Local(signer) => signer
+                .get_public_key()
+                .await
+                .map_err(|e| SignerError::Unavailable(e.to_string()))?,
+        };
+        if bound_agent.is_some_and(|bound| bound != key) {
+            return Err(SignerError::Unconfigured(
+                "signer does not match the registered source-agent".into(),
+            ));
+        }
+        Ok((identity, key))
     }
-
-    /// The signer for the kind-9 event bound for `target`, also used for the
-    /// NIP-98 authorization of the request that submits it.
-    async fn signer_for(
-        &self,
-        target: &SigningTarget<'_>,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError>;
 }
 
-/// Selects remote custody for bound agents and the configured local key for unbound integrations.
+/// Uses remote custody for bound agents when it is configured, and the local key otherwise.
 pub struct GatewayKeySigner {
     signer: Option<Arc<dyn NostrSigner>>,
-    remote: Option<crate::remote_signer::RemoteSigner>,
+    remote: Option<RemoteSigner>,
 }
 
 impl GatewayKeySigner {
@@ -70,10 +73,7 @@ impl GatewayKeySigner {
     }
 
     /// Configure either or both sources of signing authority.
-    pub fn configured(
-        keys: Option<Keys>,
-        remote: Option<crate::remote_signer::RemoteSigner>,
-    ) -> Self {
+    pub fn configured(keys: Option<Keys>, remote: Option<RemoteSigner>) -> Self {
         Self {
             signer: keys.map(|k| Arc::new(k) as Arc<dyn NostrSigner>),
             remote,
@@ -89,22 +89,13 @@ impl GatewayKeySigner {
 
 #[async_trait]
 impl MessageSigner for GatewayKeySigner {
-    fn remote(&self) -> Option<&crate::remote_signer::RemoteSigner> {
-        self.remote.as_ref()
-    }
-
-    async fn signer_for_integration(
-        &self,
-        _community_host: &str,
-        _integration_id: Uuid,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        self.local()
-    }
-
-    async fn signer_for(
-        &self,
-        _target: &SigningTarget<'_>,
-    ) -> Result<Arc<dyn NostrSigner>, SignerError> {
-        self.local()
+    async fn identity(&self, bound_agent: Option<PublicKey>) -> Result<Identity, SignerError> {
+        match (&self.remote, bound_agent) {
+            (Some(custodian), Some(agent)) => Ok(Identity::Remote {
+                custodian: custodian.clone(),
+                agent,
+            }),
+            _ => self.local().map(Identity::Local),
+        }
     }
 }
