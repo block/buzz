@@ -121,6 +121,7 @@ jobs:
           cargo nextest archive \
             --cargo-profile ci \
             -p buzz-db \
+            -p buzz-deletion \
             -p buzz-pubsub \
             -p buzz-relay \
             -p buzz-relay-mesh \
@@ -206,7 +207,18 @@ jobs:
       PGSCHEMA_PLAN_PORT: "5432"
       PGSCHEMA_PLAN_USER: buzz
       PGSCHEMA_PLAN_PASSWORD: buzz_dev
+      BUZZ_TEST_OPENSEARCH_URL: http://localhost:9200
     steps:
+      # Started without waiting, so its boot overlaps the setup steps below.
+      # Not a service container: those block the job until they are healthy.
+      - name: Start OpenSearch
+        run: |
+          docker run --detach --name opensearch --publish 9200:9200 \
+            --env discovery.type=single-node \
+            --env DISABLE_SECURITY_PLUGIN=true \
+            --env DISABLE_INSTALL_DEMO_CONFIG=true \
+            --env OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" \
+            opensearchproject/opensearch:2.19.3@sha256:e96cc6ae1500a073d973c0906f30f7cf4d9c461f32f855f9242a2da933660cdd
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
@@ -239,6 +251,16 @@ jobs:
           path: target/ci
       - name: Restore relay executable permission
         run: chmod +x ./target/ci/buzz-relay
+      - name: Wait for OpenSearch
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS "$BUZZ_TEST_OPENSEARCH_URL/_cluster/health?wait_for_status=yellow&timeout=1s" >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs opensearch | tail -50
+          exit 1
       - name: PostgreSQL-backed tests
         env:
           BUZZ_POSTGRES_ADMIN_URL: postgres://buzz:${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}@localhost:5432/postgres
@@ -560,6 +582,22 @@ jobs:
           cargo nextest run \
             --archive-file target/ci/backend-integration-tests.tar.zst \
             -E 'package(buzz-relay) and test(/api::admin::postgres_tests::external_infra_minio_tests::/)' \
+            --run-ignored ignored-only
+      - name: Community deletion executor regressions
+        # The executor tests need Redis and MinIO. Each test that changes the
+        # catalog builds its own scratch database.
+        env:
+          BUZZ_TEST_SCHEMA_MODE: desired
+          BUZZ_TEST_DATABASE_URL: postgres://buzz:${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}@localhost:5432/buzz
+          BUZZ_TEST_REDIS_URL: redis://localhost:6379
+          BUZZ_TEST_S3_ENDPOINT: http://localhost:9000
+          BUZZ_TEST_S3_ACCESS_KEY: buzz_dev
+          BUZZ_TEST_S3_SECRET_KEY: buzz_dev_secret
+          BUZZ_TEST_S3_BUCKET: buzz-media
+        run: |
+          cargo nextest run \
+            --archive-file target/ci/backend-integration-tests.tar.zst \
+            -E 'package(buzz-deletion) and test(/^postgres_tests::external_infra_s3_tests::/)' \
             --run-ignored ignored-only
       - name: Media thumbnail regeneration regressions
         # The tests share one fixture image's storage keys, and nextest gives

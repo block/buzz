@@ -5,6 +5,9 @@
 //!   buzz-loadgen run <scenario.toml> [--shard i/n] [--report <path>]
 //!   buzz-loadgen teardown <scenario.toml>
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

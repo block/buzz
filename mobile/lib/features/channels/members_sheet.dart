@@ -327,11 +327,7 @@ class _MemberTile extends ConsumerWidget {
                 horizontalPadding: Grid.gutter,
                 children: [
                   ListTile(
-                    leading: Icon(
-                      BuzzIcons.activity,
-                      size: 18,
-                      color: context.colors.primary,
-                    ),
+                    leading: const AppListRowIcon(BuzzIcons.activity),
                     title: const Text('View activity'),
                     onTap: () {
                       Navigator.of(sheetContext).pop();
@@ -362,13 +358,12 @@ class _MemberTile extends ConsumerWidget {
                 horizontalPadding: Grid.gutter,
                 children: [
                   ListTile(
-                    leading: Icon(
+                    leading: AppListRowIcon(
                       BuzzIcons.userMinus,
-                      size: 18,
                       color: context.colors.error,
                     ),
                     title: Text(
-                      'Remove from channel',
+                      'Remove from conversation',
                       style: TextStyle(color: context.colors.error),
                     ),
                     onTap: () async {
@@ -376,7 +371,7 @@ class _MemberTile extends ConsumerWidget {
                       final confirmed = await showDestructiveConfirmation(
                         context: context,
                         title: 'Remove member',
-                        message: 'Remove $label from this channel?',
+                        message: 'Remove $label from this conversation?',
                         confirmLabel: 'Remove',
                       );
                       if (confirmed == true) {

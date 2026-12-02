@@ -5,6 +5,9 @@ import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/channel_member_profile_actions.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
+import 'package:buzz/shared/mentions/agent_identity_provider.dart';
+import 'package:buzz/shared/profile/user_cache_provider.dart';
+import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/shared/theme/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
@@ -64,9 +67,11 @@ Future<ProviderContainer> _pump(
   String actorRole = 'owner',
   String targetRole = 'member',
   String target = 'alice',
+  String actor = 'self',
   bool dm = false,
   bool archived = false,
   bool inSheet = false,
+  Map<String, String> owners = const {},
   _Actions? actions,
   Future<List<ChannelMember>> Function()? load,
 }) async {
@@ -74,13 +79,14 @@ Future<ProviderContainer> _pump(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
-        currentPubkeyProvider.overrideWithValue('self'),
+        currentPubkeyProvider.overrideWithValue(actor),
         channelsProvider.overrideWith(() => _Channels(channel)),
         channelMembersProvider('test').overrideWith(
           (ref) async => load == null
-              ? [_member('self', actorRole), _member('alice', targetRole)]
+              ? [_member(actor, actorRole), _member('alice', targetRole)]
               : await load(),
         ),
+        agentOwnersProvider.overrideWith((ref) async => owners),
         channelActionsProvider.overrideWithValue(actions ?? _Actions()),
       ],
       child: MaterialApp(
@@ -147,7 +153,7 @@ void main() {
                   ),
               ],
             );
-            await tester.tap(find.text('Remove from channel'));
+            await tester.tap(find.text('Remove from conversation'));
             await tester.pumpAndSettle();
             if (platform == TargetPlatform.android) {
               final dialog = tester.widget<AlertDialog>(
@@ -190,13 +196,13 @@ void main() {
       try {
         final actions = _Actions();
         await _pump(tester, actions: actions, inSheet: true);
-        await tester.tap(find.text('Remove from channel'));
+        await tester.tap(find.text('Remove from conversation'));
         await tester.pumpAndSettle();
         expect(calls, hasLength(1));
         expect(calls.single.method, 'present');
         expect(
           calls.single.arguments,
-          containsPair('title', 'Remove from channel?'),
+          containsPair('title', 'Remove from conversation?'),
         );
         expect(calls.single.arguments, containsPair('confirmLabel', 'Remove'));
         expect(calls.single.arguments, containsPair('cancelLabel', 'Cancel'));
@@ -221,7 +227,7 @@ void main() {
   testWidgets('successful removal closes the member sheet', (tester) async {
     final actions = _Actions();
     await _pump(tester, actions: actions, inSheet: true);
-    await tester.tap(find.text('Remove from channel'));
+    await tester.tap(find.text('Remove from conversation'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Remove'));
     await tester.pumpAndSettle();
@@ -237,12 +243,12 @@ void main() {
       actions: actions,
       load: () async => [_member('self', 'owner'), _member('alice', role)],
     );
-    await tester.tap(find.text('Make channel admin'));
+    await tester.tap(find.text('Make conversation admin'));
     await tester.pumpAndSettle();
     role = 'admin';
     container.invalidate(channelMembersProvider('test'));
     await tester.pumpAndSettle();
-    expect(find.text('Make channel admin'), findsNothing);
+    expect(find.text('Make conversation admin'), findsNothing);
     await tester.tap(find.text('Change to member'));
     await tester.pumpAndSettle();
     expect(actions.calls, ['test:alice:admin', 'test:alice:member']);
@@ -252,13 +258,118 @@ void main() {
     role = 'bot';
     container.invalidate(channelMembersProvider('test'));
     await tester.pumpAndSettle();
-    expect(find.text('Make channel admin'), findsOneWidget);
+    expect(find.text('Make conversation admin'), findsOneWidget);
+  });
+  group('in a DM', () {
+    // Ownership comes from verified naming facts, which need hex keys.
+    final me = 'e' * 64, agent = 'c' * 64;
+    Future<ProviderContainer> pumpDm(
+      WidgetTester tester, {
+      String targetRole = 'bot',
+      Map<String, String> owners = const {},
+      bool inSheet = false,
+      _Actions? actions,
+      Future<List<ChannelMember>> Function()? load,
+    }) => _pump(
+      tester,
+      dm: true,
+      actor: me,
+      target: agent,
+      actorRole: 'member',
+      targetRole: targetRole,
+      owners: owners,
+      inSheet: inSheet,
+      actions: actions,
+      load:
+          load ??
+          () async => [_member(me, 'member'), _member(agent, targetRole)],
+    );
+
+    testWidgets('the owner removes their own agent after confirming', (
+      tester,
+    ) async {
+      final actions = _Actions();
+      await pumpDm(
+        tester,
+        owners: {agent: me.toUpperCase()},
+        inSheet: true,
+        actions: actions,
+      );
+      expect(find.text('Make conversation admin'), findsNothing);
+      await tester.tap(find.text('Remove from conversation'));
+      await tester.pumpAndSettle();
+      expect(find.text('Remove from conversation?'), findsOneWidget);
+      expect(find.textContaining('from this conversation?'), findsOneWidget);
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['test:$agent:remove']);
+      expect(find.byType(ChannelMemberProfileActions), findsNothing);
+    });
+
+    testWidgets('a removal that can no longer be checked says to retry', (
+      tester,
+    ) async {
+      final actions = _Actions();
+      var loads = 0;
+      final container = await pumpDm(
+        tester,
+        owners: {agent: me},
+        inSheet: true,
+        actions: actions,
+        load: () => loads++ == 0
+            ? Future.value([_member(me, 'member'), _member(agent, 'bot')])
+            : Completer<List<ChannelMember>>().future,
+      );
+      await tester.tap(find.text('Remove from conversation'));
+      await tester.pumpAndSettle();
+      // The roster starts reloading while the confirmation is open.
+      container.invalidate(channelMembersProvider('test'));
+      await tester.tap(find.text('Remove'));
+      await tester.pump();
+      expect(actions.calls, isEmpty);
+      expect(
+        find.text('Could not remove this agent. Please try again.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'an owned agent outside the directory gets Remove once its verified profile loads',
+      (tester) async {
+        final container = await pumpDm(tester);
+        await tester.pumpAndSettle();
+        expect(find.text('Remove from conversation'), findsNothing);
+        container
+            .read(userCacheProvider.notifier)
+            .put(
+              UserProfile(pubkey: agent, displayName: 'Scout', ownerPubkey: me),
+            );
+        await tester.pumpAndSettle();
+        expect(find.text('Remove from conversation'), findsOneWidget);
+      },
+    );
+
+    for (final scenario in ['other owner', 'unowned', 'person']) {
+      testWidgets('no Remove for $scenario', (tester) async {
+        await pumpDm(
+          tester,
+          targetRole: scenario == 'person' ? 'member' : 'bot',
+          owners: {
+            if (scenario == 'other owner') agent: 'd' * 64,
+            // A person has no verified owner; even an admin viewer is no use.
+          },
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Remove from conversation'), findsNothing);
+        expect(find.text('Remove from conversation'), findsNothing);
+      });
+    }
   });
   for (final role in ['member', 'admin', 'guest', 'bot']) {
     testWidgets('management rows for $role', (tester) async {
       await _pump(tester, targetRole: role);
       expect(
-        find.text('Make channel admin'),
+        find.text('Make conversation admin'),
         role == 'admin' ? findsNothing : findsOneWidget,
       );
       expect(
@@ -269,7 +380,7 @@ void main() {
         find.text('Make member'),
         role == 'guest' ? findsOneWidget : findsNothing,
       );
-      expect(find.text('Remove from channel'), findsOneWidget);
+      expect(find.text('Remove from conversation'), findsOneWidget);
     });
   }
   for (final scenario in [
@@ -300,8 +411,8 @@ void main() {
             ? () => Future.error(Exception('offline'))
             : null,
       );
-      expect(find.text('Make channel admin'), findsNothing);
-      expect(find.text('Remove from channel'), findsNothing);
+      expect(find.text('Make conversation admin'), findsNothing);
+      expect(find.text('Remove from conversation'), findsNothing);
     });
   }
   testWidgets('role updates block duplicates and show rejection', (
@@ -313,9 +424,9 @@ void main() {
         ..pending = Completer<void>()
         ..fail = true;
       await _pump(tester, actions: actions);
-      await tester.tap(find.text('Make channel admin'));
+      await tester.tap(find.text('Make conversation admin'));
       await tester.pump();
-      final pending = find.bySemanticsLabel('Updating channel member');
+      final pending = find.bySemanticsLabel('Updating member');
       expect(pending, findsOneWidget);
       expect(
         tester
@@ -326,7 +437,10 @@ void main() {
         isTrue,
       );
       expect(find.bySemanticsLabel('Updating…'), findsNothing);
-      for (final label in ['Make channel admin', 'Remove from channel']) {
+      for (final label in [
+        'Make conversation admin',
+        'Remove from conversation',
+      ]) {
         expect(
           tester
               .getSemantics(find.text(label))
@@ -335,7 +449,7 @@ void main() {
           isFalse,
         );
       }
-      await tester.tap(find.text('Make channel admin'));
+      await tester.tap(find.text('Make conversation admin'));
       expect(actions.calls, ['test:alice:admin']);
       actions.pending!.complete();
       await tester.pumpAndSettle();
@@ -358,7 +472,7 @@ void main() {
       );
       expect(
         tester
-            .getSemantics(find.text('Make channel admin'))
+            .getSemantics(find.text('Make conversation admin'))
             .getSemanticsData()
             .hasAction(SemanticsAction.tap),
         isTrue,
@@ -372,13 +486,13 @@ void main() {
   ) async {
     final actions = _Actions()..fail = true;
     await _pump(tester, actions: actions);
-    await tester.tap(find.text('Remove from channel'));
+    await tester.tap(find.text('Remove from conversation'));
     await tester.pumpAndSettle();
     expect(actions.calls, isEmpty);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(actions.calls, isEmpty);
-    await tester.tap(find.text('Remove from channel'));
+    await tester.tap(find.text('Remove from conversation'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Remove'));
     await tester.pumpAndSettle();
@@ -398,7 +512,7 @@ void main() {
       actions: actions,
       load: () async => [_member('self', role), _member('alice', 'member')],
     );
-    await tester.tap(find.text('Remove from channel'));
+    await tester.tap(find.text('Remove from conversation'));
     await tester.pumpAndSettle();
     role = 'member';
     container.invalidate(channelMembersProvider('test'));

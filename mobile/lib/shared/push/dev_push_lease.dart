@@ -27,6 +27,12 @@ class BuzzPushLeaseDescriptor {
   final String hGrammar;
   final String executorKeyId;
   final String executorPubkey;
+
+  /// The key the relay signs its own events with, such as channel metadata
+  /// (NIP-11 `self`), or null when it advertises none. Unlike
+  /// [executorPubkey], which only signs push, this is the key a client
+  /// trusts for what the relay says.
+  final String? relayMetadataPubkey;
   final String transport;
   final int maxLeaseTtlSeconds;
   final int maxContentLength;
@@ -39,6 +45,7 @@ class BuzzPushLeaseDescriptor {
     this.hGrammar = 'uuid-v4-lowercase',
     required this.executorKeyId,
     required this.executorPubkey,
+    this.relayMetadataPubkey,
     required this.transport,
     required this.maxLeaseTtlSeconds,
     required this.maxContentLength,
@@ -198,6 +205,7 @@ class BuzzPushLeaseDescriptor {
       hGrammar: hGrammar,
       executorKeyId: currentKey['id'] as String,
       executorPubkey: currentKey['pubkey'] as String,
+      relayMetadataPubkey: _relaySelf(information['self']),
       transport: transport,
       maxLeaseTtlSeconds: maxLeaseTtl,
       maxContentLength: limitation['max_content_len'] as int,
@@ -556,6 +564,14 @@ String _lowercaseHex64(Object? value, {required String name}) {
   return text;
 }
 
+/// NIP-11 `self`, which a relay may leave out. A value that is not a key is
+/// treated as none, as the iOS descriptor does: a client that trusts no key
+/// shows no relay-signed names, and push itself is unaffected.
+String? _relaySelf(Object? value) =>
+    value is String && RegExp(_lowercaseHex64Pattern).hasMatch(value)
+    ? value
+    : null;
+
 String _nonEmptyString(Object? value, {required String name}) {
   if (value is! String || value.isEmpty) {
     throw FormatException('$name must be a non-empty string');
@@ -636,4 +652,38 @@ void _requireExactKeys(
   if (unexpected.isNotEmpty) {
     throw FormatException('$name contains unknown field ${unexpected.first}');
   }
+}
+
+/// What a kind-30350 lease the relay holds says: whether it is active, and its
+/// generation.
+typedef BuzzPushLeaseState = ({bool active, int generation});
+
+/// Decrypts a lease this member published, for reading back the relay's
+/// actual setting.
+BuzzPushLeaseState decryptBuzzPushLease({
+  required NostrEvent event,
+  required BuzzPushLeaseDescriptor descriptor,
+  required String nsec,
+}) {
+  final decoded = nostr.Nip19.decode(payload: nsec);
+  if (decoded.prefix != nostr.Nip19Prefix.nsec || decoded.data.length != 64) {
+    throw const FormatException('Signing key must be a 32-byte nsec');
+  }
+  if (event.kind != buzzPushLeaseKind ||
+      event.pubkey != derivePublicKeyHex(decoded.data)) {
+    throw const FormatException('Not a push lease by this member');
+  }
+  final plaintext = jsonDecode(
+    nip44Decrypt(
+      getConversationKey(decoded.data, descriptor.executorPubkey),
+      event.content,
+    ),
+  );
+  if (plaintext case {
+    'active': final bool active,
+    'generation': final int generation,
+  }) {
+    return (active: active, generation: generation);
+  }
+  throw const FormatException('Push lease plaintext is malformed');
 }

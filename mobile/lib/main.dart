@@ -1,3 +1,5 @@
+import 'package:path_provider/path_provider.dart';
+import 'features/channels/solo_queue_store.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -16,6 +18,7 @@ import 'shared/diagnostics/diagnostic_member_binding.dart';
 import 'shared/diagnostics/diagnostic_navigation_observer.dart';
 import 'shared/diagnostics/diagnostic_reporter.dart';
 import 'shared/diagnostics/diagnostic_startup.dart';
+import 'shared/push/android_push_wake.dart';
 import 'shared/push/push_bridge.dart';
 import 'shared/relay/media_disk_cache.dart';
 import 'shared/relay/relay_closed_policy.dart';
@@ -23,6 +26,11 @@ import 'shared/relay/relay_websocket.dart';
 import 'shared/theme/theme_provider.dart';
 
 void main() => runBuzzApp(const App());
+
+/// Started by the Android push handler in a background engine, without UI,
+/// to turn a push wake into notifications.
+@pragma('vm:entry-point')
+Future<void> androidPushWakeMain() => runAndroidPushWake();
 
 Future<void> runBuzzApp(Widget app) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,6 +54,7 @@ Future<void> _startApp(Widget app, DiagnosticReporter reporter) async {
   runApp(
     buildRootProviderScope(
       prefs: prefs,
+      queueDirectory: await getApplicationSupportDirectory(),
       mediaCacheRoot: _mediaCacheRoot,
       reporter: reporter,
       child: app,
@@ -67,6 +76,7 @@ Future<Directory?> _mediaCacheRoot() async {
 /// asserted rather than re-declared.
 ProviderScope buildRootProviderScope({
   required SharedPreferences prefs,
+  Directory? queueDirectory,
   required Widget child,
   Future<Directory?> Function()? mediaCacheRoot,
   DiagnosticReporter reporter = const NoopDiagnosticReporter(),
@@ -83,6 +93,10 @@ ProviderScope buildRootProviderScope({
     diagnosticReporterProvider.overrideWithValue(reporter),
     diagnosticScreenClassifierProvider.overrideWithValue(diagnosticScreenOf),
     savedPrefsProvider.overrideWithValue(prefs),
+    if (queueDirectory != null)
+      queueDatabasePath.overrideWithValue(
+        '${queueDirectory.path}/solo-follow-ups.sqlite',
+      ),
     if (mediaCacheRoot != null)
       mediaCacheRootProvider.overrideWith((ref) => mediaCacheRoot()),
     inviteJoinRecoveryProvider.overrideWith(

@@ -1,11 +1,17 @@
 import 'package:buzz/shared/read_state/thread_follows_format.dart';
 import 'package:buzz/features/channels/thread_follows/thread_follows_storage.dart';
 import 'package:buzz/shared/widgets/sheet_action_section.dart';
+import 'package:buzz/shared/widgets/ios_composition_layer.dart';
 import 'package:buzz/shared/widgets/app_list_card.dart';
 import 'dart:ui' as ui;
 import 'dart:convert';
 import 'dart:io';
+import 'package:buzz/shared/custom_emoji/custom_emoji.dart';
+import 'package:buzz/shared/custom_emoji/custom_emoji_provider.dart';
 import 'package:buzz/shared/emoji/emoji_data.dart';
+import 'package:buzz/shared/emoji/emoji_picker.dart';
+import 'package:buzz/shared/emoji/emoji_burst.dart';
+import 'package:buzz/shared/emoji/recent_emoji_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:buzz/shared/emoji/emoji_data_provider.dart';
 
@@ -27,6 +33,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -35,6 +42,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/thread_ids.dart';
 
+part 'message_actions_row_rebuild_tests.dart';
 part 'message_actions_scroll_journeys.dart';
 part 'message_actions_test_helpers.dart';
 
@@ -42,6 +50,7 @@ const _channelId = 'chan-1';
 
 void main() {
   _messageActionsScrollTests();
+  _messageActionsRowRebuildTests();
   testWidgets(
     'quick reactions show selection, label controls, and remove our reaction',
     (tester) async {
@@ -532,10 +541,16 @@ void main() {
         expect(find.byType(BottomSheet), findsOneWidget);
         expect(find.byType(SheetActionSection), findsNWidgets(3));
         expect(find.byType(AppListCard), findsNWidgets(3));
+        final nativeScrim = find.byWidgetPredicate(
+          (widget) => widget is IosCompositionLayer && widget.color != null,
+        );
+        expect(
+          nativeScrim,
+          platform == TargetPlatform.iOS ? findsOneWidget : findsNothing,
+        );
         expect(captures, 0);
         expect(harness.sourceHidden.value, isFalse);
         for (final label in [
-          'Mark unread',
           'Follow thread',
           'Copy text',
           'Edit message',
@@ -607,8 +622,26 @@ void main() {
       );
     });
 
+    testWidgets('own messages offer copy and reminder quick actions', (
+      tester,
+    ) async {
+      final message = _message(pubkey: 'self');
+      await _pumpMessageActionsPopover(
+        tester,
+        message: message,
+        prefs: await _mockPrefs(),
+        allMessages: [message],
+        reminderService: _stubReminderService(),
+      );
+      expect(find.text('Mark unread'), findsNothing);
+      expect(find.text('Mark read'), findsNothing);
+      expect(find.text('Reply'), findsNothing);
+      expect(find.text('Copy link'), findsOneWidget);
+      expect(find.text('Remind me'), findsOneWidget);
+    });
+
     testWidgets(
-      'places three quick action tiles between reactions and sections',
+      'places four quick action tiles between reactions and sections',
       (tester) async {
         final prefs = await _mockPrefs();
         await _pumpSheet(
@@ -625,6 +658,9 @@ void main() {
         final reply = tester.getCenter(find.text('Reply'));
         final link = tester.getCenter(find.text('Copy link'));
         final remind = tester.getCenter(find.text('Remind me'));
+        final mark = tester.getCenter(find.text('Mark unread'));
+        expect(mark.dx, lessThan(reply.dx));
+        expect(mark.dy, reply.dy);
         expect(reply.dy, link.dy);
         expect(link.dy, remind.dy);
         expect(reply.dx, lessThan(link.dx));
@@ -639,7 +675,12 @@ void main() {
           remind.dy,
           lessThan(tester.getTopLeft(find.byType(SheetActionSection).first).dy),
         );
-        for (final label in ['Reply', 'Copy link', 'Remind me']) {
+        for (final label in [
+          'Mark unread',
+          'Reply',
+          'Copy link',
+          'Remind me',
+        ]) {
           expect(
             find.ancestor(
               of: find.text(label),
@@ -951,6 +992,28 @@ void main() {
         prefs: prefs,
       );
 
+      final follow = find.text('Follow thread');
+      final rowStyle = DefaultTextStyle.of(tester.element(follow)).style;
+      final quickStyle = tester.widget<Text>(find.text('Copy link')).style!;
+      expect(rowStyle.fontSize, 16);
+      expect(rowStyle.height, 21 / 16);
+      expect(quickStyle.fontSize, 14);
+      expect(quickStyle.height, 17.5 / 14);
+      expect(rowStyle.color, tester.element(follow).colors.onSurface);
+      expect(rowStyle.fontWeight, FontWeight.w400);
+      expect(quickStyle.fontWeight, FontWeight.w500);
+      for (final style in [rowStyle, quickStyle]) {
+        expect(style.letterSpacing, messageBodyTextStyle.letterSpacing);
+      }
+      final tile = find.ancestor(of: follow, matching: find.byType(ListTile));
+      final icon = find.descendant(of: tile, matching: find.byType(Icon));
+      final left = tester.getTopLeft(tile).dx;
+      expect(tester.getCenter(icon).dx - left, Grid.xs + Grid.md / 2);
+      expect(tester.getTopLeft(follow).dx - left, Grid.xs + Grid.md + Grid.xs);
+      expect(
+        tester.getTopLeft(find.text('Copy text')).dx,
+        tester.getTopLeft(follow).dx,
+      );
       await tester.tap(find.text('Follow thread'));
       await tester.pumpAndSettle();
 

@@ -61,7 +61,6 @@ class _Channels extends ChannelsNotifier {
           rootId: 'root',
           highPriority: false,
           countsTowardBadge: true,
-          countsTowardAppBadge: false,
         ),
       },
   };
@@ -185,7 +184,7 @@ void main() {
         );
         expect(
           tester.widget<Text>(find.text('Project')).style?.color,
-          dark ? const Color(0xFFC7C7C7) : const Color(0xFF525252),
+          Theme.of(tester.element(find.text('Project'))).colorScheme.onSurface,
         );
         expect(find.bySemanticsLabel('Project, unread'), findsNothing);
         typing.show([const TypingEntry(pubkey: 'human', expiresAtMs: 999999)]);

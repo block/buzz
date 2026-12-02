@@ -101,6 +101,24 @@ void main() {
     expect(legacy.hGrammar, 'uuid-v4-lowercase');
   });
 
+  test('reads the key the relay signs its own events with', () {
+    final self = 'd' * 64;
+    BuzzPushLeaseDescriptor parse(Object? value, {bool omit = false}) {
+      final information = _descriptorJson(relay.public);
+      if (!omit) information['self'] = value;
+      return BuzzPushLeaseDescriptor.fromRelayInformation(information);
+    }
+
+    expect(parse(self).relayMetadataPubkey, self);
+    // Push works without it, and a value that is not a key is no key.
+    expect(parse(null, omit: true).relayMetadataPubkey, isNull);
+    expect(parse(self.toUpperCase()).relayMetadataPubkey, isNull);
+    expect(parse('short').relayMetadataPubkey, isNull);
+    expect(parse(7).relayMetadataPubkey, isNull);
+    // It is not the push key.
+    expect(parse(self).executorPubkey, relay.public);
+  });
+
   test('legacy capability does not enable Buzz push', () {
     final information = _descriptorJson(relay.public);
     information['supported_extensions'] = ['nip-pl'];
@@ -390,6 +408,40 @@ void main() {
       submitted!['content'] as String,
     );
     expect(jsonDecode(plaintext), jsonDecode(publication.plaintext));
+
+    // The member can read back what the relay holds for its lease, and only
+    // its own lease.
+    NostrEvent stored({required String pubkey, int kind = buzzPushLeaseKind}) =>
+        NostrEvent(
+          id: 'e' * 64,
+          pubkey: pubkey,
+          createdAt: 0,
+          kind: kind,
+          tags: const [],
+          content: submitted!['content'] as String,
+          sig: '',
+        );
+    expect(
+      decryptBuzzPushLease(
+        event: stored(pubkey: signer.public),
+        descriptor: descriptor,
+        nsec: signer.nsec,
+      ),
+      (active: false, generation: 3),
+    );
+    for (final forged in [
+      stored(pubkey: relay.public),
+      stored(pubkey: signer.public, kind: 1),
+    ]) {
+      expect(
+        () => decryptBuzzPushLease(
+          event: forged,
+          descriptor: descriptor,
+          nsec: signer.nsec,
+        ),
+        throwsFormatException,
+      );
+    }
   });
 
   group('NIP-11 forward compatibility', () {

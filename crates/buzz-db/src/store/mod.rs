@@ -50,6 +50,8 @@ mod event_floor_postgres_tests;
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
 pub mod git_repo;
+/// Channels missing their relay-signed discovery events (kinds 39000–39002).
+pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
 /// Compact viewer membership projections.
@@ -84,6 +86,12 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// Queuing events stored before the search index existed.
+pub mod search_backfill;
+/// The durable queue between event admission and the search index.
+pub mod search_outbox;
+#[cfg(test)]
+mod search_outbox_postgres_tests;
 /// Durable completed snapshots from the isolated media-storage worker.
 pub mod storage_accounting;
 /// Thread metadata persistence.
