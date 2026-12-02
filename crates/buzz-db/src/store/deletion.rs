@@ -4,6 +4,9 @@
 //! retries, tombstoning, and logical verification. CLI claim-loop policy and
 //! external storage adapters live above it; they never implement state changes.
 
+mod media_uploads;
+pub use media_uploads::MediaUploadActivity;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
@@ -36,10 +39,12 @@ pub const OWNER_DELETION_ACKNOWLEDGEMENT_VERSION: i32 = 1;
 /// destructive deletion.
 ///
 /// [`crate::migration::run_migrations`] holds the exclusive session lock for
-/// its entire run; destructive catalog validation, purge, and final logical
-/// verification hold the shared transaction-scoped counterpart. Exact catalog
-/// equality is therefore stable for the whole destructive interval, not just
-/// the instant it is checked. The value is arbitrary (ASCII `buzzdel1`) but
+/// its entire run; destructive catalog validation, each purge batch, the
+/// tombstone, and final logical verification hold the shared
+/// transaction-scoped counterpart and revalidate the catalog under it. Exact
+/// catalog equality is therefore stable for each destructive transaction, not
+/// just the instant it is checked, and a migration between purge batches is
+/// caught before the tombstone. The value is arbitrary (ASCII `buzzdel1`) but
 /// permanently stable: changing it silently drops the exclusion contract
 /// against replicas still holding the old key during a rolling deploy.
 pub const SCHEMA_DESTRUCTION_LOCK_KEY: i64 = 0x62757a7a64656c31;
@@ -67,27 +72,34 @@ pub const CONTROL_PLANE_TABLES: &[&str] = &[
 /// Operator-global staff enforcement tables that still hold one community's
 /// rows, keyed by `report_community_id` instead of `community_id`.
 ///
-/// Each entry is `(table, row source)`; the row source binds the community as
-/// `$1` and is prefixed with `DELETE`, `SELECT count(*)`, or `SELECT EXISTS`.
-/// Rows go child before parent: outbox rows before their actions, and both
-/// before `moderation_reports`.
+/// Each entry is `(table, predicate)`; the predicate binds the community as
+/// `$1`. Rows go child before parent: outbox rows before their actions, and
+/// both before `moderation_reports`.
 pub const RELAY_ADMIN_TABLES: &[(&str, &str)] = &[
     (
         "relay_admin_outbox",
-        "FROM relay_admin_outbox WHERE action_id IN \
-         (SELECT id FROM relay_admin_actions WHERE report_community_id = $1)",
+        "action_id IN (SELECT id FROM relay_admin_actions WHERE report_community_id = $1)",
     ),
-    (
-        "relay_admin_actions",
-        "FROM relay_admin_actions WHERE report_community_id = $1",
-    ),
+    ("relay_admin_actions", "report_community_id = $1"),
 ];
+
+/// Most rows one PostgreSQL purge transaction deletes or updates.
+///
+/// Bounds each purge transaction's runtime, lock hold, and WAL burst, so the
+/// purge runs under the writer statement timeout and a migration waits for at
+/// most one batch.
+pub const PURGE_BATCH_ROWS: i64 = 5_000;
 
 /// Expected community-scoped tables purged by V1.
 ///
-/// Catalog inventory compares the live database against this exact set before
-/// approval and again before PostgreSQL purge. A new tenant table therefore
-/// blocks deletion until this manifest is intentionally updated.
+/// Deletion requires every table here to exist. It skips a live table with a
+/// `community_id` column that no list names: schema ships before the code
+/// that writes it, and migrations may not write rows or add triggers
+/// (docs/database.md Rules 1 and 3, both linted), so that table has no rows
+/// yet. The exact check,
+/// [`DeletionStore::validate_catalog`], runs in CI against the fully migrated
+/// schema, so a migration that adds a tenant table must add it here and to
+/// [`PURGE_SCOPED_TABLES`], or to [`EXCLUDED_SCOPED_TABLES`], in the same PR.
 /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] are accepted present
 /// or absent and are not listed here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
@@ -141,8 +153,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
 ///
 /// The list is separate from [`PENDING_SCOPED_TABLES`] because the two
 /// lifecycles differ: a pending table is absent now and may appear after an
-/// approval ([`APPROVAL_FORWARD_TABLES`]), while a retiring table is live now
-/// and may vanish after one. They are purged ahead of [`PURGE_SCOPED_TABLES`],
+/// approval, while a retiring table is live now and may vanish after one. They are purged ahead of [`PURGE_SCOPED_TABLES`],
 /// which satisfies the foreign key from `subscriptions` to `users`;
 /// `delivery_log` has no foreign key to another tenant table. Once the
 /// migration that drops a table has shipped everywhere and its approvals have
@@ -152,37 +163,19 @@ pub const RETIRING_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 /// Tenant tables that a later release's expand migration adds.
 ///
 /// The catalog accepts each one present or absent; when present, the purge
-/// deletes its rows and verification proves it empty. Listing a table here in
-/// a release deployed before its migration keeps community deletion working
-/// before and after the migration, in a mixed fleet, and after a rollback to
-/// this release. The release that ships the table moves it to
-/// [`EXPECTED_SCOPED_TABLES`] and [`PURGE_SCOPED_TABLES`]. These tables have
-/// no foreign keys, so purge order does not matter.
+/// deletes its rows and verification proves it empty. Listing a table here is
+/// optional: deletion skips a table no list names, so nothing has to ship
+/// before a migration adds one. List a table here in a release deployed
+/// before its migration when that release must also delete the table's rows,
+/// for example as a rollback target after a newer release has written them.
+/// The release that ships the table moves it to [`EXPECTED_SCOPED_TABLES`]
+/// and [`PURGE_SCOPED_TABLES`]. These tables have no foreign keys, so purge
+/// order does not matter.
 pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "channel_heads",
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
-    "thread_heads",
-];
-
-/// Tenant tables an expand migration may add between a deletion's approval
-/// and its execution.
-///
-/// An approved catalog is otherwise exact: the executor rejects a frozen table
-/// that is gone and any table added after approval that is not listed here
-/// (`validate_approved_schema` in `buzz-deletion`). Each entry must be one
-/// this release purges and verifies, in [`EXPECTED_SCOPED_TABLES`] or
-/// [`PENDING_SCOPED_TABLES`]. A table stays here after it moves out of
-/// `PENDING_SCOPED_TABLES`, so a request approved before its migration still
-/// runs on the release that requires it.
-pub const APPROVAL_FORWARD_TABLES: &[&str] = &[
-    "channel_heads",
-    "identity_retirement_actions",
-    "identity_retirement_holds",
-    "identity_retirement_workflows",
-    "search_backfill",
-    "search_outbox",
     "thread_heads",
 ];
 
@@ -196,6 +189,23 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
     "product_feedback",
     "rate_limit_violations",
     "operator_listener_outbox",
+];
+
+/// Operator-global tables that the purge keeps, each with the column that
+/// names the source community and the `SET` clause that clears it. The clause
+/// is a literal so the event-floor source scan
+/// (`tests/observability_source.rs`) can read the column it assigns.
+const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
+    (
+        "product_feedback",
+        "community_id",
+        "SET community_id = NULL",
+    ),
+    (
+        "rate_limit_violations",
+        "community_id",
+        "SET community_id = NULL",
+    ),
 ];
 
 /// Tables the PostgreSQL purge deletes from, child before parent. No foreign
@@ -920,6 +930,18 @@ impl DeletionStore {
         .unwrap_or(false)
     }
 
+    /// Whether an indexing relay has ever maintained a search index against
+    /// this database.
+    pub async fn search_index_maintained(&self) -> Result<bool> {
+        crate::search_outbox::is_index_maintained(&self.pool).await
+    }
+
+    /// Take the next monotonic external version for OpenSearch document
+    /// deletes during community purge.
+    pub async fn next_search_index_version(&self) -> Result<i64> {
+        crate::search_outbox::next_index_version(&self.pool).await
+    }
+
     /// Persist a request. Only active non-tombstone communities may be submitted.
     ///
     /// `requested_by` is recorded on a new row and is also the convergence key
@@ -1311,17 +1333,31 @@ impl DeletionStore {
             )));
         }
 
+        let upload_columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_attribute
+             WHERE attrelid = 'public.community_serving_write_leases'::regclass
+               AND attname = 'actor_pubkey'
+               AND atttypid = 'bytea'::regtype AND NOT attisdropped",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if upload_columns != 1 {
+            return Err(DbError::DeletionSafety(
+                "upload attribution column missing or incompatible; apply migration 0111".into(),
+            ));
+        }
+
         // The five single-table guards and the deletion lock key are
         // application-owned, so serving needs no trigger or SQL function.
         Ok(())
     }
 
-    /// Validate the exact live scoped-table catalog for destruction.
+    /// Validate that the live scoped-table catalog matches this binary exactly.
     ///
-    /// Exact table equality rejects unknown tenant data even
-    /// while unrelated SQLx migrations continue to advance. This pool-based
-    /// check is an early rejection only; destructive transactions revalidate
-    /// on their own connection under [`SCHEMA_DESTRUCTION_LOCK_KEY`].
+    /// This is the coverage check: run against the fully migrated schema, it
+    /// fails when a migration adds a table with a `community_id` column that
+    /// the deletion lists do not name. Deletion itself does not require
+    /// this; it skips unlisted tables (see `deletion_catalog_on`).
     pub async fn validate_catalog(&self) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         validate_catalog_on(&mut conn).await
@@ -1333,16 +1369,40 @@ impl DeletionStore {
     /// operator approval to the target's visible PostgreSQL footprint, but the
     /// executor still revalidates the structural catalog and proves zero rows
     /// after purge rather than requiring these live counts to remain unchanged.
+    /// Tables no deletion list names are left out of the manifest, so an
+    /// approval binds only tables this binary purges.
     pub async fn inventory_schema(&self, community: CommunityId) -> Result<SchemaManifest> {
-        self.validate_catalog().await?;
-        let live_tables = self.live_scoped_tables().await?;
+        self.inventory_schema_for(community, None).await
+    }
+
+    /// [`Self::inventory_schema`] for a known deletion request, so a skip
+    /// warning names the request as well as the community.
+    pub async fn inventory_request_schema(
+        &self,
+        request: &DeletionRequest,
+    ) -> Result<SchemaManifest> {
+        self.inventory_schema_for(request.community_id, Some(request.id))
+            .await
+    }
+
+    async fn inventory_schema_for(
+        &self,
+        community: CommunityId,
+        request: Option<Uuid>,
+    ) -> Result<SchemaManifest> {
+        let live_tables = {
+            let mut conn = self.pool.acquire().await?;
+            deletion_catalog_on(&mut conn, "inventory", request, community)
+                .await?
+                .known
+        };
         let mut row_counts = BTreeMap::new();
         for table in &live_tables {
             let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE community_id = $1");
             row_counts.insert(table.clone(), self.count_tenant_rows(sql, community).await?);
         }
-        for (table, rows) in RELAY_ADMIN_TABLES {
-            let sql = format!("SELECT count(*)::BIGINT {rows}");
+        for (table, predicate) in RELAY_ADMIN_TABLES {
+            let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE {predicate}");
             row_counts.insert(
                 (*table).to_owned(),
                 self.count_tenant_rows(sql, community).await?,
@@ -1775,7 +1835,9 @@ impl DeletionStore {
             return Ok(None);
         };
         let candidate = row_to_request(candidate_row)?;
-        if let Err(error) = validate_catalog_on(&mut tx).await {
+        if let Err(error) =
+            deletion_catalog_on(&mut tx, "claim", Some(candidate.id), candidate.community_id).await
+        {
             let message = bound_text(&error.to_string(), 4096);
             sqlx::query(
                 r#"INSERT INTO community_deletion_checkpoints
@@ -1802,6 +1864,17 @@ impl DeletionStore {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            // The drain run still exits 0 and prints nothing for this
+            // request, so this line is what operators and monitors see.
+            // It follows the commit so it never reports a block that
+            // rolled back.
+            tracing::warn!(
+                request_id = %candidate.id,
+                community_id = %candidate.community_id,
+                stage = %candidate.stage,
+                blocked_reason = %message,
+                "community deletion request blocked at claim"
+            );
             return Ok(None);
         }
         let row = sqlx::query(
@@ -2335,81 +2408,147 @@ impl DeletionStore {
         .await
     }
 
-    /// Purge every scoped PostgreSQL table, preserve the community tombstone, and
-    /// move bindings_removed → postgres_purged in one transaction.
+    /// Purge every scoped PostgreSQL table in bounded batches, then write the
+    /// community tombstone and move bindings_removed → postgres_purged.
+    ///
+    /// The attempt first checks the catalog once and logs the unlisted tables
+    /// it skips (see `deletion_catalog_on`). Each batch is its own transaction
+    /// under the normal writer statement timeout. It takes the shared
+    /// schema/destruction lock, checks the catalog against that first check
+    /// (see `purge_catalog_on`), verifies the lease and fence, then picks and
+    /// changes at most
+    /// [`PURGE_BATCH_ROWS`] rows, walking the primary key where it can (see
+    /// `purge_in_batches`). Just before it commits, it locks the request
+    /// row and verifies the lease again, so a batch whose executor lost the
+    /// lease rolls back. A migration therefore waits for one batch, not for
+    /// the whole tenant, and no transaction grows with the tenant.
+    ///
+    /// The final transaction checks the catalog the same way under the same
+    /// lock, locks the community lifecycle row, and checks that no provenance
+    /// row names the community, then writes the tombstone. A scoped table a
+    /// migration added mid-purge, or a feedback row committed before that
+    /// check, fails the attempt. The next attempt purges the feedback row and
+    /// skips the new table if this release does not list it.
+    ///
+    /// Committed batches stay committed. A failed or interrupted attempt
+    /// resumes at the same stage, and the scoped predicates find only the
+    /// rows that remain. Each batch adds its rows to its table's checkpoint,
+    /// and the returned counts come from those `purge:<table>` checkpoints,
+    /// so they cover every attempt.
     pub async fn purge_postgres(&self, token: &LeaseToken) -> Result<BTreeMap<String, u64>> {
+        self.purge_postgres_in_batches(token, PURGE_BATCH_ROWS)
+            .await
+    }
+
+    async fn purge_postgres_in_batches(
+        &self,
+        token: &LeaseToken,
+        batch_rows: i64,
+    ) -> Result<BTreeMap<String, u64>> {
         let generation = require_fence_generation(token)?;
-        let mut tx = self.pool.begin().await?;
-        lift_statement_timeout(&mut tx).await?;
-        // Revalidate the exact catalog inside the purge transaction under the
-        // shared schema/destruction lock. Migrations hold the exclusive
-        // counterpart for their entire run, so no migration can commit a new
-        // scoped table between this validation and the purge commit.
-        lock_schema_destruction_shared(&mut tx).await?;
-        validate_catalog_on(&mut tx).await?;
-        verify_lease_and_fence(&mut tx, token, DeletionStage::BindingsRemoved, generation).await?;
-        set_executor_gucs(&mut tx, token.community_id, generation).await?;
+        // One check and one warning per attempt; each batch checks against it.
+        let skipped = {
+            let mut tx = self.pool.begin().await?;
+            lock_schema_destruction_shared(&mut tx).await?;
+            let drift =
+                deletion_catalog_on(&mut tx, "purge", Some(token.request_id), token.community_id)
+                    .await?;
+            tx.commit().await?;
+            drift.unknown
+        };
 
         // Preserve deployment-global operator evidence while severing tenant provenance.
-        for table in ["product_feedback", "rate_limit_violations"] {
-            let sql = format!("UPDATE {table} SET community_id = NULL WHERE community_id = $1");
-            let affected = sqlx::query(AssertSqlSafe(sql))
-                .bind(token.community_id.as_uuid())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            checkpoint_completed_tx(
-                &mut tx,
-                token,
-                DeletionStage::BindingsRemoved,
-                &format!("clear_provenance:{table}"),
-                serde_json::json!({"rows": affected}),
-            )
-            .await?;
+        for (table, column, clear) in PROVENANCE_TABLES {
+            let unit = PurgeUnit {
+                action: PurgeAction::ClearProvenance { clear },
+                table,
+                predicate: format!("{column} = $1"),
+                optional: false,
+                // Feedback is written without the fence.
+                lock_rows: true,
+                checkpoint: format!("clear_provenance:{table}"),
+            };
+            self.purge_in_batches(token, generation, &skipped, &unit, batch_rows)
+                .await?;
         }
 
-        let mut deleted = BTreeMap::new();
+        let optional = {
+            let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
+            let optional = live_optional_tables_on(&mut tx).await?;
+            tx.commit().await?;
+            optional
+        };
         // Staff enforcement rows are operator-global, so the scoped loop never
-        // sees them. They go before moderation_reports (child before parent).
-        for (table, rows) in RELAY_ADMIN_TABLES {
-            let sql = format!("DELETE {rows}");
-            let affected = sqlx::query(AssertSqlSafe(sql))
-                .bind(token.community_id.as_uuid())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            deleted.insert((*table).to_owned(), affected);
-            checkpoint_completed_tx(
-                &mut tx,
-                token,
-                DeletionStage::BindingsRemoved,
-                &format!("purge:{table}"),
-                serde_json::json!({"rows": affected}),
+        // sees them. They go before moderation_reports (child before parent),
+        // and the scoped tables go child before parent (see PURGE_SCOPED_TABLES).
+        // Relay-admin rows are operator-global and outside the fence, so
+        // those batches lock the rows they pick. The fence stops serving
+        // writes to the scoped tables, so their batches do not.
+        let units = RELAY_ADMIN_TABLES
+            .iter()
+            .map(|(table, predicate)| (*table, *predicate, false, true))
+            .chain(
+                optional
+                    .iter()
+                    .map(|table| (*table, "community_id = $1", true, false)),
             )
-            .await?;
-        }
-        // Child before parent, not alphabetical (see PURGE_SCOPED_TABLES). A
-        // later unit can observe zero rows; each scoped WHERE stays idempotent.
-        let optional = live_optional_tables_on(&mut tx).await?;
-        for table in optional.iter().chain(PURGE_SCOPED_TABLES) {
-            let sql = format!("DELETE FROM {table} WHERE community_id = $1");
-            let affected = sqlx::query(AssertSqlSafe(sql))
-                .bind(token.community_id.as_uuid())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            deleted.insert((*table).to_owned(), affected);
-            checkpoint_completed_tx(
-                &mut tx,
-                token,
-                DeletionStage::BindingsRemoved,
-                &format!("purge:{table}"),
-                serde_json::json!({"rows": affected}),
-            )
-            .await?;
+            .chain(
+                PURGE_SCOPED_TABLES
+                    .iter()
+                    .map(|table| (*table, "community_id = $1", false, false)),
+            );
+        for (table, predicate, optional, lock_rows) in units {
+            let unit = PurgeUnit {
+                action: PurgeAction::Delete,
+                table,
+                predicate: predicate.to_owned(),
+                optional,
+                lock_rows,
+                checkpoint: format!("purge:{table}"),
+            };
+            self.purge_in_batches(token, generation, &skipped, &unit, batch_rows)
+                .await?;
         }
 
+        let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
         let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
+        // Feedback is recorded without the fence, so a row can name the
+        // community after its unit finished. Logical verification skips the
+        // provenance tables, so check them here and let the retry clear it.
+        // The check runs after the lifecycle lock, so it sees a writer that
+        // locked the community before this transaction did. A writer that
+        // locks it later commits after the tombstone; this check cannot see
+        // that one.
+        for (table, column, _) in PROVENANCE_TABLES {
+            let linked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = $1)"
+            )))
+            .bind(token.community_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            if linked {
+                return Err(DbError::InvalidData(format!(
+                    "{table} still names community {} after its purge",
+                    token.community_id
+                )));
+            }
+        }
+        // The scans above can outlast the lease.
+        lock_lease_for_commit(&mut tx, token, generation).await?;
+        // Every attempt's rows, including a table a migration has since dropped.
+        let deleted: BTreeMap<String, u64> = sqlx::query_as::<_, (String, i64)>(
+            "SELECT substr(unit_key, length('purge:') + 1), \
+                    COALESCE((detail->>'rows')::bigint, 0) \
+             FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND stage = $2 AND unit_key LIKE 'purge:%'",
+        )
+        .bind(token.request_id)
+        .bind(DeletionStage::BindingsRemoved.to_string())
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(table, rows)| (table, u64::try_from(rows).unwrap_or(0)))
+        .collect();
         transition_community(
             &mut tx,
             token.community_id,
@@ -2435,6 +2574,143 @@ impl DeletionStore {
         .await?;
         tx.commit().await?;
         Ok(deleted)
+    }
+
+    /// Open one purge transaction: shared schema/destruction lock, catalog
+    /// checked against the attempt's `skipped` tables, live lease and fence,
+    /// and the executor GUCs.
+    async fn begin_purge_batch(
+        &self,
+        token: &LeaseToken,
+        generation: i64,
+        skipped: &[String],
+    ) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        lock_schema_destruction_shared(&mut tx).await?;
+        purge_catalog_on(&mut tx, skipped).await?;
+        verify_lease_and_fence(&mut tx, token, DeletionStage::BindingsRemoved, generation).await?;
+        set_executor_gucs(&mut tx, token.community_id, generation).await?;
+        Ok(tx)
+    }
+
+    /// Apply `unit` to every matching row, at most `batch_rows` rows per
+    /// transaction.
+    ///
+    /// When the table's primary key starts with `community_id`, batches walk
+    /// the rest of that key in order: each one starts after the last key the
+    /// previous batch changed, so no batch rereads the index entries of rows
+    /// already deleted. A plain sweep then picks any row the walk missed, so
+    /// the unit ends only when a plain pick finds fewer than `batch_rows`
+    /// rows. Other tables use the plain pick for every batch.
+    ///
+    /// Each batch picks row versions through the parent table, so a
+    /// partitioned table works like a plain one, then changes them in their
+    /// own partition by `ctid` (see [`change_picked_rows`]). A unit with
+    /// `lock_rows` locks what it picks; `FOR UPDATE` follows a row a
+    /// concurrent write replaced to its newest version and holds it. Each
+    /// batch adds its rows to the unit's checkpoint, and a batch that changed
+    /// rows resets the request's retry streak. The unit is done, and its
+    /// checkpoint completed, when the sweep finishes or an optional table is
+    /// gone.
+    async fn purge_in_batches(
+        &self,
+        token: &LeaseToken,
+        generation: i64,
+        skipped: &[String],
+        unit: &PurgeUnit<'_>,
+        batch_rows: i64,
+    ) -> Result<()> {
+        let PurgeUnit {
+            action,
+            table,
+            predicate,
+            optional,
+            lock_rows,
+            checkpoint,
+        } = unit;
+        let keys = purge_key_columns(&self.pool, table).await?;
+        let sweep = purge_pick_sql(table, predicate, None, false, *lock_rows);
+        let walk = keys.as_deref().map(|keys| {
+            (
+                purge_pick_sql(table, predicate, Some(keys), false, *lock_rows),
+                purge_pick_sql(table, predicate, Some(keys), true, *lock_rows),
+            )
+        });
+        // `Some(cursor)` while walking the key; `None` once sweeping.
+        let mut walking = walk.as_ref().map(|_| None::<serde_json::Value>);
+        let limit = usize::try_from(batch_rows).unwrap_or(0);
+        loop {
+            let started = std::time::Instant::now();
+            let mut tx = self.begin_purge_batch(token, generation, skipped).await?;
+            // A contract migration may drop a retiring table between batches.
+            let present = !optional
+                || sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(format!("public.{table}"))
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let mut picked = 0_usize;
+            let mut changed = 0_u64;
+            let mut last_key = None;
+            if present {
+                let (sql, cursor) = match (&walking, &walk) {
+                    (Some(None), Some((first, _))) => (first, None),
+                    (Some(Some(cursor)), Some((_, next))) => (next, Some(cursor)),
+                    _ => (&sweep, None),
+                };
+                let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
+                    AssertSqlSafe(sql.clone()),
+                )
+                .bind(token.community_id.as_uuid())
+                .bind(batch_rows);
+                if let Some(cursor) = cursor {
+                    query = query.bind(cursor);
+                }
+                let rows = query.fetch_all(&mut *tx).await?;
+                picked = rows.len();
+                let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (relation, ctid, key) in rows {
+                    by_relation.entry(relation).or_default().push(ctid);
+                    last_key = key;
+                }
+                for (relation, ctids) in by_relation {
+                    changed += change_picked_rows(
+                        &mut tx,
+                        *action,
+                        &relation,
+                        predicate,
+                        token.community_id.as_uuid(),
+                        ctids,
+                    )
+                    .await?;
+                }
+            }
+            let full = picked >= limit;
+            let done = !present || (walking.is_none() && !full);
+            lock_lease_for_commit(&mut tx, token, generation).await?;
+            if changed > 0 {
+                reset_retry_streak_tx(&mut tx, token).await?;
+            }
+            checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
+            tx.commit().await?;
+            tracing::info!(
+                request_id = %token.request_id,
+                table = %table,
+                rows = changed,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                sweep = walking.is_none(),
+                "community deletion purge batch committed"
+            );
+            if done {
+                return Ok(());
+            }
+            if let Some(cursor) = walking.as_mut() {
+                if full {
+                    *cursor = last_key;
+                } else {
+                    walking = None;
+                }
+            }
+        }
     }
 
     /// Mark cache purge after Redis adapter verification.
@@ -2466,10 +2742,15 @@ impl DeletionStore {
         lift_statement_timeout(&mut tx).await?;
         // The absence proof is only as strong as the surface it iterates:
         // validate the live catalog under the shared schema/destruction lock
-        // so a scoped table committed after the purge fails this stage closed
-        // instead of silently escaping verification.
+        // so a listed table dropped after the purge fails this stage closed.
         lock_schema_destruction_shared(&mut tx).await?;
-        validate_catalog_on(&mut tx).await?;
+        deletion_catalog_on(
+            &mut tx,
+            "verify",
+            Some(token.request_id),
+            token.community_id,
+        )
+        .await?;
         verify_lease_and_fence(&mut tx, token, DeletionStage::CachePurged, generation).await?;
         let tombstone: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM communities WHERE id = $1 \
@@ -2490,12 +2771,9 @@ impl DeletionStore {
         let scoped = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(&optional)
-            .map(|table| (*table, format!("FROM {table} WHERE community_id = $1")));
-        let relay_admin = RELAY_ADMIN_TABLES
-            .iter()
-            .map(|(table, rows)| (*table, (*rows).to_owned()));
-        for (table, rows) in scoped.chain(relay_admin) {
-            let sql = format!("SELECT EXISTS(SELECT 1 {rows} LIMIT 1)");
+            .map(|table| (*table, "community_id = $1"));
+        for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
+            let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate} LIMIT 1)");
             let remains: bool = sqlx::query_scalar(AssertSqlSafe(sql))
                 .bind(token.community_id.as_uuid())
                 .fetch_one(&mut *tx)
@@ -2595,7 +2873,8 @@ impl DeletionStore {
     /// Persist a retryable unit failure and release the claim.
     ///
     /// The eighth consecutive failure at the same stage becomes a durable
-    /// block. A successful stage transition clears the streak; an operator may
+    /// block. A successful stage transition, or a purge batch that changed
+    /// rows, clears the streak; an operator may
     /// use [`Self::unblock`] after remediating an exhausted dependency failure.
     pub async fn record_retry(
         &self,
@@ -3128,6 +3407,24 @@ impl DeletionStore {
         owner: &str,
         lease_duration: Duration,
     ) -> Result<ServingWriteLease> {
+        self.acquire_attributed_serving_write_lease(
+            community,
+            operation,
+            owner,
+            lease_duration,
+            None,
+        )
+        .await
+    }
+
+    async fn acquire_attributed_serving_write_lease(
+        &self,
+        community: CommunityId,
+        operation: &str,
+        owner: &str,
+        lease_duration: Duration,
+        actor: Option<&[u8]>,
+    ) -> Result<ServingWriteLease> {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
@@ -3137,9 +3434,9 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until) \
+             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
-                    now() + make_interval(secs => $4) \
+                    now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
@@ -3148,6 +3445,7 @@ impl DeletionStore {
             .bind(operation)
             .bind(owner)
             .bind(lease_seconds)
+            .bind(actor)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -3357,11 +3655,6 @@ impl DeletionStore {
         checkpoint_completed_tx(&mut tx, token, from, unit_key, detail).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    async fn live_scoped_tables(&self) -> Result<BTreeSet<String>> {
-        let mut conn = self.pool.acquire().await?;
-        live_scoped_tables_on(&mut conn).await
     }
 }
 
@@ -3618,39 +3911,113 @@ async fn lock_schema_destruction_shared(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
+/// Live scoped tables compared with this binary's catalog.
+struct CatalogDrift {
+    /// Live tables this binary purges: [`EXPECTED_SCOPED_TABLES`] plus the
+    /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
+    known: BTreeSet<String>,
+    /// [`EXPECTED_SCOPED_TABLES`] that do not exist.
+    missing: Vec<String>,
+    /// Live tables with a `community_id` column that this binary does not list.
+    unknown: Vec<String>,
+}
+
+impl CatalogDrift {
+    fn error(&self) -> DbError {
+        DbError::DeletionSafety(format!(
+            "community deletion catalog drift (missing={}, unknown={})",
+            self.missing.join(","),
+            self.unknown.join(",")
+        ))
+    }
+}
+
+async fn catalog_drift_on(conn: &mut PgConnection) -> Result<CatalogDrift> {
+    let live = live_scoped_tables_on(conn).await?;
+    let missing = EXPECTED_SCOPED_TABLES
+        .iter()
+        .filter(|table| !live.contains(**table))
+        .map(|table| (*table).to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (known, unknown): (BTreeSet<String>, BTreeSet<String>) =
+        live.into_iter().partition(|table| {
+            EXPECTED_SCOPED_TABLES
+                .iter()
+                .chain(PENDING_SCOPED_TABLES)
+                .chain(RETIRING_SCOPED_TABLES)
+                .any(|listed| listed == table)
+        });
+    Ok(CatalogDrift {
+        known,
+        missing,
+        unknown: unknown.into_iter().collect(),
+    })
+}
+
 /// Connection-bound form of [`DeletionStore::validate_catalog`].
+async fn validate_catalog_on(conn: &mut PgConnection) -> Result<()> {
+    let drift = catalog_drift_on(conn).await?;
+    if drift.missing.is_empty() && drift.unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(drift.error())
+    }
+}
+
+/// Validate the live catalog for deletion and log the tables it skips.
+///
+/// Every [`EXPECTED_SCOPED_TABLES`] entry must exist, because the purge and
+/// the absence proof query each one. A live table that no list names does not
+/// block deletion: schema changes ship before the code that writes them, so
+/// such a table has no rows yet. CI enforces that premise: migrations may not
+/// add triggers (docs/database.md Rule 1) or write rows (Rule 3), so only
+/// application code fills a new table. Coverage is enforced before merge too:
+/// [`DeletionStore::validate_catalog`] stays exact, and
+/// `deletion_catalog_lists_every_tenant_table` and
+/// `migration_schema_deletion_catalog_lists_every_tenant_table` run it in CI
+/// against the desired-state and migrated schemas.
 ///
 /// Destructive transactions call this on their own transaction after taking
 /// the shared schema/destruction lock, so the validated surface cannot change
-/// before the transaction commits.
-async fn validate_catalog_on(conn: &mut PgConnection) -> Result<()> {
-    let expected = EXPECTED_SCOPED_TABLES
-        .iter()
-        .copied()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    let mut live_tables = live_scoped_tables_on(conn).await?;
-    live_tables.retain(|table| {
-        !PENDING_SCOPED_TABLES.contains(&table.as_str())
-            && !RETIRING_SCOPED_TABLES.contains(&table.as_str())
-    });
-    if live_tables != expected {
-        let missing = expected
-            .difference(&live_tables)
-            .cloned()
-            .collect::<Vec<_>>();
-        let unknown = live_tables
-            .difference(&expected)
-            .cloned()
-            .collect::<Vec<_>>();
-        return Err(DbError::DeletionSafety(format!(
-            "community deletion catalog drift (missing={}, unknown={})",
-            missing.join(","),
-            unknown.join(",")
-        )));
+/// before the transaction commits. The purge calls this once per attempt and
+/// checks each batch against it with `purge_catalog_on`. `step`, `request`
+/// and `community` only label the skip warning, so an operator can find which
+/// deletions left rows in a skipped table once a later release lists it.
+async fn deletion_catalog_on(
+    conn: &mut PgConnection,
+    step: &'static str,
+    request: Option<Uuid>,
+    community: CommunityId,
+) -> Result<CatalogDrift> {
+    let drift = catalog_drift_on(conn).await?;
+    if !drift.missing.is_empty() {
+        return Err(drift.error());
     }
+    if !drift.unknown.is_empty() {
+        tracing::warn!(
+            step,
+            request_id = request.map(tracing::field::display),
+            community_id = %community,
+            tables = ?drift.unknown,
+            "community deletion skips tenant tables this release does not list"
+        );
+    }
+    Ok(drift)
+}
 
-    Ok(())
+/// Check the catalog in one purge transaction against the attempt's first
+/// check, which skipped and logged the unlisted tables in `skipped`. Every
+/// [`EXPECTED_SCOPED_TABLES`] entry must still exist, and no other unlisted
+/// table may appear, so a table a migration added mid-purge fails the attempt.
+async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result<()> {
+    let drift = catalog_drift_on(conn).await?;
+    if drift.missing.is_empty() && drift.unknown.iter().all(|table| skipped.contains(table)) {
+        Ok(())
+    } else {
+        Err(drift.error())
+    }
 }
 
 /// The [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
@@ -3895,7 +4262,7 @@ async fn verify_lease_and_fence(
           AND approval.inventory_digest = request.inventory_digest \
          WHERE request.id = $1 AND request.community_id = $6 \
            AND request.stage = $2 AND request.lease_owner = $3 \
-           AND request.lease_generation = $4 AND request.lease_until >= now() \
+           AND request.lease_generation = $4 AND request.lease_until >= clock_timestamp() \
            AND request.blocked_at IS NULL AND request.fence_generation = $5 \
            AND community.deletion_state IN ('fenced', 'tombstone') \
            AND community.deletion_fence_generation = $5)",
@@ -3918,14 +4285,203 @@ async fn verify_lease_and_fence(
     }
 }
 
+/// Lock the request row, then verify the lease and fence again. Call just
+/// before a purge batch commits: a successor's claim and the heartbeat wait
+/// for the commit, and a batch whose executor lost the lease rolls back.
+async fn lock_lease_for_commit(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &LeaseToken,
+    fence_generation: i64,
+) -> Result<()> {
+    sqlx::query("SELECT id FROM community_deletion_requests WHERE id = $1 FOR UPDATE")
+        .bind(token.request_id)
+        .execute(&mut **tx)
+        .await?;
+    verify_lease_and_fence(tx, token, DeletionStage::BindingsRemoved, fence_generation).await
+}
+
+/// The primary-key columns after a leading `community_id`, each as a quoted
+/// identifier and a quoted literal, or `None` when the table is gone or its
+/// primary key does not start with `community_id`.
+async fn purge_key_columns(pool: &PgPool, table: &str) -> Result<Option<Vec<(String, String)>>> {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT quote_ident(a.attname), quote_literal(a.attname) \
+         FROM pg_index i \
+         CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+         WHERE i.indrelid = to_regclass($1) AND i.indisprimary \
+         ORDER BY k.ord",
+    )
+    .bind(format!("public.{table}"))
+    .fetch_all(pool)
+    .await?;
+    Ok(match columns.split_first() {
+        Some((first, rest)) if first.0 == "community_id" && !rest.is_empty() => Some(rest.to_vec()),
+        _ => None,
+    })
+}
+
+/// One purge batch's pick: each row's relation, `ctid` and, when walking
+/// `keys`, its key as JSON. The pick binds the community as `$1`, the batch
+/// size as `$2` and, `after_cursor`, the previous batch's last key as `$3`.
+fn purge_pick_sql(
+    table: &str,
+    predicate: &str,
+    keys: Option<&[(String, String)]>,
+    after_cursor: bool,
+    lock_rows: bool,
+) -> String {
+    let lock = if lock_rows { " FOR UPDATE" } else { "" };
+    let Some(keys) = keys else {
+        return format!(
+            "SELECT tableoid::regclass::text, ctid::text, NULL::jsonb \
+             FROM {table} WHERE {predicate} LIMIT $2{lock}"
+        );
+    };
+    let columns = keys
+        .iter()
+        .map(|(column, _)| column.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let key = keys
+        .iter()
+        .map(|(column, name)| format!("{name}, {column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let after = if after_cursor {
+        let cursor = keys
+            .iter()
+            .map(|(column, _)| format!("(jsonb_populate_record(NULL::{table}, $3)).{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" AND ({columns}) > ({cursor})")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT tableoid::regclass::text, ctid::text, jsonb_build_object({key}) \
+         FROM {table} WHERE {predicate}{after} ORDER BY {columns} LIMIT $2{lock}"
+    )
+}
+
+/// Apply `action` to the picked rows at `ctids` in `relation` that still
+/// match `predicate`, which binds the community as `$1`.
+///
+/// A picked row that has moved, or a reused `ctid` that now holds a row that
+/// does not match, is not changed. The shortfall fails the batch, and the
+/// attempt retries.
+async fn change_picked_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    action: PurgeAction<'_>,
+    relation: &str,
+    predicate: &str,
+    community: &Uuid,
+    ctids: Vec<String>,
+) -> Result<u64> {
+    let (change, set) = match action {
+        PurgeAction::Delete => ("DELETE FROM", ""),
+        PurgeAction::ClearProvenance { clear } => ("UPDATE", clear),
+    };
+    let expected = u64::try_from(ctids.len()).unwrap_or(u64::MAX);
+    let sql =
+        format!("{change} {relation} {set} WHERE ctid = ANY($2::text[]::tid[]) AND {predicate}");
+    let affected = sqlx::query(AssertSqlSafe(sql))
+        .bind(community)
+        .bind(ctids)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    if affected != expected {
+        return Err(DbError::InvalidData(format!(
+            "purge of {relation} changed {affected} of {expected} picked rows"
+        )));
+    }
+    Ok(affected)
+}
+
+/// Clear the request's retry streak after a purge batch that changed rows,
+/// so the block after eight failures counts only attempts that made no
+/// progress. The caller holds the request row lock.
+async fn reset_retry_streak_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &LeaseToken,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE community_deletion_requests SET retry_count = 0 \
+         WHERE id = $1 AND retry_count <> 0",
+    )
+    .bind(token.request_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
+/// until `done`.
+async fn checkpoint_purge_progress_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &LeaseToken,
+    unit_key: &str,
+    rows: u64,
+    done: bool,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO community_deletion_checkpoints
+            (request_id, stage, unit_key, status, lease_generation, detail, completed_at)
+        VALUES ($1, $2, $3, CASE WHEN $6 THEN 'completed' ELSE 'started' END, $4,
+                jsonb_build_object('rows', $5::bigint), CASE WHEN $6 THEN now() END)
+        ON CONFLICT (request_id, stage, unit_key) DO UPDATE
+        SET status = EXCLUDED.status, lease_generation = EXCLUDED.lease_generation,
+            attempts = community_deletion_checkpoints.attempts
+                + (EXCLUDED.lease_generation <> community_deletion_checkpoints.lease_generation)::int,
+            detail = jsonb_build_object('rows',
+                COALESCE((community_deletion_checkpoints.detail->>'rows')::bigint, 0) + $5::bigint),
+            error = NULL, completed_at = EXCLUDED.completed_at
+        "#,
+    )
+    .bind(token.request_id)
+    .bind(DeletionStage::BindingsRemoved.to_string())
+    .bind(unit_key)
+    .bind(token.generation)
+    .bind(i64::try_from(rows).unwrap_or(i64::MAX))
+    .bind(done)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// What a purge unit does to each matching row.
+#[derive(Clone, Copy)]
+enum PurgeAction<'a> {
+    /// Delete the row.
+    Delete,
+    /// Keep the operator-global row and apply `clear`, the `SET` clause that
+    /// clears the column naming the source community.
+    ClearProvenance { clear: &'a str },
+}
+
+/// One table's purge, checkpointed under `checkpoint`.
+struct PurgeUnit<'a> {
+    action: PurgeAction<'a>,
+    table: &'a str,
+    /// SQL condition on `table` that binds the community as `$1`.
+    predicate: String,
+    /// A pending or retiring table, which a migration may drop mid-purge.
+    optional: bool,
+    /// Lock picked rows, for a table that someone writes without the fence.
+    lock_rows: bool,
+    checkpoint: String,
+}
+
 /// Disable `statement_timeout` for the rest of `tx`.
 ///
 /// Community deletion runs whole-tenant statements (per-table counts at
-/// inventory, one `DELETE ... WHERE community_id` per table at purge, one
-/// `EXISTS ... WHERE community_id` per table at logical verification) whose
-/// runtime scales with the tenant. Under the always-on writer cap a large
-/// tenant's purge would be cancelled (57014, transient), retried from
-/// scratch, and eventually blocked. Like migrations and schema destruction,
+/// inventory, one `EXISTS ... WHERE community_id` per table at logical
+/// verification) whose runtime scales with the tenant. Under the always-on
+/// writer cap a large tenant's statement would be cancelled (57014,
+/// transient), retried, and eventually blocked. The purge does not need this:
+/// it runs in bounded batches ([`PURGE_BATCH_ROWS`]). Like migrations and schema destruction,
 /// these paths are operator-approved and fenced; `lock_timeout` and
 /// `idle_in_transaction_session_timeout` still bound them. Transaction-local,
 /// so the pooled session's cap returns at commit or rollback.
@@ -4133,6 +4689,15 @@ fn bound_text(input: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Each provenance `SET` clause clears the column the purge and the
+    /// final check match on.
+    #[test]
+    fn provenance_clear_clauses_name_their_column() {
+        for (table, column, clear) in PROVENANCE_TABLES {
+            assert_eq!(clear, format!("SET {column} = NULL"), "{table}");
+        }
+    }
+
     /// The key bytes are permanent: older replicas and operator repair
     /// scripts build the same string, so any change splits the lock.
     #[test]
@@ -4155,21 +4720,43 @@ mod tests {
         }
     }
 
-    /// Every table an approval may gain is one this release purges and
-    /// verifies, and every pending table may be gained after approval.
+    /// A pending table is optional: never required by the catalog or the
+    /// fixed purge list.
     #[test]
-    fn approval_forward_tables_are_purged_and_cover_pending_tables() {
-        for table in APPROVAL_FORWARD_TABLES {
-            assert!(
-                EXPECTED_SCOPED_TABLES.contains(table) || PENDING_SCOPED_TABLES.contains(table),
-                "{table} is not purged by this release"
-            );
-        }
+    fn pending_scoped_tables_are_only_optional() {
         for table in PENDING_SCOPED_TABLES {
-            assert!(APPROVAL_FORWARD_TABLES.contains(table), "{table}");
             assert!(!EXPECTED_SCOPED_TABLES.contains(table), "{table}");
             assert!(!PURGE_SCOPED_TABLES.contains(table), "{table}");
         }
+    }
+
+    /// The purge deletes from exactly the required tables. A table that is
+    /// required but not purged keeps its rows, and verification then blocks
+    /// every deletion at runtime; a duplicate would purge a table twice.
+    #[test]
+    fn purge_list_matches_expected_tables() {
+        let purged = PURGE_SCOPED_TABLES.iter().collect::<BTreeSet<_>>();
+        assert_eq!(
+            purged.len(),
+            PURGE_SCOPED_TABLES.len(),
+            "duplicate purge entry"
+        );
+        let expected = EXPECTED_SCOPED_TABLES.iter().collect::<BTreeSet<_>>();
+        assert_eq!(
+            expected.len(),
+            EXPECTED_SCOPED_TABLES.len(),
+            "duplicate expected entry"
+        );
+        assert_eq!(
+            purged.difference(&expected).collect::<Vec<_>>(),
+            Vec::<&&&str>::new(),
+            "purged but not in EXPECTED_SCOPED_TABLES"
+        );
+        assert_eq!(
+            expected.difference(&purged).collect::<Vec<_>>(),
+            Vec::<&&&str>::new(),
+            "in EXPECTED_SCOPED_TABLES but not in PURGE_SCOPED_TABLES"
+        );
     }
 
     /// A retiring table is optional everywhere: never required by the catalog
@@ -4181,7 +4768,6 @@ mod tests {
             assert!(!EXPECTED_SCOPED_TABLES.contains(table), "{table}");
             assert!(!PURGE_SCOPED_TABLES.contains(table), "{table}");
             assert!(!PENDING_SCOPED_TABLES.contains(table), "{table}");
-            assert!(!APPROVAL_FORWARD_TABLES.contains(table), "{table}");
         }
     }
 
@@ -4652,9 +5238,10 @@ pub(crate) mod postgres_tests {
         use crate::user_deletion_fences::{self as fences, FenceIdentity};
         let (db, store) = store().await;
         let (request, inventory) = inventoried_request(&db, &store).await;
+        let human_key = nostr::Keys::generate().public_key();
         let entity = db
             .user_deletion_store()
-            .submit("demo:fence-retention", "operator", None)
+            .submit(&human_key.to_hex(), "operator", None)
             .await
             .unwrap();
         let entities = db.entity_deletion_store();
@@ -4671,7 +5258,6 @@ pub(crate) mod postgres_tests {
             .await
             .unwrap()
             .unwrap();
-        let human_key = nostr::Keys::generate().public_key();
         let agent_key = nostr::Keys::generate().public_key();
         let human = FenceIdentity::user(human_key);
         let agent = FenceIdentity::agent(request.community_id, agent_key);
@@ -4762,15 +5348,30 @@ pub(crate) mod postgres_tests {
         (db, store)
     }
 
-    /// Replaces the SQL-parity check retired with the fence functions.
+    /// The deletion lists name every table with a `community_id` column.
     ///
-    /// A name in `EXCLUDED_SCOPED_TABLES` hides that table from deletion
-    /// catalog drift detection, so the list is pinned against control-plane
-    /// tables written out here, not derived from either tenant manifest, and
-    /// each must still exist with community provenance.
+    /// Deletion skips a table no list names, so this is the check that a new
+    /// tenant table is deleted: it fails the PR that adds the table, before
+    /// the table reaches any deployment.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn excluded_scoped_tables_are_live_control_plane_tables() {
+    async fn deletion_catalog_lists_every_tenant_table() {
+        assert_deletion_catalog_lists_every_tenant_table().await;
+    }
+
+    /// [`deletion_catalog_lists_every_tenant_table`] on the schema the SQLx
+    /// migrations build, which deployments run.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_schema_deletion_catalog_lists_every_tenant_table() {
+        assert_deletion_catalog_lists_every_tenant_table().await;
+    }
+
+    /// `EXCLUDED_SCOPED_TABLES` hides a table from the catalog, so the list is
+    /// pinned against control-plane tables written out here, not derived from
+    /// either tenant manifest, and each must still exist with community
+    /// provenance.
+    async fn assert_deletion_catalog_lists_every_tenant_table() {
         const COMMUNITY_SCOPED_CONTROL_PLANE_TABLES: [&str; 6] = [
             "community_deletion_approvals",
             "community_deletion_requests",
@@ -4792,7 +5393,7 @@ pub(crate) mod postgres_tests {
             );
         }
 
-        let (db, _) = store().await;
+        let (db, store) = store().await;
         let live: BTreeSet<String> = sqlx::query_scalar(
             "SELECT c.relname FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -4819,7 +5420,20 @@ pub(crate) mod postgres_tests {
             .into_iter()
             .filter(|table| !RETIRING_SCOPED_TABLES.contains(&table.as_str()))
             .collect::<BTreeSet<_>>();
-        assert_eq!(live, accounted);
+        let unlisted = live.difference(&accounted).collect::<Vec<_>>();
+        assert!(
+            unlisted.is_empty(),
+            "community deletion does not delete {unlisted:?}: add each table to \
+             EXPECTED_SCOPED_TABLES and PURGE_SCOPED_TABLES, or to \
+             EXCLUDED_SCOPED_TABLES if it is control-plane data \
+             (crates/buzz-db/src/store/deletion.rs, docs/database.md)"
+        );
+        let absent = accounted.difference(&live).collect::<Vec<_>>();
+        assert!(absent.is_empty(), "listed tables do not exist: {absent:?}");
+        store
+            .validate_catalog()
+            .await
+            .expect("exact catalog matches the schema");
     }
 
     #[tokio::test]
@@ -4873,9 +5487,9 @@ pub(crate) mod postgres_tests {
         crate::migration::run_migrations_through(&db.pool, 89)
             .await
             .expect("migrate with fence objects present");
-        crate::migration::create_tenant_tables_added_after_fence_retirement(&db.pool)
+        crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
-            .expect("tenant tables added since");
+            .expect("current catalog prerequisites");
         let store = db.deletion_store();
         let community = db
             .ensure_configured_community("optional-fences.example")
@@ -5021,9 +5635,9 @@ DROP FUNCTION community_deletion_lock_key(UUID);
         crate::migration::run_migrations_through(&db.pool, 86)
             .await
             .expect("phase-one schema");
-        crate::migration::create_tenant_tables_added_after_fence_retirement(&db.pool)
+        crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
-            .expect("tenant tables added since");
+            .expect("current catalog prerequisites");
         let community = db
             .ensure_configured_community("optional-guards.example")
             .await
@@ -8468,15 +9082,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         result
     }
 
-    /// Community-deletion inventory, purge and logical-verification statements
+    /// Community-deletion inventory and logical-verification statements
     /// outlive the always-on writer statement cap, through the production
-    /// paths, and only for their own transactions. Mutation oracles: drop the
+    /// paths, and only for their own transactions. The purge does not: its
+    /// batches stay under the cap, and a cancelled batch keeps the batches
+    /// committed before it and leaves no tombstone. Mutation oracles: drop the
     /// `lift_statement_timeout` call in `count_tenant_rows` → inventory is
-    /// cancelled (57014) → RED; drop it in `purge_postgres` → purge is
-    /// cancelled → RED; drop it in `verify_postgres_logically_deleted` →
-    /// verification is cancelled → RED; lift with session scope → `SHOW`
-    /// after is not `500ms` → RED; lift to a bounded value (e.g. `'300000'`)
-    /// → `SHOW` inside the lifted transaction is not `0` → RED.
+    /// cancelled (57014) → RED; lift the cap in a purge batch → the purge
+    /// outlives the lock → RED; purge in one transaction → the tables before
+    /// `events` keep no checkpoint → RED; drop the lift in
+    /// `verify_postgres_logically_deleted` → verification is cancelled → RED;
+    /// lift with session scope → `SHOW` after is not `500ms` → RED; lift to a
+    /// bounded value (e.g. `'300000'`) → `SHOW` inside the lifted transaction
+    /// is not `0` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn deletion_whole_tenant_stages_outlive_the_writer_statement_timeout() {
@@ -8563,9 +9181,56 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
             .expect("bindings");
-        run_behind_events_lock_past_cap(&db, &admin, probe_db.name(), store.purge_postgres(&token))
+        let error = run_behind_events_lock_past_cap(
+            &db,
+            &admin,
+            probe_db.name(),
+            store.purge_postgres(&token),
+        )
+        .await
+        .expect_err("a purge batch stays under the writer cap");
+        let DbError::Sqlx(sqlx_error) = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            sqlx_error
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("57014"),
+            "unexpected error: {error:?}"
+        );
+        let completed: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT unit_key FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND status = 'completed'",
+        )
+        .bind(request.id)
+        .fetch_all(&db.pool)
+        .await
+        .expect("read checkpoints")
+        .into_iter()
+        .collect();
+        let events_at = PURGE_SCOPED_TABLES
+            .iter()
+            .position(|table| *table == "events")
+            .expect("events is purged");
+        for table in &PURGE_SCOPED_TABLES[..events_at] {
+            assert!(
+                completed.contains(&format!("purge:{table}")),
+                "{table} committed before the cancelled events batch"
+            );
+        }
+        assert!(!completed.contains("purge:events"));
+        assert!(!completed.contains("postgres_tombstone_committed"));
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::BindingsRemoved,
+            "a cancelled batch writes no tombstone"
+        );
+        store
+            .purge_postgres(&token)
             .await
-            .expect("purge outlives the writer cap");
+            .expect("the purge resumes once the lock is gone");
         assert_eq!(
             store.get(request.id).await.expect("request").stage,
             DeletionStage::PostgresPurged
@@ -9269,9 +9934,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings removed");
         // Overlap the real purge with a real feedback replay. Park the purge
-        // at its next provenance row, after it has already cleared (and
-        // locked) the feedback row, so the replay must wait on that row lock
-        // without holding anything the purge's community lock needs.
+        // at its next provenance row, after its feedback batch has cleared
+        // and committed the feedback row, so the replay finishes without
+        // waiting for the rest of the purge.
         let violation: i64 = sqlx::query_scalar(
             "INSERT INTO rate_limit_violations (community_id) VALUES ($1) RETURNING id",
         )
@@ -9291,12 +9956,61 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .execute(&mut *blocker)
             .await
             .expect("pause purge at the next provenance row");
+        // A second replay replaces a feedback row the purge is about to
+        // change: it writes a new row version, keeps the community, and
+        // commits while the purge's feedback batch waits on it. The batch
+        // must clear the new version.
+        let replaced_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO product_feedback \
+             (community_id, event_id, submitter_pubkey, body, event_created_at) \
+             VALUES ($1, $2, $3, 'replaced mid-batch', now()) RETURNING id",
+        )
+        .bind(community.as_uuid())
+        .bind(vec![10_u8; 32])
+        .bind(&owner)
+        .fetch_one(&db.pool)
+        .await
+        .expect("seed feedback to replace");
+        let mut replacement = db.pool.begin().await.expect("begin replacement");
+        sqlx::query(
+            "INSERT INTO product_feedback \
+             (community_id, event_id, submitter_pubkey, body, event_created_at) \
+             VALUES ($1, $2, $3, 'replaced mid-batch', now()) \
+             ON CONFLICT (event_id) DO UPDATE SET event_id = EXCLUDED.event_id",
+        )
+        .bind(community.as_uuid())
+        .bind(vec![10_u8; 32])
+        .bind(&owner)
+        .execute(&mut *replacement)
+        .await
+        .expect("replay replaces the row version");
 
         let purge_name = format!("feedback-purge-{}", Uuid::new_v4().simple());
         let purge_pool = crate::test_support::named_pool(&purge_name).await;
         let purge_store = Db::from_pool(purge_pool).deletion_store();
         let purge_token = token.clone();
         let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        replacement.commit().await.expect("commit replacement");
+        let provenance_of = |id: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<Uuid>>(
+                    "SELECT community_id FROM product_feedback WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("feedback remains")
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provenance_of(replaced_id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the feedback batch clears the replaced row version");
         crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
 
         let replay_name = format!("feedback-replay-{}", Uuid::new_v4().simple());
@@ -9317,15 +10031,16 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             )
             .await
         });
-        crate::test_support::wait_for_lock_wait(&db.pool, &replay_name).await;
+        let replayed = tokio::time::timeout(Duration::from_secs(4), replay)
+            .await
+            .expect("the replay does not wait for the parked purge")
+            .expect("join replay");
+        assert!(!purge.is_finished(), "the purge is still parked");
         blocker.commit().await.expect("resume purge");
-        let (purged, replayed) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(purge, replay)
-        })
-        .await
-        .expect("purge and replay finish");
-        let purged = purged.expect("join purge");
-        let replayed = replayed.expect("join replay");
+        let purged = tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("purge finishes")
+            .expect("join purge");
         assert!(
             purged.is_ok() && replayed.is_ok(),
             "purge and permitted replay must both succeed: purge={purged:?}, replay={replayed:?}"
@@ -9341,23 +10056,20 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             assert_eq!(deleted.get(table), Some(&1), "{table} explicitly removed");
         }
         assert_eq!(deleted.get("users"), Some(&2), "owner and agent removed");
-        let provenance: Option<Uuid> =
-            sqlx::query_scalar("SELECT community_id FROM product_feedback WHERE id = $1")
-                .bind(feedback_id)
-                .fetch_one(&db.pool)
-                .await
-                .expect("feedback remains");
-        assert_eq!(
-            provenance, None,
-            "operator feedback loses tenant provenance"
-        );
+        for id in [feedback_id, replaced_id] {
+            assert_eq!(
+                provenance_of(id).await,
+                None,
+                "operator feedback loses tenant provenance"
+            );
+        }
     }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn destructive_stages_serialize_with_migrations_and_fail_closed_on_new_scoped_tables() {
-        // The probe table below mutates the live catalog, which every other
-        // test in the shared database validates against. Run the whole
+    async fn destructive_stages_serialize_with_migrations_and_revalidate_listed_tables() {
+        // The migration below renames a listed table and adds an unlisted
+        // one, which every other test in the shared database would see. Run the whole
         // scenario in a dedicated database so concurrent purge/verify tests
         // never observe the drifted surface; advisory locks are also
         // per-database, so the parked migration lock cannot stall them.
@@ -9403,25 +10115,28 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         // Park a migration mid-run through the production lock path: the op
         // runs on the same connection that owns the exclusive session lock,
-        // exactly as `run_migrations` executes migration SQL.
+        // exactly as `run_migrations` executes migration SQL. It hides a
+        // listed table and adds one no list names.
+        const HIDE_LISTED: &str = "ALTER TABLE search_backfill RENAME TO search_backfill_hidden";
+        const RESTORE_LISTED: &str = "ALTER TABLE search_backfill_hidden RENAME TO search_backfill";
         let probe_table = format!("deletion_probe_{}", Uuid::new_v4().simple());
         let create_probe =
             format!("CREATE TABLE {probe_table} (community_id UUID NOT NULL, payload TEXT)");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let migration_pool = db.pool.clone();
-        let create_probe_sql = create_probe.clone();
         let migration_run = tokio::spawn(async move {
             crate::migration::with_exclusive_schema_destruction_lock(
                 &migration_pool,
                 move |mut conn| async move {
                     let _ = started_tx.send(());
                     let _ = release_rx.await;
-                    // Explicit DDL transaction: the new scoped table commits
+                    // Explicit DDL transaction: the schema change commits
                     // before the production path releases the exclusive lock.
                     let outcome: Result<()> = async {
                         let mut ddl = sqlx::Connection::begin(&mut conn).await?;
-                        sqlx::query(AssertSqlSafe(create_probe_sql))
+                        sqlx::query(HIDE_LISTED).execute(&mut *ddl).await?;
+                        sqlx::query(AssertSqlSafe(create_probe))
                             .execute(&mut *ddl)
                             .await?;
                         ddl.commit().await?;
@@ -9441,64 +10156,72 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "purge must wait for the in-flight migration instead of validating a stale surface"
         );
 
-        // The migration commits its new scoped table, then finishes.
+        // The migration commits, then finishes.
         release_tx.send(()).expect("unpark migration");
         migration_run
             .await
             .expect("join migration run")
             .expect("locked migration op");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {probe_table} (community_id, payload) VALUES ($1, 'unlisted')"
+        )))
+        .bind(request.community_id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("seed unlisted row");
 
-        // Purge revalidates inside its own transaction and fails closed on
-        // the surface this executor does not know.
+        // Purge revalidates inside its own transaction, after the migration,
+        // and fails closed on the listed table that is gone.
         let denied = store.purge_postgres(&token).await;
-        let denied_on_probe = matches!(
-            &denied,
-            Err(DbError::DeletionSafety(message)) if message.contains(&probe_table)
-        );
-        sqlx::query(AssertSqlSafe(format!("DROP TABLE {probe_table}")))
+        sqlx::query(RESTORE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("drop probe table");
+            .expect("restore listed table");
         assert!(
-            denied_on_probe,
-            "purge must fail closed on a migration-committed scoped table: {denied:?}"
+            matches!(
+                &denied,
+                Err(DbError::DeletionSafety(message)) if message.contains("missing=search_backfill")
+            ),
+            "purge must fail closed on a missing listed table: {denied:?}"
         );
         let after_denied = store.get(request.id).await.expect("request after denial");
         assert_eq!(after_denied.stage, DeletionStage::BindingsRemoved);
 
-        store
+        // The unlisted table does not block the purge, and the purge does not
+        // touch it.
+        let deleted = store
             .purge_postgres(&token)
             .await
-            .expect("purge after catalog restored");
+            .expect("purge skips the unlisted table");
+        assert!(!deleted.contains_key(&probe_table));
         store
             .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
             .await
             .expect("cache");
 
-        // A scoped table committed after the purge must fail the absence
-        // proof closed rather than silently escaping verification.
-        sqlx::query(AssertSqlSafe(create_probe))
+        // Verification revalidates too: a listed table that is gone after the
+        // purge fails the absence proof closed.
+        sqlx::query(HIDE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("recreate probe scoped table");
+            .expect("hide listed table again");
         let verify_denied = store.verify_postgres_logically_deleted(&token).await;
-        let verify_denied_on_probe = matches!(
-            &verify_denied,
-            Err(DbError::DeletionSafety(message)) if message.contains(&probe_table)
-        );
-        sqlx::query(AssertSqlSafe(format!("DROP TABLE {probe_table}")))
+        sqlx::query(RESTORE_LISTED)
             .execute(&db.pool)
             .await
-            .expect("drop probe table again");
+            .expect("restore listed table again");
         assert!(
-            verify_denied_on_probe,
-            "verification must fail closed on a post-purge scoped table: {verify_denied:?}"
+            matches!(
+                &verify_denied,
+                Err(DbError::DeletionSafety(message)) if message.contains("missing=search_backfill")
+            ),
+            "verification must fail closed on a missing listed table: {verify_denied:?}"
         );
 
         store
             .verify_postgres_logically_deleted(&token)
             .await
-            .expect("verify after catalog restored");
+            .expect("verification skips the unlisted table");
         store
             .mark_logically_verified(&token, serde_json::json!({"all": true}))
             .await
@@ -9507,6 +10230,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .mark_retention_pending(&token, serde_json::json!({"probe": "clean"}))
             .await
             .expect("terminal");
+        let unlisted: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {probe_table}")))
+                .fetch_one(&db.pool)
+                .await
+                .expect("count unlisted rows");
+        assert_eq!(unlisted, 1, "deletion does not touch an unlisted table");
     }
 
     /// Seed one report-backed and one direct staff action, each with an outbox
@@ -9705,6 +10434,80 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
+    /// A request the catalog check blocks at claim is logged once, after the
+    /// block commits, because the drain run that blocked it prints nothing
+    /// and exits 0. A block that rolls back is not logged.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn claim_logs_a_request_it_blocks() {
+        let (db, store, _scratch) = scratch_retiring_store("deletion_claim_log").await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        sqlx::query("DROP TABLE search_backfill")
+            .execute(&db.pool)
+            .await
+            .expect("drop a listed table");
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Only this module's records: sqlx may warn about a slow statement
+        // on a loaded runner.
+        let warnings = || -> Vec<serde_json::Value> {
+            logs.records()
+                .into_iter()
+                .filter(|record| record["target"] == "buzz_db::store::deletion")
+                .collect()
+        };
+
+        // A block that fails to commit is not reported.
+        sqlx::query(
+            "ALTER TABLE community_deletion_requests \
+             ADD CONSTRAINT test_refuse_block CHECK (blocked_at IS NULL) NOT VALID",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("refuse the block update");
+        store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect_err("the block update fails");
+        assert!(warnings().is_empty(), "{:?}", warnings());
+        sqlx::query("ALTER TABLE community_deletion_requests DROP CONSTRAINT test_refuse_block")
+            .execute(&db.pool)
+            .await
+            .expect("allow the block update");
+
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim");
+        assert!(claim.is_none(), "catalog drift blocks the claim");
+        let blocked = store.get(request.id).await.expect("load request");
+        let reason = blocked.blocked_reason.expect("blocked reason");
+        assert!(reason.contains("search_backfill"), "{reason}");
+
+        let logged = warnings();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let fields = &logged[0]["fields"];
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(
+            fields["message"],
+            "community deletion request blocked at claim"
+        );
+        assert_eq!(fields["request_id"], request.id.to_string());
+        assert_eq!(fields["community_id"], request.community_id.to_string());
+        assert_eq!(fields["stage"], "approved");
+        assert_eq!(fields["blocked_reason"], reason.as_str());
+    }
+
     /// Scratch desired-state database and a store on it.
     async fn scratch_retiring_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
         let (_, scratch) = scratch_desired_state_database(prefix).await;
@@ -9870,6 +10673,981 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings");
         token
+    }
+
+    /// `count` events for `community`, alternating between the `events_p_past`
+    /// partition and the current month's.
+    async fn seed_events_across_partitions(db: &Db, community: Uuid, count: i32) {
+        sqlx::query(
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig) \
+             SELECT $1, decode(md5($1::text || g) || md5(g || $1::text), 'hex'), \
+                    decode(repeat('02', 32), 'hex'), \
+                    CASE WHEN g % 2 = 0 THEN timestamptz '2025-06-01' ELSE now() END, \
+                    1, '[]'::jsonb, '', decode(repeat('03', 64), 'hex') \
+             FROM generate_series(1, $2) g",
+        )
+        .bind(community)
+        .bind(count)
+        .execute(&db.pool)
+        .await
+        .expect("seed events");
+    }
+
+    /// A tenant larger than one batch is purged across `events` partitions
+    /// and relay-admin rows, another community's rows stay, and the batches
+    /// clear the request's retry streak. Mutation oracles: stop a table after
+    /// its first batch → rows remain → RED; skip the streak reset → RED. The
+    /// change-step guards are covered by
+    /// `change_picked_rows_fails_when_a_picked_row_does_not_match`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_runs_in_batches_across_event_partitions() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        let bystander = *db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id
+            .as_uuid();
+        seed_events_across_partitions(&db, community, 7).await;
+        seed_events_across_partitions(&db, bystander, 3).await;
+        seed_relay_admin_rows(&db, community).await;
+        let partitions: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT tableoid) FROM events WHERE community_id = $1",
+        )
+        .bind(community)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count partitions");
+        assert_eq!(partitions, 2, "the seed spans two partitions");
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        sqlx::query(
+            "UPDATE community_deletion_requests \
+             SET retry_count = 5, retry_stage = 'bindings_removed' WHERE id = $1",
+        )
+        .bind(request.id)
+        .execute(&db.pool)
+        .await
+        .expect("seed a retry streak");
+
+        let deleted = store
+            .purge_postgres_in_batches(&token, 2)
+            .await
+            .expect("batched purge");
+
+        assert_eq!(deleted["events"], 7);
+        assert_eq!(store.get(request.id).await.expect("request").retry_count, 0);
+        assert_eq!(deleted["relay_admin_outbox"], 2);
+        assert_eq!(deleted["relay_admin_actions"], 2);
+        let events = |owner: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events WHERE community_id = $1")
+                    .bind(owner)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count events")
+            }
+        };
+        assert_eq!(events(community).await, 0);
+        assert_eq!(events(bystander).await, 3);
+        let detail: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND unit_key = 'purge:events' AND status = 'completed'",
+        )
+        .bind(request.id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("events checkpoint");
+        assert_eq!(detail, serde_json::json!({"rows": 7}));
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::PostgresPurged
+        );
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache purged");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("no tenant rows remain");
+    }
+
+    /// The key walk visits every tenant row once and no other community's
+    /// row, across `events` partitions. It binds the production pick SQL and
+    /// key discovery, and only reads. Mutation oracles: `>` becomes `>=` →
+    /// a row repeats → RED; the cursor is ignored → the walk never ends → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_key_walk_visits_each_tenant_row_once() {
+        let (db, _store) = store().await;
+        let community = *db
+            .ensure_configured_community(&format!("walk-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("community")
+            .id
+            .as_uuid();
+        let bystander = *db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id
+            .as_uuid();
+        seed_events_across_partitions(&db, community, 7).await;
+        seed_events_across_partitions(&db, bystander, 3).await;
+        let keys = purge_key_columns(&db.pool, "events")
+            .await
+            .expect("key columns")
+            .expect("events keys start with community_id");
+        assert_eq!(
+            keys.iter()
+                .map(|(column, _)| column.as_str())
+                .collect::<Vec<_>>(),
+            ["created_at", "id"]
+        );
+        assert_eq!(
+            purge_key_columns(&db.pool, "product_feedback")
+                .await
+                .expect("feedback keys"),
+            None,
+            "a key that does not start with community_id is not walked"
+        );
+        let predicate = "community_id = $1";
+        let first = purge_pick_sql("events", predicate, Some(&keys), false, false);
+        let next = purge_pick_sql("events", predicate, Some(&keys), true, false);
+        let mut seen = Vec::new();
+        let mut cursor: Option<serde_json::Value> = None;
+        for _ in 0..10 {
+            let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
+                AssertSqlSafe(if cursor.is_some() {
+                    next.clone()
+                } else {
+                    first.clone()
+                }),
+            )
+            .bind(community)
+            .bind(2_i64);
+            if let Some(cursor) = &cursor {
+                query = query.bind(cursor.clone());
+            }
+            let page = query.fetch_all(&db.pool).await.expect("walk page");
+            let full = page.len() == 2;
+            cursor = page.last().and_then(|(_, _, key)| key.clone());
+            seen.extend(page.into_iter().map(|(relation, ctid, _)| (relation, ctid)));
+            if !full {
+                break;
+            }
+        }
+        let mut expected: Vec<(String, String)> = sqlx::query_as(
+            "SELECT tableoid::regclass::text, ctid::text FROM events WHERE community_id = $1",
+        )
+        .bind(community)
+        .fetch_all(&db.pool)
+        .await
+        .expect("tenant rows");
+        expected.sort();
+        let walked = seen.len();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(walked, 7, "the walk visits each row once");
+        assert_eq!(seen, expected);
+    }
+
+    /// The change step fails a batch when a picked `ctid` does not hold a
+    /// matching row, and changes nothing outside the community. Mutation
+    /// oracles: drop the predicate from the change → the bystander row is
+    /// deleted → RED; drop the shortfall check → the call succeeds → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn change_picked_rows_fails_when_a_picked_row_does_not_match() {
+        let (db, _store) = store().await;
+        let community = *db
+            .ensure_configured_community(&format!("change-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("community")
+            .id
+            .as_uuid();
+        let bystander = *db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id
+            .as_uuid();
+        let users = |owner: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "INSERT INTO users (community_id, pubkey) VALUES ($1, $2) RETURNING ctid::text",
+                )
+                .bind(owner)
+                .bind(Uuid::new_v4().as_bytes().repeat(2))
+                .fetch_one(&pool)
+                .await
+                .expect("seed user")
+            }
+        };
+        let target = users(community).await;
+        let other = users(bystander).await;
+        let count = |owner: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE community_id = $1")
+                    .bind(owner)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count users")
+            }
+        };
+
+        let mut tx = db.pool.begin().await.expect("begin");
+        let error = change_picked_rows(
+            &mut tx,
+            PurgeAction::Delete,
+            "users",
+            "community_id = $1",
+            &community,
+            vec![target.clone(), other],
+        )
+        .await
+        .expect_err("a picked row outside the community fails the batch");
+        assert!(matches!(error, DbError::InvalidData(_)), "{error:?}");
+        tx.rollback().await.expect("rollback");
+        assert_eq!(count(bystander).await, 1);
+
+        let mut tx = db.pool.begin().await.expect("begin");
+        let changed = change_picked_rows(
+            &mut tx,
+            PurgeAction::Delete,
+            "users",
+            "community_id = $1",
+            &community,
+            vec![target],
+        )
+        .await
+        .expect("matching rows change");
+        tx.commit().await.expect("commit");
+        assert_eq!(changed, 1);
+        assert_eq!(count(community).await, 0);
+        assert_eq!(count(bystander).await, 1);
+    }
+
+    /// A migration waits for one purge batch, not for the whole purge. Park
+    /// the purge in its `users` batch, queue the migration lock behind it,
+    /// then let the batch finish: the migration gets the lock before the
+    /// purge writes its tombstone, and the purge finishes after it. Mutation
+    /// oracle: purge in one transaction → the migration gets the lock only
+    /// after the tombstone → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_waits_for_one_purge_batch_not_the_whole_purge() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        sqlx::query("INSERT INTO users (community_id, pubkey) VALUES ($1, $2)")
+            .bind(community)
+            .bind(vec![7_u8; 32])
+            .execute(&db.pool)
+            .await
+            .expect("seed user");
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut blocker = db.pool.begin().await.expect("begin purge pause");
+        sqlx::query("SELECT pubkey FROM users WHERE community_id = $1 FOR UPDATE")
+            .bind(community)
+            .execute(&mut *blocker)
+            .await
+            .expect("park the purge at the users batch");
+        let purge_name = format!("batched-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool(&purge_name).await).deletion_store();
+        let purge_token = token.clone();
+        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+
+        let migration_name = format!("batched-purge-migration-{}", Uuid::new_v4().simple());
+        let migration_pool = crate::test_support::named_pool(&migration_name).await;
+        let migration = tokio::spawn(async move {
+            let mut conn = migration_pool
+                .acquire()
+                .await
+                .expect("migration connection");
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
+                .execute(&mut *conn)
+                .await
+                .expect("take the migration lock");
+            conn
+        });
+        crate::test_support::wait_for_lock_wait(&db.pool, &migration_name).await;
+        blocker.rollback().await.expect("resume purge");
+
+        let mut conn = tokio::time::timeout(Duration::from_secs(5), migration)
+            .await
+            .expect("the migration waits for one batch only")
+            .expect("join migration");
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::BindingsRemoved,
+            "the migration got the lock before the tombstone"
+        );
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .expect("release the migration lock");
+        tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("purge finishes")
+            .expect("join purge")
+            .expect("purge after the migration");
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::PostgresPurged
+        );
+    }
+
+    /// A batch whose executor lost the lease commits nothing, and the
+    /// successor's counts include rows the first executor committed. Park
+    /// the second `events` batch on a locked row, hand the lease to a
+    /// successor, then release the row. Mutation oracles: drop the lease
+    /// check before commit → the stale batch deletes events → RED; keep
+    /// counts in memory → the successor reports only the remainder → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn stale_purge_batch_commits_nothing_and_resume_counts_every_attempt() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        // Three rows in the 2025-06 partition, four in the current one.
+        seed_events_across_partitions(&db, community, 7).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let events = || {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events WHERE community_id = $1")
+                    .bind(community)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count events")
+            }
+        };
+
+        let mut blocker = db.pool.begin().await.expect("begin purge pause");
+        sqlx::query(
+            "SELECT id FROM events WHERE community_id = $1 \
+             AND created_at <> timestamptz '2025-06-01' FOR UPDATE",
+        )
+        .bind(community)
+        .execute(&mut *blocker)
+        .await
+        .expect("park the purge in the current partition");
+        let purge_name = format!("stale-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool(&purge_name).await).deletion_store();
+        let stale_token = token.clone();
+        let stale =
+            tokio::spawn(
+                async move { purge_store.purge_postgres_in_batches(&stale_token, 2).await },
+            );
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        let parked = events().await;
+        assert!(parked < 7, "a batch committed before the pause");
+
+        store
+            .stop_executor(Some(&token), "executor")
+            .await
+            .expect("release the lease");
+        let successor = store
+            .claim_specific(request.id, "successor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("successor won the claim");
+        let successor = LeaseToken {
+            fence_generation: token.fence_generation,
+            ..successor.lease
+        };
+        blocker.rollback().await.expect("resume the stale batch");
+        let error = tokio::time::timeout(Duration::from_secs(15), stale)
+            .await
+            .expect("stale purge returns")
+            .expect("join stale purge")
+            .expect_err("the stale batch must not commit");
+        assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
+        assert_eq!(events().await, parked, "the stale batch rolled back");
+        let checkpoint = || {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, i64, serde_json::Value)>(
+                    "SELECT status, lease_generation, detail FROM community_deletion_checkpoints \
+                     WHERE request_id = $1 AND unit_key = 'purge:events'",
+                )
+                .bind(request.id)
+                .fetch_one(&pool)
+                .await
+                .expect("events checkpoint")
+            }
+        };
+        assert_eq!(
+            checkpoint().await,
+            (
+                "started".to_owned(),
+                token.generation,
+                serde_json::json!({"rows": 7 - parked})
+            ),
+            "only the committed batches are recorded"
+        );
+
+        let deleted = store
+            .purge_postgres_in_batches(&successor, 2)
+            .await
+            .expect("successor purge");
+        assert_eq!(deleted["events"], 7, "the total covers both attempts");
+        assert_eq!(events().await, 0);
+        assert_eq!(
+            checkpoint().await,
+            (
+                "completed".to_owned(),
+                successor.generation,
+                serde_json::json!({"rows": 7})
+            )
+        );
+        let tombstone: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND unit_key = 'postgres_tombstone_committed'",
+        )
+        .bind(request.id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("tombstone checkpoint");
+        assert_eq!(tombstone["events"], 7);
+    }
+
+    /// A contract migration may drop a retiring table between purge
+    /// batches, and the same attempt still finishes. Park the purge in its
+    /// `relay_admin_actions` batch, after it listed the retiring tables,
+    /// drop `delivery_log` under the migration lock, then let it go.
+    /// Mutation oracle: skip the per-batch presence check → the purge
+    /// queries the dropped table and fails → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_finishes_when_a_retiring_table_is_dropped_mid_purge() {
+        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_dropped").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        seed_retiring_tables(&db, &[community]).await;
+        seed_relay_admin_rows(&db, community).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut blocker = db.pool.begin().await.expect("begin purge pause");
+        sqlx::query("SELECT id FROM relay_admin_actions WHERE report_community_id = $1 FOR UPDATE")
+            .bind(community)
+            .execute(&mut *blocker)
+            .await
+            .expect("park the purge before the retiring tables");
+        let purge_name = format!("retiring-drop-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
+                .deletion_store();
+        let purge_token = token.clone();
+        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+
+        let migration_name = format!("retiring-drop-migration-{}", Uuid::new_v4().simple());
+        let migration_pool =
+            crate::test_support::named_pool_on(scratch.url(), &migration_name).await;
+        let migration = tokio::spawn(async move {
+            let mut conn = migration_pool
+                .acquire()
+                .await
+                .expect("migration connection");
+            for statement in [
+                "SELECT pg_advisory_lock($1)",
+                "DROP TABLE delivery_log",
+                "SELECT pg_advisory_unlock($1)",
+            ] {
+                sqlx::query(statement)
+                    .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
+                    .execute(&mut *conn)
+                    .await
+                    .expect("contract migration");
+            }
+        });
+        crate::test_support::wait_for_lock_wait(&db.pool, &migration_name).await;
+        blocker.rollback().await.expect("resume purge");
+        tokio::time::timeout(Duration::from_secs(5), migration)
+            .await
+            .expect("the migration runs between batches")
+            .expect("join migration");
+        let deleted = tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("purge finishes")
+            .expect("join purge")
+            .expect("the same attempt finishes without the dropped table");
+        assert_eq!(deleted["delivery_log"], 0, "dropped before its batch");
+        assert_eq!(deleted["subscriptions"], 1);
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::PostgresPurged
+        );
+    }
+
+    /// The final provenance check runs after the community lifecycle lock,
+    /// so it sees a feedback row whose writer locked the community first.
+    /// The writer here does what `product_feedback::insert` does: it writes
+    /// the row, then takes the community key-share lock, and commits while
+    /// the tombstone transaction waits on that lock. This pins only that
+    /// order. A writer that locks the community after the tombstone
+    /// transaction does is not covered. Mutation oracle: scan before the
+    /// lifecycle lock → the scan misses the uncommitted row and the purge
+    /// tombstones the community → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn final_provenance_check_sees_feedback_that_locked_the_community_first() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut writer = db.pool.begin().await.expect("begin feedback write");
+        let feedback_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO product_feedback \
+             (community_id, event_id, submitter_pubkey, body, event_created_at) \
+             VALUES ($1, $2, $3, 'late feedback', now()) RETURNING id",
+        )
+        .bind(community.as_uuid())
+        .bind(Uuid::new_v4().as_bytes().repeat(2))
+        .bind(vec![7_u8; 32])
+        .fetch_one(&mut *writer)
+        .await
+        .expect("write feedback");
+        crate::store::reference_check::require_community(&mut writer, community)
+            .await
+            .expect("lock the community like the feedback writer");
+
+        let purge_name = format!("late-feedback-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool(&purge_name).await).deletion_store();
+        let purge_token = token.clone();
+        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        writer.commit().await.expect("commit feedback");
+
+        let error = tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("purge returns")
+            .expect("join purge")
+            .expect_err("the purge must see the committed feedback row");
+        assert!(matches!(error, DbError::InvalidData(_)), "{error:?}");
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::BindingsRemoved
+        );
+        assert!(tombstone_detail(&db, request.id).await.is_none());
+
+        store.purge_postgres(&token).await.expect("retry purge");
+        let provenance: Option<Uuid> =
+            sqlx::query_scalar("SELECT community_id FROM product_feedback WHERE id = $1")
+                .bind(feedback_id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("feedback row");
+        assert_eq!(provenance, None, "the retry cleared the late row");
+    }
+
+    /// The final transaction checks the lease again just before it advances
+    /// the stage. Park it on the community lock, expire the lease at the
+    /// transaction's start time, then let it go. Mutation oracle: drop that
+    /// check → the stage update compares the lease with the transaction
+    /// start, accepts it and writes the tombstone → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn final_purge_transaction_rolls_back_when_the_lease_expires_while_parked() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut blocker = db.pool.begin().await.expect("begin purge pause");
+        crate::store::reference_check::require_community(&mut blocker, community)
+            .await
+            .expect("park the tombstone on the community lock");
+        let purge_name = format!("expired-final-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool(&purge_name).await).deletion_store();
+        let purge_token = token.clone();
+        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        let expired = sqlx::query(
+            "UPDATE community_deletion_requests SET lease_until = activity.xact_start \
+             FROM pg_stat_activity activity \
+             WHERE id = $1 AND activity.datname = current_database() \
+               AND activity.application_name = $2",
+        )
+        .bind(request.id)
+        .bind(&purge_name)
+        .execute(&db.pool)
+        .await
+        .expect("expire the lease")
+        .rows_affected();
+        assert_eq!(expired, 1);
+        blocker.rollback().await.expect("resume purge");
+
+        let error = tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("purge returns")
+            .expect("join purge")
+            .expect_err("an expired lease must not tombstone");
+        assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
+        assert_eq!(
+            store.get(request.id).await.expect("request").stage,
+            DeletionStage::BindingsRemoved
+        );
+        assert!(tombstone_detail(&db, request.id).await.is_none());
+    }
+
+    /// The tombstone summary keeps the rows an earlier attempt deleted from
+    /// a retiring table that a migration dropped before the next attempt.
+    /// The first attempt purges both retiring tables, then parks on `users`
+    /// and loses its lease. A migration drops `delivery_log`, and the
+    /// successor finishes. Mutation oracle: build the summary from this
+    /// attempt's units → `delivery_log` is missing → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn tombstone_summary_keeps_a_dropped_tables_earlier_rows() {
+        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_summary").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        seed_retiring_tables(&db, &[community]).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut blocker = db.pool.begin().await.expect("begin purge pause");
+        sqlx::query("SELECT 1 FROM users WHERE community_id = $1 FOR UPDATE")
+            .bind(community)
+            .execute(&mut *blocker)
+            .await
+            .expect("park the purge after the retiring tables");
+        let purge_name = format!("retiring-summary-purge-{}", Uuid::new_v4().simple());
+        let purge_store =
+            Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
+                .deletion_store();
+        let stale_token = token.clone();
+        let stale = tokio::spawn(async move { purge_store.purge_postgres(&stale_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
+        store
+            .stop_executor(Some(&token), "executor")
+            .await
+            .expect("release the lease");
+        blocker.rollback().await.expect("resume the stale purge");
+        let error = tokio::time::timeout(Duration::from_secs(15), stale)
+            .await
+            .expect("stale purge returns")
+            .expect("join stale purge")
+            .expect_err("the stale attempt stops");
+        assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
+
+        sqlx::query("DROP TABLE delivery_log")
+            .execute(&db.pool)
+            .await
+            .expect("contract migration");
+        let successor = store
+            .claim_specific(request.id, "successor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("successor won the claim");
+        let successor = LeaseToken {
+            fence_generation: token.fence_generation,
+            ..successor.lease
+        };
+        let deleted = store
+            .purge_postgres(&successor)
+            .await
+            .expect("successor purge");
+        assert_eq!(
+            deleted.get("delivery_log"),
+            Some(&1),
+            "the first attempt's row"
+        );
+        assert_eq!(deleted.get("subscriptions"), Some(&1));
+        let tombstone = tombstone_detail(&db, request.id)
+            .await
+            .expect("tombstone checkpoint");
+        assert_eq!(tombstone["delivery_log"], 1);
+    }
+
+    /// The `postgres_tombstone_committed` checkpoint's detail, if written.
+    async fn tombstone_detail(db: &Db, request_id: Uuid) -> Option<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT detail FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND unit_key = 'postgres_tombstone_committed'",
+        )
+        .bind(request_id)
+        .fetch_optional(&db.pool)
+        .await
+        .expect("tombstone checkpoint")
+    }
+
+    /// A database of its own, so tables a test adds stay out of other tests'
+    /// catalogs.
+    async fn scratch_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
+        let scratch = ScratchDb::create(&crate::test_support::database_url(), prefix).await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            max_connections: 5,
+            min_connections: 0,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch deletion DB");
+        db.migrate().await.expect("migrate scratch deletion DB");
+        let store = db.deletion_store();
+        (db, store, scratch)
+    }
+
+    /// A migration can add a `community_id` table before the release that
+    /// lists it. Deletion runs anyway: it leaves the table out of the
+    /// inventory, purges what it lists, and does not touch the table. The
+    /// exact check still reports it, which is what fails CI.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn deletion_skips_a_table_no_list_names() {
+        let (db, store, _scratch) = scratch_store("deletion_unlisted").await;
+        sqlx::query("CREATE TABLE unlisted_tenant_rows (community_id UUID NOT NULL)")
+            .execute(&db.pool)
+            .await
+            .expect("create unlisted table");
+        let drift = store
+            .validate_catalog()
+            .await
+            .expect_err("the exact check reports the unlisted table")
+            .to_string();
+        assert!(
+            drift.contains("(missing=, unknown=unlisted_tenant_rows)"),
+            "{drift}"
+        );
+
+        let bystander = db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id;
+        sqlx::query("INSERT INTO unlisted_tenant_rows (community_id) VALUES ($1)")
+            .bind(bystander.as_uuid())
+            .execute(&db.pool)
+            .await
+            .expect("seed bystander row");
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        assert!(!inventory
+            .schema
+            .scoped_tables
+            .iter()
+            .any(|table| table == "unlisted_tenant_rows"));
+        assert!(!inventory
+            .schema
+            .row_counts
+            .contains_key("unlisted_tenant_rows"));
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert!(!deleted.contains_key("unlisted_tenant_rows"));
+        store
+            .mark_cache_purged(&token, serde_json::json!({"test_cache": "empty"}))
+            .await
+            .expect("cache purged");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verification skips the unlisted table");
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM unlisted_tenant_rows")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count unlisted rows");
+        assert_eq!(remaining, 1, "the bystander row is untouched");
+        store
+            .inventory_request_schema(&request)
+            .await
+            .expect("inventory for the request");
+
+        // Each skip names the step, the community and, once a request
+        // exists, the request, so an operator can later find the deletions
+        // that left rows in the table.
+        let skips: Vec<serde_json::Value> = logs
+            .records()
+            .into_iter()
+            .filter(|record| record["target"] == "buzz_db::store::deletion")
+            .map(|record| record["fields"].clone())
+            .filter(|fields| {
+                fields["message"]
+                    == "community deletion skips tenant tables this release does not list"
+            })
+            .collect();
+        let steps: Vec<&str> = skips
+            .iter()
+            .map(|fields| fields["step"].as_str().expect("step"))
+            .collect();
+        for step in ["inventory", "claim", "purge", "verify"] {
+            assert!(steps.contains(&step), "{step} not in {steps:?}");
+        }
+        // The purge runs many batches but checks and warns once per attempt.
+        assert_eq!(
+            steps.iter().filter(|step| **step == "purge").count(),
+            1,
+            "{steps:?}"
+        );
+        for fields in &skips {
+            assert_eq!(fields["community_id"], request.community_id.to_string());
+            assert!(
+                fields["tables"]
+                    .as_str()
+                    .is_some_and(|tables| tables.contains("unlisted_tenant_rows")),
+                "{fields}"
+            );
+            if fields["step"] != "inventory" {
+                assert_eq!(fields["request_id"], request.id.to_string(), "{fields}");
+            }
+        }
+        // A community-only inventory has no request to name; the
+        // executor's inventory for a request does.
+        let inventories: Vec<&serde_json::Value> = skips
+            .iter()
+            .filter(|fields| fields["step"] == "inventory")
+            .map(|fields| &fields["request_id"])
+            .collect();
+        assert!(
+            inventories.contains(&&serde_json::Value::Null),
+            "{inventories:?}"
+        );
+        assert!(
+            inventories.contains(&&serde_json::Value::String(request.id.to_string())),
+            "{inventories:?}"
+        );
+    }
+
+    /// A purge batch checks the catalog against the attempt's first check.
+    /// An unlisted table a migration adds mid-purge fails the attempt; the
+    /// next attempt skips it and finishes.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_batch_fails_when_an_unlisted_table_appears_mid_purge() {
+        let (db, store, _scratch) = scratch_store("deletion_mid_purge").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let generation = require_fence_generation(&token).expect("fence generation");
+        store
+            .begin_purge_batch(&token, generation, &[])
+            .await
+            .expect("batch before the migration")
+            .rollback()
+            .await
+            .expect("rollback");
+
+        sqlx::query("CREATE TABLE unlisted_tenant_rows (community_id UUID NOT NULL)")
+            .execute(&db.pool)
+            .await
+            .expect("create unlisted table");
+        let Err(error) = store.begin_purge_batch(&token, generation, &[]).await else {
+            panic!("a new unlisted table fails the batch");
+        };
+        let error = error.to_string();
+        assert!(error.contains("unknown=unlisted_tenant_rows"), "{error}");
+        store
+            .begin_purge_batch(&token, generation, &["unlisted_tenant_rows".to_owned()])
+            .await
+            .expect("a table the attempt already skips")
+            .rollback()
+            .await
+            .expect("rollback");
+        store
+            .purge_postgres(&token)
+            .await
+            .expect("the next attempt skips the table and finishes");
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Each captured line, parsed as a JSON log record.
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Every listed table must exist: the purge and the absence proof query
+    /// each one. A missing table blocks the claim with a catalog error.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn deletion_requires_every_listed_table() {
+        let (db, store, _scratch) = scratch_store("deletion_missing").await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        sqlx::query("DROP TABLE search_backfill")
+            .execute(&db.pool)
+            .await
+            .expect("drop a listed table");
+        let error = store
+            .inventory_schema(request.community_id)
+            .await
+            .expect_err("inventory needs every listed table")
+            .to_string();
+        assert!(
+            error.contains("(missing=search_backfill, unknown=)"),
+            "{error}"
+        );
+        assert!(store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .is_none());
+        let blocked: Option<String> = sqlx::query_scalar(
+            "SELECT blocked_reason FROM community_deletion_requests WHERE id = $1",
+        )
+        .bind(request.id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read request");
+        assert!(
+            blocked
+                .as_deref()
+                .is_some_and(|reason| reason.contains("missing=search_backfill")),
+            "{blocked:?}"
+        );
     }
 
     /// One `subscriptions` row and one `delivery_log` row per community.
@@ -10072,7 +11850,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         // community is purged; it is not a tenant-owned serving table.
         let entity = db
             .user_deletion_store()
-            .submit("demo:history-retention", "operator", None)
+            .submit(
+                &nostr::Keys::generate().public_key().to_hex(),
+                "operator",
+                None,
+            )
             .await
             .unwrap();
         db.entity_deletion_store()

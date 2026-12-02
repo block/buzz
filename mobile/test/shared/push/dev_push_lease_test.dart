@@ -101,6 +101,24 @@ void main() {
     expect(legacy.hGrammar, 'uuid-v4-lowercase');
   });
 
+  test('reads the key the relay signs its own events with', () {
+    final self = 'd' * 64;
+    BuzzPushLeaseDescriptor parse(Object? value, {bool omit = false}) {
+      final information = _descriptorJson(relay.public);
+      if (!omit) information['self'] = value;
+      return BuzzPushLeaseDescriptor.fromRelayInformation(information);
+    }
+
+    expect(parse(self).relayMetadataPubkey, self);
+    // Push works without it, and a value that is not a key is no key.
+    expect(parse(null, omit: true).relayMetadataPubkey, isNull);
+    expect(parse(self.toUpperCase()).relayMetadataPubkey, isNull);
+    expect(parse('short').relayMetadataPubkey, isNull);
+    expect(parse(7).relayMetadataPubkey, isNull);
+    // It is not the push key.
+    expect(parse(self).executorPubkey, relay.public);
+  });
+
   test('legacy capability does not enable Buzz push', () {
     final information = _descriptorJson(relay.public);
     information['supported_extensions'] = ['nip-pl'];

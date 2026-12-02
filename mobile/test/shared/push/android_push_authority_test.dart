@@ -51,10 +51,12 @@ void main() {
   Future<AndroidPushGrant> enroll({
     String relay = _relayA,
     String? pubkey,
+    String? metadataPubkey,
     String token = 'token-1',
   }) async => (await authority.enroll(
     relayOrigin: relay,
     relayPubkey: pubkey ?? (relay == _relayA ? _keyA : _keyB),
+    relayMetadataPubkey: metadataPubkey,
     endpoint: token,
     stillWanted: () => true,
     desiredRelays: () => {_relayA, _relayB},
@@ -110,6 +112,60 @@ void main() {
     expect(resumed.generation, 4);
     expect(gateway.installations, hasLength(1));
     expect(keystore.generated, 1);
+  });
+
+  group('the relay key the wake trusts for channel titles', () {
+    final gatewayUrl = Uri.parse('https://push.example');
+    Future<Map<String, String>> keys() =>
+        readAndroidPushRelayMetadataKeys(store, gatewayUrl: gatewayUrl);
+
+    test(
+      'is recorded per relay and followed when the relay rotates it',
+      () async {
+        expect(await keys(), isEmpty);
+
+        await enroll(metadataPubkey: _keyC);
+        await enroll(relay: _relayB);
+        expect(await keys(), {_relayA: _keyC});
+
+        // The grant is reusable, and the new key is still recorded, without a
+        // call to the gateway.
+        final calls = gateway.requests.length;
+        await enroll(metadataPubkey: _keyB);
+        expect(gateway.requests.length, calls);
+        expect(await keys(), {_relayA: _keyB});
+
+        // A relay that stops advertising a key leaves no key to trust.
+        await enroll();
+        expect(await keys(), isEmpty);
+      },
+    );
+
+    test('is unknown in state saved before it was recorded', () async {
+      await enroll(metadataPubkey: _keyC);
+      final saved = jsonDecode(store.value!) as Map<String, dynamic>;
+      for (final origin in saved['origins'] as List) {
+        (origin as Map<String, dynamic>).remove('metadataPubkey');
+      }
+      store.value = jsonEncode(saved);
+
+      expect(await keys(), isEmpty);
+      // Such state still enrolls and reuses its grant.
+      final grant = (await authority.grants()).single;
+      expect((await enroll()).endpointGrant, grant.endpointGrant);
+    });
+
+    test('belongs to the gateway that was enrolled with', () async {
+      await enroll(metadataPubkey: _keyC);
+
+      expect(
+        await readAndroidPushRelayMetadataKeys(
+          store,
+          gatewayUrl: Uri.parse('https://other-push.example'),
+        ),
+        isEmpty,
+      );
+    });
   });
 
   test('reading grants does not wait behind a queued enrollment', () async {
@@ -480,6 +536,21 @@ void main() {
     expect(await store.read(), 'state');
     expect(await secure.read(key: 'buzz_android_push_authority_v2'), 'state');
   });
+
+  test(
+    'the read-only store leaves the previous storage key in place',
+    () async {
+      final secure = FakeSecureStorage();
+      await secure.write(key: 'buzz_android_push_authority_v1', value: '{}');
+      await secure.write(key: 'buzz_android_push_authority_v2', value: 'state');
+      final store = SecureAndroidPushStateStore.readOnly(secure: secure);
+
+      expect(await store.read(), 'state');
+
+      expect(await secure.read(key: 'buzz_android_push_authority_v1'), '{}');
+      expect(() => store.write('other'), throwsStateError);
+    },
+  );
 
   // ---- opt-in fence ----
 

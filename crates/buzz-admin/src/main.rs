@@ -19,6 +19,9 @@
 //! past every earlier list's. Concurrent CLI processes therefore serialize in
 //! the database; the CLI only pushes the committed list to Redis.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod communities;
 mod deletions;
 mod nip_fi;
@@ -166,6 +169,21 @@ enum ProductFeedbackCommand {
     },
 }
 
+/// JSON log subscriber. Without `RUST_LOG`, it keeps warnings from the
+/// operator's own crates and errors from everything else.
+fn log_subscriber<W>(rust_log: Option<&str>, writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(writer)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            rust_log.unwrap_or("error,buzz_admin=warn,buzz_db=warn,buzz_deletion=warn"),
+        ))
+        .finish()
+}
+
 #[tokio::main]
 async fn main() {
     // Install the ring CryptoProvider for rustls. The workspace redis TLS
@@ -175,6 +193,14 @@ async fn main() {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
+
+    // Logs go to stderr as JSON, so commands that print JSON results keep
+    // stdout clean. Without a subscriber, warnings such as a deletion request
+    // blocked at claim would be dropped.
+    tracing_subscriber::util::SubscriberInitExt::init(log_subscriber(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::io::stderr,
+    ));
 
     let cli = Cli::parse();
 
@@ -958,6 +984,69 @@ mod storage_snapshot_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default subscriber writes the deletion executor's warnings, such
+    /// as a request blocked at claim, as one JSON record with their fields,
+    /// and drops other crates' warnings. RUST_LOG replaces the default.
+    #[test]
+    fn log_subscriber_writes_deletion_warnings_as_json() {
+        let emit = |rust_log: Option<&str>| -> Vec<serde_json::Value> {
+            let logs = CapturedLogs::default();
+            tracing::subscriber::with_default(log_subscriber(rust_log, logs.clone()), || {
+                tracing::warn!(
+                    target: "buzz_db::store::deletion",
+                    request_id = "request-1",
+                    blocked_reason = "catalog drift",
+                    "community deletion request blocked at claim"
+                );
+                tracing::info!(target: "buzz_db::store::deletion", "below the default level");
+                tracing::warn!(target: "sqlx::query", "another crate's warning");
+            });
+            logs.records()
+        };
+
+        let logged = emit(None);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(logged[0]["target"], "buzz_db::store::deletion");
+        assert_eq!(logged[0]["fields"]["request_id"], "request-1");
+        assert_eq!(logged[0]["fields"]["blocked_reason"], "catalog drift");
+        assert!(emit(Some("off")).is_empty());
+        assert_eq!(emit(Some("info")).len(), 3);
+    }
+
+    /// Log output captured from a test subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Each captured line, parsed as a JSON log record.
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON log line"))
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
 
     /// A committed removal whose disconnect was not published exits nonzero
     /// so the operator reruns it; a published one exits 0.

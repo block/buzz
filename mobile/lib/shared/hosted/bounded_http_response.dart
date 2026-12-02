@@ -12,11 +12,17 @@ import '../http/app_http_client.dart';
 Future<http.Response> boundedHttpResponse(
   http.Client client,
   http.Request source, {
+  Future<void>? cancel,
   int maxBytes = 65536,
   Duration timeout = const Duration(seconds: 30),
   void Function(http.BaseResponse headers)? onHeaders,
 }) async {
   final abort = Completer<void>();
+  void stop() {
+    if (!abort.isCompleted) abort.complete();
+  }
+
+  cancel?.then((_) => stop());
   final request =
       http.AbortableRequest(
           source.method,
@@ -62,7 +68,7 @@ Future<http.Response> boundedHttpResponse(
     noteHttpDeadline(request);
     rethrow;
   } finally {
-    abort.complete();
+    stop();
     // Do not let transport cleanup hold the account's serial queue hostage.
     unawaited(body?.cancel());
   }
