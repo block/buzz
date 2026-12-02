@@ -2,7 +2,7 @@
 use super::PostgresStore;
 use crate::store::{
     initial_message_state, storable, ClaimedMessage, DeliveryState, FanoutCommit, FanoutOutcome,
-    ForwardOutcome, MessageKey, OutboxStore, StoreError,
+    FollowUp, ForwardOutcome, MessageGroup, MessageKey, OutboxStore, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -61,7 +61,7 @@ impl OutboxStore for PostgresStore {
             // The upsert serializes enqueue order within this destination only.
             let group = message.group.as_ref().filter(|_| queued);
             let position: Option<i64> =
-                if let Some((id, _)) = group {
+                if let Some(MessageGroup { id, .. }) = group {
                     Some(sqlx::query_scalar(
                     "INSERT INTO webhook_gateway_message_groups (id, last_position, updated_at)
                      VALUES ($1, 1, $2) ON CONFLICT (id) DO UPDATE
@@ -94,9 +94,9 @@ impl OutboxStore for PostgresStore {
             .bind(error)
             .bind(received_at)
             .bind((!queued).then_some(now))
-            .bind(group.map(|(id, _)| id))
+            .bind(group.map(|group| &group.id))
             .bind(position)
-            .bind(group.map(|(_, action)| *action))
+            .bind(group.map(|group| group.action))
             .bind(&author)
             .bind(message.data.as_deref().filter(|_| queued))
             .execute(&mut *tx)
@@ -155,13 +155,16 @@ impl OutboxStore for PostgresStore {
         .into_iter()
         .map(|row| {
             let root: Option<String> = row.try_get("root_event_id")?;
-            let target = match root {
-                Some(id) => Some((row.try_get("group_key_action")?, id)),
+            let follow_up = match root {
+                Some(root_event_id) => Some(FollowUp {
+                    action: row.try_get("group_key_action")?,
+                    root_event_id,
+                }),
                 None => None,
             };
             Ok(ClaimedMessage {
                 required_author: super::public_key_column(&row, "required_author")?,
-                target,
+                follow_up,
                 signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
                 key: MessageKey {
                     integration_id: row.try_get("integration_id")?,

@@ -26,8 +26,8 @@ use crate::filter::{
 use crate::metrics::{record_fanout, record_forwarder_failure, FanoutResult};
 use crate::signer::SignerError;
 use crate::store::{
-    storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, NewMessage, Store,
-    StoreError,
+    storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
+    Store, StoreError,
 };
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
@@ -156,16 +156,16 @@ fn message_group(
     delivery: &ClaimedDelivery,
     channel: uuid::Uuid,
     key: Option<&str>,
-) -> Option<(String, crate::store::GroupKeyAction)> {
+) -> Option<MessageGroup> {
     let key = key?;
     let mut hash = Sha256::new();
     hash.update(delivery.integration_id.as_bytes());
     hash.update(channel.as_bytes());
     hash.update(key.as_bytes());
-    Some((
-        hex::encode(hash.finalize()),
-        delivery.config.group_key_action,
-    ))
+    Some(MessageGroup {
+        id: hex::encode(hash.finalize()),
+        action: delivery.config.group_key_action,
+    })
 }
 
 fn render(source: &str, input: &Delivery) -> Result<String, EvalError> {

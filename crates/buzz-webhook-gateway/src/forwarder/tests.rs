@@ -1,8 +1,8 @@
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::store::{
-    DeliveryState, FanoutOutcome, GroupKeyAction, IntegrationConfig, MemoryStore, MessageKey,
-    Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
+    DeliveryState, FanoutOutcome, FollowUp, GroupKeyAction, IntegrationConfig, MemoryStore,
+    MessageKey, Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
@@ -18,7 +18,7 @@ fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
         signed_event: None,
         required_author: None,
-        target: None,
+        follow_up: None,
         key: MessageKey {
             integration_id: Uuid::nil(),
             delivery_id: "d-1".to_owned(),
@@ -84,9 +84,12 @@ async fn message_event_is_deterministic_per_row_and_targets_the_channel() {
             Kind::Custom(40003),
         ),
     ];
-    for (target, kind) in shapes {
+    for (follow_up, kind) in shapes {
         let message = ClaimedMessage {
-            target,
+            follow_up: follow_up.map(|(action, root_event_id)| FollowUp {
+                action,
+                root_event_id,
+            }),
             ..with_data.clone()
         };
         let event = build_message_event(&author, &message).await.unwrap();

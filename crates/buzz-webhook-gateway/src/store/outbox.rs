@@ -21,11 +21,27 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
+/// The group a message joins, and what it does to the group's first message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageGroup {
+    /// Channel- and integration-scoped digest of the evaluated group key.
+    pub id: String,
+    pub action: super::GroupKeyAction,
+}
+
+/// What a claimed message does to the first accepted message of its group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUp {
+    pub action: super::GroupKeyAction,
+    /// The group's first accepted event.
+    pub root_event_id: String,
+}
+
 /// One subscription's share of a fanned-out delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMessage {
-    /// Channel- and integration-scoped digest of the evaluated group key, and its action.
-    pub group: Option<(String, super::GroupKeyAction)>,
+    /// Set when the integration groups its messages.
+    pub group: Option<MessageGroup>,
     pub subscription_id: Uuid,
     pub channel_id: Uuid,
     /// The rendered message text, or why the filter or message expression
@@ -75,8 +91,8 @@ pub struct MessageKey {
 pub struct ClaimedMessage {
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
-    /// Action and accepted root event for a follow-up in this group.
-    pub target: Option<(super::GroupKeyAction, String)>,
+    /// Set once the message's group has an accepted first message.
+    pub follow_up: Option<FollowUp>,
     pub key: MessageKey,
     pub community_host: String,
     pub channel_id: Uuid,
@@ -97,10 +113,9 @@ pub struct ClaimedMessage {
 impl ClaimedMessage {
     /// Whether accepting this event must queue a reply before settling the row.
     pub(crate) fn needs_thread_reply(&self) -> bool {
-        matches!(
-            self.target,
-            Some((super::GroupKeyAction::UpdateMessageAndReplyInThread, _))
-        )
+        self.follow_up.as_ref().is_some_and(|follow_up| {
+            follow_up.action == super::GroupKeyAction::UpdateMessageAndReplyInThread
+        })
     }
 }
 

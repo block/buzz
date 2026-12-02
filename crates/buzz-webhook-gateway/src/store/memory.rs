@@ -2,8 +2,9 @@
 use super::{
     initial_message_state, storable, transition, AppliedOperation, ApplyOutcome, ClaimedDelivery,
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
-    ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView, MessageCounts,
-    MessageKey, NewDelivery, Operation, OutboxStore, Store, StoreError,
+    FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
+    MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, Store,
+    StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -43,7 +44,7 @@ pub struct StoredMessage {
     /// Prepared event retained across a retry.
     pub signed_event: Option<nostr::Event>,
     required_author: Option<nostr::PublicKey>,
-    group: Option<(String, super::GroupKeyAction)>,
+    group: Option<MessageGroup>,
     position: i64,
     pub channel_id: Uuid,
     pub content: String,
@@ -59,7 +60,7 @@ pub struct StoredMessage {
 }
 
 #[derive(Default)]
-struct MessageGroup {
+struct GroupState {
     last_position: i64,
     root_event_id: Option<String>,
     last_signed_at: Option<DateTime<Utc>>,
@@ -69,7 +70,7 @@ struct MessageGroup {
 struct MemoryState {
     proofs: HashMap<nostr::EventId, DateTime<Utc>>,
     bindings: HashMap<nostr::PublicKey, Uuid>,
-    groups: HashMap<String, MessageGroup>,
+    groups: HashMap<String, GroupState>,
     integrations: HashMap<Uuid, Integration>,
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
@@ -276,7 +277,8 @@ impl Store for MemoryStore {
             })
             .filter(|d| {
                 page.before.as_ref().is_none_or(|before| {
-                    (d.delivery.received_at, d.delivery.delivery_id.as_str()) < before.position()
+                    (d.delivery.received_at, d.delivery.delivery_id.as_str())
+                        < (before.received_at, before.delivery_id.as_str())
                 })
             })
             .map(|d| d.summary(s.message_counts(integration_id, &d.delivery.delivery_id)))
@@ -394,8 +396,8 @@ impl OutboxStore for MemoryStore {
                 .group
                 .clone()
                 .filter(|_| state == DeliveryState::Queued);
-            let position = group.as_ref().map_or(0, |(id, _)| {
-                let group = s.groups.entry(id.clone()).or_default();
+            let position = group.as_ref().map_or(0, |group| {
+                let group = s.groups.entry(group.id.clone()).or_default();
                 group.last_position += 1;
                 group.last_position
             });
@@ -437,14 +439,11 @@ impl OutboxStore for MemoryStore {
             .filter(|(_, m)| m.state == DeliveryState::Queued)
             .filter(|(_, m)| m.next_attempt_at.is_some_and(|at| at <= now))
             .filter(|(_, m)| {
-                m.group.as_ref().is_none_or(|(id, action)| {
+                m.group.as_ref().is_none_or(|MessageGroup { id, action }| {
                     let blocked = s.messages.values().any(|other| {
                         other.state == DeliveryState::Queued
                             && other.position < m.position
-                            && other
-                                .group
-                                .as_ref()
-                                .is_some_and(|(other_id, _)| other_id == id)
+                            && other.group.as_ref().is_some_and(|other| &other.id == id)
                     });
                     !blocked
                         && (*action == super::GroupKeyAction::ReplyInThread
@@ -466,11 +465,12 @@ impl OutboxStore for MemoryStore {
             else {
                 continue;
             };
-            let target = s.messages[&key].group.as_ref().and_then(|(id, action)| {
-                s.groups[id]
-                    .root_event_id
-                    .clone()
-                    .map(|root| (*action, root))
+            let follow_up = s.messages[&key].group.as_ref().and_then(|group| {
+                let root_event_id = s.groups[&group.id].root_event_id.clone()?;
+                Some(FollowUp {
+                    action: group.action,
+                    root_event_id,
+                })
             });
             let source_agent = s.source_agent(key.integration_id);
             let Some(row) = s.messages.get_mut(&key) else {
@@ -482,7 +482,7 @@ impl OutboxStore for MemoryStore {
             claimed.push(ClaimedMessage {
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
-                target,
+                follow_up,
                 community_host: host,
                 channel_id: row.channel_id,
                 content: row.content.clone(),
@@ -532,10 +532,8 @@ impl OutboxStore for MemoryStore {
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
                 row.last_error = None;
-                if let Some((_, action)) =
-                    row.group.as_mut().filter(|_| message.needs_thread_reply())
-                {
-                    *action = super::GroupKeyAction::ReplyInThread;
+                if let Some(group) = row.group.as_mut().filter(|_| message.needs_thread_reply()) {
+                    group.action = super::GroupKeyAction::ReplyInThread;
                     row.signed_at = None;
                     row.signed_event = None;
                     row.event_id = None;
@@ -546,7 +544,7 @@ impl OutboxStore for MemoryStore {
                     row.completed_at = Some(now);
                     row.next_attempt_at = None;
                 }
-                if let Some((id, _)) = row.group.clone() {
+                if let Some(MessageGroup { id, .. }) = row.group.clone() {
                     let group = s
                         .groups
                         .get_mut(&id)
