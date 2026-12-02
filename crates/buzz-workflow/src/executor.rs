@@ -1051,6 +1051,7 @@ async fn call_webhook_impl(
         // the validated and pinned address above.
         .no_proxy()
         // Disable redirects — a redirect to an internal host bypasses the SSRF check.
+        .redirect(reqwest::redirect::Policy::none())
         .resolve(host, std::net::SocketAddr::new(safe_ip, port))
         .build()
         .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;

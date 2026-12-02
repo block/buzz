@@ -75,7 +75,7 @@ const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 
 fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_SAME_ORIGIN_REDIRECTS {
+        if attempt.previous().len() > MAX_SAME_ORIGIN_REDIRECTS {
             return attempt.error("too many redirects");
         }
         let Some(origin_url) = attempt.previous().first() else {
