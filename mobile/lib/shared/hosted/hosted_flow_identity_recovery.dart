@@ -75,7 +75,7 @@ extension HostedFlowIdentityRecovery on HostedFlow {
     account.lastRejectedRequest = null;
     try {
       await bind();
-    } on AccountFailure catch (failure) {
+    } on AccountFailure catch (failure, stackTrace) {
       if (failure == AccountFailure.rejected &&
           account.lastRejectedRequest?.path == _verifyPath &&
           account.account?.subject == subject) {
@@ -90,8 +90,13 @@ extension HostedFlowIdentityRecovery on HostedFlow {
             account.lastRejectedRequest?.status == 409 &&
             account.lastRejectedRequest?.reason == _refusedKeyReason) {
           // Persisted before any release, so a restart after a replacement
-          // key is saved still sets the refused key aside.
-          await identity.recordRefused(pubkey, subject: subject);
+          // key is saved still sets the refused key aside. An unrecorded
+          // refusal keeps the generic rejection, whose retry records it.
+          try {
+            await identity.recordRefused(pubkey, subject: subject);
+          } on AccountIdentityFailure {
+            Error.throwWithStackTrace(failure, stackTrace);
+          }
           throw _BindingFailure.refused;
         }
       }

@@ -1266,9 +1266,11 @@ void main() {
 
   Future<AccountIdentityStore> rejectedSavedChoice(
     WidgetTester tester,
-    HostedJourneyFixture f,
-  ) async {
+    HostedJourneyFixture f, {
+    Future<void> Function()? beforeSignIn,
+  }) async {
     await f.initialize();
+    await beforeSignIn?.call();
     final original = f.store;
     await f.mount(tester);
     await f.container.read(builderlabAccountProvider).clearLocalSession();
@@ -1338,6 +1340,25 @@ void main() {
       expect((await f.store.read())!.pubkey, f.keys.public);
     });
   }
+
+  journey('a refusal that cannot be recorded keeps the generic rejection', (
+    tester,
+    f,
+  ) async {
+    final refusedKey =
+        '${AccountIdentityStore.refusedStorageKey}_${base64Url.encode(utf8.encode('new-owner'))}';
+    f.bindStatus = 409;
+    await rejectedSavedChoice(
+      tester,
+      f,
+      beforeSignIn: () =>
+          const FlutterSecureStorage().write(key: refusedKey, value: 'garbled'),
+    );
+    expect(f.flow.problem, HostedFlowProblem.requestRejected);
+    expect(find.text('Choose a different identity'), findsOneWidget);
+    expect(await const FlutterSecureStorage().read(key: refusedKey), 'garbled');
+    expect((await f.store.read())!.pubkey, f.keys.public);
+  });
 
   journey('a release outlived by leaving cannot reopen the flow', (
     tester,
