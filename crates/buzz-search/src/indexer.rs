@@ -16,9 +16,12 @@
 //! The index it writes is the active generation recorded in Postgres (see
 //! `buzz_db::search_index`), read at the start of every pass. With none
 //! recorded, the lease holder adopts the index from before generations or
-//! records and creates the first one. A recorded index that is gone is
-//! replaced by a new generation under new names, never recreated under its
-//! old ones.
+//! records and creates the first one, and it creates a recorded generation
+//! that does not exist yet, as one an operator records with
+//! `buzz-admin search-index replace`. A recorded index that is gone, or was
+//! created again without its write alias, is never recreated or replaced
+//! automatically: the indexer reports it (see [`UNAVAILABLE_GAUGE`]) and
+//! keeps the rows queued until an operator replaces it.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,13 +61,14 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// index that replaces a deleted one can be acknowledged by the deleted
 /// index, and requests can fail for ten seconds. Writes are confirmed by
 /// index name, so the wait no longer guards against loss; it stays until
-/// that is verified on Serverless. Also the wait before a recorded index
-/// found missing is checked again and replaced.
+/// that is verified on Serverless.
 const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
 
-/// How many times, spread over [`NEW_INDEX_SETTLE`], a recorded index must
-/// be found lost before it is replaced.
-const LOST_CHECKS: u32 = 3;
+/// Gauge the indexer lease holder sets to 1 while the active generation's
+/// index cannot be written (gone, created again without its write alias, or
+/// of another mapping version) and to 0 otherwise. Alert on it: rows stay
+/// queued until an operator replaces the index.
+pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 
 /// Longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -578,6 +582,13 @@ impl Indexer {
         }
     }
 
+    /// Reset the gauges only the lease holder publishes, when this relay
+    /// loses the indexer lease.
+    fn clear_lease_gauges(&self) {
+        self.clear_published_parked();
+        metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+    }
+
     /// Reset previously published `buzz_search_outbox_parked` gauges to 0 when
     /// this relay loses the indexer lease so it does not keep exporting stale
     /// non-zero counts after handoff.
@@ -629,7 +640,8 @@ impl Indexer {
         let target = self.checked(generation)?;
         if target.index.write_alias().await? != WriteAlias::Attached {
             return Err(SearchError::Engine(format!(
-                "search index {} is not in place; the indexer lease holder replaces it",
+                "search index {} is not in place; an operator replaces it with \
+                 `buzz-admin search-index replace`",
                 target.generation.index_name
             ))
             .into());
@@ -668,8 +680,8 @@ impl Indexer {
         if u32::try_from(generation.mapping_version) != Ok(MAPPING_VERSION) {
             return Err(SearchError::Engine(format!(
                 "search index {} has mapping version {}, this relay writes {MAPPING_VERSION}: \
-                 delete that index to rebuild it at this version",
-                generation.index_name, generation.mapping_version
+                 run `buzz-admin search-index replace --active {}` at this version to rebuild it",
+                generation.index_name, generation.mapping_version, generation.generation
             ))
             .into());
         }
@@ -682,9 +694,8 @@ impl Indexer {
     /// The generation this pass writes, made ready: recorded (adopting the
     /// index from before generations, or recording the first one), created
     /// with its write alias, and at least the settle time old unless
-    /// `settled` already names it. A recorded index that is gone is checked
-    /// again after the settle time, then replaced by a new generation, and
-    /// the pass ends with more work so the next one creates it.
+    /// `settled` already names it. An index this relay cannot write is an
+    /// error that sets [`UNAVAILABLE_GAUGE`]; a ready one clears it.
     async fn prepare(
         &self,
         lease: &LeaseGuard,
@@ -723,85 +734,47 @@ impl Indexer {
             }
         };
         self.index.check_prefix(&generation.index_name)?;
-        let index = self.index.at(&generation);
-        let current = u32::try_from(generation.mapping_version) == Ok(MAPPING_VERSION);
-        let alias = index.write_alias().await?;
-        // A recorded index that existed is lost once it is gone, or present
-        // without the write alias it always had (created again under the
-        // reused name, as a relay from before generations does).
-        let lost = match alias {
-            WriteAlias::Attached => false,
-            WriteAlias::Detached => generation.created_age.is_some(),
-            WriteAlias::Missing => generation.created_age.is_some() || !current,
+        let index = match self.checked(generation.clone()) {
+            Ok(target) => target.index,
+            // An index of another mapping version is never written.
+            Err(error) => return Err(unavailable(error)),
         };
-        if !current && !lost {
-            // An index of another mapping version is never written. Once an
-            // operator deletes it, it is replaced below like a lost one.
-            self.checked(generation.clone())?;
-        }
-        let target = Target {
-            index,
-            generation: generation.clone(),
-        };
-        if lost {
-            // A cluster can answer 404 for an index that exists for a few
-            // seconds after it is created, and replacing an index means
-            // backfilling every community: look again, spread over the
-            // settle time, before replacing it.
-            for _ in 0..LOST_CHECKS {
-                tokio::time::sleep(self.new_index_settle / LOST_CHECKS).await;
-                if target.index.write_alias().await? == WriteAlias::Attached {
-                    return Ok(Err(PassOutcome::MoreWork));
-                }
-            }
-            if !lease.is_live().await {
-                return Ok(Err(PassOutcome::LeaseLost));
-            }
-            let replacement = search_index::replace_lost(
-                pool,
-                generation.generation,
-                &|number| self.index.generation_names(number),
-                MAPPING_VERSION as i32,
-            )
-            .await?;
-            if let Some(replacement) = replacement {
-                if target.index.write_alias().await? == WriteAlias::Detached {
-                    error!(
-                        index = %generation.index_name,
-                        "search index was created again without its write alias, as by a relay \
-                         from before index generations; upgrade every relay and delete that index"
-                    );
-                }
-                warn!(
-                    lost = %generation.index_name,
-                    replacement = %replacement.index_name,
-                    generation = replacement.generation,
-                    "search index is gone; recorded a new generation to create and backfill"
-                );
-            }
-            self.publish_backfill_progress().await;
-            return Ok(Err(PassOutcome::MoreWork));
-        }
-        match alias {
+        match index.write_alias().await? {
             WriteAlias::Attached => {}
-            WriteAlias::Detached => {
-                // Recorded, not yet created, and something else holds the
-                // name: never adopt an index this relay did not create.
-                return Err(SearchError::Engine(format!(
-                    "search index {} exists without its write alias before it was created",
-                    generation.index_name
-                ))
-                .into());
-            }
-            WriteAlias::Missing => {
+            WriteAlias::Missing if generation.created_age.is_none() => {
                 // Recorded, not yet created (or the create's answer was
-                // lost, which `create` tells apart).
+                // lost, which `create` tells apart). Nothing is backfilled
+                // into it yet.
+                self.publish_backfill_progress().await;
                 if !lease.is_live().await {
                     return Ok(Err(PassOutcome::LeaseLost));
                 }
-                if target.index.create().await? {
+                if index.create().await? {
                     info!(index = %generation.index_name, generation = generation.generation, "created the search index");
                 }
+            }
+            WriteAlias::Missing => {
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} is gone; rows stay queued until an operator runs \
+                     `buzz-admin search-index replace --active {}`",
+                    generation.index_name, generation.generation
+                ))));
+            }
+            WriteAlias::Detached if generation.created_age.is_none() => {
+                // Recorded, not yet created, and something else holds the
+                // name: never adopt an index this relay did not create.
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} exists without its write alias before it was created",
+                    generation.index_name
+                ))));
+            }
+            WriteAlias::Detached => {
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} was created again without its write alias, as by a relay \
+                     from before index generations; upgrade every relay, then run \
+                     `buzz-admin search-index replace --active {}`",
+                    generation.index_name, generation.generation
+                ))));
             }
         }
         if generation.created_age.is_none() {
@@ -819,10 +792,8 @@ impl Indexer {
         if !lease.is_live().await {
             return Ok(Err(PassOutcome::LeaseLost));
         }
-        Ok(Ok(Target {
-            generation,
-            index: target.index,
-        }))
+        metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+        Ok(Ok(Target { generation, index }))
     }
 
     /// One leader pass: make sure the recorded index exists, top the outbox
@@ -919,7 +890,7 @@ impl Indexer {
                     leader = None;
                     settled = None;
                     parked_recovering = false;
-                    self.clear_published_parked();
+                    self.clear_lease_gauges();
                     self.leading.store(false, Ordering::Relaxed);
                 }
             }
@@ -968,7 +939,7 @@ impl Indexer {
                         leader = None;
                         settled = None;
                         parked_recovering = false;
-                        self.clear_published_parked();
+                        self.clear_lease_gauges();
                         self.leading.store(false, Ordering::Relaxed);
                     }
                     Err(IndexerError::Throttled) => {
@@ -990,6 +961,14 @@ impl Indexer {
             tokio::time::sleep(backoff(failures.max(throttled))).await;
         }
     }
+}
+
+/// `error`, after reporting that the active index cannot be written.
+fn unavailable(error: impl Into<IndexerError>) -> IndexerError {
+    let error = error.into();
+    metrics::gauge!(UNAVAILABLE_GAUGE).set(1.0);
+    error!(%error, "search index unavailable; rows stay queued");
+    error
 }
 
 /// The mapping version an index name carries: `...messages-v{N}`, possibly

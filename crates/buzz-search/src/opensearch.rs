@@ -34,6 +34,7 @@ use buzz_core::CommunityId;
 use buzz_db::search_index::{GenerationNames, IndexGeneration};
 use buzz_db::search_outbox::SearchDocument;
 use opensearch::auth::Credentials;
+use opensearch::cat::CatIndicesParts;
 use opensearch::http::response::Response;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
@@ -313,6 +314,9 @@ pub struct SearchIndex {
     write_alias: String,
     index: String,
     is_serverless: bool,
+    /// Found on the cluster rather than recorded: see
+    /// [`SearchIndex::at_index`].
+    unrecorded: bool,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -366,6 +370,7 @@ impl SearchIndex {
             write_alias: stable_alias(&config.index_prefix),
             index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
             is_serverless,
+            unrecorded: false,
         })
     }
 
@@ -374,6 +379,7 @@ impl SearchIndex {
         Self {
             write_alias: generation.write_alias.clone(),
             index: generation.index_name.clone(),
+            unrecorded: false,
             ..self.clone()
         }
     }
@@ -383,6 +389,7 @@ impl SearchIndex {
         Self {
             write_alias: names.write_alias.clone(),
             index: names.index_name.clone(),
+            unrecorded: false,
             ..self.clone()
         }
     }
@@ -415,6 +422,62 @@ impl SearchIndex {
     /// The physical index this client writes and searches.
     pub fn index_name(&self) -> &str {
         &self.index
+    }
+
+    /// This client, aimed at `index_name`, an index found on the cluster
+    /// rather than recorded, as by [`SearchIndex::message_indexes`], for
+    /// community deletion to purge. It writes through `{index_name}-purge`,
+    /// an alias nothing else uses, which [`SearchIndex::prepare_purge`]
+    /// attaches: never a generation's write alias, so the indexer never
+    /// takes the index for a recorded one.
+    pub fn at_index(&self, index_name: &str) -> Self {
+        Self {
+            write_alias: format!("{index_name}-purge"),
+            index: index_name.to_string(),
+            unrecorded: true,
+            ..self.clone()
+        }
+    }
+
+    /// Before purging an index found by [`SearchIndex::at_index`], attach
+    /// its purge alias if it is not attached yet. Does nothing for a
+    /// recorded generation, which is written only through its own alias.
+    pub async fn prepare_purge(&self) -> Result<(), SearchError> {
+        if self.unrecorded && self.write_alias().await? == WriteAlias::Detached {
+            self.attach_write_alias().await?;
+        }
+        Ok(())
+    }
+
+    /// Every index on the cluster named like a message index under this
+    /// prefix (`{prefix}messages-v*`), whether or not it is recorded: what
+    /// a relay from before generations, or anything else, may have created.
+    pub async fn message_indexes(&self) -> Result<Vec<String>, SearchError> {
+        let pattern = format!("{}messages-v*", self.prefix);
+        let response = self
+            .client
+            .cat()
+            .indices(CatIndicesParts::Index(&[&pattern]))
+            .format("json")
+            .h(&["index"])
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if response.status_code().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        let body = checked(response).await?;
+        let rows = body
+            .as_array()
+            .ok_or_else(|| SearchError::Engine("index listing is not a list".into()))?;
+        rows.iter()
+            .map(|row| {
+                row["index"]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| SearchError::Engine("index listing row has no name".into()))
+            })
+            .collect()
     }
 
     /// The index the alias `{prefix}messages` points at, from before

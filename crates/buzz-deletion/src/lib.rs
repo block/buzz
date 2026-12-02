@@ -1915,26 +1915,45 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
     Ok(None)
 }
 
-/// Every index that may hold the community's documents: each recorded
-/// generation not yet retired, or the configured index while none is
-/// recorded.
+/// Every index that may hold the community's documents. The recorded
+/// generations not yet retired (or the configured index while none is
+/// recorded) come first: a generation is marked retired only once the
+/// cluster answered that its index is gone. Every other index named like a
+/// message index is added as defense in depth, such as one a relay from
+/// before generations created again; a cluster that cannot list them leaves
+/// only the recorded ones.
 async fn search_index_targets(
     services: &Services,
     search: &SearchIndex,
 ) -> Result<Vec<SearchIndex>> {
     let generations = services.store.search_index_generations().await?;
-    if generations.is_empty() {
-        return Ok(vec![search.clone()]);
+    let mut targets: Vec<SearchIndex> = if generations.is_empty() {
+        vec![search.clone()]
+    } else {
+        generations
+            .iter()
+            .map(|generation| search.at(generation))
+            .collect()
+    };
+    match search.message_indexes().await {
+        Ok(found) => {
+            for name in found {
+                if !targets.iter().any(|target| target.index_name() == name) {
+                    targets.push(search.at_index(&name));
+                }
+            }
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "could not list message indexes; purging the recorded generations only"
+        ),
     }
-    Ok(generations
-        .iter()
-        .map(|generation| search.at(generation))
-        .collect())
+    Ok(targets)
 }
 
 /// Check that the cluster answers for every index the purge will reach. The
-/// configured index is not one of them once a generation is recorded: its
-/// alias `{prefix}messages` then points at the recorded indexes instead.
+/// configured index is one of them once a generation is recorded only if it
+/// exists: its alias `{prefix}messages` then points at the recorded indexes.
 async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
     for index in search_index_targets(services, search).await? {
         index.preflight().await?;
@@ -1957,6 +1976,10 @@ async fn purge_search_index(
     if missing {
         return Ok(0);
     }
+    run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+        search.prepare_purge().await.map_err(anyhow::Error::from)
+    })
+    .await?;
     if !search.is_serverless() {
         run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
             search.refresh().await.map_err(anyhow::Error::from)
@@ -4033,6 +4056,9 @@ mod postgres_tests {
         // The documents live in a recorded generation, as after a rebuild:
         // the alias `{prefix}messages` points at it, not at the configured
         // index, and preflight, purge and verification must all follow it.
+        // One more target doc sits in an index nothing recorded, created
+        // under the configured name as a relay from before generations
+        // would: the sweep of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
         let configured = SearchIndex::new(&OpenSearchConfig {
             url: opensearch_url,
@@ -4050,7 +4076,6 @@ mod postgres_tests {
         .await
         .expect("record an index generation");
         let index = configured.at(&generation);
-        index.ensure().await.expect("ensure OpenSearch index");
 
         let target = claim.request.community_id;
         let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
@@ -4067,6 +4092,23 @@ mod postgres_tests {
             content: text.to_string(),
         };
         let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
+        configured
+            .ensure()
+            .await
+            .expect("create the unrecorded index");
+        let v0 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("unrecorded version");
+        assert!(configured
+            .write(target, &[make_doc(4, "target unrecorded")], &[], v0)
+            .await
+            .expect("write the unrecorded target doc")
+            .failed
+            .is_empty());
+        configured.refresh().await.expect("refresh unrecorded doc");
+        index.ensure().await.expect("ensure OpenSearch index");
         let v1 = services
             .store
             .next_search_index_version()
@@ -4090,7 +4132,7 @@ mod postgres_tests {
             .failed
             .is_empty());
         index.refresh().await.expect("refresh seeded docs");
-        services.search = Some(configured);
+        services.search = Some(configured.clone());
 
         // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
         for expected_next in [
@@ -4119,6 +4161,14 @@ mod postgres_tests {
 
         // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
         assert_eq!(
+            configured
+                .at_index(configured.index_name())
+                .count_community_documents(target)
+                .await
+                .expect("unrecorded target count after execute_stage"),
+            0
+        );
+        assert_eq!(
             index
                 .count_community_documents(target)
                 .await
@@ -4144,7 +4194,7 @@ mod postgres_tests {
             .expect("purge_cache_namespace checkpoint");
         assert_eq!(
             cache_checkpoint.detail["deleted_search_documents"],
-            serde_json::json!(2)
+            serde_json::json!(3)
         );
         let verified_checkpoint = inspection
             .checkpoints
@@ -4158,6 +4208,7 @@ mod postgres_tests {
 
         s3_server.abort();
         index.delete().await.expect("cleanup test index");
+        configured.delete().await.expect("cleanup unrecorded index");
         drop_scratch_test_db(db, &scratch_name).await;
     }
 }

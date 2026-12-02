@@ -40,6 +40,8 @@ pub mod backend;
 pub mod cancel;
 /// Search error types.
 pub mod error;
+/// Operator changes of the search index generation.
+pub mod generations;
 /// The OpenSearch indexer worker.
 pub mod indexer;
 /// The OpenSearch message index.

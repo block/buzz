@@ -46,12 +46,11 @@ load that takes too long but does not stop a helper that hangs.
    have run. The backfill starts with the first relay to hold the lease.
 
 If a relay without the settings ran after the backfill started, wait until
-every relay has them, then delete the index while searches run on
-Postgres. The relay records a new index generation under new names (below),
-creates it, waits 30 seconds before its first write, and backfills every
-community into it. It does the same whenever the index goes missing. Running
-`DELETE FROM search_backfill` without deleting the index is
-not enough: the backfill reads only live messages, so it would leave the
+every relay has them, then replace the index while searches run on
+Postgres ([Replacing the index](#replacing-the-index)). The relay creates the
+new generation, waits 30 seconds before its first write, and backfills every
+community into it. Running `DELETE FROM search_backfill` without replacing
+the index is not enough: the backfill reads only live messages, so it would leave the
 documents of messages deleted in the meantime. Deleting one community's row
 backfills that community again.
 
@@ -73,11 +72,13 @@ generation backfills every community without clearing the old progress.
 The first relay with migration `0112` to hold the indexer lease records the
 index the alias `buzz-messages` points at (`buzz-messages-v3`, from before
 generations) as generation 1 and keeps its backfill progress. With no such
-index it records and creates `buzz-messages-v3-g1`. When the active
-generation's index is missing, or present without its write alias (created
-again under its old name by something else), the lease holder looks three
-times more over the 30 second settle time, then retires it and records the
-next generation. That generation is backfilled from scratch.
+index it records and creates `buzz-messages-v3-g1`. It also creates a
+generation an operator recorded with `buzz-admin search-index replace`.
+Nothing else changes generations: when the active generation's index is
+missing, or present without its write alias (created again under its old
+name by something else), the lease holder never recreates or replaces it. Each
+pass logs an error, sets `buzz_search_index_unavailable` to `1`, and leaves
+the rows queued until an operator replaces the index.
 
 The recorded index names carry the index prefix. A relay whose configured
 prefix differs from the recorded generation's refuses to index or search
@@ -93,19 +94,45 @@ points at ..." instead of writing. One case it does not cover: if the index
 is lost while such a relay holds the indexer lease, that relay creates
 `buzz-messages-v3` again under the reused name and indexes into it. A
 relay with generations never takes that index back: when it next holds the
-lease it replaces the generation under new names, logs an error naming the
-recreated index, and the old relay's check then fails. Delete the recreated
-index once every relay is upgraded.
+lease it reports the index unavailable. Upgrade every relay, then replace
+the index; the old relay's check fails once the new generation exists, and
+retiring generation 1 deletes the recreated index.
 
 #### Upgrade order
 
 1. Deploy the release with migration `0112` to every relay and to
    `buzz-admin deletions`. Mixed old and new relays are safe while generation
    1 is active.
-2. Before an index is deleted or lost again, make sure no relay or deletion
+2. Before an index is replaced, make sure no relay or deletion
    executor from before generations still runs: one that holds the indexer
    lease cannot index into a later generation, and one running a community
    deletion would retry until it is upgraded.
+
+### Replacing the index
+
+Replace the index to recover one that is gone or was created again without
+its write alias (`buzz_search_index_unavailable` is `1`), to change the
+mapping, or to rebuild it from Postgres. It takes two `buzz-admin` commands
+run by hand, with the deployment's `DATABASE_URL` and OpenSearch settings.
+Use the `buzz-admin` of the relay release that should write the new index:
+it names the new index with its own mapping version, and a relay of another
+version refuses to write it.
+
+1. Set `search.backend` to `0` (or `1`). Searches read the new index as soon
+   as it is recorded, and it is empty until its backfill completes.
+2. Find the active generation: `buzz-admin search-index list`.
+3. Record its replacement: `buzz-admin search-index replace --active <N>`.
+   The old generation becomes `retiring`. The command refuses, changing
+   nothing, if `<N>` is no longer active, so running it twice replaces once.
+   The indexer lease holder creates the new index, waits 30 seconds, and
+   backfills every community into it.
+4. Wait until `buzz_search_backfill_remaining_communities` is `0` and active
+   `search_outbox` rows have emptied, then set `search.backend` back.
+5. Retire the old generation: `buzz-admin search-index retire --generation
+   <N>`. It deletes that index and marks the generation `retired` only once
+   the cluster answers that the index is gone; if it still answers, run the
+   command again. It refuses the active generation. Until a generation is
+   retired, community deletion keeps purging its index.
 
 To pause indexing, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
 rows stay until it is back on. Keep `BUZZ_OPENSEARCH_URL` (and its auth or
@@ -165,6 +192,7 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
+| `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has another mapping version, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned. |
@@ -249,17 +277,18 @@ active generation has another version, every indexing pass fails, searches
 through OpenSearch fail, and the outbox grows. To move to a new version:
 
 1. Set `search.backend` to `0`.
-2. Upgrade every relay. A relay still on the old version that holds the
-   indexer lease would recreate an index of the old version, and every
-   upgraded relay would then fail its indexing passes.
-3. Delete the active generation's index once the rollout is steady (find it
-   with `SELECT index_name FROM search_index_generations WHERE state =
-   'active'`). The relay records a new generation of the new version,
-   creates it and backfills every community into it.
+2. Upgrade every relay. While it holds the indexer lease, a relay still on
+   the old version refuses to write the new generation and reports it
+   unavailable.
+3. Once the rollout is steady, [replace the index](#replacing-the-index)
+   with the new release's `buzz-admin`. The relay creates the new generation
+   of the new version and backfills every community into it.
 4. Wait until `buzz_search_backfill_remaining_communities` is `0`, active
    `search_outbox` rows (`parked_at IS NULL`) have emptied, and
    `buzz_search_outbox_parked` is `0` (or any parked rows are understood),
    then move to `1` and later `2`.
+5. Retire the old generation (step 5 of
+   [Replacing the index](#replacing-the-index)).
 
 ## Known gaps
 
@@ -302,7 +331,13 @@ versions, then verifies that zero documents remain after a 90-second settle
 window and a second purge pass so late in-flight bulk writes become
 searchable before counting. If any documents remain, the executor logs a
 warning, records the error on the deletion request, and retries. It purges
-and verifies every recorded generation not yet retired.
+and verifies every recorded generation not yet retired, and also every other
+index whose name matches `buzz-messages-v*`, such as one a relay from before
+generations created again. It deletes from such an index through an alias
+of its own, `<index>-purge`, which it attaches first. If the cluster cannot
+list indexes, it logs a warning and covers the recorded generations only. A
+recorded generation whose index was created again without its write alias
+cannot be purged: deletions retry until an operator replaces and retires it.
 
 ## Local run
 

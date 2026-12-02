@@ -32,7 +32,7 @@ pub enum IndexState {
     Active,
     /// Replaced, and possibly still searched by a relay's cached view.
     Retiring,
-    /// Its index is gone.
+    /// Its index is gone: the cluster answered so before it was marked.
     Retired,
 }
 
@@ -120,6 +120,17 @@ pub async fn live(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
         .collect()
 }
 
+/// Every recorded generation, oldest first.
+pub async fn all(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
+    let sql = format!("SELECT {COLUMNS} FROM search_index_generations ORDER BY generation");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(parse)
+        .collect()
+}
+
 /// Record the first generation as active, unless one is recorded already,
 /// and return the active generation. `adopted` says the index exists (it
 /// was created before generations were recorded), so its creation time is
@@ -165,43 +176,61 @@ pub async fn mark_created(pool: &PgPool, generation: i64) -> Result<()> {
     Ok(())
 }
 
-/// Retire the active generation `lost`, whose index is gone, and record a
-/// new active generation in its place, named by `names` from its number.
-/// Returns the new generation, or `None` if `lost` is no longer the active
-/// one (another relay replaced it first). Numbers are never reused.
-pub async fn replace_lost(
+/// Why [`replace`] or [`mark_retired`] changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The active generation is not the one the operator named.
+    NotActive {
+        /// The active generation, if any.
+        active: Option<i64>,
+    },
+    /// The generation is not `retiring`: only a replaced generation can be
+    /// retired, never the active one.
+    NotRetiring(IndexState),
+    /// No such generation is recorded.
+    Unknown,
+}
+
+/// Take a lock that serializes every change of generations, so two
+/// operators never number one twice or change one twice.
+async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("LOCK TABLE search_index_generations IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Record a new active generation in place of `current`, which becomes
+/// `retiring`, named by `names` from its number and created by the indexer
+/// lease holder, which then backfills it. Refuses unless `current` is the
+/// active generation, so a repeated command never replaces twice. Numbers
+/// are never reused.
+pub async fn replace(
     pool: &PgPool,
-    lost: i64,
+    current: i64,
     names: &(dyn Fn(i64) -> GenerationNames + Sync),
     mapping_version: i32,
-) -> Result<Option<IndexGeneration>> {
+) -> Result<std::result::Result<IndexGeneration, Refused>> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
-        .execute(&mut *tx)
-        .await?;
-    // Serializes every change of generations, so two relays never number
-    // one twice or replace one twice.
-    sqlx::query("LOCK TABLE search_index_generations IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await?;
-    let current: Option<i64> = sqlx::query_scalar(
+    lock(&mut tx).await?;
+    let active: Option<i64> = sqlx::query_scalar(
         "SELECT generation FROM search_index_generations WHERE state = 'active'",
     )
     .fetch_optional(&mut *tx)
     .await?;
-    if current != Some(lost) {
-        return Ok(None);
+    if active != Some(current) {
+        return Ok(Err(Refused::NotActive { active }));
     }
     let next: i64 = sqlx::query_scalar("SELECT max(generation) + 1 FROM search_index_generations")
         .fetch_one(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE search_index_generations SET state = 'retired', retired_at = now() \
-         WHERE generation = $1",
-    )
-    .bind(lost)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE search_index_generations SET state = 'retiring' WHERE generation = $1")
+        .bind(current)
+        .execute(&mut *tx)
+        .await?;
     let names = names(next);
     let sql = format!(
         "INSERT INTO search_index_generations \
@@ -217,5 +246,48 @@ pub async fn replace_lost(
         .await?;
     let replacement = parse(&row)?;
     tx.commit().await?;
-    Ok(Some(replacement))
+    Ok(Ok(replacement))
+}
+
+/// A recorded generation by number.
+pub async fn get(pool: &PgPool, generation: i64) -> Result<Option<IndexGeneration>> {
+    let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE generation = $1");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(generation)
+        .fetch_optional(pool)
+        .await?
+        .as_ref()
+        .map(parse)
+        .transpose()
+}
+
+/// Mark `retiring` generation `generation` retired. Call only once the
+/// cluster has answered that its index is gone: community deletion no
+/// longer purges a retired generation. Already retired is success.
+pub async fn mark_retired(
+    pool: &PgPool,
+    generation: i64,
+) -> Result<std::result::Result<(), Refused>> {
+    let mut tx = pool.begin().await?;
+    lock(&mut tx).await?;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM search_index_generations WHERE generation = $1")
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match state.as_deref().map(IndexState::parse).transpose()? {
+        None => return Ok(Err(Refused::Unknown)),
+        Some(IndexState::Retired) => return Ok(Ok(())),
+        Some(IndexState::Retiring) => {}
+        Some(other) => return Ok(Err(Refused::NotRetiring(other))),
+    }
+    sqlx::query(
+        "UPDATE search_index_generations SET state = 'retired', retired_at = now() \
+         WHERE generation = $1",
+    )
+    .bind(generation)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Ok(()))
 }

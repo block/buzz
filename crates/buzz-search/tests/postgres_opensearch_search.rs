@@ -54,7 +54,8 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
-use buzz_search::indexer::{Indexer, IndexerError};
+use buzz_search::generations::{self, GenerationError, Retired};
+use buzz_search::indexer::{Indexer, IndexerError, UNAVAILABLE_GAUGE};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -982,10 +983,28 @@ async fn wait_until_found(
     .expect("every stored message becomes searchable");
 }
 
+/// Wait until the active generation's index holds `count` of `community`'s
+/// documents: a replaced index still answers searches for a while.
+async fn wait_until_backfilled(db: &Db, index: &SearchIndex, community: CommunityId, count: u64) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let active = active_index(db, index).await;
+            if active.refresh().await.is_ok()
+                && active.count_community_documents(community).await.ok() == Some(count)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the active index is backfilled");
+}
+
 /// The lease holder starts backfilling on its own once OpenSearch is
-/// configured, and again into a new generation it records and creates after
-/// the old index went away, also when the relay stopped just before or just
-/// after creating it. Searches follow the recorded generation.
+/// configured, and again into a new generation an operator records with
+/// `replace`, which it creates, also when the relay stopped just before or
+/// just after creating it. Searches follow the recorded generation.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn the_indexer_backfills_on_its_own() {
@@ -1024,10 +1043,12 @@ async fn the_indexer_backfills_on_its_own() {
         .expect("remaining");
     assert_eq!(remaining, 0);
 
-    // The adopted index from before generations goes away while the
-    // backfill is complete: a new generation replaces it, under new names.
+    // An operator replaces the adopted index from before generations while
+    // the backfill is complete: the indexer creates the new generation,
+    // under new names, and backfills it.
     assert_eq!(active_generation(&db).await, 1);
-    index.delete().await.expect("delete index");
+    generations::replace(&db, &index, 1).await.expect("replace");
+    wait_until_backfilled(&db, &index, community, 5).await;
     wait_until_found(&db, &index, &service, community, "autoword", 5).await;
 
     // The relay stops once before its create reaches the cluster, and once
@@ -1036,11 +1057,9 @@ async fn the_indexer_backfills_on_its_own() {
     for create in [Create::Refuse, Create::Lose] {
         let (done, stopped) = tokio::sync::oneshot::channel();
         proxy.set_create(create(done)).await;
-        active_index(&db, &index)
+        generations::replace(&db, &index, active_generation(&db).await)
             .await
-            .delete()
-            .await
-            .expect("delete index");
+            .expect("replace");
         tokio::time::timeout(Duration::from_secs(30), stopped)
             .await
             .expect("the indexer creates the index")
@@ -1048,20 +1067,15 @@ async fn the_indexer_backfills_on_its_own() {
         indexer.abort();
         let _ = indexer.await;
         indexer = start();
+        wait_until_backfilled(&db, &index, community, 5).await;
         wait_until_found(&db, &index, &service, community, "autoword", 5).await;
     }
-    let names: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT generation, state FROM search_index_generations ORDER BY generation",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("generations");
     assert_eq!(
-        names,
+        generation_states(&db).await,
         vec![
-            (1, "retired".into()),
-            (2, "retired".into()),
-            (3, "retired".into()),
+            (1, "retiring".into()),
+            (2, "retiring".into()),
+            (3, "retiring".into()),
             (4, "active".into())
         ]
     );
@@ -1069,6 +1083,12 @@ async fn the_indexer_backfills_on_its_own() {
         active_index(&db, &index).await.index_name(),
         format!("{prefix}messages-v{MAPPING_VERSION}-g4")
     );
+    for old in 1..=3 {
+        assert_eq!(
+            generations::retire(&db, &index, old).await.expect("retire"),
+            Retired::Now
+        );
+    }
     indexer.abort();
     active_index(&db, &index)
         .await
@@ -1078,10 +1098,9 @@ async fn the_indexer_backfills_on_its_own() {
 }
 
 /// While a backfill runs or is about to, the relay-wide gauge does not
-/// report it complete: while a new index waits to be backfilled, also when
-/// every community's progress was already cleared, as by an operator's
-/// `DELETE FROM search_backfill` before deleting the index, and while a
-/// community created later is backfilled.
+/// report it complete: while a new generation an operator recorded waits to
+/// be created and backfilled, and while a community created later is
+/// backfilled.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
@@ -1137,19 +1156,14 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     };
     settled().await;
 
-    // Rebuild, refusing the first create: the progress is cleared, the index
-    // is still missing, and nothing is queued yet.
+    // Rebuild, refusing the first create: the new generation has no
+    // progress, its index is still missing, and nothing is queued yet.
     let (refused, stopped) = tokio::sync::oneshot::channel();
     proxy.set_create(Create::Refuse(refused)).await;
-    sqlx::query("DELETE FROM search_backfill")
-        .execute(db.pool())
+    let replaced = active_generation(&db).await;
+    generations::replace(&db, &index, replaced)
         .await
-        .expect("clear backfill progress");
-    active_index(&db, &index)
-        .await
-        .delete()
-        .await
-        .expect("delete index");
+        .expect("replace");
     tokio::time::timeout(Duration::from_secs(30), stopped)
         .await
         .expect("the indexer tries to create the index")
@@ -1194,6 +1208,9 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         !scrape.render().contains("community="),
         "no series per community"
     );
+    generations::retire(&db, &index, replaced)
+        .await
+        .expect("retire");
     indexer.abort();
     active_index(&db, &index)
         .await
@@ -2558,12 +2575,13 @@ async fn generation_states(db: &Db) -> Vec<(i64, String)> {
 }
 
 /// Changing the mapping: the indexer adopts an index of an older mapping
-/// version but never writes it, and searches refuse it. Once the operator
-/// deletes it, the indexer records a generation of this version under new
-/// names and backfills it.
+/// version but never writes it, searches refuse it, and it reports the index
+/// unavailable. The operator replaces it with a generation of this version,
+/// which the indexer creates and backfills, then retires the old one; only a
+/// replaced generation can be retired.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn a_deleted_index_of_an_older_mapping_version_is_replaced_at_this_version() {
+async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
     let db = sync_db().await;
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
     let older = format!("{prefix}messages-v{}", MAPPING_VERSION - 1);
@@ -2619,13 +2637,21 @@ async fn a_deleted_index_of_an_older_mapping_version_is_replaced_at_this_version
         .await
         .expect_err("a search does not read an older index");
 
-    // The operator deletes it: a generation of this version replaces it.
-    raw_client()
-        .indices()
-        .delete(opensearch::indices::IndicesDeleteParts::Index(&[&older]))
-        .send()
+    // The active generation cannot be retired.
+    let refused = generations::retire(&db, &index, 1)
         .await
-        .expect("delete older index");
+        .expect_err("the active generation is never retired");
+    assert!(matches!(refused, GenerationError::Refused(_)), "{refused}");
+    assert_eq!(generation_states(&db).await, vec![(1, "active".into())]);
+
+    // The operator replaces it: a generation of this version, created and
+    // backfilled by the indexer. A repeated command changes nothing.
+    let replacement = generations::replace(&db, &index, 1).await.expect("replace");
+    assert_eq!(replacement.generation, 2);
+    assert!(matches!(
+        generations::replace(&db, &index, 1).await,
+        Err(GenerationError::Refused(_))
+    ));
     wait_until_found(&db, &index, &service, community, "remapword", 3).await;
     let active = active_index(&db, &index).await;
     assert_eq!(
@@ -2634,20 +2660,77 @@ async fn a_deleted_index_of_an_older_mapping_version_is_replaced_at_this_version
     );
     assert_eq!(
         generation_states(&db).await,
+        vec![(1, "retiring".into()), (2, "active".into())]
+    );
+
+    // Retiring the old one deletes its index, then marks it.
+    assert_eq!(
+        generations::retire(&db, &index, 1).await.expect("retire"),
+        Retired::Now
+    );
+    assert!(!raw_exists(&older).await);
+    assert_eq!(
+        generation_states(&db).await,
         vec![(1, "retired".into()), (2, "active".into())]
+    );
+    assert_eq!(
+        generations::retire(&db, &index, 1)
+            .await
+            .expect("retire again"),
+        Retired::Already
     );
     indexer.abort();
     active.delete().await.expect("delete index");
 }
 
-/// A relay from before generations that holds the indexer lease when the
-/// index is lost creates it again under the old name, with only the alias
-/// `{prefix}messages`. The indexer never takes that index back: it replaces
-/// the generation under new names, and the old relay's own check (the alias
-/// pointing only at its index) then fails, so it stops writing.
+/// Whether the cluster holds an index or alias named `name`.
+async fn raw_exists(name: &str) -> bool {
+    let response = raw_client()
+        .indices()
+        .exists(IndicesExistsParts::Index(&[name]))
+        .send()
+        .await
+        .expect("exists");
+    match response.status_code().as_u16() {
+        200 => true,
+        404 => false,
+        status => panic!("exists answered HTTP {status}"),
+    }
+}
+
+/// A recorded index that is lost, whether gone or created again under its
+/// old name by a relay from before generations (with only the alias
+/// `{prefix}messages`), is never recreated or replaced by the indexer: it
+/// reports the index unavailable and keeps the rows queued. Once the
+/// operator replaces it, the new generation is created and backfilled, the
+/// gauge clears, and the old relay's own check (the alias pointing only at
+/// its index) fails, so it stops writing.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn an_index_created_again_under_its_old_name_is_replaced() {
+async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let unavailable = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix(&format!("{UNAVAILABLE_GAUGE} "))
+                .map(str::to_owned)
+        })
+    };
+    let gauge_reads = |expected: &'static str| {
+        let unavailable = &unavailable;
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while unavailable().as_deref() != Some(expected) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{UNAVAILABLE_GAUGE} reads {expected}"));
+        }
+    };
+
     let db = sync_db().await;
     let (index, prefix) = sync_index().await;
     let community = search_suite::mk_community(db.pool(), "takeover.example").await;
@@ -2672,26 +2755,39 @@ async fn an_index_created_again_under_its_old_name_is_replaced() {
         .with_index_registry(db.pool().clone());
     let indexer = start();
     wait_until_found(&db, &index, &service, community, "takeword", 3).await;
+    gauge_reads("0").await;
     let legacy = format!("{prefix}messages-v{MAPPING_VERSION}");
     assert_eq!(active_index(&db, &index).await.index_name(), legacy);
+
+    // Gone: reported, never recreated, and new writes stay queued.
+    index.delete().await.expect("delete index");
+    db.insert_event(community, &message(&keys, "takeword late"), None)
+        .await
+        .expect("insert");
+    gauge_reads("1").await;
+    assert!(!raw_exists(&legacy).await);
+    assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
+    assert_eq!(generation_states(&db).await, vec![(1, "active".into())]);
     indexer.abort();
     let _ = indexer.await;
 
-    // What a relay from before generations does with a missing index.
-    index.delete().await.expect("delete index");
+    // What a relay from before generations does with a missing index: the
+    // indexer still never takes it back.
     assert!(index.ensure().await.expect("create as an old relay would"));
     assert_eq!(
         index.legacy_target().await.expect("alias"),
         Some(legacy.clone())
     );
-
     let indexer = start();
-    wait_for_generation(&db, |generation| generation.generation == 2).await;
-    wait_until_found(&db, &index, &service, community, "takeword", 3).await;
-    assert_eq!(
-        generation_states(&db).await,
-        vec![(1, "retired".into()), (2, "active".into())]
-    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    gauge_reads("1").await;
+    assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
+    assert_eq!(generation_states(&db).await, vec![(1, "active".into())]);
+
+    // The operator replaces it.
+    generations::replace(&db, &index, 1).await.expect("replace");
+    wait_until_found(&db, &index, &service, community, "takeword", 4).await;
+    gauge_reads("0").await;
     let active = active_index(&db, &index).await;
     assert_eq!(
         active.index_name(),
@@ -2709,9 +2805,17 @@ async fn an_index_created_again_under_its_old_name_is_replaced() {
             .contains(&active.index_name().to_string()),
         "{refused}"
     );
+    assert_eq!(
+        generations::retire(&db, &index, 1).await.expect("retire"),
+        Retired::Now
+    );
+    assert!(!raw_exists(&legacy).await);
+    assert_eq!(
+        generation_states(&db).await,
+        vec![(1, "retired".into()), (2, "active".into())]
+    );
     indexer.abort();
     active.delete().await.expect("delete index");
-    index.delete().await.expect("delete index");
 }
 
 /// `search.backend` fixed at one value, for every relay.
