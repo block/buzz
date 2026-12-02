@@ -14,7 +14,9 @@ database which ran 0114 still needs:
   in the resolved migrations`.
 - The `git_grant_changed` audit action in `crates/buzz-audit/src/action.rs`.
   Without it, `buzz-admin audit-verify` fails with `unknown audit action in
-  database` for any community that ever issued or revoked a grant.
+  database` for any community that ever issued or revoked a grant. Keep the
+  whole `crates/buzz-audit` crate: the range below also lists a fix there
+  that governance needs.
 - `git_grants` in the deletion catalogs (`EXPECTED_SCOPED_TABLES` and
   `PURGE_SCOPED_TABLES` in `crates/buzz-db/src/store/deletion.rs`). Without
   it, community deletion leaves the table's rows.
@@ -47,7 +49,7 @@ git reset --soft "$base"
 git restore --source="$base" --staged --worktree -- \
   migrations/0114_git_grants.sql \
   schema/schema.sql schema/tables/public/git_grants.sql \
-  crates/buzz-audit/src/action.rs \
+  crates/buzz-audit \
   crates/buzz-db/src/store/deletion.rs \
   crates/buzz-db/src/runtime/migration.rs
 git commit --signoff -m "Roll back stored Git grants"
