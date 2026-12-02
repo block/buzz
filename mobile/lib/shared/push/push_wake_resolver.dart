@@ -42,6 +42,11 @@ const pushWakeMessagePageSize = 50;
 /// relay holds. A fetch that stops there leaves the community unfinished.
 const pushWakeMaxMessagePages = 5;
 
+/// How long the relay keeps a wake deliverable after its message was sent
+/// (`EVENT_USEFUL_SECS` in the relay's push runtime). No wake is caused by an
+/// older message.
+const pushWakeDeliveryWindow = Duration(hours: 1);
+
 /// How a notification is categorized, which is the Android channel the user
 /// may have silenced. A message in a direct-message channel is a
 /// [directMessage] even when it also mentions the user.
@@ -408,11 +413,25 @@ Future<void> _resolveCommunity(
   }
 
   final newest = await store.newestShown(community.id);
-  // Without a record there is no history to bound the fetch, and the message
-  // that caused this wake is recent, so look back one reorder window only.
+  final now = clock();
+  // A community without a record has no history to bound the fetch, and the
+  // message that caused this wake is recent, so look back one reorder window
+  // only. Enrolling starts the record at the time push was set up, so a wake
+  // that comes long after still reaches back towards it, but no further than
+  // the relay keeps a wake deliverable: the message that caused a wake is
+  // never older than that, and only a shown message moves the record, so a
+  // community whose messages never notify would otherwise read everything
+  // since enrollment on every wake.
+  final from = switch (newest) {
+    null => now,
+    (at: final at, baseline: false) => at,
+    (at: final at, baseline: true) =>
+      at.isAfter(now.subtract(pushWakeDeliveryWindow))
+          ? at
+          : now.subtract(pushWakeDeliveryWindow),
+  };
   final since =
-      (newest ?? clock()).millisecondsSinceEpoch ~/ 1000 -
-      shownMessageReorderWindow.inSeconds;
+      from.millisecondsSinceEpoch ~/ 1000 - shownMessageReorderWindow.inSeconds;
   // Reads every subscription's messages since [since], newest first, a page
   // at a time. A relay answers a filter's newest `limit` events, so when
   // messages that can't notify (already shown, muted, or my own) fill a page,

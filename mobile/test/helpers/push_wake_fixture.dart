@@ -318,10 +318,17 @@ class SlowShownMessageStore implements ShownMessageStore {
   final Future<void>? newestGate;
 
   @override
-  Future<DateTime?> newestShown(String community) async {
+  Future<ShownRecordNewest?> newestShown(String community) async {
     await newestGate;
     return _inner.newestShown(community);
   }
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(
@@ -358,8 +365,15 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   final _recorded = Completer<bool>();
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(
@@ -395,8 +409,15 @@ class FailingShownMessageStore implements ShownMessageStore {
   int succeed;
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {
@@ -424,8 +445,15 @@ class StalledShownMessageStore implements ShownMessageStore {
   int succeed;
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {

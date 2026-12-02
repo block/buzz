@@ -30,6 +30,9 @@
 //! filters on the community first. A query bound to community
 //! A cannot return events stored under community B, by construction.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod aws_credentials;
 /// Choosing the relay's search backend, and shadow comparisons.
 pub mod backend;
@@ -50,8 +53,9 @@ pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG};
 pub use buzz_core::CommunityId;
 pub use error::SearchError;
 pub use query::{
-    search, search_profile_names, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHit,
-    SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
+    search, search_profile_names, AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit,
+    ScoredResult, SearchHit, SearchMode, SearchQuery, SearchResult, SearchSort,
+    PROFILE_NAMES_PER_PAGE_MAX,
 };
 
 use std::sync::Arc;

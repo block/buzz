@@ -36,8 +36,8 @@ use serde_json::{json, Value};
 use crate::aws_credentials::{default_chain, CachedCredentials};
 use crate::query::{normalized_search_text, page_bounds, PageBounds};
 use crate::{
-    ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit, SearchQuery,
-    SearchResult, SearchSort,
+    AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
+    SearchQuery, SearchResult, SearchSort,
 };
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
@@ -47,7 +47,8 @@ use crate::{
 /// backfills it (see `docs/opensearch-search-deployment.md`).
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
-pub const MAPPING_VERSION: u32 = 2;
+/// 3: the agent owner of each message's author (`author_owner`).
+pub const MAPPING_VERSION: u32 = 3;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -950,6 +951,7 @@ fn index_definition(alias: &str) -> Value {
                 "channel": { "type": "keyword" },
                 "channel_type": { "type": "keyword" },
                 "author_is_agent": { "type": "boolean" },
+                "author_owner": { "type": "keyword" },
                 "thread_root": { "type": "keyword" },
                 "mentions": { "type": "keyword" },
                 "created_at": { "type": "date", "format": "epoch_second" },
@@ -1010,7 +1012,8 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
         "author": hex::encode(document.pubkey),
         "channel": document.channel_id.map(|id| id.to_string()),
         "channel_type": document.channel_type,
-        "author_is_agent": document.author_is_agent,
+        "author_is_agent": document.author_owner.is_some(),
+        "author_owner": document.author_owner.map(hex::encode),
         "thread_root": document.thread_root.map(hex::encode),
         "mentions": document.mentions,
         "created_at": document.created_at.timestamp(),
@@ -1048,6 +1051,16 @@ fn search_body(
     if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
         let authors: Vec<String> = authors.iter().map(hex::encode).collect();
         filter.push(json!({ "terms": { "author": authors } }));
+    }
+    if let Some(from) = query.from {
+        let agent = [
+            json!({ "term": { "author_is_agent": true } }),
+            json!({ "term": { "author": hex::encode(from.relay) } }),
+        ];
+        filter.push(match from.kind {
+            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
+            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
+        });
     }
     let mut range = serde_json::Map::new();
     if let Some(since) = query.since {
@@ -1150,7 +1163,7 @@ mod tests {
             created_at: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
             content: "x".repeat(MAX_BULK_BYTES * 5 / 8),
             channel_type: None,
-            author_is_agent: false,
+            author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
         }

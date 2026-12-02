@@ -3,6 +3,9 @@
 
 //! Minimal NIP-01 WebSocket test client for the Buzz relay.
 
+// A test harness, not a server: the production bans in clippy.toml do not apply.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::collections::HashSet;
 use std::time::Duration;
 

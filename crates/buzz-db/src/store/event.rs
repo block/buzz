@@ -1183,7 +1183,7 @@ const BEGIN_WITH_READ_DEADLINE_SQL: &str = concat!(
 pub(crate) enum ReadDeadline {
     /// The session already runs under it: every reader-pool connection
     /// tightens its session `statement_timeout` once, at connect (see
-    /// `Db::read_pool_options`), so the read skips the tighten.
+    /// `Db::read_pool_options_with`), so the read skips the tighten.
     Session,
     /// Tighten it for this read only, as writer sessions run under a longer
     /// timeout of their own.
@@ -1519,7 +1519,8 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let event: nostr::Event = match serde_json::from_value(event_json) {
         Ok(e) => e,
         Err(e) => {
-            tracing::warn!("failed to reconstruct event from DB row: {e}");
+            // serde messages can quote the offending value; keep only its class.
+            tracing::warn!(category = ?e.classify(), "failed to reconstruct event from DB row");
             return Ok(None);
         }
     };
@@ -2483,17 +2484,6 @@ impl Db {
         .await
     }
 
-    /// Query authoritative event state for startup reconciliation.
-    #[datastore_span(name = "query_events_for_bootstrap", system = "postgresql")]
-    pub async fn query_events_for_bootstrap(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
-        crate::event::query_events_with_operation(
-            &self.pool,
-            q,
-            crate::observability::WriterOperation::Bootstrap,
-        )
-        .await
-    }
-
     /// Query authoritative event state for background reconciliation or repair.
     #[datastore_span(name = "query_events_for_maintenance", system = "postgresql")]
     pub async fn query_events_for_maintenance(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
@@ -2558,7 +2548,7 @@ impl Db {
                     Err(e) => {
                         // Mid-query replica failure: fail closed to the
                         // writer rather than surfacing a routed error.
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         // Release the reader and its history permit before the
                         // writer re-run, so a replica-error burst can't fill the cap.
@@ -2623,7 +2613,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         // Release the reader and its history permit before the
                         // writer re-run, so a replica-error burst can't fill the cap.
@@ -2692,7 +2682,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica count failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica count failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         // Release the reader and its history permit before the
                         // writer re-run, so a replica-error burst can't fill the cap.

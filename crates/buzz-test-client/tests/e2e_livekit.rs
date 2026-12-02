@@ -32,6 +32,9 @@
 //! middleware (signature, revocation) and room checks as `/rtc` without
 //! WebRTC.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{encode, EncodingKey, Header};

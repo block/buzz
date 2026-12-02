@@ -18,6 +18,10 @@
 //! names its community and huddle, which is what keeps a token from joining
 //! a room of the holder's choosing (`pkg/service/utils.go:383-389`) and from
 //! skipping revocation (`pkg/service/auth.go:114`).
+
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use vstd::prelude::*;
 
 mod names;

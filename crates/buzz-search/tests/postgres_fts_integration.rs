@@ -30,6 +30,7 @@ search_suite_tests! {
     fn prefix_mode_preserves_storage_level_privacy_exclusions,
     fn prefix_relevance_ranks_only_the_newest_matches,
     fn authors_filter_restricts_results,
+    fn author_kind_filter_keeps_people_or_agents,
     fn channel_scope_restricts_results,
     fn channel_scope_of_thousands_of_channels,
     fn deleted_events_are_excluded,
@@ -674,6 +675,7 @@ async fn abandoned_search_cancels_its_statement() {
         per_page: 10,
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
+        from: None,
     };
     abandon_under_lock(&pool, "search", || svc.search(&message_query)).await;
     abandon_under_lock(&pool, "search_profile_names", || {

@@ -154,6 +154,10 @@ pub async fn discover_databricks_models_with_cache_dir(
     discover_databricks_models_with_token_source(cfg, token_source).await
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "existing default client; move to Client::builder() with timeouts"
+)]
 async fn discover_databricks_models_with_token_source(
     cfg: &Config,
     token_source: Arc<dyn TokenSource>,

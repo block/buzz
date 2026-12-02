@@ -388,7 +388,14 @@ class _RecordingStore implements ShownMessageStore {
   int fail;
 
   @override
-  Future<DateTime?> newestShown(String community) async => null;
+  Future<ShownRecordNewest?> newestShown(String community) async => null;
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => throw UnimplementedError('the app records no baseline here');
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) =>
@@ -412,7 +419,14 @@ class _CommunityStore implements ShownMessageStore {
   final List<String> claims;
 
   @override
-  Future<DateTime?> newestShown(String community) async => null;
+  Future<ShownRecordNewest?> newestShown(String community) async => null;
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => throw UnimplementedError('the app records no baseline here');
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) =>
