@@ -111,10 +111,7 @@ async fn access_sets(
     let system = if !named.is_empty() {
         state
             .db
-            .get_readable_named_only_channels(
-                Scope::User(tenant.community(), *reader),
-                &named,
-            )
+            .get_readable_named_only_channels(Scope::User(tenant.community(), *reader), &named)
             .await
             .map_err(|e| database_error(context, e))?
             .into_iter()
