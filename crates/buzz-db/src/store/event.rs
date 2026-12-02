@@ -3567,10 +3567,13 @@ mod scope_rejection_tests {
             .expect_err("a user scope cannot own a replaceable event");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
-        let err =
-            crate::insert_mentions(db.pool(), Scope::User(community, keys.public_key()), &event)
-                .await
-                .expect_err("mention rows live in a channel or Home");
+        let err = crate::runtime::insert_mentions(
+            db.pool(),
+            Scope::User(community, keys.public_key()),
+            &event,
+        )
+        .await
+        .expect_err("mention rows live in a channel or Home");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
 
