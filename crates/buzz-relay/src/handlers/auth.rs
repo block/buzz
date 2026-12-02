@@ -1080,7 +1080,6 @@ mod tests {
     use crate::connection::{tests::test_conn_with_auth, AuthState};
     use crate::metrics::{AuthOutcome, AuthPostTerminalState};
     use axum::extract::ws::Message as WsMessage;
-    use buzz_db::Scope;
     use metrics_util::debugging::DebugValue;
     use nostr::{EventBuilder, Keys, Kind, RelayUrl, Tag};
     use std::time::Instant;

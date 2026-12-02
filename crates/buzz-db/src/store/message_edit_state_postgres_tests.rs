@@ -1,5 +1,4 @@
 use super::media::latest_message_edit_sql;
-use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
