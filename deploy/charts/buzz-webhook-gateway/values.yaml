@@ -1,0 +1,26 @@
+image:
+  repository: ghcr.io/block/buzz-webhook-gateway
+  # Published charts use their matching image tag by default. A digest takes precedence.
+  tag: ""
+  digest: ""
+  pullSecrets: []
+
+replicaCount: 1
+existingSecret: buzz-webhook-gateway
+serviceAccountName: ""
+podAnnotations: {}
+resources: {}
+# Additional gateway configuration in Kubernetes EnvVar format.
+extraEnv: []
+
+migration:
+  existingSecret: buzz-webhook-gateway-migrations
+  runtimeDatabaseRole: buzz_webhook_gateway
+  podAnnotations: {}
+  resources: {}
+
+networkPolicy:
+  enabled: true
+  # By default, only pods in the release namespace can call the private port.
+  privateFrom:
+    - podSelector: {}
