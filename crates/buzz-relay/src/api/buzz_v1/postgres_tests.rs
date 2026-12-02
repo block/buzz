@@ -86,6 +86,8 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     config.require_auth_token = true;
     config.require_relay_membership = true;
     config.buzz_v1_enabled = true;
+    // As `main` does: the API's routes and its background writer.
+    buzz_db::activity::set_writer_enabled(true);
     state.nip98_replay = Arc::new(buzz_pubsub::RedisNip98ReplayGuard::new(
         state.redis_pool.clone(),
     ));
@@ -280,6 +282,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     let state = Arc::new(state);
     let host = format!("bff-batch-{}.local", uuid::Uuid::new_v4());
     let community = state
@@ -438,6 +441,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     let mut state = (*fixture).clone();
     let config = Arc::make_mut(&mut state.config);
     config.buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     config.require_relay_membership = true;
     let state = Arc::new(state);
     let host = format!("bff-revocation-{}.local", uuid::Uuid::new_v4());
@@ -645,6 +649,7 @@ async fn accessory_shadow_matches_off() {
             let mut state = (*fixture).clone();
             let config = Arc::make_mut(&mut state.config);
             config.buzz_v1_enabled = true;
+            buzz_db::activity::set_writer_enabled(true);
             config.nip_fi.mode = mode;
             config.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test(
                 &format!("https://{host}"),
@@ -699,6 +704,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
     config.require_auth_token = true;
     config.require_relay_membership = true;
     config.buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     let state = Arc::new(state);
     let host = format!("bff-deletion-{}.local", uuid::Uuid::new_v4());
     let community = state
