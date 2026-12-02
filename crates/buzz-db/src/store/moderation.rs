@@ -1608,12 +1608,13 @@ mod wrong_scope_tests {
     use super::*;
     use crate::DbError;
 
-    /// A `Db` whose pool answers nothing: a call that reaches a statement
+    /// A `Db` whose pool is closed: a call that reaches a statement
     /// fails with a database error, not `InvalidData`.
-    fn unreachable_db() -> Db {
+    async fn unreachable_db() -> Db {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
             .expect("lazy pool");
+        pool.close().await;
         Db::from_pool(pool)
     }
 
@@ -1626,7 +1627,7 @@ mod wrong_scope_tests {
 
     #[tokio::test]
     async fn community_calls_reject_a_scope_of_the_wrong_kind() {
-        let db = unreachable_db();
+        let db = unreachable_db().await;
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let pubkey = [7u8; 32];
 
