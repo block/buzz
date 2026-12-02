@@ -40,4 +40,8 @@ spec:
             httpGet: { path: /_readiness, port: private }
           livenessProbe:
             httpGet: { path: /_liveness, port: private }
+          startupProbe:
+            httpGet: { path: /_liveness, port: private }
+            periodSeconds: 2
+            failureThreshold: 60
           resources: {{- toYaml .Values.resources | nindent 12 }}
