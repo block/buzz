@@ -452,32 +452,33 @@ impl SearchIndex {
     /// Every index on the cluster named like a message index under this
     /// prefix (`{prefix}messages-v*`), whether or not it is recorded: what
     /// a relay from before generations, or anything else, may have created.
+    /// Lists every index and filters here: OpenSearch Serverless refuses a
+    /// wildcard in an index path with 403.
     pub async fn message_indexes(&self) -> Result<Vec<String>, SearchError> {
-        let pattern = format!("{}messages-v*", self.prefix);
+        let start = format!("{}messages-v", self.prefix);
         let response = self
             .client
             .cat()
-            .indices(CatIndicesParts::Index(&[&pattern]))
+            .indices(CatIndicesParts::None)
             .format("json")
             .h(&["index"])
             .send()
             .await
             .map_err(transport_error)?;
-        if response.status_code().as_u16() == 404 {
-            return Ok(Vec::new());
-        }
         let body = checked(response).await?;
         let rows = body
             .as_array()
             .ok_or_else(|| SearchError::Engine("index listing is not a list".into()))?;
-        rows.iter()
-            .map(|row| {
-                row["index"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| SearchError::Engine("index listing row has no name".into()))
-            })
-            .collect()
+        let mut names = Vec::new();
+        for row in rows {
+            let name = row["index"]
+                .as_str()
+                .ok_or_else(|| SearchError::Engine("index listing row has no name".into()))?;
+            if name.starts_with(&start) {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
     }
 
     /// The index the alias `{prefix}messages` points at, from before
