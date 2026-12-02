@@ -395,7 +395,24 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
             false,
             "",
         ),
+        // A malformed root is invalid, not blocked, and takes no lock.
+        (
+            json!({"type":"mark_unread","target":{"channel_id":channel,"root_id":"not a root"}}),
+            false,
+            "",
+        ),
     ] {
+        let seq = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+            )
+            .bind(community.as_uuid())
+            .bind(actor.public_key().to_bytes().as_slice())
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap()
+        };
+        let before = seq().await;
         let body = serde_json::to_vec(&json!({ "intents": [intent] })).unwrap();
         let auth = proof(&actor, &host, write_path, "POST", Some(&body));
         let result = request(state.clone(), &host, write_path, "POST", Some(&auth), &body).await;
@@ -403,6 +420,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
         if state_name.is_empty() {
             assert_eq!(result.1["outcomes"], json!([{"status":"invalid"}]));
             assert_eq!(result.1["rows"], json!([]));
+            assert_eq!(seq().await, before, "an invalid intent changes nothing");
             continue;
         }
         assert_eq!(result.1["outcomes"], json!([{"status":"applied"}]));
