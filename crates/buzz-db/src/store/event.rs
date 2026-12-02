@@ -2447,7 +2447,8 @@ impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
     ///
     /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
-    /// event with no channel.
+    /// event with no channel. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_event", system = "postgresql")]
     pub async fn insert_event(
         &self,
@@ -2482,7 +2483,9 @@ impl Db {
     /// [`Scope::Channels`] for several `h` channels or the viewer's readable
     /// channels. A query with neither passes [`Scope::Home`]; that is a
     /// remaining cross-scope read. Any community scope is accepted, and its
-    /// community must equal [`EventQuery::community_id`].
+    /// community must equal [`EventQuery::community_id`]. Only the community
+    /// is checked: the scope's channels are not checked against the query's
+    /// channel ids.
     #[datastore_span(name = "query_events", system = "postgresql")]
     pub async fn query_events(&self, scope: Scope, q: &EventQuery) -> Result<Vec<StoredEvent>> {
         check_query_scope(&scope, q)?;
@@ -2997,7 +3000,8 @@ impl Db {
     /// Atomically insert an event AND its thread metadata in a single transaction.
     ///
     /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
-    /// event with no channel.
+    /// event with no channel. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_event_with_thread_metadata", system = "postgresql")]
     pub async fn insert_event_with_thread_metadata(
         &self,
@@ -3128,7 +3132,8 @@ impl Db {
     /// Always uses the writer pool — the precondition check and the insert must
     /// be serialized on the writer to prevent TOCTOU races.
     ///
-    /// Scope: [`Scope::Channel`].
+    /// Scope: [`Scope::Channel`]. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_canvas_head_checked", system = "postgresql")]
     pub async fn insert_canvas_head_checked(
         &self,

@@ -731,6 +731,7 @@ impl Db {
     ///
     /// Scope: [`Scope::Channel`] for a channel coordinate, [`Scope::Home`] for
     /// a coordinate with no channel. Its community must be the transaction's.
+    /// The key spans channels, so this is a remaining cross-scope write.
     pub async fn replace_parameterized_event_in_transaction(
         &self,
         scope: Scope,
