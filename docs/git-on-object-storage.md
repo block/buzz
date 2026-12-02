@@ -179,9 +179,9 @@ HTTP API.
   archived. Relay admission and the signer's and recorded owner's bans apply.
 - Authorization is judged **at commit**, under the land's locks, in the same
   transaction that moves the pointer and writes the receipt. A membership
-  removal, rebind, archive or grant expiry that commits first refuses the
-  change. The shared serving-write lease separately fences community deletion
-  through the write.
+  removal, rebind, archive, grant expiry or revocation that commits first
+  refuses the change. The shared serving-write lease separately fences
+  community deletion through the write.
 
 GET returns `{branch, head, manifest}`. POST accepts only
 `{branch, expected_manifest}` (maximum 4096 bytes) and returns the same snapshot
