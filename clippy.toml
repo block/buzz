@@ -1,0 +1,47 @@
+# Clippy settings for every crate in the root workspace.
+#
+# Clippy reads the nearest clippy.toml and does not merge files, so a crate
+# that adds its own clippy.toml must copy everything below. The desktop
+# workspace has its own, empty clippy.toml and is not covered.
+#
+# Each ban names what to use instead. The bans cover production code, because
+# a test client or a blocking sleep in a test cannot hurt the relay. Every crate
+# root allows them under `cfg(test)`. Each file under `tests/` is its own crate,
+# so a new one starts with:
+#
+#     #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+#
+# A production exception is fine when the call site says why. Use `expect`, not
+# `allow`, so the exception fails the build once the banned call is gone:
+#
+#     #[expect(clippy::disallowed_methods, reason = "one-shot startup probe")]
+#
+# Add a ban when review keeps catching the same raw call. Write the reason as
+# the bug it prevents, so the error teaches the fix. Clippy ignores a ban whose
+# path it cannot resolve, so add a line to crates/buzz-relay/src/clippy_ban_witness.rs
+# too: it fails the build if the ban never fires.
+
+disallowed-methods = [
+    # Outbound HTTP. reqwest's default client follows up to ten redirects and
+    # has no timeout; a signed NIP-98 delivery followed a redirect to the wrong
+    # endpoint (#7793).
+    { path = "reqwest::Client::new", reason = "the default client follows redirects and never times out; build with reqwest::Client::builder() and set .timeout(), .connect_timeout() and .redirect()" },
+    { path = "reqwest::get", reason = "uses a default client that follows redirects and never times out; build a client with reqwest::Client::builder()" },
+
+    # Redis. Every relay reconnects at once after a Redis restart, so a connect
+    # with no deadline stalls the whole fleet.
+    { path = "redis::Client::open", reason = "use buzz_pubsub::redis_connection, which bounds the connect and response time" },
+
+    # Queues. AGENTS.md rule 4: bound every resource. An unbounded channel turns
+    # a slow consumer into unbounded memory.
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "use tokio::sync::mpsc::channel(capacity) and decide what happens when it is full (AGENTS.md rule 4)" },
+
+    # Blocking. A blocking sleep parks a Tokio worker thread and every task on it.
+    { path = "std::thread::sleep", reason = "blocks the async runtime; use tokio::time::sleep, or wait for a condition instead of a fixed time" },
+]
+
+disallowed-macros = [
+    { path = "std::dbg", reason = "debug output; remove before committing" },
+    { path = "std::todo", reason = "panics at runtime; return an error or finish the code path" },
+    { path = "std::unimplemented", reason = "panics at runtime; return an error or finish the code path" },
+]

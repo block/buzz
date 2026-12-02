@@ -8,6 +8,9 @@
 //! `ok` field, because a provider that encoded outcomes in exit codes would
 //! have a second, redundant error channel to keep in sync (§Provider Protocol).
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod classify;
 mod client;
 mod cluster;
