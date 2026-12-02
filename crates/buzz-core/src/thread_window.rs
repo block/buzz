@@ -278,7 +278,7 @@ mod tests {
             f["before_id"] = json!("a".repeat(64));
             assert!(Request::parse(&f).is_err(), "{f}");
         }
-        // A newer window continues only with since/after_id.
+        // A newer window rejects until/before_id and needs both since and after_id.
         for (key, value) in [
             ("since", json!(1)),
             ("after_id", json!("ab".repeat(32))),
@@ -292,11 +292,6 @@ mod tests {
         }
         let mut f = filter();
         f["direction"] = json!("newer");
-        f["until"] = json!(1);
-        f["before_id"] = json!("ab".repeat(32));
-        assert!(Request::parse(&f).is_err(), "{f}");
-        f.as_object_mut().unwrap().remove("until");
-        f.as_object_mut().unwrap().remove("before_id");
         f["since"] = json!(1);
         f["after_id"] = json!("AB".repeat(32));
         let request = Request::parse(&f).unwrap();

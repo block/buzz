@@ -225,32 +225,25 @@ impl Db {
         budget: &mut ScanBudget,
     ) -> Result<(ThreadWindow, ReadSession)> {
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
-        let (path, predicate) = match (request.direction, &cursor) {
-            // Even a freshly checked replica can miss a committed reply and
-            // sign a false exhausted newer page.
-            (Direction::Newer, _) => ("thread_window_newer", None),
-            (Direction::Older, Some(_)) => (
-                "thread_window_cursor",
-                Some(RoutePredicate::from_channel_cursor(
-                    request.channel,
-                    &cursor,
-                )),
-            ),
-            (Direction::Older, None) => ("thread_window_head", Some(RoutePredicate::Bounded)),
+        let path = match (request.direction, cursor.is_some()) {
+            (Direction::Newer, _) => "thread_window_newer",
+            (Direction::Older, true) => "thread_window_cursor",
+            (Direction::Older, false) => "thread_window_head",
         };
-        let decision = match predicate {
-            Some(predicate) => Some(
+        // Even a freshly checked replica can miss a committed reply and sign
+        // a false exhausted newer page.
+        let decision = if request.direction == Direction::Older {
+            Some(
                 self.route_read(
                     path,
-                    predicate,
+                    RoutePredicate::from_channel_cursor(request.channel, &cursor),
                     crate::observability::ReaderOperation::SubscriptionHistory,
                 )
                 .await?,
-            ),
-            None => {
-                Self::record_route(path, "writer", "newer_direction");
-                None
-            }
+            )
+        } else {
+            Self::record_route(path, "writer", "newer_direction");
+            None
         };
         if let Some(RouteDecision::Replica(mut tx, _, reason)) = decision {
             let result = async {
