@@ -1131,6 +1131,46 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     assert_eq!(preview_text(&f.conversation().await), Some("lost edit"));
 }
 
+/// Contributions dropped while the writer's queue is full mark their rows
+/// unverified, the touched thread rows by primary key, in one run per
+/// community per round however many were dropped.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_overflow_marks_rows_unverified_once_per_round() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 10).await;
+    f.reply(&f.other, &root, "reply", 20).await;
+    f.list().await;
+    let verified = || async {
+        let channel: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT seen_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.channel)
+        .fetch_one(&f.pool)
+        .await
+        .expect("channel row");
+        let thread: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT seen_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .expect("thread row");
+        (channel.is_some(), thread.is_some())
+    };
+    assert_eq!(verified().await, (true, true));
+
+    let quiet = f.channel().await;
+    let before = writer::distrusts_for_test();
+    writer::overflow_for_test(&f.pool, f.community, f.channel, *root.id.as_bytes());
+    writer::overflow_for_test(&f.pool, f.community, quiet, [7; 32]);
+    flush().await;
+    assert_eq!(verified().await, (false, false));
+    assert_eq!(writer::distrusts_for_test() - before, 1);
+}
+
 /// A flush waits for a write that failed and is being retried, rather than
 /// counting it done when its retry leaves the queue.
 #[tokio::test]
