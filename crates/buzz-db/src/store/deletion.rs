@@ -10816,7 +10816,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -11105,13 +11108,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn purge_key_walk_visits_each_tenant_row_once() {
         let (db, _store) = store().await;
         let community = *db
-            .ensure_configured_community(&format!("walk-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("walk-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("community")
             .id
             .as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -11185,13 +11194,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn change_picked_rows_fails_when_a_picked_row_does_not_match() {
         let (db, _store) = store().await;
         let community = *db
-            .ensure_configured_community(&format!("change-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("change-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("community")
             .id
             .as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -11750,7 +11765,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         let bystander = db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id;
