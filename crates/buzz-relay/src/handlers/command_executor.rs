@@ -1946,7 +1946,10 @@ mod postgres_tests {
         let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
             .await
             .expect("persist override");
-        assert_eq!(scope_of(result), Scope::Channel(community, override_channel));
+        assert_eq!(
+            scope_of(result),
+            Scope::Channel(community, override_channel)
+        );
 
         let channel_less = EventBuilder::new(Kind::Custom(41010), "")
             .sign_with_keys(&keys)
