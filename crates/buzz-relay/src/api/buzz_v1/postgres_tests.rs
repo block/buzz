@@ -713,7 +713,7 @@ async fn accessory_shadow_matches_off() {
 
 // Exercise the real signed HTTP ingest path, including deletion side effects,
 // rather than directly tombstoning an event in the database.
-async fn signed_sidebar_deletion(deletion_kind: u16) {
+async fn signed_activity_deletion(deletion_kind: u16) {
     let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .unwrap();
@@ -821,15 +821,16 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
         // This distinct member never writes a frontier. Reads alone must not
         // erase unread state; only the accepted signed deletion changes it.
         let auth = proof(&reader, &host, &path, "GET", None);
-        let (status, sidebar) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
-        assert_eq!(status, StatusCode::OK, "{sidebar}");
-        let channels = sidebar["rows"].as_array().unwrap();
-        assert_eq!(channels.len(), 1, "{sidebar}");
+        let (status, activity) =
+            request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+        assert_eq!(status, StatusCode::OK, "{activity}");
+        let channels = activity["rows"].as_array().unwrap();
+        assert_eq!(channels.len(), 1, "{activity}");
         assert_eq!(channels[0]["channel_id"], channel.to_string());
         assert_eq!(
-            (&channels[0]["unread"], &sidebar["totals"]["mention"]),
+            (&channels[0]["unread"], &activity["totals"]["mention"]),
             (&json!(count == 1), &json!(count)),
-            "kind {deletion_kind}, after kind {}: {sidebar}",
+            "kind {deletion_kind}, after kind {}: {activity}",
             event.kind.as_u16()
         );
     }
@@ -837,12 +838,12 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn accessory_signed_kind5_deletion_clears_another_readers_sidebar_count() {
-    signed_sidebar_deletion(5).await;
+async fn accessory_signed_kind5_deletion_clears_another_readers_unread_count() {
+    signed_activity_deletion(5).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn accessory_signed_kind9005_deletion_clears_another_readers_sidebar_count() {
-    signed_sidebar_deletion(9005).await;
+async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count() {
+    signed_activity_deletion(9005).await;
 }
