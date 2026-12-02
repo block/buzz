@@ -210,10 +210,9 @@ impl Db {
 
     /// Atomically claim a due reminder for delivery (cross-pod dedup).
     ///
-    /// Scope: any community scope (lookup by event id, cross-scope). The
-    /// reminder event can be in any channel, so no channel narrows the write.
-    /// The caller passes the most specific scope it knows, usually
-    /// [`Scope::Home`].
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "claim_due_reminder", system = "postgresql")]
     pub async fn claim_due_reminder(
         &self,
@@ -228,8 +227,9 @@ impl Db {
 
     /// Atomically claim a due reminder using a caller-supplied delivery stamp.
     ///
-    /// Scope: any community scope (lookup by event id, cross-scope). The
-    /// caller passes the most specific scope it knows, usually [`Scope::Home`].
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "claim_due_reminder_with_stamp", system = "postgresql")]
     pub async fn claim_due_reminder_with_stamp(
         &self,
@@ -251,8 +251,9 @@ impl Db {
 
     /// Release a claimed due reminder after a publish failure.
     ///
-    /// Scope: any community scope (lookup by event id, cross-scope). The
-    /// caller passes the most specific scope it knows, usually [`Scope::Home`].
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "release_due_reminder", system = "postgresql")]
     pub async fn release_due_reminder(
         &self,

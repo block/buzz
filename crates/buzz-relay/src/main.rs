@@ -1344,7 +1344,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     match scheduler_state
                         .db
                         .claim_due_reminder_with_stamp(
-                            Scope::Home(reminder.community_id),
+                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                             &reminder.id,
                             reminder.created_at,
                             delivery_stamp,
@@ -1381,7 +1381,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         if let Err(release_err) = scheduler_state
                             .db
                             .release_due_reminder(
-                                Scope::Home(reminder.community_id),
+                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                                 &reminder.id,
                                 reminder.created_at,
                                 delivery_stamp,
