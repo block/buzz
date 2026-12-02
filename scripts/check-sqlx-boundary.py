@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when a workspace crate other than buzz-db depends on SQLx.
+"""Fail when a workspace crate other than buzz-db or the push gateway uses SQLx.
 
 Every crate reaches Postgres only through `buzz-db` (see ARCHITECTURE.md), so
 only `buzz-db` may depend on SQLx in its normal or build dependencies. For the
@@ -95,8 +95,9 @@ if __name__ == "__main__":
         sys.exit(f"SQLx boundary check could not read the workspace:\n{error.stderr}")
     if found:
         sys.exit(
-            "SQLx boundary check failed: only buzz-db may depend on sqlx, and no crate "
-            "may turn on buzz-db's test-support feature, outside [dev-dependencies]. "
+            "SQLx boundary check failed: only buzz-db (and the separate push gateway) may "
+            "depend on sqlx, and no crate may turn on buzz-db's test-support feature, "
+            "outside [dev-dependencies]. "
             "Add a buzz-db method instead.\n  " + "\n  ".join(found)
         )
     print(

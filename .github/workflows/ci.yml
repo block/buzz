@@ -53,7 +53,7 @@ jobs:
             rust:
               - 'crates/**'
               # Every workspace member outside crates/ (Cargo.toml `members`).
-              # scripts/test-sqlx-boundary.py fails when one is missing.
+              # scripts/ci-selection.test.mjs fails when one is missing.
               - 'examples/countdown-bot/**'
               - 'migrations/**'
               - 'schema/**'

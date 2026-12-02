@@ -100,7 +100,8 @@ build-release:
 # Run repo lint, formatting, and repository policy checks
 check: fmt-check clippy sqlx-boundary-check desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
 
-# Fail when a crate other than buzz-db depends on SQLx outside its
+# Fail when a crate other than buzz-db (and the separate push gateway) depends
+# on SQLx, or turns on buzz-db's test-support feature, outside its
 # dev-dependencies, and test that check.
 sqlx-boundary-check:
     python3 scripts/check-sqlx-boundary.py

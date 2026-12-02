@@ -271,11 +271,6 @@ const scenarios = [
   ["desktop", ["desktop/src/main.tsx"], ["desktop"]],
   ["Tauri", ["desktop/src-tauri/src/main.rs"], ["desktop", "desktop-rust"]],
   ["relay", ["crates/buzz-relay/src/main.rs"], ["rust"]],
-  [
-    "workspace member outside crates",
-    ["examples/countdown-bot/Cargo.toml"],
-    ["rust"],
-  ],
   ["SQLx boundary guard", ["scripts/check-sqlx-boundary.py"], ["rust"]],
   ["migration", ["migrations/123.sql"], ["rust"]],
   [
@@ -355,6 +350,28 @@ for (const [name, paths, expected] of scenarios) {
     );
   });
 }
+
+// Each workspace member's own files must select the Rust lane, so its
+// tests, clippy and the SQLx boundary check run when it changes. The members
+// come from the root Cargo.toml, and the real paths-filter does the matching:
+// its `*` stops at `/`, unlike a shell-style glob.
+test("real paths-filter: every workspace member selects rust", async () => {
+  const manifest = readFileSync(
+    new URL("../Cargo.toml", import.meta.url),
+    "utf8",
+  );
+  const members = [
+    ...manifest.match(/^members = \[([^\]]*)\]/m)[1].matchAll(/"([^"]+)"/g),
+  ].map(([, member]) => member);
+  assert.ok(members.includes("examples/countdown-bot"));
+  await Promise.all(
+    members.map(async (member) => {
+      assert.ok(!/[*?[]/.test(member), `expand the member glob ${member}`);
+      const outputs = await select([`${member}/src/lib.rs`]);
+      assert.equal(outputs.rust, "true", `${member} does not select rust`);
+    }),
+  );
+});
 
 for (const [name, paths, expected] of [
   [

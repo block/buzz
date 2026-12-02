@@ -6,9 +6,6 @@ itself resolves membership, workspace inheritance and renames.
 """
 
 from pathlib import Path
-from fnmatch import fnmatch
-import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -67,29 +64,6 @@ class SqlxBoundaryTests(unittest.TestCase):
                 (root / crate / "src/lib.rs").write_text("")
                 (root / crate / "Cargo.toml").write_text(text)
             return run_guard(root)
-
-    def test_every_workspace_member_selects_the_rust_lane(self):
-        # The guard runs in the Rust lane, so a change to any member's
-        # manifest must select it. Cargo lists the members; ci.yml's `rust`
-        # paths filter must match each one.
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        block = re.search(r"^ +rust:\n((?: +(?:- '[^']+'|#.*)\n)+)", workflow, re.M)
-        self.assertIsNotNone(block, "rust paths filter in ci.yml")
-        patterns = re.findall(r"- '([^']+)'", block.group(1))
-        metadata = subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        for package in json.loads(metadata.stdout)["packages"]:
-            manifest = Path(package["manifest_path"]).relative_to(ROOT).as_posix()
-            with self.subTest(manifest=manifest):
-                self.assertTrue(
-                    any(fnmatch(manifest, pattern) for pattern in patterns),
-                    f"{manifest} matches no `rust` path filter in ci.yml",
-                )
 
     def test_current_repository_passes(self):
         result = run_guard(ROOT)
