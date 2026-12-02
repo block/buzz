@@ -345,10 +345,8 @@ test("profile panel shows communication actions as quick action tiles", async ({
   await expect(actionGroup).toHaveClass(/auto-cols-fr/);
   const waveAction = panel.getByTestId("user-profile-wave");
   const messageAction = panel.getByTestId("user-profile-message");
-  const huddleAction = panel.getByTestId("user-profile-huddle");
   await expect(waveAction).toHaveClass(/flex-col/);
   await expect(messageAction).toHaveClass(/flex-col/);
-  await expect(huddleAction).toHaveClass(/flex-col/);
   const communicationActionOrder = await actionGroup
     .locator("button[data-testid]")
     .evaluateAll((buttons) =>
@@ -356,7 +354,6 @@ test("profile panel shows communication actions as quick action tiles", async ({
     );
   expect(communicationActionOrder).toEqual([
     "user-profile-message",
-    "user-profile-huddle",
     "user-profile-wave",
   ]);
   await expect(panel.getByTestId("user-profile-copy-pubkey")).toBeVisible();
@@ -2782,7 +2779,6 @@ test("settings subtitles share the Appearance secondary color", async ({
     "profile",
     "appearance",
     "notifications",
-    "voice",
     "shortcuts",
     "custom-emoji",
     "local-archive",
