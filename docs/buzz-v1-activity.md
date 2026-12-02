@@ -358,6 +358,9 @@ The client carries that unread state over once, with `carry_unread`:
    scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
    device that upgrades later, cannot undo what the person did since.
+   Accounts that already exist when migration 0116 applies start with the
+   carryover open, whatever they sent before it. The client sends the
+   carryover once per account.
 4. So from its first v1 start the client holds every intent other than
    `carry_unread`, automatic ones included: the `mark_through` it sends when a
    conversation opens or scrolls, and a dwell `mark_read`. It holds them
