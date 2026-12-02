@@ -32,13 +32,20 @@ class _ComposerVoiceNote {
   final ValueNotifier<bool> _isRecording;
   final ValueChanged<VoiceNoteRecording> _onRecorded;
 
+  bool get usesInactiveWidth =>
+      defaultTargetPlatform == TargetPlatform.iOS &&
+      (transcriptionPanel is ComposerTranscribingLabel ||
+          transcription.pendingStop.value ||
+          (isDictating && (isPreparing || isRecording)));
   bool get isPreparing => _isPreparing.value;
   bool get isRecording => _isRecording.value;
-  Widget? get recorder =>
+  Widget? get recorder => buildRecorder();
+  Widget? buildRecorder({Animation<double>? turns}) =>
       transcriptionPanel ??
       (isRecording
           ? VoiceNoteComposerRecorder(
               isDictation: isDictating,
+              cancelTurns: turns,
               onCancel: () => _isRecording.value = false,
               onRecorded: _onRecorded,
               onStopping: isDictating ? transcription.stopping : null,
@@ -49,15 +56,40 @@ class _ComposerVoiceNote {
           : null);
 }
 
+Animation<double> _useDictationTurns(
+  _ComposerVoiceNote voiceNote,
+  bool reducedMotion,
+) {
+  final dictating = voiceNote.isRecording && voiceNote.isDictating;
+  final dictationRotation = useAnimationController(
+    duration: const Duration(milliseconds: 160),
+  );
+  useEffect(() {
+    if (reducedMotion) {
+      dictationRotation.value = dictating ? 1 : 0;
+    } else if (dictating) {
+      dictationRotation.forward();
+    } else {
+      dictationRotation.reverse();
+    }
+    return null;
+  }, [dictating, reducedMotion]);
+  return dictationRotation
+      .drive(CurveTween(curve: Curves.easeInOut))
+      .drive(Tween<double>(begin: 0, end: -0.125));
+}
+
 bool _voiceNoteFullWidth(
   _ComposerVoiceNote voiceNote,
   List<_PendingAttachment> attachments,
-) =>
-    voiceNote.transcriptionPanel != null ||
-    voiceNote.transcription.pendingStop.value ||
-    voiceNote.isPreparing ||
-    voiceNote.isRecording ||
-    attachments.any((item) => item.kind == _PendingAttachmentKind.voiceNote);
+) {
+  if (voiceNote.usesInactiveWidth) return false;
+  return voiceNote.transcriptionPanel != null ||
+      voiceNote.transcription.pendingStop.value ||
+      voiceNote.isPreparing ||
+      voiceNote.isRecording ||
+      attachments.any((item) => item.kind == _PendingAttachmentKind.voiceNote);
+}
 
 _ComposerVoiceNote _useComposerVoiceNote({
   required BuildContext context,
@@ -162,7 +194,6 @@ _ComposerVoiceNote _useComposerVoiceNote({
     }
     if (!context.mounted || availabilityCheck.value != request) return;
     availabilityCheck.value = null;
-    if (controller.text.isNotEmpty) return;
     if (!available) {
       uploadError.value =
           'Dictation isn’t available on this device or language.';

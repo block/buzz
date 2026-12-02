@@ -1056,11 +1056,23 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   // package test-unit runs under a feature, in each graph it runs there, and
   // the desktop crate's default and lib-only mesh-llm lanes.
   const justfile = read("../Justfile");
+  const nextestToml = read("../.config/nextest.toml");
+  const runsWorkspaceUnit = /^ +cargo nextest run --workspace --profile unit-ci$/m.test(
+    justfile,
+  );
   const graphs = {};
   for (const [, crate, features] of justfile.matchAll(
     /^ +cargo nextest run -p ([\w-]+)(?: --features ([\w,-]+))?$/gm,
   )) {
     graphs[crate] ??= [];
+    if (
+      runsWorkspaceUnit &&
+      features &&
+      !nextestToml.includes(`not package(${crate})`) &&
+      !graphs[crate].some((g) => g.features.length === 0)
+    ) {
+      graphs[crate].push({ features: [] });
+    }
     graphs[crate].push({ features: features?.split(",") ?? [] });
   }
   assert.ok(

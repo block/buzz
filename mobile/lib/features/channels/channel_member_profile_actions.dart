@@ -41,7 +41,8 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
     final target = pubkey.toLowerCase();
     final isDm = currentChannel.isDm;
 
-    // A DM has no admins: its owner may only remove their own agent.
+    // A DM has no admins: any person in it may remove any agent, but no one
+    // may remove a person.
     ChannelMember? manageableMember(
       AsyncValue<List<ChannelMember>> snapshot,
       String? currentActor,
@@ -64,7 +65,10 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
           .firstOrNull;
       if (member == null) return null;
       if (current.isDm) {
-        return sources.factFor(target)?.ownerPubkey == currentActor
+        final targetIsAgent = sources.factFor(target)?.ownerPubkey != null;
+        final viewerIsAgent =
+            sources.factFor(currentActor)?.ownerPubkey != null;
+        return viewer != null && targetIsAgent && !viewerIsAgent
             ? member
             : null;
       }

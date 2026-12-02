@@ -471,8 +471,9 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
 
 ### 6. Bound every lock and statement
 
-- Every migration MUST start with `SET LOCAL lock_timeout`, and SHOULD set
-  `SET LOCAL statement_timeout` when a statement can scan. A migration that
+- Every migration MUST start with `SET LOCAL lock_timeout` (enforced by a
+  `buzz-db` test after `0066`, and after `0006` for push gateway), and SHOULD
+  set `SET LOCAL statement_timeout` when a statement can scan. A migration that
   cannot get its lock fails and is retried. It MUST NOT queue behind
   traffic on a hot table.
 - With `BUZZ_AUTO_MIGRATE` on, migrations are the whole upgrade procedure, so
