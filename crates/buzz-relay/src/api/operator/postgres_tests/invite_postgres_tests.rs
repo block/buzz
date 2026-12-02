@@ -1,5 +1,6 @@
 mod postgres_tests {
     use super::super::*;
+    use buzz_db::Scope;
 
     const PATH: &str = "/operator/communities/invites";
 
@@ -64,7 +65,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists")
@@ -73,7 +74,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -109,7 +110,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community, &joiner.public_key().to_hex())
+                .get_relay_member(Scope::Home(community), &joiner.public_key().to_hex())
                 .await
                 .expect("joiner lookup")
                 .expect("joiner joined")
@@ -136,7 +137,7 @@ mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 admin.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
                 None,
@@ -299,7 +300,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists")
@@ -307,7 +308,13 @@ mod postgres_tests {
         let admin_hex = admin.public_key().to_hex();
         state
             .db
-            .add_relay_member(community, &admin_hex, "admin", None, &state.relay_keypair)
+            .add_relay_member(
+                Scope::Home(community),
+                &admin_hex,
+                "admin",
+                None,
+                &state.relay_keypair,
+            )
             .await
             .map(|write| write.outcome)
             .expect("seed admin");

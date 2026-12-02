@@ -12,7 +12,7 @@ async fn fixture() -> (Db, CommunityId, Uuid, Keys, nostr::Event) {
     }
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("tw-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("tw-{}.local", Uuid::new_v4()))
         .await
         .unwrap()
         .id;

@@ -418,7 +418,7 @@ async fn git_restriction_state(
     community: buzz_core::CommunityId,
     pubkey: &nostr::PublicKey,
 ) -> Result<buzz_db::moderation::RestrictionState, Response> {
-    db.moderation_restriction_state(community, pubkey.as_bytes())
+    db.moderation_restriction_state(Scope::Home(community), pubkey.as_bytes())
         .await
         .map_err(|error| {
             warn!(pubkey = %pubkey.to_hex(), error = %error, "git: ban lookup failed closed");
@@ -2264,13 +2264,21 @@ async fn finalize_push_inner(
                 } else {
                     state
                         .db
-                        .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                        .insert_event_with_serving_write_guard(
+                            buzz_db::Scope::Home(serving_write.lease().community_id),
+                            serving_write.lease(),
+                            &event,
+                        )
                         .await
                 };
                 #[cfg(not(test))]
                 let insert_result = state
                     .db
-                    .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                    .insert_event_with_serving_write_guard(
+                        buzz_db::Scope::Home(serving_write.lease().community_id),
+                        serving_write.lease(),
+                        &event,
+                    )
                     .await;
                 match insert_result {
                     Ok((stored, true)) => {
@@ -3061,7 +3069,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3154,7 +3162,7 @@ mod track_c_tests {
         let host = format!("git-finalize-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3253,7 +3261,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3294,7 +3302,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3368,7 +3376,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -4041,7 +4049,7 @@ mod sec005_postgres_tests {
         let db = setup_db().await;
         let host = format!("sec005-{}.example", uuid::Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -4051,8 +4059,12 @@ mod sec005_postgres_tests {
         let creator = Keys::generate(); // channel creator, distinct from repo owner
         let creator_pk = creator.public_key().to_bytes().to_vec();
         let member_pk = member_keys.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &creator_pk).await.expect("user");
-        db.ensure_user(community, &member_pk).await.expect("user");
+        db.ensure_user(Scope::Home(community), &creator_pk)
+            .await
+            .expect("user");
+        db.ensure_user(Scope::Home(community), &member_pk)
+            .await
+            .expect("user");
 
         let channel = uuid::Uuid::new_v4();
         db.create_channel_with_id(
@@ -4339,12 +4351,14 @@ mod sec005_postgres_tests {
         let db = setup_db().await;
         let host = format!("ban-git-{}.example", uuid::Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
         let actor = Keys::generate().public_key().to_bytes().to_vec();
-        db.ensure_user(community, &actor).await.expect("actor");
+        db.ensure_user(Scope::Home(community), &actor)
+            .await
+            .expect("actor");
         (db, community, actor)
     }
 
@@ -4354,7 +4368,9 @@ mod sec005_postgres_tests {
         let (db, community, actor) = setup_ban_community().await;
         let member = Keys::generate();
         let member_pk = member.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &member_pk).await.expect("member");
+        db.ensure_user(Scope::Home(community), &member_pk)
+            .await
+            .expect("member");
 
         assert!(
             deny_banned_git_principal(&db, community, &member.public_key(), None, None, None)
@@ -4363,9 +4379,15 @@ mod sec005_postgres_tests {
             "precondition: an unbanned member passes the git ban gate"
         );
 
-        db.ban_community_member(community, &member_pk, &actor, Some("test"), None)
-            .await
-            .expect("ban");
+        db.ban_community_member(
+            Scope::Home(community),
+            &member_pk,
+            &actor,
+            Some("test"),
+            None,
+        )
+        .await
+        .expect("ban");
 
         let (status, body) = denial_parts(
             deny_banned_git_principal(&db, community, &member.public_key(), None, None, None).await,
@@ -4383,8 +4405,12 @@ mod sec005_postgres_tests {
         let agent = Keys::generate();
         let owner_pk = owner.public_key().to_bytes().to_vec();
         let agent_pk = agent.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &owner_pk).await.expect("owner");
-        db.ensure_user(community, &agent_pk).await.expect("agent");
+        db.ensure_user(Scope::Home(community), &owner_pk)
+            .await
+            .expect("owner");
+        db.ensure_user(Scope::Home(community), &agent_pk)
+            .await
+            .expect("agent");
 
         // A real attestation: the gate must verify it, not trust a claim.
         let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "kind=9")
@@ -4405,9 +4431,15 @@ mod sec005_postgres_tests {
         );
 
         // Ban the human only. The agent's own row stays clear.
-        db.ban_community_member(community, &owner_pk, &actor, Some("test"), None)
-            .await
-            .expect("ban owner");
+        db.ban_community_member(
+            Scope::Home(community),
+            &owner_pk,
+            &actor,
+            Some("test"),
+            None,
+        )
+        .await
+        .expect("ban owner");
 
         let (status, _) = denial_parts(
             deny_banned_git_principal(
@@ -4733,7 +4765,7 @@ mod off_mode_precedence_tests {
                 let host = format!("git-ban-lookup-{}.test", uuid::Uuid::new_v4().simple());
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 let (db, admin, schema) =
@@ -4872,7 +4904,7 @@ mod off_mode_precedence_tests {
                 let host = format!("git-access-{}.test", uuid::Uuid::new_v4().simple());
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 {
@@ -4923,7 +4955,7 @@ mod off_mode_precedence_tests {
             let tenant = {
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 crate::tenant::bind_community(&state.db, &host)
@@ -5183,7 +5215,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
             let (status, headers, body) = git_request(state, &host, None).await;
@@ -5231,7 +5263,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
             let (status, headers, body) =
@@ -5376,7 +5408,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
 
@@ -5594,7 +5626,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
 

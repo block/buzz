@@ -140,18 +140,18 @@ async fn make_agent(
     for pk in [&agent_bytes, &owner_bytes] {
         state
             .db
-            .ensure_user(tenant.community(), pk)
+            .ensure_user(Scope::Home(tenant.community()), pk)
             .await
             .expect("user");
     }
     state
         .db
-        .set_agent_owner(tenant.community(), &agent_bytes, &owner_bytes)
+        .set_agent_owner(Scope::Home(tenant.community()), &agent_bytes, &owner_bytes)
         .await
         .expect("owner");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, policy)
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, policy)
         .await
         .expect("policy");
 }
@@ -753,8 +753,7 @@ async fn a_kick_from_a_dm_releases_its_identity() {
     state
         .db
         .deploy_kick_member(
-            tenant.community(),
-            dm,
+            Scope::Channel(tenant.community(), dm),
             &c.public_key().to_bytes(),
             &a.public_key().to_bytes(),
         )
@@ -790,8 +789,7 @@ async fn kicking_an_agent_keeps_a_group_dm_its_identity() {
         state
             .db
             .deploy_kick_member(
-                tenant.community(),
-                dm,
+                Scope::Channel(tenant.community(), dm),
                 &agent.public_key().to_bytes(),
                 &a.public_key().to_bytes(),
             )

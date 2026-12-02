@@ -6,6 +6,7 @@
 //!   GET  /media/{sha256_ext}    — BUD-01 serve blob
 //!   HEAD /media/{sha256_ext}    — BUD-01 existence check
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -271,7 +272,10 @@ async fn upload_attribution(
 
     let uploader_name = state
         .db
-        .get_user(auth.tenant.community(), &auth.auth_event.pubkey.to_bytes())
+        .get_user(
+            Scope::Home(auth.tenant.community()),
+            &auth.auth_event.pubkey.to_bytes(),
+        )
         .await
         .ok()
         .flatten()
@@ -633,7 +637,7 @@ async fn upload_blob_result(
             let existing = state
                 .db
                 .media_access(
-                    auth.tenant.community(),
+                    Scope::Home(auth.tenant.community()),
                     &descriptor.sha256,
                     ext,
                     &base,
@@ -655,7 +659,7 @@ async fn upload_blob_result(
                 state
                     .db
                     .record_media_publications(
-                        auth.tenant.community(),
+                        Scope::Home(auth.tenant.community()),
                         vec![descriptor.sha256.clone()],
                     )
                     .await
@@ -664,7 +668,7 @@ async fn upload_blob_result(
             state
                 .db
                 .record_media_upload(
-                    auth.tenant.community(),
+                    Scope::Home(auth.tenant.community()),
                     &descriptor.sha256,
                     auth.auth_event.pubkey.as_bytes(),
                 )
@@ -2563,7 +2567,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-up-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
             (rt, state, host)
         }
@@ -2902,7 +2906,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "d".repeat(64);
@@ -2966,7 +2970,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3036,7 +3040,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "f".repeat(64);
@@ -3100,7 +3104,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "a".repeat(64);
@@ -3167,7 +3171,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "c".repeat(64);
@@ -3322,7 +3326,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3404,7 +3408,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3471,7 +3475,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "c".repeat(64);
@@ -3564,7 +3568,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "e".repeat(64);
@@ -3646,7 +3650,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3703,7 +3707,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "1".repeat(64);
@@ -3774,7 +3778,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "2".repeat(64);
@@ -3853,7 +3857,7 @@ mod tests {
                 "nip-fi-media-enf-hdpos-{}.local",
                 uuid::Uuid::new_v4().simple()
             );
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3954,7 +3958,7 @@ mod tests {
                 uuid::Uuid::new_v4().simple()
             );
             let community = rt
-                .block_on(state.db.ensure_configured_community(&host))
+                .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community")
                 .id;
 
@@ -4520,10 +4524,10 @@ mod tests {
             mutate_state(&mut state, |c| c.require_relay_membership = true);
             let keys = Keys::generate();
             let community = rt
-                .block_on(state.db.ensure_configured_community(&host))
+                .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("community");
             rt.block_on(state.db.add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &keys.public_key().to_hex(),
                 "member",
                 None,
@@ -4630,7 +4634,7 @@ mod tests {
 
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
             let db = buzz_db::Db::from_pool(pool.clone());
-            db.ensure_configured_community("relay.example")
+            db.ensure_configured_community(Scope::Fleet, "relay.example")
                 .await
                 .expect("seed relay.example community for host-bound media tests");
             let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");

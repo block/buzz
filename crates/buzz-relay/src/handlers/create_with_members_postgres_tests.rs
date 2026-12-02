@@ -140,12 +140,12 @@ async fn create_respects_the_members_add_policy() {
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
     let channel_id = Uuid::new_v4();
@@ -218,12 +218,12 @@ async fn resending_a_create_confirms_it() {
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
     let resent_after_policy = ingest(&state, &tenant, create, &creator)

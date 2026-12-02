@@ -11,6 +11,7 @@
 
 mod search_suite;
 
+use buzz_db::Scope;
 use search_suite::{search_suite_tests, Backend};
 
 // Not run here, with the reason:
@@ -533,7 +534,7 @@ fn signed_at(event: &Event) -> chrono::DateTime<chrono::Utc> {
 
 /// A channel of `community` created by `owner`.
 async fn channel(db: &Db, community: CommunityId, owner: &Keys) -> Uuid {
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .expect("ensure user");
     db.create_channel(
@@ -707,7 +708,7 @@ async fn scrubbed_and_erased_messages_no_longer_match() {
     let leaving = Keys::generate();
     let staying = Keys::generate();
     let channel = channel(&db, community, &leaving).await;
-    db.ensure_user(community, staying.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), staying.public_key().as_bytes())
         .await
         .expect("ensure user");
     let service = SearchService::with_opensearch(db.pool().clone(), index.clone());

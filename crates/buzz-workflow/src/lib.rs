@@ -47,6 +47,7 @@ pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 /// the relay's default log filter shows it without enabling other workflow logs.
 pub const AGENT_MENTIONS_LOG_TARGET: &str = "buzz_relay::workflow_agent_mentions";
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -219,7 +220,7 @@ impl WorkflowEngine {
         }
         let restrictions = self
             .db
-            .moderation_restriction_state(community_id, owner_pubkey)
+            .moderation_restriction_state(Scope::Home(community_id), owner_pubkey)
             .await
             .map_err(|e| {
                 WorkflowError::Unauthorized(format!(
@@ -2094,7 +2095,12 @@ steps:
     async fn setup_channel(db: &buzz_db::Db, creator: &[u8], member: &[u8]) -> (CommunityId, Uuid) {
         let host = format!("sec006-{}.example", Uuid::new_v4().simple());
         let community = match db
-            .create_community_with_owner(&host, &hex::encode(creator), &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &hex::encode(creator),
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2102,10 +2108,10 @@ steps:
             buzz_db::CreateCommunityWithOwnerResult::Created(rec) => rec.id,
             other => panic!("unexpected community create result: {other:?}"),
         };
-        db.ensure_user(community, creator)
+        db.ensure_user(Scope::Home(community), creator)
             .await
             .expect("creator user");
-        db.ensure_user(community, member)
+        db.ensure_user(Scope::Home(community), member)
             .await
             .expect("member user");
         let channel_id = Uuid::new_v4();
@@ -2240,7 +2246,7 @@ steps:
                 .len()
         };
 
-        db.ban_community_member(community, &member, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &member, &creator, None, None)
             .await
             .expect("ban owner");
         engine
@@ -2254,7 +2260,7 @@ steps:
         );
 
         assert!(db
-            .unban_community_member(community, &member, &creator)
+            .unban_community_member(Scope::Home(community), &member, &creator)
             .await
             .expect("unban owner"));
         engine
@@ -2403,10 +2409,14 @@ steps:
 
         let human = nostr::Keys::generate().public_key().to_bytes().to_vec();
         let agent = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        db.ensure_user(community, &human).await.expect("human user");
-        db.ensure_user(community, &agent).await.expect("agent user");
+        db.ensure_user(Scope::Home(community), &human)
+            .await
+            .expect("human user");
+        db.ensure_user(Scope::Home(community), &agent)
+            .await
+            .expect("agent user");
         assert!(db
-            .set_agent_owner(community, &agent, &human)
+            .set_agent_owner(Scope::Home(community), &agent, &human)
             .await
             .expect("set agent owner"));
         db.add_member(
@@ -2449,10 +2459,10 @@ steps:
             }
         };
 
-        db.ban_community_member(community, &member, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &member, &creator, None, None)
             .await
             .expect("ban owner");
-        db.ban_community_member(community, &human, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &human, &creator, None, None)
             .await
             .expect("ban agent's human owner");
         let now = Utc::now();
@@ -2471,7 +2481,7 @@ steps:
 
         for pubkey in [&member, &human] {
             assert!(db
-                .unban_community_member(community, pubkey, &creator)
+                .unban_community_member(Scope::Home(community), pubkey, &creator)
                 .await
                 .expect("unban"));
         }

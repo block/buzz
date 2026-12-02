@@ -25,6 +25,7 @@
 #[allow(unused_macros, unused_imports)]
 mod search_suite;
 
+use buzz_db::Scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -925,7 +926,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         let mut community_authors = Vec::new();
         for _ in 0..author_count {
             let keys = Keys::generate();
-            db.ensure_user(community, keys.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                 .await
                 .expect("ensure user");
             community_authors.push(keys);
@@ -934,11 +935,11 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         // Its owner never writes: deleting the owner's account deletes the
         // agent's messages too, concurrently with the agent's own writer.
         let owner = Keys::generate();
-        db.ensure_user(community, owner.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
             .await
             .expect("ensure owner");
         db.set_agent_owner(
-            community,
+            Scope::Home(community),
             community_authors[0].public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )

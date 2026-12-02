@@ -29,7 +29,10 @@ async fn channel_checks_share_one_database_read_and_follow_membership_changes() 
     let state = crate::state::tests::test_state_with_database_pool(pool.clone()).await;
     let community = state
         .db
-        .ensure_configured_community(&format!("membership-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("membership-{}.local", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -115,7 +118,10 @@ async fn channel_checks_share_one_database_read_and_follow_membership_changes() 
     let other_user = vec![2u8; 32];
     let other_community = state
         .db
-        .ensure_configured_community(&format!("membership-other-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("membership-other-{}.local", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -170,7 +176,7 @@ async fn oversized_membership_reads_are_bounded_and_point_checks_fail_closed() {
     let state = crate::state::tests::test_state_with_database_pool(pool.clone()).await;
     let community = state
         .db
-        .ensure_configured_community(&format!("oversize-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("oversize-{}.local", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
@@ -258,7 +264,10 @@ async fn cold_users_wait_for_the_pool_then_reuse_their_snapshots() {
     let state = crate::state::tests::test_state_with_database_pool(pool.clone()).await;
     let community = state
         .db
-        .ensure_configured_community(&format!("cold-users-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("cold-users-{}.local", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -319,7 +328,7 @@ async fn fan_out_bulk_read_matches_single_user_membership() {
     let state = crate::state::tests::test_state_with_database_pool(pool.clone()).await;
     let community = state
         .db
-        .ensure_configured_community(&format!("bulk-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("bulk-{}.local", Uuid::new_v4()))
         .await
         .unwrap()
         .id;

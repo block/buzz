@@ -9,6 +9,7 @@ use crate::access::AuthReason;
 use crate::api::invites::{
     map_mint_error, minted_invite_json, validate_mint_request, MintInviteRequest,
 };
+use buzz_db::Scope;
 
 const PATH: &str = "/operator/communities/invites";
 
@@ -73,7 +74,7 @@ pub async fn mint_community_invite(
     // Archived, deleted and deleting communities have no host here.
     let host = state
         .db
-        .lookup_community_host(community)
+        .lookup_community_host(Scope::Fleet, community)
         .await
         .map_err(|e| internal_error(&format!("community invite host lookup: {e}")))?
         .ok_or_else(|| {
@@ -96,7 +97,7 @@ pub async fn mint_community_invite(
     // invite minted while an archive lands cannot be claimed while archived.
     let invite = state
         .db
-        .mint_relay_invite_as_admin(community, &actor, ttl, max_uses)
+        .mint_relay_invite_as_admin(Scope::Home(community), &actor, ttl, max_uses)
         .await
         .map_err(|error| match error {
             buzz_db::DbError::InviteIssuerNotAdmin => {

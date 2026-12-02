@@ -683,7 +683,7 @@ async fn assert_entry_points(db: &Db, community: CommunityId, channel: Uuid, key
         .await
         .unwrap();
     let guarded = signed_event(keys, 40002, "serving-lease-writer");
-    db.insert_event_with_serving_write_guard(&lease, &guarded, Some(channel))
+    db.insert_event_with_serving_write_guard(Scope::Channel(community, channel), &lease, &guarded)
         .await
         .unwrap();
     assert_eq!(match_count(db, community, &guarded).await, 1);

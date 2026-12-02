@@ -25,6 +25,7 @@
 //! - HMAC binds callback to the specific push operation
 //! - Fail-closed: any error → 403
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -248,7 +249,11 @@ pub async fn hook_policy_check(
     // than Host. Keep the control-plane transport usable for canonical pushes
     // without authorizing an extra community in single-community mode.
     if !state.config.multi_community_relay {
-        match state.db.lookup_community_host(community).await {
+        match state
+            .db
+            .lookup_community_host(Scope::Fleet, community)
+            .await
+        {
             Ok(Some(host)) if crate::single_community::serves_host(&state.config, &host) => {}
             _ => return (StatusCode::FORBIDDEN, "community not served").into_response(),
         }
@@ -364,7 +369,7 @@ pub async fn hook_policy_check(
     } else {
         match state
             .db
-            .is_agent_owner(community, &owner_bytes, &pusher_bytes)
+            .is_agent_owner(Scope::Home(community), &owner_bytes, &pusher_bytes)
             .await
         {
             Ok(is_owner) => is_owner,
@@ -947,7 +952,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         let host = format!("policy-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;

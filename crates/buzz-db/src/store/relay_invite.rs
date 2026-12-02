@@ -17,6 +17,7 @@
 //! `FOR UPDATE` serializes concurrent claims for one invite across relay
 //! processes — exactly one claimant can win the final slot.
 
+use crate::Scope;
 use buzz_core::invite::{
     encode_v2_code, hash_v2_code, MAX_INVITE_TTL_SECS, MAX_INVITE_USES, MIN_INVITE_TTL_SECS,
     V2_SECRET_LEN,
@@ -812,28 +813,34 @@ impl Db {
     ///
     /// `max_uses` is `None` for unlimited or `Some(1..=10000)`.
     /// `ttl_secs` must be in the shared invite lifetime range.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "mint_relay_invite", system = "postgresql")]
     pub async fn mint_relay_invite_as_admin(
         &self,
-        community: CommunityId,
+        scope: Scope,
         created_by: &str,
         ttl_secs: u64,
         max_uses: Option<i32>,
     ) -> Result<MintedInvite> {
+        let community = scope.home_key()?;
         mint_relay_invite_as_admin(&self.pool, community, created_by, ttl_secs, max_uses).await
     }
 
     /// Claim an invite and persist caller-verified ownership atomically.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "claim_relay_invite_with_owner", system = "postgresql")]
     pub async fn claim_relay_invite_with_owner(
         &self,
-        community: CommunityId,
+        scope: Scope,
         token_hash: &[u8; 32],
         claimer_pubkey: &str,
         policy_version: Option<&str>,
         verified_owner: Option<&str>,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<InviteClaimResult>> {
+        let community = scope.home_key()?;
         claim_relay_invite_with_owner(
             &self.pool,
             community,
@@ -847,8 +854,15 @@ impl Db {
     }
 
     /// Delete one bounded batch of invites expired before `cutoff`.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_expired_relay_invites", system = "postgresql")]
-    pub async fn reap_expired_relay_invites(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+    pub async fn reap_expired_relay_invites(
+        &self,
+        scope: Scope,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64> {
+        scope.fleet_key()?;
         reap_expired_relay_invites(&self.pool, cutoff).await
     }
 
@@ -857,15 +871,18 @@ impl Db {
     /// transaction with `FOR UPDATE` on the invite row.
     ///
     /// `token_hash` is the SHA-256 of the presented v2 code (32 bytes).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "claim_relay_invite", system = "postgresql")]
     pub async fn claim_relay_invite(
         &self,
-        community: CommunityId,
+        scope: Scope,
         token_hash: &[u8; 32],
         claimer_pubkey: &str,
         policy_version: Option<&str>,
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<ClaimOutcome>> {
+        let community = scope.home_key()?;
         claim_relay_invite(
             &self.pool,
             community,
@@ -1030,7 +1047,7 @@ mod postgres_tests {
         let pool = db.pool.clone();
         let host = format!("relay-invite-fence-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create fenced invite community")
             .id;

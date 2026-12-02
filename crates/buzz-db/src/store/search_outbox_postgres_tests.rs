@@ -162,7 +162,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
         ("authentication", |db, community, agent, owner| {
             Box::pin(async move {
                 db.set_agent_owner_for_authorization(
-                    community,
+                    Scope::Home(community),
                     &agent.public_key().to_bytes(),
                     &owner.public_key().to_bytes(),
                 )
@@ -175,7 +175,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
                 // The membership snapshot it returns is not under test.
                 drop(
                     db.claim_relay_membership_with_owner(
-                        community,
+                        Scope::Home(community),
                         &agent.public_key().to_hex(),
                         "member",
                         None,
@@ -196,7 +196,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
         let agent = Keys::generate();
         let owner = Keys::generate();
         for keys in [&agent, &owner] {
-            db.ensure_user(community, &keys.public_key().to_bytes())
+            db.ensure_user(Scope::Home(community), &keys.public_key().to_bytes())
                 .await
                 .expect("ensure user");
         }

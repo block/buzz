@@ -5,6 +5,7 @@
 //! The relay-member references (join-policy acceptances) are covered next to
 //! the removal path they race, in `relay_members.rs`.
 
+use crate::Scope;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -29,10 +30,13 @@ async fn setup() -> (Db, CommunityId) {
 }
 
 async fn new_community(db: &Db) -> CommunityId {
-    db.ensure_configured_community(&format!("reference-check-{}.example", Uuid::new_v4()))
-        .await
-        .expect("create community")
-        .id
+    db.ensure_configured_community(
+        Scope::Fleet,
+        &format!("reference-check-{}.example", Uuid::new_v4()),
+    )
+    .await
+    .expect("create community")
+    .id
 }
 
 async fn new_channel(db: &Db, community: CommunityId) -> Uuid {

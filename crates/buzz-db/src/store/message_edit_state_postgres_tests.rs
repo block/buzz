@@ -1,4 +1,5 @@
 use super::media::latest_message_edit_sql;
+use crate::Scope;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -13,13 +14,13 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("effective-edit.example")
+        .ensure_configured_community(Scope::Fleet, "effective-edit.example")
         .await
         .unwrap()
         .id;
     let owner = Keys::generate();
     let outsider = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let channel = db
@@ -64,8 +65,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
     sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
     let snapshot = db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -76,15 +76,14 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
     assert_eq!(snapshot.edit.unwrap().id, edit.id);
     assert!(db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             outsider.public_key().as_bytes()
         )
         .await
         .unwrap()
         .is_none());
-    db.ensure_user(community, outsider.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), outsider.public_key().as_bytes())
         .await
         .unwrap();
     db.add_member(
@@ -97,8 +96,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
     .unwrap();
     assert!(db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             outsider.public_key().as_bytes()
         )
@@ -114,8 +112,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
     .unwrap();
     assert!(db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             outsider.public_key().as_bytes()
         )
@@ -147,8 +144,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap();
     assert!(db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             owner.public_key().as_bytes()
         )
@@ -167,8 +163,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
     .unwrap();
     assert!(db
         .message_edit_state(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             original.id.as_bytes(),
             owner.public_key().as_bytes()
         )
@@ -188,12 +183,12 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("preflight.example")
+        .ensure_configured_community(Scope::Fleet, "preflight.example")
         .await
         .unwrap()
         .id;
     let owner = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let mut channels = Vec::new();
@@ -297,7 +292,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
         }
         let access = db
             .media_access(
-                community,
+                Scope::Home(community),
                 &hash,
                 "",
                 "https://preflight.example/media",

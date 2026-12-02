@@ -1,6 +1,7 @@
 mod postgres_tests {
     use super::super::restriction_tests::postgres_tests::fixture;
     use super::super::*;
+    use buzz_db::Scope;
 
     fn nip98_get_header(keys: &Keys, url: &str) -> String {
         let event = EventBuilder::new(Kind::HttpAuth, "")
@@ -47,7 +48,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &keys.public_key().to_hex(),
                 role,
                 None,
@@ -189,7 +190,7 @@ mod postgres_tests {
         state
             .db
             .update_relay_member_role(
-                community,
+                Scope::Home(community),
                 &creator.public_key().to_hex(),
                 "member",
                 &state.relay_keypair,

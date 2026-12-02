@@ -2032,12 +2032,21 @@ impl Db {
     /// External side effects use a durable lease rather than one long-lived DB
     /// transaction. Their final database mutation presents that exact lease so
     /// it may finish during quiescing without admitting any new serving work.
+    ///
+    /// Scope: [`Scope::Channel`] or [`Scope::Home`] for an event with no
+    /// channel, in the lease's own community.
     pub async fn insert_event_with_serving_write_guard(
         &self,
+        scope: Scope,
         lease: &deletion::ServingWriteLease,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
+        if community != lease.community_id {
+            return Err(DbError::InvalidData(
+                "serving write scope is not the lease's community".into(),
+            ));
+        }
         let kind_u16 = event.kind.as_u16();
         let kind_u32 = u32::from(kind_u16);
         if kind_u32 == buzz_core::kind::KIND_AUTH {

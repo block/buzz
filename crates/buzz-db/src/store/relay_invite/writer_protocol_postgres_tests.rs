@@ -2,6 +2,7 @@ use super::revocation_postgres_tests::{
     claim_relay_invite_outcome, fixture, named_pool, wait_for_lock,
 };
 use super::*;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -18,7 +19,7 @@ async fn authorization_owner_writer_waits_before_claim_owner_row_and_links_once(
     let (writer_pool, name) = named_pool().await;
     let setter = tokio::spawn(async move {
         Db::from_pool(writer_pool)
-            .set_agent_owner_for_authorization(community, &[2; 32], &[4; 32])
+            .set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &[4; 32])
             .await
     });
     wait_for_lock(&pool, &name, "advisory", &setter).await;
@@ -340,7 +341,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     for owner in [[4; 32], [6; 32]] {
         assert!(!tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[2; 32], &owner)
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &owner)
         )
         .await
         .unwrap()
@@ -349,7 +350,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     assert!(matches!(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[7; 32], &[4; 32])
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[7; 32], &[4; 32])
         )
         .await
         .unwrap(),

@@ -210,7 +210,11 @@ async fn direct_action(
     };
 
     // Fast path: an accepted request replays (or conflicts) without re-validating.
-    if let Some(claim) = state.db.find_direct_action(&input).await? {
+    if let Some(claim) = state
+        .db
+        .find_direct_action(Scope::Home(input.community_id), &input)
+        .await?
+    {
         return drive(&state, &tenant, claim).await;
     }
 
@@ -249,7 +253,11 @@ async fn direct_action(
     let (author, channel, until) = match validated {
         Ok(v) => v,
         Err(e) => {
-            return match state.db.find_direct_action(&input).await? {
+            return match state
+                .db
+                .find_direct_action(Scope::Home(input.community_id), &input)
+                .await?
+            {
                 Some(claim) => drive(&state, &tenant, claim).await,
                 None => Err(e),
             };
@@ -261,7 +269,10 @@ async fn direct_action(
     input.channel_id = channel;
     input.timeout_until = until;
 
-    let claim = state.db.claim_direct_action(&input).await?;
+    let claim = state
+        .db
+        .claim_direct_action(Scope::Home(input.community_id), &input)
+        .await?;
     drive(&state, &tenant, claim).await
 }
 

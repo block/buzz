@@ -25,7 +25,11 @@ impl Fixture {
             .await
             .unwrap();
         let host = format!("artifact-review-{}.local", Uuid::new_v4());
-        state.db.ensure_configured_community(&host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap();
         state
             .db
             .maintain_partitions(

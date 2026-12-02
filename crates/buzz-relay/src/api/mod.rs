@@ -117,6 +117,7 @@ pub mod relay_members {
     };
     use buzz_auth::DenialClass;
     use buzz_core::{tenant::CommunityId, TenantContext};
+    use buzz_db::Scope;
     use tracing::{debug, info};
 
     use crate::access::AuthReason;
@@ -251,9 +252,15 @@ pub mod relay_members {
         writer: bool,
     ) -> buzz_db::Result<bool> {
         if writer {
-            state.db.is_relay_member_writer(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member_writer(Scope::Home(community), pubkey_hex)
+                .await
         } else {
-            state.db.is_relay_member(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member(Scope::Home(community), pubkey_hex)
+                .await
         }
     }
 
@@ -615,7 +622,7 @@ pub mod relay_members {
     ) -> Option<OwnerLink> {
         match state
             .db
-            .get_agent_channel_policy(community, agent.as_bytes())
+            .get_agent_channel_policy(Scope::Home(community), agent.as_bytes())
             .await
         {
             Ok(Some((_, Some(stored)))) if stored.as_slice() == owner.as_bytes() => {
@@ -671,7 +678,7 @@ pub mod relay_members {
         for (role, pubkey) in [("agent", agent), ("owner", owner)] {
             match state
                 .db
-                .ensure_user_for_authorization(tenant.community(), pubkey.as_bytes())
+                .ensure_user_for_authorization(Scope::Home(tenant.community()), pubkey.as_bytes())
                 .await
             {
                 Ok(true) => {
@@ -691,7 +698,7 @@ pub mod relay_members {
         match state
             .db
             .set_agent_owner_for_authorization(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.as_bytes(),
                 owner.as_bytes(),
             )
