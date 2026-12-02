@@ -1972,6 +1972,115 @@ mod postgres_tests {
             Some(root_only_parent_bytes.as_slice())
         );
     }
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_replies_find_a_metadata_less_parents_root_in_another_channel() {
+        // The legacy fallback reads the root id from the parent's tags, so
+        // the root can be in another channel. The root lookup is by id across
+        // the community: the reply's root partition timestamp must be the
+        // root's, not the parent's fallback.
+        let state = test_state().await;
+
+        let author = nostr::Keys::generate();
+        let author_hex = author.public_key().to_hex();
+
+        let host = format!("wf-legacy-cross-{}.example", uuid::Uuid::new_v4().simple());
+        let community = match state
+            .db
+            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .await
+            .map(|write| write.outcome)
+            .expect("create community")
+        {
+            CreateCommunityWithOwnerResult::Created(rec) => rec.id,
+            other => panic!("expected fresh community, got {other:?}"),
+        };
+        let mut channels = Vec::new();
+        for name in ["wf-legacy-root", "wf-legacy-parent"] {
+            let channel = state
+                .db
+                .create_channel(
+                    community,
+                    name,
+                    ChannelType::Stream,
+                    ChannelVisibility::Open,
+                    None,
+                    &author.public_key().to_bytes(),
+                    None,
+                )
+                .await
+                .expect("create channel");
+            channels.push(channel.id);
+        }
+        let (root_channel, parent_channel) = (channels[0], channels[1]);
+
+        // The root is older than the parent, so a lookup that misses it falls
+        // back to the parent's timestamp and the assertion below fails.
+        let root_created = 1_767_225_600;
+        let root_event = EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), "root")
+            .tags([Tag::parse(["h", &root_channel.to_string()]).expect("h tag")])
+            .custom_created_at(nostr::Timestamp::from(root_created))
+            .sign_with_keys(&author)
+            .expect("sign root");
+        let root_hex = root_event.id.to_hex();
+        state
+            .db
+            .insert_event(Scope::Channel(community, root_channel), &root_event)
+            .await
+            .expect("insert root");
+
+        let parent_channel_hex = parent_channel.to_string();
+        let parent_event =
+            EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), "nested parent")
+                .tags([
+                    Tag::parse(["h", &parent_channel_hex]).expect("h tag"),
+                    Tag::parse(["e", &root_hex, "", "root"]).expect("root tag"),
+                    Tag::parse(["e", &root_hex, "", "reply"]).expect("reply tag"),
+                ])
+                .sign_with_keys(&author)
+                .expect("sign parent");
+        state
+            .db
+            .insert_event(Scope::Channel(community, parent_channel), &parent_event)
+            .await
+            .expect("insert parent");
+
+        let reply_hex = RelayActionSink::new(&state)
+            .send_message(
+                community,
+                &parent_channel_hex,
+                "workflow reply",
+                "workflow reply",
+                true,
+                &author_hex,
+                Some(&parent_event.id.to_hex()),
+            )
+            .await
+            .expect("send reply")
+            .event_id;
+        let reply_id_bytes = nostr::EventId::from_hex(&reply_hex)
+            .expect("reply id")
+            .as_bytes()
+            .to_vec();
+
+        let (depth, root_id, stored_root_created): (i32, Vec<u8>, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT depth, root_event_id, root_event_created_at FROM thread_metadata \
+                 WHERE community_id = $1 AND event_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(&reply_id_bytes)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("reply thread metadata");
+        assert_eq!(depth, 2);
+        assert_eq!(root_id, root_event.id.as_bytes().to_vec());
+        assert_eq!(
+            stored_root_created.timestamp(),
+            root_created as i64,
+            "the root in another channel is found by id"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
