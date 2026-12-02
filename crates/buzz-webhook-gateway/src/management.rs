@@ -206,7 +206,8 @@ struct PutSecretBody {
 }
 
 /// Serialises an integration view with the `delivery_url` the provider must
-/// call. Added here rather than stored so replays of older operations carry it.
+/// call. It depends on this deployment's public scheme, so it is derived for
+/// each response rather than stored with the operation.
 fn integration_response(state: &AppState, view: IntegrationView) -> Response {
     match integration_json(state, view) {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),

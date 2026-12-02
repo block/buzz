@@ -65,12 +65,11 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<Verified, VerifyError>;
 }
 
-/// The adapter for a provider, if this build supports it.
-pub fn adapter(provider: Provider) -> Option<&'static dyn ProviderAdapter> {
+/// The adapter for a provider.
+pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
-        Provider::Github => Some(&github::GitHub),
-        Provider::Pagerduty => Some(&pagerduty::PagerDuty),
-        Provider::Sentry | Provider::IncidentIo => None,
+        Provider::Github => &github::GitHub,
+        Provider::Pagerduty => &pagerduty::PagerDuty,
     }
 }
 

@@ -52,27 +52,20 @@ pub enum GroupKeyAction {
     UpdateMessageAndReplyInThread,
 }
 
-/// An integration's delivery settings and CEL expressions. Each field defaults so
-/// responses stored before it existed still deserialize.
+/// An integration's delivery settings and CEL expressions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationConfig {
-    #[serde(default)]
     pub delivery_mode: DeliveryMode,
     /// Resolves the destination channel id. Required for
     /// [`DeliveryMode::CallerSelectsChannel`].
-    #[serde(default)]
     pub channel_expr: Option<String>,
     /// Renders the message text; `None` sends the default message.
-    #[serde(default)]
     pub message_expr: Option<String>,
     /// Produces the structured payload of the message's `message-data` tag.
-    #[serde(default)]
     pub message_data_expr: Option<String>,
     /// Extracts the key that groups related deliveries, such as an incident.
-    #[serde(default)]
     pub group_key_expr: Option<String>,
     /// Action for a repeated key from `group_key_expr`.
-    #[serde(default)]
     pub group_key_action: GroupKeyAction,
 }
 
@@ -107,34 +100,17 @@ impl IntegrationConfig {
                 }
             }
         }
-        // Requests with the default action must replay operations recorded
-        // before the field existed, using their original fingerprint.
-        match self.group_key_action {
-            GroupKeyAction::ReplyInThread => {}
-            GroupKeyAction::UpdateMessage => hasher.update(b"update_message"),
-            GroupKeyAction::UpdateMessageAndReplyInThread => {
-                hasher.update(b"update_message_and_reply_in_thread")
-            }
-        }
+        hasher.update(match self.group_key_action {
+            GroupKeyAction::ReplyInThread => b"reply_in_thread".as_slice(),
+            GroupKeyAction::UpdateMessage => b"update_message",
+            GroupKeyAction::UpdateMessageAndReplyInThread => b"update_message_and_reply_in_thread",
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_config_keeps_its_action_and_fingerprint_on_replay() {
-        let config: IntegrationConfig = serde_json::from_str(
-            r#"{"delivery_mode":"channel_subscriptions","group_key_expr":"payload.id"}"#,
-        )
-        .unwrap();
-        assert_eq!(config.group_key_action, GroupKeyAction::ReplyInThread);
-        let mut hasher = Sha256::new();
-        config.fingerprint(&mut hasher);
-        let legacy = b"channel_subscriptions\0\0\0\0\x01\0\0\0\0\0\0\0\x0apayload.id";
-        assert_eq!(hasher.finalize(), Sha256::digest(legacy));
-    }
 
     #[test]
     fn every_field_changes_the_fingerprint() {
