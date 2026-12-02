@@ -16,7 +16,6 @@ use uuid::Uuid;
 pub struct StoredDelivery {
     pub delivery: NewDelivery,
     pub state: DeliveryState,
-    pub event_id: Option<String>,
     pub attempts: i32,
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
@@ -30,7 +29,6 @@ impl StoredDelivery {
             event_type: self.delivery.event_type.clone(),
             state: self.state,
             attempts: self.attempts,
-            event_id: self.event_id.clone(),
             received_at: self.delivery.received_at,
             completed_at: self.completed_at,
             last_error: self.last_error.clone(),
@@ -252,7 +250,6 @@ impl Store for MemoryStore {
             StoredDelivery {
                 delivery,
                 state: DeliveryState::Queued,
-                event_id: None,
                 attempts: 0,
                 next_attempt_at,
                 last_error: None,

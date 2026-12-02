@@ -39,7 +39,7 @@ impl OutboxStore for PostgresStore {
         };
         let received_at: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE webhook_gateway_deliveries
-             SET state = $3, completed_at = $4, next_attempt_at = NULL, caller_due_at = NULL, last_error = $5,
+             SET state = $3, completed_at = $4, next_attempt_at = NULL, last_error = $5,
                  body = CASE WHEN $3 = 'accepted' THEN ''::bytea ELSE body END
              WHERE integration_id = $1 AND delivery_id = $2
                AND state = 'queued' AND attempts = $6
@@ -81,9 +81,9 @@ impl OutboxStore for PostgresStore {
             sqlx::query(
                 "INSERT INTO webhook_gateway_messages
                      (integration_id, delivery_id, subscription_id, channel_id, content, state,
-                      next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent, caller_due_at,
+                      next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent,
                       message_data)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                  ON CONFLICT (integration_id, delivery_id, subscription_id) DO NOTHING",
             )
             .bind(integration_id)
@@ -92,7 +92,7 @@ impl OutboxStore for PostgresStore {
             .bind(message.channel_id)
             .bind(content)
             .bind(state.as_str())
-            .bind((queued && author.is_none()).then_some(received_at))
+            .bind(queued.then_some(received_at))
             .bind(error)
             .bind(received_at)
             .bind((!queued).then_some(now))
@@ -100,7 +100,6 @@ impl OutboxStore for PostgresStore {
             .bind(position)
             .bind(group.map(|(_, action)| *action))
             .bind(&author)
-            .bind((queued && author.is_some()).then_some(received_at))
             .bind(message.data.as_deref().filter(|_| queued))
             .execute(&mut *tx)
             .await?;
@@ -121,21 +120,20 @@ impl OutboxStore for PostgresStore {
                  SELECT m.integration_id, m.delivery_id, m.subscription_id, g.root_event_id
                  FROM webhook_gateway_messages m
                  LEFT JOIN webhook_gateway_message_groups g ON g.id = m.group_id
-                 WHERE m.state = 'queued' AND COALESCE(m.next_attempt_at, m.caller_due_at) <= $1
+                 WHERE m.state = 'queued' AND m.next_attempt_at <= $1
                    AND (m.group_id IS NULL OR (g.id IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM webhook_gateway_messages older
                        WHERE older.group_id = m.group_id AND older.state = 'queued'
                          AND older.group_position < m.group_position)
                        AND (m.group_key_action = 'reply_in_thread' OR g.last_signed_at IS NULL
                             OR date_trunc('second', g.last_signed_at) < date_trunc('second', $1::timestamptz))))
-                 ORDER BY COALESCE(m.next_attempt_at, m.caller_due_at)
+                 ORDER BY m.next_attempt_at
                  LIMIT $3
                  FOR UPDATE OF m SKIP LOCKED
              ), claimed AS (
                  UPDATE webhook_gateway_messages m
                  SET attempts = m.attempts + 1,
-                     next_attempt_at = CASE WHEN m.source_agent IS NULL THEN $2 END,
-                     caller_due_at = CASE WHEN m.source_agent IS NOT NULL THEN $2 END,
+                     next_attempt_at = $2,
                      signed_at = COALESCE(m.signed_at, $1)
                  FROM due
                  WHERE m.integration_id = due.integration_id
@@ -219,9 +217,7 @@ impl OutboxStore for PostgresStore {
                 "WITH edited AS (
                      UPDATE webhook_gateway_messages
                      SET group_key_action = 'reply_in_thread', signed_at = NULL, signed_event = NULL, event_id = NULL,
-                         last_error = NULL,
-                         next_attempt_at = CASE WHEN source_agent IS NULL THEN $5 END,
-                         caller_due_at = CASE WHEN source_agent IS NOT NULL THEN $5 END
+                         last_error = NULL, next_attempt_at = $5
                      WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                        AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
                      RETURNING group_id
@@ -271,8 +267,7 @@ impl OutboxStore for PostgresStore {
                  signed_at = CASE WHEN $10 THEN NULL ELSE signed_at END,
                  signed_event = CASE WHEN $10 THEN NULL ELSE signed_event END,
                  last_error = $7,
-                 next_attempt_at = CASE WHEN source_agent IS NULL THEN $8 END,
-                 caller_due_at = CASE WHEN source_agent IS NOT NULL THEN $8 END,
+                 next_attempt_at = $8,
                  completed_at = $9
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL

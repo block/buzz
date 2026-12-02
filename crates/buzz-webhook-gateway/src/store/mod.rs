@@ -28,8 +28,6 @@ use uuid::Uuid;
 pub enum Provider {
     Github,
     Pagerduty,
-    Sentry,
-    IncidentIo,
 }
 
 impl Provider {
@@ -38,8 +36,6 @@ impl Provider {
         match self {
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
-            Provider::Sentry => "sentry",
-            Provider::IncidentIo => "incident_io",
         }
     }
 
@@ -48,8 +44,6 @@ impl Provider {
         match value {
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
-            "sentry" => Some(Provider::Sentry),
-            "incident_io" => Some(Provider::IncidentIo),
             _ => None,
         }
     }
@@ -274,7 +268,6 @@ pub struct DeliverySummary {
     pub event_type: String,
     pub state: DeliveryState,
     pub attempts: i32,
-    pub event_id: Option<String>,
     pub received_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
@@ -503,8 +496,8 @@ pub fn transition(
             provider,
             ..
         } => {
-            let secret_added_later = crate::providers::adapter(*provider)
-                .is_some_and(|a| a.secret_policy() == crate::providers::SecretPolicy::Optional);
+            let secret_added_later = crate::providers::adapter(*provider).secret_policy()
+                == crate::providers::SecretPolicy::Optional;
             if registration.secret.is_none()
                 && !secret_added_later
                 && integration
