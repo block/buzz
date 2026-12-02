@@ -244,17 +244,9 @@ impl Store for PostgresStore {
     /// Readiness: every gateway table is reachable with the runtime role.
     async fn ready(&self) -> Result<(), StoreError> {
         for table in GATEWAY_TABLES {
-            let columns = match table {
-                "webhook_gateway_agent_bindings" => "owner_pubkey, owner_channel_id",
-                "webhook_gateway_deliveries" => "caller_due_at",
-                "webhook_gateway_messages" => "caller_due_at, source_agent",
-                _ => "1",
-            };
-            sqlx::raw_sql(AssertSqlSafe(format!(
-                "SELECT {columns} FROM {table} LIMIT 0"
-            )))
-            .execute(&self.pool)
-            .await?;
+            sqlx::raw_sql(AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 0")))
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -388,7 +380,7 @@ impl Store for PostgresStore {
             ..
         } = &operation.mutation
         {
-            // The integration advisory lock covers legacy rows too. The unique agent key
+            // The integration advisory lock covers unbound rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
             let bound = if integration.is_some() {
                 sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2 AND owner_channel_id IS NULL")
@@ -520,11 +512,8 @@ impl Store for PostgresStore {
         let inserted = sqlx::query(
             "INSERT INTO webhook_gateway_deliveries
                  (integration_id, delivery_id, event_type, provider_timestamp, headers, body,
-                  state, next_attempt_at, caller_due_at, received_at)
-             SELECT $1, $2, $3, $4, $5, $6, 'queued',
-                    CASE WHEN NOT direct THEN $7 END, CASE WHEN direct THEN $7 END, $7
-             FROM (SELECT EXISTS (SELECT 1 FROM webhook_gateway_integrations
-                                  WHERE id = $1 AND delivery_mode = 'caller_selects_channel') AS direct) routing
+                  state, next_attempt_at, received_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7)
              ON CONFLICT (integration_id, delivery_id) DO NOTHING",
         )
         .bind(delivery.integration_id)
@@ -551,7 +540,7 @@ impl Store for PostgresStore {
     ) -> Result<Vec<DeliverySummary>, StoreError> {
         let limit = i64::try_from(page.limit).unwrap_or(i64::MAX);
         sqlx::query(
-            "SELECT d.delivery_id, d.event_type, d.state, d.attempts, d.event_id, d.received_at,
+            "SELECT d.delivery_id, d.event_type, d.state, d.attempts, d.received_at,
                     d.completed_at, d.last_error, m.queued, m.accepted, m.failed
              FROM webhook_gateway_deliveries d
              CROSS JOIN LATERAL (
@@ -585,7 +574,6 @@ impl Store for PostgresStore {
                 state: DeliveryState::parse(&state)
                     .ok_or(StoreError::Invalid("unknown delivery state stored"))?,
                 attempts: row.try_get("attempts")?,
-                event_id: row.try_get("event_id")?,
                 received_at: row.try_get("received_at")?,
                 completed_at: row.try_get("completed_at")?,
                 last_error: row.try_get("last_error")?,
@@ -608,22 +596,20 @@ impl Store for PostgresStore {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         sqlx::query(
             "WITH due AS (
-                 SELECT d.integration_id, d.delivery_id, i.delivery_mode = 'caller_selects_channel' AS direct
+                 SELECT d.integration_id, d.delivery_id
                  FROM webhook_gateway_deliveries d
                  JOIN webhook_gateway_integrations i ON i.id = d.integration_id
-                 WHERE d.state = 'queued' AND COALESCE(d.next_attempt_at, d.caller_due_at) <= $1
+                 WHERE d.state = 'queued' AND d.next_attempt_at <= $1
                    AND (i.group_key_expr IS NULL OR NOT EXISTS (
                        SELECT 1 FROM webhook_gateway_deliveries older
                        WHERE older.integration_id = d.integration_id AND older.state = 'queued'
                          AND (older.received_at, older.delivery_id) < (d.received_at, d.delivery_id)))
-                 ORDER BY COALESCE(d.next_attempt_at, d.caller_due_at)
+                 ORDER BY d.next_attempt_at
                  LIMIT $3
                  FOR UPDATE OF d SKIP LOCKED
              ), claimed AS (
                  UPDATE webhook_gateway_deliveries d
-                 SET attempts = d.attempts + 1,
-                     next_attempt_at = CASE WHEN NOT due.direct THEN $2 END,
-                     caller_due_at = CASE WHEN due.direct THEN $2 END
+                 SET attempts = d.attempts + 1, next_attempt_at = $2
                  FROM due
                  WHERE d.integration_id = due.integration_id
                    AND d.delivery_id = due.delivery_id

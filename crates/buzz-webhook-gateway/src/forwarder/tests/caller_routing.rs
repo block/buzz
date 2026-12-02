@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 #[tokio::test]
 async fn caller_routing_memory() {
-    exercise(Arc::new(MemoryStore::default()), None).await;
+    exercise(Arc::new(MemoryStore::default())).await;
 }
 
 mod postgres_tests {
@@ -22,12 +22,12 @@ mod postgres_tests {
         PostgresStore::migrate_scratch(&pool).await.unwrap();
         verify_schema(&pool).await;
         let store: Arc<dyn Store> = Arc::new(PostgresStore::new(pool.clone()));
-        exercise(store.clone(), Some(&pool)).await;
+        exercise(store.clone()).await;
         super::super::registered_subscriptions::exercise(store, Some(&pool)).await;
     }
 }
 
-async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
+async fn exercise(store: Arc<dyn Store>) {
     let agent = Keys::generate();
     let integration_id = Uuid::new_v4();
     let op = Operation {
@@ -91,25 +91,7 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
         store.insert_delivery(a.clone()).await.unwrap(),
         InsertOutcome::Inserted
     );
-    if let Some(pool) = pool {
-        // The previous intake worker polls only next_attempt_at.
-        let eligible: bool = sqlx::query_scalar("SELECT next_attempt_at IS NOT NULL FROM webhook_gateway_deliveries WHERE integration_id = $1")
-            .bind(integration_id).fetch_one(pool).await.unwrap();
-        assert!(!eligible);
-    }
     assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1); // no subscriptions
-    if let Some(pool) = pool {
-        let legacy_eligible: bool = sqlx::query_scalar("SELECT next_attempt_at IS NOT NULL FROM webhook_gateway_messages WHERE integration_id = $1")
-            .bind(integration_id).fetch_one(pool).await.unwrap();
-        assert!(!legacy_eligible);
-        // A legacy delete matching the direct outbox slot must fail closed.
-        let err = sqlx::query("UPDATE webhook_gateway_messages SET state = 'failed', next_attempt_at = NULL WHERE subscription_id = $1 AND state = 'queued'")
-            .bind(first).execute(pool).await.unwrap_err();
-        assert_eq!(
-            err.as_database_error().unwrap().constraint(),
-            Some("webhook_direct_pending")
-        );
-    }
     assert_eq!(
         store.insert_delivery(a).await.unwrap(),
         InsertOutcome::Duplicate
@@ -217,15 +199,6 @@ async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
 // Build the same tables from the desired-state files, then compare the
 // columns, constraints and indexes PostgreSQL actually created.
 async fn verify_schema(pool: &sqlx::PgPool) {
-    let relay_only: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.webhook_gateway_subscriptions') IS NULL")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert!(
-        relay_only,
-        "a fresh gateway must not create a subscription table"
-    );
     let mut tx = pool.begin().await.unwrap();
     sqlx::raw_sql("CREATE SCHEMA desired; SET LOCAL search_path TO desired")
         .execute(&mut *tx)

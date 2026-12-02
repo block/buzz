@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from providers (GitHub, PagerDuty, Sentry, incident.io),
+Receives webhooks from providers (GitHub, PagerDuty),
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -53,7 +53,7 @@ establish individual ownership.
   "secret": "<provider signing secret>",
   "delivery_mode": "channel_subscriptions",
   "message_expr": "payload.action",
-  "group_id_expr": "payload.issue.node_id",
+  "group_key_expr": "payload.issue.node_id",
   "group_key_action": "update_message_and_reply_in_thread"
 }
 ```

@@ -117,13 +117,7 @@ async fn receive(
             "integration_disabled",
         );
     }
-    let Some(adapter) = adapter(integration.provider) else {
-        return reply(
-            IntakeOutcome::Invalid,
-            StatusCode::BAD_REQUEST,
-            "unsupported_provider",
-        );
-    };
+    let adapter = adapter(integration.provider);
     let sealed = match state.store.verifying_secrets(integration_id, now).await {
         Ok(sealed) => sealed,
         Err(_) => {

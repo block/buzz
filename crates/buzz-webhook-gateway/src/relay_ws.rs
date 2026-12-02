@@ -1,5 +1,5 @@
 //! A single authenticated relay session. The owner drives reads and writes,
-//! matching subscription IDs and published event IDs from relay messages.
+//! matching subscription IDs from relay messages.
 
 use std::{sync::Arc, time::Duration};
 
@@ -55,12 +55,7 @@ impl RelaySession {
         self.send(json!(["CLOSE", id])).await
     }
 
-    /// Submit a signed event; its result arrives as a matching `RelayMessage::Ok`.
-    pub async fn publish(&mut self, event: &Event) -> Result<(), WsClientError> {
-        self.send(json!(["EVENT", event])).await
-    }
-
-    /// Read the next message, including subscription events and publish results.
+    /// Read the next subscription message.
     pub async fn next(&mut self, wait: Duration) -> Result<RelayMessage, WsClientError> {
         // Bound the whole read, including a Pong write, not just the socket read.
         timeout(wait, self.connection.next_event(wait))
@@ -83,7 +78,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     #[tokio::test]
-    async fn authenticates_and_interleaves_subscription_and_publish_messages() {
+    async fn authenticates_and_reads_subscription_messages() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let keys = Keys::generate();
@@ -117,12 +112,8 @@ mod tests {
                 req,
                 json!(["REQ", "sub", {"#h": ["channel"], "kinds": [30078]}, {"authors": ["abc"]}])
             );
-            let publish: Value =
-                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(publish, json!(["EVENT", expected]));
             for msg in [
                 json!(["EVENT", "sub", expected]),
-                json!(["OK", expected.id.to_hex(), true, "stored"]),
                 json!(["EOSE", "sub"]),
                 json!(["CLOSED", "sub", "closed"]),
             ] {
@@ -146,13 +137,9 @@ mod tests {
             )
             .await
             .unwrap();
-        session.publish(&event).await.unwrap();
         let wait = Duration::from_secs(2);
         assert!(
             matches!(session.next(wait).await.unwrap(), RelayMessage::Event { subscription_id, .. } if subscription_id == "sub")
-        );
-        assert!(
-            matches!(session.next(wait).await.unwrap(), RelayMessage::Ok(ok) if ok.event_id == event.id.to_hex() && ok.accepted)
         );
         assert!(
             matches!(session.next(wait).await.unwrap(), RelayMessage::Eose { subscription_id } if subscription_id == "sub")

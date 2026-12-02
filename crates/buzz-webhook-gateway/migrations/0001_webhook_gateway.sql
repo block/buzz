@@ -4,7 +4,7 @@ SET LOCAL lock_timeout = '5s';
 CREATE TABLE webhook_gateway_integrations (
     id UUID PRIMARY KEY,
     community_host TEXT NOT NULL CHECK (community_host = lower(community_host) AND length(community_host) BETWEEN 1 AND 253),
-    provider TEXT NOT NULL CHECK (provider IN ('github', 'pagerduty', 'sentry', 'incident_io')),
+    provider TEXT NOT NULL CHECK (provider IN ('github', 'pagerduty')),
     delivery_mode TEXT NOT NULL DEFAULT 'channel_subscriptions' CHECK (delivery_mode IN ('channel_subscriptions', 'caller_selects_channel')),
     channel_expr TEXT CHECK (channel_expr IS NULL OR length(channel_expr) BETWEEN 1 AND 4096),
     message_expr TEXT CHECK (message_expr IS NULL OR length(message_expr) BETWEEN 1 AND 4096),
@@ -49,19 +49,16 @@ CREATE TABLE webhook_gateway_deliveries (
     headers JSONB NOT NULL,
     body BYTEA NOT NULL CHECK (octet_length(body) <= 16777216),
     state TEXT NOT NULL CHECK (state IN ('queued', 'accepted', 'failed')),
-    event_id TEXT CHECK (event_id IS NULL OR length(event_id) = 64),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_attempt_at TIMESTAMPTZ,
     last_error TEXT,
     received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ,
-    caller_due_at TIMESTAMPTZ,
     PRIMARY KEY (integration_id, delivery_id)
 );
 CREATE INDEX webhook_gateway_deliveries_due ON webhook_gateway_deliveries (next_attempt_at) WHERE state = 'queued';
 CREATE INDEX webhook_gateway_deliveries_retention ON webhook_gateway_deliveries (completed_at) WHERE state <> 'queued';
 CREATE INDEX webhook_gateway_deliveries_pending_order ON webhook_gateway_deliveries (integration_id, received_at, delivery_id) WHERE state = 'queued';
-CREATE INDEX webhook_gateway_deliveries_routing_due ON webhook_gateway_deliveries (COALESCE(next_attempt_at, caller_due_at)) WHERE state = 'queued';
 
 CREATE TABLE webhook_gateway_messages (
     integration_id UUID NOT NULL,
@@ -81,15 +78,13 @@ CREATE TABLE webhook_gateway_messages (
     group_id TEXT,
     group_position BIGINT,
     group_key_action TEXT,
-    caller_due_at TIMESTAMPTZ,
     source_agent TEXT,
-    CONSTRAINT webhook_direct_pending CHECK (caller_due_at IS NULL OR state = 'queued'),
+    message_data TEXT CHECK (message_data IS NULL OR octet_length(message_data) <= 16384),
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );
 CREATE INDEX webhook_gateway_messages_due ON webhook_gateway_messages (next_attempt_at) WHERE state = 'queued';
 CREATE INDEX webhook_gateway_messages_retention ON webhook_gateway_messages (completed_at) WHERE state <> 'queued';
 CREATE INDEX webhook_gateway_messages_group_pending ON webhook_gateway_messages (group_id, group_position) WHERE group_id IS NOT NULL AND state = 'queued';
-CREATE INDEX webhook_gateway_messages_routing_due ON webhook_gateway_messages (COALESCE(next_attempt_at, caller_due_at)) WHERE state = 'queued';
 
 CREATE TABLE webhook_gateway_message_groups (
     id TEXT PRIMARY KEY,
@@ -99,3 +94,17 @@ CREATE TABLE webhook_gateway_message_groups (
     updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX webhook_gateway_message_groups_retention ON webhook_gateway_message_groups (updated_at);
+
+CREATE TABLE webhook_gateway_user_proofs (
+    event_id text PRIMARY KEY,
+    seen_at timestamptz NOT NULL
+);
+CREATE INDEX webhook_gateway_user_proofs_seen_at ON webhook_gateway_user_proofs (seen_at);
+
+CREATE TABLE webhook_gateway_agent_bindings (
+    integration_id uuid PRIMARY KEY,
+    agent_pubkey text NOT NULL UNIQUE,
+    owner_pubkey text,
+    owner_channel_id uuid,
+    CONSTRAINT webhook_gateway_one_owner CHECK (num_nonnulls(owner_pubkey, owner_channel_id) = 1)
+);
