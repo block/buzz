@@ -5693,13 +5693,13 @@ mod off_mode_precedence_tests {
                      Falsifying mutation: remove admit_nip_fi_http_on_state from GitAuth \
                      → legacy NIP-98 accepts → reaches validate_repo_id (valid owner) \
                      → authorize_git_read denies → different status/body."
-                );
+                    );
                     assert_eq!(
                     body.as_ref(),
                     b"authentication required\n",
                     "{route}: MissingEvidence body must be exact 'authentication required\\n'. \
                      [FI-TRACE-DENIAL-ORACLE]"
-                    );
+                );
                     let ct = headers
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
@@ -5828,7 +5828,7 @@ mod off_mode_precedence_tests {
                         "{route}: missing proof + valid assertion MUST deny 401 MissingEvidence. \
                      A valid assertion does NOT bypass NIP-98 proof requirement. \
                      Falsifying mutation: skip NIP-98 when assertion present → handler reached."
-                );
+                    );
                     assert_eq!(
                     miss_proof_body.as_ref(),
                     b"authentication required\n",
@@ -5862,7 +5862,7 @@ mod off_mode_precedence_tests {
                     "{route}: malformed proof + valid assertion MUST deny 403 EvidenceRejected. \
                      Falsifying mutation: skip NIP-98 validation when assertion present → \
                      admission bypassed → not 403."
-                    );
+                );
                     assert_eq!(
                         mal_proof_body.as_ref(),
                         b"evidence rejected\n",
@@ -6203,13 +6203,13 @@ mod off_mode_precedence_tests {
                             axum::http::StatusCode::NOT_FOUND,
                             "info/refs: same-key admission MUST reach handler → \
                          404 (repo not found). Body: {b4:?}"
-                    );
+                        );
                         assert_eq!(
                         b4.as_ref(),
                         b"repository not found",
                         "info/refs: same-key admitted 404 body must be 'repository not found'. \
                          Falsifying mutation: key pairing always-deny → 403 body."
-                        );
+                    );
                     }
                 }
             } // closes same-key outer block (test_keys_outer / same_key_assertion)
