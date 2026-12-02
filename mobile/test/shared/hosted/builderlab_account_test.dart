@@ -271,10 +271,11 @@ void main() {
     expect((await retry).subject, 'account-1');
   });
 
-  // A stalled conflict body must not hold the account queue: only verify reads
-  // it, and only briefly.
+  // A stalled conflict body must not hold the account queue: only community
+  // creation and verify read it, and only briefly.
   for (final (suffix, wait) in [
-    ('communities', Duration.zero),
+    ('known-communities/add', Duration.zero),
+    ('communities', BuilderlabAccountClient.conflictBodyTimeout),
     ('nostr-identities/verify', BuilderlabAccountClient.conflictBodyTimeout),
   ]) {
     testWidgets('a stalled 409 body on $suffix releases the queue', (
