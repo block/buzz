@@ -37,6 +37,7 @@ Future<void> _pump(
   ValueChanged<String>? onTap,
   Set<String> archived = const {},
   Set<String> working = const {},
+  String channelType = 'stream',
 }) async {
   final names = IdentityNameSources.empty.scope(
     members.map((m) => m.pubkey),
@@ -61,7 +62,7 @@ Future<void> _pump(
               channel: Channel(
                 id: 'channel',
                 name: 'Test',
-                channelType: 'stream',
+                channelType: channelType,
                 visibility: 'open',
                 description: '',
                 createdBy: _key(0),
@@ -266,6 +267,32 @@ void main() {
           .selected,
       {'member'},
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('in a DM, a person may remove any agent but no person', (
+    tester,
+  ) async {
+    final roster = [
+      for (final (i, role) in [(0, 'owner'), (1, 'member'), (2, 'bot')])
+        ChannelMember(
+          pubkey: _key(i),
+          role: role,
+          joinedAt: DateTime(2026),
+          displayName: i == 2 ? 'Agent 2' : 'Person $i',
+        ),
+    ];
+    await _pump(tester, roster, channelType: 'dm');
+    Finder menuFor(String name) => find.descendant(
+      of: find.ancestor(of: find.text(name), matching: find.byType(ListTile)),
+      matching: find.byIcon(BuzzIcons.ellipsis),
+    );
+    expect(menuFor('Person 1'), findsNothing);
+    await tester.tap(menuFor('Agent 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove from conversation'), findsOneWidget);
+    // A DM has no roles to change.
+    expect(find.text('Role'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
