@@ -251,7 +251,15 @@ struct Binds<'a> {
     mention_floor: DateTime<Utc>,
     kinds: Vec<&'static str>,
     cursor: Option<(DateTime<Utc>, i32, &'a str)>,
-    since: Option<(i64, DateTime<Utc>)>,
+    since: Option<Since>,
+}
+
+/// Where a `since` read resumes: the person's sequence when the client last
+/// read, and the time it read, less the commit skew.
+#[derive(Clone, Copy)]
+struct Since {
+    seq: i64,
+    at: DateTime<Utc>,
 }
 
 /// What one query of a read adds to [`Binds`].
@@ -284,8 +292,8 @@ impl Binds<'_> {
             .bind(self.cursor.map(|c| c.0))
             .bind(self.cursor.map(|c| c.1))
             .bind(self.cursor.map(|c| c.2))
-            .bind(self.since.map(|s| s.0))
-            .bind(self.since.map(|s| s.1))
+            .bind(self.since.map(|s| s.seq))
+            .bind(self.since.map(|s| s.at))
             .bind(scope.channels)
             .bind(scope.roots)
             .bind(scope.limit)
@@ -362,21 +370,23 @@ impl Changed {
     }
 }
 
-/// Only the groups the read asked for: a threads-only read still looks for
-/// joined channels, whose threads are new to it. `None` when more changed
-/// than a `since` read returns, across both groups.
+/// Only the groups of `kinds`: a threads-only read still looks for joined
+/// channels, whose threads are new to it. `None` when more changed than a
+/// `since` read returns, across both groups.
 async fn changed(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
-    (seq, since): (i64, DateTime<Utc>),
-    (conversations, threads): (bool, bool),
+    since: Since,
+    kinds: &[RowKind],
 ) -> Result<Option<Changed>> {
+    let conversations = kinds.iter().any(|kind| kind.rank() == 0);
+    let threads = kinds.contains(&RowKind::Thread);
     let rows = sqlx::query(sqlx::AssertSqlSafe(changed_sql()))
         .bind(community.as_uuid())
         .bind(actor.as_slice())
-        .bind(seq)
-        .bind(since)
+        .bind(since.seq)
+        .bind(since.at)
         .bind(MAX_SINCE_ROWS as i64 + 1)
         .bind(conversations)
         .bind(threads)
@@ -396,24 +406,36 @@ async fn changed(
         }
     }
     if !changed.joined.is_empty() {
-        let rows = sqlx::query(JOINED_THREADS)
-            .bind(community.as_uuid())
-            .bind(actor.as_slice())
-            .bind(&changed.joined)
-            .bind(MAX_SINCE_ROWS as i64 + 1)
-            .fetch_all(&mut *conn)
-            .await?;
-        for row in rows {
-            let root: Vec<u8> = row.try_get("root_id")?;
-            if !changed.roots.contains(&root) {
-                changed.roots.push(root);
-            }
-        }
+        add_joined_threads(conn, community, actor, &mut changed).await?;
     }
     if changed.channels.len() + changed.roots.len() > MAX_SINCE_ROWS {
         return Ok(None);
     }
     Ok(Some(changed))
+}
+
+/// Adds the person's threads in the channels they joined, which are all new
+/// to the client.
+async fn add_joined_threads(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    changed: &mut Changed,
+) -> Result<()> {
+    let rows = sqlx::query(JOINED_THREADS)
+        .bind(community.as_uuid())
+        .bind(actor.as_slice())
+        .bind(&changed.joined)
+        .bind(MAX_SINCE_ROWS as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in rows {
+        let root: Vec<u8> = row.try_get("root_id")?;
+        if !changed.roots.contains(&root) {
+            changed.roots.push(root);
+        }
+    }
+    Ok(())
 }
 
 impl Db {
@@ -536,28 +558,22 @@ impl Db {
                 if at < horizon || since.seq > snapshot.seq {
                     return Ok(reset());
                 }
-                Some((
-                    since.seq,
-                    at - chrono::Duration::seconds(COMMIT_SKEW_SECONDS),
-                ))
+                Some(Since {
+                    seq: since.seq,
+                    at: at - chrono::Duration::seconds(COMMIT_SKEW_SECONDS),
+                })
             }
             _ => None,
         };
         let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
         // A `since` read first finds what changed, then reads only those rows.
         let changed = match since {
-            Some(since) => match changed(
-                &mut tx,
-                community,
-                &actor_bytes,
-                since,
-                (wants(0), wants(1)),
-            )
-            .await?
-            {
-                Some(changed) => Some(changed),
-                None => return Ok(reset()),
-            },
+            Some(since) => {
+                match changed(&mut tx, community, &actor_bytes, since, &query.kinds).await? {
+                    Some(changed) => Some(changed),
+                    None => return Ok(reset()),
+                }
+            }
             None => None,
         };
         let (cursor, limit) = match &query.select {
@@ -651,14 +667,13 @@ impl Db {
             };
         }
         page.rows = rows;
-        if let Some((seq, since)) = since {
+        if let Some(since) = since {
             // A conversation's removal is always reported: its threads go
             // with it.
-            page.removed = removed(&mut tx, community, &actor_bytes, since).await?;
+            page.removed = removed(&mut tx, community, &actor_bytes, since.at).await?;
             if wants(1) {
                 page.removed.extend(
-                    removed_threads(&mut tx, community, &actor_bytes, seq, since, snapshot.now)
-                        .await?,
+                    removed_threads(&mut tx, community, &actor_bytes, since, snapshot.now).await?,
                 );
             }
             // More removals than one read returns: the client reads again.
@@ -670,7 +685,7 @@ impl Db {
         // mention is not a row of this list, so its arrival is asked for.
         let counted = match (&query.select, since) {
             (Select::Page { .. }, _) => first,
-            (Select::Since(_), Some((_, at))) => {
+            (Select::Since(_), Some(Since { at, .. })) => {
                 !page.rows.is_empty()
                     || !page.removed.is_empty()
                     || changed.as_ref().is_some_and(|changed| !changed.is_empty())
@@ -924,16 +939,15 @@ async fn removed(
 }
 
 /// Threads that left the list since the marker: the person's own change since
-/// `seq` (a state set back to `default`, or a flag cleared, on a thread they
-/// are not otherwise part of), or a shared row that lost its last activity
-/// since `since` (its only reply was deleted). A thread that only aged out is
-/// not reported.
+/// `since.seq` (a state set back to `default`, or a flag cleared, on a thread
+/// they are not otherwise part of), or a shared row that lost its last
+/// activity since `since.at` (its only reply was deleted). A thread that only
+/// aged out is not reported.
 async fn removed_threads(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
-    seq: i64,
-    since: DateTime<Utc>,
+    since: Since,
     now: DateTime<Utc>,
 ) -> Result<Vec<Removed>> {
     let rows = sqlx::query(
@@ -948,11 +962,11 @@ async fn removed_threads(
     )
     .bind(community.as_uuid())
     .bind(actor.as_slice())
-    .bind(seq)
+    .bind(since.seq)
     .bind(now)
     .bind(HORIZON_SECONDS as f64)
     .bind(MAX_SINCE_ROWS as i64 + 1)
-    .bind(since)
+    .bind(since.at)
     .fetch_all(&mut *conn)
     .await?;
     rows.iter()
