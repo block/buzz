@@ -2423,3 +2423,107 @@ async fn activity_carry_unread_survives_moving_mutes_first() {
     );
     assert!(f.row(&muted.to_string()).await.unread);
 }
+
+/// Whether my NIP-RS carryover is still open, reopening it for the next step.
+async fn carry_open_then_reopen(f: &Fixture) -> bool {
+    let open: bool = sqlx::query_scalar(
+        "SELECT carry_closed_at IS NULL FROM personal_read_accounts \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("account");
+    sqlx::query(
+        "UPDATE personal_read_accounts SET carry_closed_at = NULL \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("reopen");
+    open
+}
+
+/// Every applied mark or unread closes the carryover, a `mark_read` of a
+/// message that does not tag me included; a `set_state` of any kind, a
+/// carryover and a blocked intent leave it open.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
+    let f = fixture().await;
+    let ping = f.event(&f.other, 9, "ping", 10, vec![f.tag_me()]);
+    f.store(&ping, f.channel, None).await;
+    let plain = f.post(&f.other, "plain", 20).await;
+    f.list().await;
+    let here = || f.target(None);
+    let unseen = ReadTarget {
+        channel_id: Uuid::new_v4(),
+        root_id: None,
+    };
+
+    let leave_open = [
+        (
+            ReadIntent::SetState {
+                target: here(),
+                state: ReadState::Muted,
+            },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::SetState {
+                target: here(),
+                state: ReadState::Default,
+            },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::CarryUnread { target: here() },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::MarkThrough {
+                target: unseen,
+                message_id: plain.id.to_hex(),
+            },
+            IntentOutcome::Blocked,
+        ),
+    ];
+    for (intent, outcome) in leave_open {
+        assert_eq!(f.intent(intent.clone()).await, outcome, "{intent:?}");
+        assert!(carry_open_then_reopen(&f).await, "{intent:?} closed it");
+    }
+
+    let close = [
+        ReadIntent::MarkRead {
+            target: here(),
+            message_id: ping.id.to_hex(),
+        },
+        ReadIntent::MarkRead {
+            target: here(),
+            message_id: plain.id.to_hex(),
+        },
+        ReadIntent::MarkUnread {
+            target: here(),
+            message_id: None,
+        },
+        ReadIntent::MarkUnread {
+            target: here(),
+            message_id: Some(ping.id.to_hex()),
+        },
+        ReadIntent::MarkThrough {
+            target: here(),
+            message_id: plain.id.to_hex(),
+        },
+    ];
+    for intent in close {
+        assert_eq!(
+            f.intent(intent.clone()).await,
+            IntentOutcome::Applied,
+            "{intent:?}"
+        );
+        assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
+    }
+}

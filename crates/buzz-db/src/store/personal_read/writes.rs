@@ -54,16 +54,22 @@ pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
 }
 
 /// Take the person's account row, starting the account if this is their
-/// first personal write, and return the next value of their change counter.
-/// Holding the row serializes the person's own writes, never shared
-/// conversation rows, so counter order is commit order.
-async fn lock_account(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<i64> {
-    Ok(sqlx::query_scalar(
+/// first personal write. Returns the next value of their change counter and
+/// whether their NIP-RS carryover is still open: they have made no mark or
+/// unread here, and a `set_state` of any kind leaves it open. Holding the row
+/// serializes the person's own writes, never shared conversation rows, so
+/// counter order is commit order.
+async fn lock_account(
+    tx: &mut CommunityTx,
+    community: CommunityId,
+    actor: &[u8],
+) -> Result<(i64, bool)> {
+    Ok(sqlx::query_as(
         "INSERT INTO personal_read_accounts AS a (community_id,actor,started_at,seq)
          VALUES ($1,$2,now(),1)
          ON CONFLICT (community_id,actor) DO UPDATE
          SET started_at=COALESCE(a.started_at, now()), seq=a.seq+1
-         RETURNING seq",
+         RETURNING seq, carry_closed_at IS NULL",
     )
     .bind(community.as_uuid())
     .bind(actor)
@@ -346,20 +352,8 @@ async fn anchor(
     Ok(Some(msg))
 }
 
-/// Whether the person may still carry NIP-RS unread state over: they have
-/// made no read-state change here other than a carryover or a mute setting.
-async fn carry_open(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT carry_closed_at IS NULL FROM personal_read_accounts
-         WHERE community_id=$1 AND actor=$2",
-    )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .fetch_one(tx.conn())
-    .await?)
-}
-
-/// Close the carryover on the person's first mark or unread.
+/// Close the carryover on the person's first mark or unread. A `set_state` of
+/// any kind leaves it open.
 async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<()> {
     sqlx::query(
         "UPDATE personal_read_accounts SET carry_closed_at=now()
@@ -379,12 +373,14 @@ async fn apply(
     seq: i64,
     intent: &ReadIntent,
     operands: &Operands,
+    carry_open: bool,
 ) -> Result<IntentOutcome> {
-    let outcome = apply_one(tx, community, actor, seq, intent, operands).await?;
+    let outcome = apply_one(tx, community, actor, seq, intent, operands, carry_open).await?;
     // A state change leaves it open: moving mutes over is the client's other
     // one-time startup step, and a later carry cannot undo a mute (a muted
     // scope never shows unread).
-    if outcome == IntentOutcome::Applied
+    if carry_open
+        && outcome == IntentOutcome::Applied
         && !matches!(
             intent,
             ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
@@ -402,6 +398,7 @@ async fn apply_one(
     seq: i64,
     intent: &ReadIntent,
     operands: &Operands,
+    carry_open: bool,
 ) -> Result<IntentOutcome> {
     let target = intent.target();
     let root = &operands.root;
@@ -423,7 +420,7 @@ async fn apply_one(
         }
         (ReadIntent::MarkUnread { .. }, None) => Change::Unread,
         (ReadIntent::CarryUnread { .. }, None) => {
-            if !carry_open(tx, community, actor).await? {
+            if !carry_open {
                 // Still applied, so the client stops retrying it.
                 metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
                 return Ok(IntentOutcome::Applied);
@@ -470,8 +467,11 @@ impl Db {
         .await?;
         deadlines(tx.conn()).await?;
         let actor = actor.to_bytes();
-        let seq = lock_account(&mut tx, community, &actor).await?;
-        let outcome = apply(&mut tx, community, &actor, seq, intent, &operands).await?;
+        let (seq, carry_open) = lock_account(&mut tx, community, &actor).await?;
+        let outcome = apply(
+            &mut tx, community, &actor, seq, intent, &operands, carry_open,
+        )
+        .await?;
         match outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
