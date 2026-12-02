@@ -38,15 +38,18 @@ use buzz_core::{CommunityId, StoredEvent};
 ///
 /// Duplicate inserts are silently skipped with `INSERT ... ON CONFLICT DO
 /// NOTHING`.
+///
+/// Scope: [`Scope::Channel`] for an event in a channel, or [`Scope::Home`]
+/// for an event with no channel.
 pub(crate) async fn insert_mentions(
     pool: &PgPool,
-    community_id: CommunityId,
+    scope: Scope,
     event: &nostr::Event,
-    channel_id: Option<Uuid>,
 ) -> Result<()> {
+    let (_, channel_id) = scope.channel_or_home_key()?;
     let mut tx = begin_community_event_write_transaction(
         pool,
-        Scope::channel_or_home(community_id, channel_id),
+        scope,
         observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1916,13 +1919,11 @@ impl Db {
     ///
     /// Writes that must commit the event and its mentions together use
     /// the event write transaction instead.
-    pub async fn insert_mentions(
-        &self,
-        community_id: CommunityId,
-        event: &nostr::Event,
-        channel_id: Option<Uuid>,
-    ) -> Result<()> {
-        insert_mentions(&self.pool, community_id, event, channel_id).await
+    ///
+    /// Scope: [`Scope::Channel`] for an event in a channel, or [`Scope::Home`]
+    /// for an event with no channel.
+    pub async fn insert_mentions(&self, scope: Scope, event: &nostr::Event) -> Result<()> {
+        insert_mentions(&self.pool, scope, event).await
     }
 
     /// Start writing search outbox rows on admission, for the life of the

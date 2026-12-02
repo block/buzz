@@ -184,7 +184,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::Scope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;

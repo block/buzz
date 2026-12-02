@@ -1474,7 +1474,9 @@ impl Db {
 
     /// Load active endpoint-enabled leases eligible for push matching.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]. A cross-scope read: it reads every user's
+    /// active lease rows in the community. Lease writes address those rows
+    /// by [`Scope::User`], the lease author.
     #[datastore_span(name = "active_push_match_leases", system = "postgresql")]
     pub async fn active_push_match_leases(
         &self,
@@ -1545,7 +1547,9 @@ impl Db {
 
     /// Set-wise [`Self::enqueue_push_wake`]: one transaction per batch.
     ///
-    /// Scope: [`Scope::Home`]. A batch can carry wakes for many authors.
+    /// Scope: [`Scope::Home`]. A cross-scope write: a batch can carry wakes
+    /// for many authors, and it locks each author's lease row
+    /// ([`Scope::User`]) to fence its wakes by lease generation.
     #[datastore_span(name = "enqueue_push_wakes", system = "postgresql")]
     pub async fn enqueue_push_wakes(
         &self,
@@ -1575,7 +1579,8 @@ impl Db {
     /// Exclusively claim due wake jobs for one community.
     ///
     /// Scope: [`Scope::Home`]. A cross-scope read: it joins each wake's
-    /// source event, which can be in any channel, and returns its channel.
+    /// source event, which can be in any channel, and returns its channel. It
+    /// also joins each wake author's lease row ([`Scope::User`]).
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
@@ -1590,7 +1595,8 @@ impl Db {
     /// Revalidate a wake's claim, source event, and current lease before send.
     ///
     /// Scope: [`Scope::Home`]. A cross-scope read: it rereads the wake's
-    /// source event, which can be in any channel.
+    /// source event, which can be in any channel, and the wake author's
+    /// current lease row ([`Scope::User`]).
     #[datastore_span(name = "revalidate_push_wake", system = "postgresql")]
     pub async fn revalidate_push_wake(
         &self,
@@ -1604,9 +1610,9 @@ impl Db {
 
     /// Whether a lease author still passes the relay's connection gate.
     ///
-    /// Scope: [`Scope::User`], the lease author. A cross-scope read: it also
-    /// reads the community's ban, member and allowlist rows for the author's
-    /// agent owner.
+    /// Scope: [`Scope::User`], the lease author. A cross-scope read: it reads
+    /// the author's allowlist row, and the ban and member rows of the author
+    /// and, for an agent, its owner.
     #[datastore_span(name = "push_author_admitted", system = "postgresql")]
     pub async fn push_author_admitted(
         &self,

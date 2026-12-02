@@ -1316,7 +1316,8 @@ mod postgres_tests {
     /// leases. The owner's attribution `p` tag wakes no one; a mention of the
     /// agent wakes only the agent; a mention of the owner wakes the owner.
     /// Mutation: match push filters against the event's raw tags → RED (the
-    /// owner wakes for every message).
+    /// owner wakes for every message). The batch's lease read returns both
+    /// authors' leases and both reach wake generation.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn workflow_messages_wake_whom_they_mention_not_their_owner() {
@@ -1436,6 +1437,20 @@ mod postgres_tests {
         let context = load_match_context(&state, &batch)
             .await
             .expect("match context");
+        // The Home lease read is cross-scope: it must return every author's
+        // lease, not only one user's, or a job completes with no wake.
+        let mut lease_authors: Vec<Vec<u8>> = context
+            .leases
+            .iter()
+            .map(|lease| lease.author.clone())
+            .collect();
+        lease_authors.sort_unstable();
+        let mut expected_authors = vec![owner_bytes.clone(), agent_bytes.clone()];
+        expected_authors.sort_unstable();
+        assert_eq!(
+            lease_authors, expected_authors,
+            "the matcher loads both authors' leases"
+        );
         let woken: Vec<Vec<Vec<u8>>> = batch
             .jobs
             .iter()
