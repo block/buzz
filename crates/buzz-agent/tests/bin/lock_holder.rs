@@ -18,6 +18,9 @@
 //! After signaling readiness it blocks forever; the parent kills it to model a
 //! crash mid-flow.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::fs;
 
 use fs2::FileExt;

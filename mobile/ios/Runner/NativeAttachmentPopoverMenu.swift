@@ -104,7 +104,7 @@ extension NativeAttachmentPopoverViewController {
     if let symbol {
       configuration.image = NativeTabler.image(symbol)
     }
-    configuration.imagePadding = 8
+    configuration.imagePadding = title == nil ? 0 : 8
     configuration.baseForegroundColor = .white
     configuration.titleTextAttributesTransformer =
       UIConfigurationTextAttributesTransformer { attributes in
@@ -114,7 +114,7 @@ extension NativeAttachmentPopoverViewController {
         )
         return interAttributes
       }
-    configuration.contentInsets = NSDirectionalEdgeInsets(
+    configuration.contentInsets = title == nil ? .zero : NSDirectionalEdgeInsets(
       top: 11,
       leading: 15,
       bottom: 11,
