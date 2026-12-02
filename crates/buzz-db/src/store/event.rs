@@ -3501,10 +3501,13 @@ mod e_tag_filter_shape_tests {
 mod scope_rejection_tests {
     use super::*;
 
-    fn lazy_db() -> Db {
+    /// A closed pool: a call that gets past its scope check fails with a pool
+    /// error instead of reaching a later check.
+    async fn closed_db() -> Db {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy(&crate::test_support::database_url())
             .expect("construct lazy pool");
+        pool.close().await;
         Db::from_pool(pool)
     }
 
@@ -3512,7 +3515,7 @@ mod scope_rejection_tests {
     /// runs, so no database is needed to pin it.
     #[tokio::test]
     async fn event_reads_reject_a_scope_that_does_not_fit() {
-        let db = lazy_db();
+        let db = closed_db().await;
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let other = CommunityId::from_uuid(Uuid::new_v4());
         let query = EventQuery::for_community(community);
@@ -3540,7 +3543,7 @@ mod scope_rejection_tests {
     /// connection.
     #[tokio::test]
     async fn event_writes_reject_a_scope_that_does_not_fit() {
-        let db = lazy_db();
+        let db = closed_db().await;
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let keys = nostr::Keys::generate();
 

@@ -161,12 +161,6 @@ impl buzz_db::error::DatastoreSpanError for PersistError {
     }
 }
 
-/// The channel a command event is written to: the caller's override, else
-/// the event's `h` tag. `None` writes the event to the community's home.
-fn command_channel_id(event: &Event, channel_id_override: Option<Uuid>) -> Option<Uuid> {
-    channel_id_override.or_else(|| extract_channel_id(event))
-}
-
 #[datastore_span(name = "persist_command_event", system = "postgresql")]
 async fn persist_command_event_traced(
     db: &buzz_db::Db,
@@ -176,7 +170,7 @@ async fn persist_command_event_traced(
 ) -> Result<PersistResult, PersistError> {
     use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
 
-    let channel_id = command_channel_id(event, channel_id_override);
+    let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
         .begin_event_write_transaction(Scope::channel_or_home(tenant.community(), channel_id))
         .await
@@ -1736,46 +1730,6 @@ pub(crate) async fn resume_workflow_after_approval(
 }
 
 #[cfg(test)]
-mod scope_tests {
-    use super::*;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
-
-    /// A channel override writes in that channel; a command with no channel
-    /// writes to the community's home.
-    #[test]
-    fn command_write_scope_follows_the_override_then_the_h_tag() {
-        let community = buzz_core::tenant::CommunityId::from_uuid(Uuid::new_v4());
-        let keys = Keys::generate();
-        let tagged_channel = Uuid::new_v4();
-        let override_channel = Uuid::new_v4();
-        let tagged = EventBuilder::new(Kind::Custom(41010), "")
-            .tags([Tag::parse(["h", &tagged_channel.to_string()]).expect("h tag")])
-            .sign_with_keys(&keys)
-            .expect("sign");
-        let untagged = EventBuilder::new(Kind::Custom(41010), "")
-            .sign_with_keys(&keys)
-            .expect("sign");
-        let scope = |event: &Event, over: Option<Uuid>| {
-            Scope::channel_or_home(community, command_channel_id(event, over))
-        };
-
-        assert_eq!(
-            scope(&untagged, Some(override_channel)),
-            Scope::Channel(community, override_channel)
-        );
-        assert_eq!(
-            scope(&tagged, Some(override_channel)),
-            Scope::Channel(community, override_channel)
-        );
-        assert_eq!(
-            scope(&tagged, None),
-            Scope::Channel(community, tagged_channel)
-        );
-        assert_eq!(scope(&untagged, None), Scope::Home(community));
-    }
-}
-
-#[cfg(test)]
 mod postgres_tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -1963,6 +1917,44 @@ mod postgres_tests {
         let exported = format!("{spans:?}");
         assert!(!exported.contains("canceling statement"), "{exported}");
         assert!(!exported.contains(SECRET_NAME), "{exported}");
+    }
+
+    /// The open transaction a command write returns is admitted for the
+    /// channel the event is written to: the override, else its `h` tag, else
+    /// the community's home.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn command_persistence_admits_the_written_channel_scope() {
+        let (db, tenant) = persistence_test_context().await;
+        let community = tenant.community();
+        let keys = Keys::generate();
+        let now = Timestamp::now().as_secs();
+        let scope_of = |result: PersistResult| match result {
+            PersistResult::Inserted(tx) => tx.scope().clone(),
+            PersistResult::Duplicate => panic!("command must insert"),
+        };
+
+        let tagged = workflow_event(&keys, Uuid::new_v4(), now, None, "tagged");
+        let tagged_channel = extract_channel_id(&tagged).expect("h tag");
+        let result = persist_command_event(&db, &tenant, &tagged, None)
+            .await
+            .expect("persist tagged");
+        assert_eq!(scope_of(result), Scope::Channel(community, tagged_channel));
+
+        let override_channel = Uuid::new_v4();
+        let overridden = workflow_event(&keys, Uuid::new_v4(), now, None, "override");
+        let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
+            .await
+            .expect("persist override");
+        assert_eq!(scope_of(result), Scope::Channel(community, override_channel));
+
+        let channel_less = EventBuilder::new(Kind::Custom(41010), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let result = persist_command_event(&db, &tenant, &channel_less, None)
+            .await
+            .expect("persist channel-less");
+        assert_eq!(scope_of(result), Scope::Home(community));
     }
 
     #[tokio::test]
