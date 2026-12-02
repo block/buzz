@@ -6,7 +6,7 @@ use crate::store::{
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
-use nostr::{Event, Keys, Kind, PublicKey};
+use nostr::{Event, Keys, Kind, NostrSigner, PublicKey};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -172,13 +172,11 @@ fn next<T>(scripted: &Mutex<Vec<T>>, otherwise: T) -> T {
 
 #[async_trait]
 impl RelayClient for FakeRelay {
-    async fn submit(
-        &self,
-        url: &Url,
-        event: &Event,
-        signer: &Arc<dyn NostrSigner>,
-    ) -> SubmitResult {
-        let request_signer = signer.get_public_key().await.unwrap();
+    async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult {
+        let request_signer = match author {
+            Identity::Local(signer) => signer.get_public_key().await.unwrap(),
+            Identity::Remote { agent, .. } => *agent,
+        };
         self.seen
             .lock()
             .unwrap()
@@ -194,7 +192,7 @@ impl RelayClient for FakeRelay {
         url: &Url,
         ids: &[String],
         _channel_id: Uuid,
-        _signer: &Arc<dyn NostrSigner>,
+        _author: &Identity,
     ) -> LookupResult {
         self.asked.lock().unwrap().push((url.clone(), ids.to_vec()));
         next(

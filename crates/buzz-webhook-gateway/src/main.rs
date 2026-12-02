@@ -6,7 +6,7 @@ use buzz_webhook_gateway::{
     http::IntakeLimits,
     intake::RateLimiter,
     postgres::PostgresStore,
-    relay_client::HttpRelayClient,
+    relay_client::NetworkRelayClient,
     router_with_metrics,
     secrets::SecretKeyring,
     signer::{GatewayKeySigner, MessageSigner},
@@ -99,8 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
-            client: Arc::new(HttpRelayClient::new()?),
-            signer,
+            client: Arc::new(NetworkRelayClient::new()?),
+            signer: Arc::clone(&signer),
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
             retry_max_age,
@@ -113,17 +113,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         use buzz_webhook_gateway::management::user::UserManagement;
-        let management = match remote {
-            Some(remote) => {
-                UserManagement::with_remote(c.management_origins, c.relay_scheme, remote)
-            }
-            None => UserManagement::new(
-                c.management_origins,
-                c.relay_scheme,
-                c.signing_keys.ok_or("missing profile reader")?,
-            )?,
-        };
-        Some(Arc::new(management))
+        Some(Arc::new(UserManagement::new(
+            c.management_origins,
+            c.relay_scheme,
+            signer,
+        )?))
     };
     let (public, private) = router_with_metrics(
         AppState {

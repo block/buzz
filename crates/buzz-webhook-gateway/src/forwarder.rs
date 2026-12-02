@@ -4,10 +4,12 @@
 //!   messages (state = queued, next_attempt_at <= now)
 //!        │ claim_due_messages: lease rows, bump attempts, signed_at ??= now
 //!        ▼
-//!   MessageSigner::poster(bound agent) ── the author of the message
+//!   MessageSigner::poster(bound agent) ── the author: the local key, or an
+//!        │                                agent whose key a custodian holds
 //!        │
-//!        ├─ signed_at fresh ── build event at signed_at: the same id on
-//!        │                     every retry, so the relay dedupes a resend
+//!        ├─ signed_at fresh ── sign the event at signed_at: the same id on
+//!        │                     every retry, so the relay dedupes a resend.
+//!        │                     A custodian's event is journaled and reused.
 //!        │
 //!        └─ signed_at stale ── the relay would refuse it, so ask whether an
 //!                              earlier send landed:
@@ -20,7 +22,6 @@
 //!                                       or failed once the budget is spent
 //! ```
 mod event;
-mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -35,7 +36,7 @@ use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
 use chrono::{DateTime, Duration, Utc};
-use nostr::{NostrSigner, Url};
+use nostr::Url;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -181,10 +182,7 @@ impl Sender {
             return failed(None, "community host is not a valid relay URL".to_owned());
         };
         let (author, pubkey) = match self.signer.poster(message.required_author).await {
-            Ok((Identity::Remote { custodian, agent }, _)) => {
-                return self.remote_attempt(&custodian, agent, message).await
-            }
-            Ok((Identity::Local(author), pubkey)) => (author, pubkey),
+            Ok(poster) => poster,
             Err(error @ SignerError::Unavailable(_)) => {
                 return self.retry_or_fail(message, None, error.to_string(), None)
             }
@@ -195,18 +193,49 @@ impl Sender {
         }
         let event = match &message.signed_event {
             Some(event) => event.clone(),
-            None => match build_message_event(&author, message).await {
+            None => match self.sign(&author, message).await {
                 Ok(event) => event,
-                Err(error) => {
-                    let error = format!("event signing failed: {error}");
-                    return self.retry_or_fail(message, None, error, None);
-                }
+                Err(outcome) => return outcome,
             },
         };
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
         self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
+    }
+
+    /// Sign the message as `author`. A custodian's event is journaled before
+    /// its first send, so every retry sends that event instead of signing anew.
+    async fn sign(
+        &self,
+        author: &Identity,
+        message: &ClaimedMessage,
+    ) -> Result<nostr::Event, ForwardOutcome> {
+        let (custodian, agent) = match author {
+            Identity::Local(signer) => {
+                return build_message_event(signer, message).await.map_err(|error| {
+                    let error = format!("event signing failed: {error}");
+                    self.retry_or_fail(message, None, error, None)
+                })
+            }
+            Identity::Remote { custodian, agent } => (custodian, *agent),
+        };
+        let event = match custodian.sign_message(agent, message).await {
+            Ok(event) => event,
+            Err(error @ SignerError::Unconfigured(_)) => {
+                return Err(failed(None, error.to_string()))
+            }
+            Err(error) => return Err(self.retry_or_fail(message, None, error.to_string(), None)),
+        };
+        // A new claimant can take over while the custodian is responding.
+        if !matches!(
+            self.store.save_signed_event(message, &event).await,
+            Ok(true)
+        ) {
+            let error = "signed event could not be journaled under this claim".into();
+            return Err(self.retry_or_fail(message, None, error, None));
+        }
+        Ok(event)
     }
 
     fn submitted(
@@ -253,7 +282,7 @@ impl Sender {
     async fn recover(
         &self,
         query: &Url,
-        author: &Arc<dyn NostrSigner>,
+        author: &Identity,
         pubkey: nostr::PublicKey,
         message: &ClaimedMessage,
     ) -> ForwardOutcome {
