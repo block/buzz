@@ -69,6 +69,7 @@ async fn exercise(store: Arc<dyn Store>) {
         Arc::new(crate::channel_subscriptions::fixtures::TestSubscriptions::default());
     let fanout = Fanout {
         store: store.clone(),
+        subscriptions: subscriptions.clone(),
         concurrency: 10,
         retry_max_age: Duration::hours(1),
         now: one_second_later,
@@ -91,7 +92,7 @@ async fn exercise(store: Arc<dyn Store>) {
         store.insert_delivery(a.clone()).await.unwrap(),
         InsertOutcome::Inserted
     );
-    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1); // no subscriptions
+    assert_eq!(fanout.run_once().await.unwrap(), 1); // no subscriptions
     assert_eq!(
         store.insert_delivery(a).await.unwrap(),
         InsertOutcome::Duplicate
@@ -115,8 +116,8 @@ async fn exercise(store: Arc<dyn Store>) {
     ] {
         store.insert_delivery(delivery(id, body)).await.unwrap();
     }
-    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 6);
-    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 0);
+    assert_eq!(fanout.run_once().await.unwrap(), 6);
+    assert_eq!(fanout.run_once().await.unwrap(), 0);
     let relay = FakeRelay::new(vec![SubmitResult::Accepted, SubmitResult::Accepted]);
     let mut sender = Forwarder {
         store: store.clone(),
@@ -150,7 +151,7 @@ async fn exercise(store: Arc<dyn Store>) {
         .insert_delivery(delivery("wrong-signer", payload(first)))
         .await
         .unwrap();
-    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1);
+    assert_eq!(fanout.run_once().await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
     assert_eq!(relay.seen.lock().unwrap().len(), 2);
@@ -158,7 +159,7 @@ async fn exercise(store: Arc<dyn Store>) {
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
     store.insert_delivery(unbound_delivery).await.unwrap();
-    assert_eq!(fanout.run_once(&subscriptions).await.unwrap(), 1);
+    assert_eq!(fanout.run_once().await.unwrap(), 1);
     assert_eq!(sender.run_once().await.unwrap(), 0);
     let unbound_rows = store
         .list_deliveries(

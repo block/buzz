@@ -85,17 +85,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.signing_keys.clone(),
         remote.clone(),
     ));
-    let fanout = Fanout {
-        store: Arc::clone(&store) as Arc<dyn Store>,
-        concurrency: c.forward_concurrency,
-        retry_max_age,
-        now: chrono::Utc::now,
-    };
     let subscriptions = Arc::new(ChannelSubscriptions::new(
         c.relay_scheme,
         Arc::clone(&signer),
     ));
-    let fanout = tokio::spawn(fanout.run(subscriptions));
+    let fanout = Fanout::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        subscriptions,
+        c.forward_concurrency,
+        retry_max_age,
+    );
+    let fanout = tokio::spawn(fanout.run());
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
