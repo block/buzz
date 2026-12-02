@@ -7,7 +7,9 @@
 //!   current NIP-AR subscription rules for the posting agent
 //!        │ per rule:         filter? ── false → nothing
 //!        │                           ── true  → the integration's message,
-//!        │                                      rendered once per delivery
+//!        │                                      rendered once per delivery,
+//!        │                                      with the rule's transform as
+//!        │                                      its text when it has one
 //!        │                           ── error → failed message (visible)
 //!        ▼
 //!   complete_fanout: messages + delivery → accepted, in one transaction,
@@ -102,6 +104,14 @@ fn fanned(
                 .clone(),
             Err(error) => Err(error),
         };
+        // A channel's transform replaces the text only: grouping and data stay
+        // the integration's.
+        let result = result.and_then(|mut message| {
+            if let Some(transform) = &rule.transform {
+                message.content = storable_text(transform.render(input, &BUDGET)?)?;
+            }
+            Ok(message)
+        });
         let (content, group, data) = match result {
             Ok(message) => {
                 let group = message_group(delivery, rule.channel, message.group_key.as_deref());
@@ -181,6 +191,14 @@ fn compile_failure(error: CompileError) -> EvalError {
     }
 }
 
+/// Postgres text cannot hold a NUL character.
+fn storable_text(text: String) -> Result<String, EvalError> {
+    if text.contains('\0') {
+        return Err(EvalError::Failed("message contains a NUL character".into()));
+    }
+    Ok(text)
+}
+
 /// Render the integration's message for this delivery.
 fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered, EvalError> {
     let config = &delivery.config;
@@ -188,9 +206,7 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         Some(source) => render(source, input)?,
         None => default_message(delivery),
     };
-    if content.contains('\0') {
-        return Err(EvalError::Failed("message contains a NUL character".into()));
-    }
+    let content = storable_text(content)?;
     let group_key = config
         .group_key_expr
         .as_deref()
@@ -430,6 +446,71 @@ mod tests {
             compile_failure(CompileError::Empty),
             EvalError::Failed(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_channel_transform_replaces_the_text_for_that_channel_only() {
+        let agent = nostr::Keys::generate().public_key();
+        let integration_id = Uuid::new_v4();
+        let mut subscriptions = TestSubscriptions::default();
+        let mut add = async |transform: Option<&str>| {
+            let mut content = serde_json::json!({"version": 1, "filter": "true"});
+            if let Some(transform) = transform {
+                content["transform"] = transform.into();
+            }
+            subscriptions
+                .add_rule(integration_id, agent, Uuid::new_v4(), content)
+                .await
+        };
+        let plain = add(None).await;
+        let rewritten = add(Some("'#' + string(payload.number) + ' ' + event.type")).await;
+        let broken = add(Some("payload.missing")).await;
+        let delivery = ClaimedDelivery {
+            community_host: "acme.communities.example.org".into(),
+            source_agent: None,
+            config: IntegrationConfig {
+                message_expr: Some("'integration text'".into()),
+                message_data_expr: Some("{'n': payload.number}".into()),
+                group_key_expr: Some("'key'".into()),
+                ..IntegrationConfig::default()
+            },
+            integration_id,
+            delivery_id: "d1".into(),
+            provider: Provider::Github,
+            event_type: "pull_request.opened".into(),
+            body: br#"{"number":42}"#.to_vec(),
+            received_at: t0(),
+            attempts: 0,
+        };
+        let rules = subscriptions
+            .snapshot("", integration_id, None)
+            .await
+            .unwrap()
+            .rules;
+        let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
+            evaluate(&delivery, Some(&rules))
+        else {
+            panic!("expected a fan-out");
+        };
+        let message = |id: Uuid| {
+            messages
+                .iter()
+                .find(|message| message.subscription_id == id)
+                .unwrap()
+        };
+        assert_eq!(message(plain).content, Ok("integration text".into()));
+        assert_eq!(
+            message(rewritten).content,
+            Ok("#42 pull_request.opened".into())
+        );
+        // A transform changes the text only: grouping and data stay the integration's.
+        for id in [plain, rewritten] {
+            assert!(message(id).group.is_some());
+            assert_eq!(message(id).data.as_deref(), Some(r#"{"n":42}"#));
+        }
+        let failed = message(broken);
+        assert!(failed.content.is_err());
+        assert_eq!((failed.group.as_ref(), failed.data.as_ref()), (None, None));
     }
 
     #[tokio::test]

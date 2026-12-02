@@ -545,10 +545,21 @@ pub(crate) mod fixtures {
             channel: Uuid,
             filter: &str,
         ) -> Uuid {
+            let content = json!({"version": 1, "filter": filter});
+            self.add_rule(integration, agent, channel, content).await
+        }
+
+        pub(crate) async fn add_rule(
+            &mut self,
+            integration: Uuid,
+            agent: PublicKey,
+            channel: Uuid,
+            content: serde_json::Value,
+        ) -> Uuid {
             let rules = self.0.entry(integration).or_default();
             assert!(rules
                 .apply(
-                    test_head(channel, agent, filter),
+                    head_with(channel, agent, content),
                     &BTreeSet::from([channel]),
                     agent
                 )
@@ -578,10 +589,14 @@ pub(crate) mod fixtures {
     }
 
     pub(super) fn test_head(channel: Uuid, agent: PublicKey, filter: &str) -> Box<Event> {
+        head_with(channel, agent, json!({"version": 1, "filter": filter}))
+    }
+
+    fn head_with(channel: Uuid, agent: PublicKey, content: serde_json::Value) -> Box<Event> {
         Box::new(
             EventBuilder::new(
                 Kind::Custom(subscription_artifact::KIND),
-                json!({"version": 1, "filter": filter}).to_string(),
+                content.to_string(),
             )
             .tags([
                 Tag::parse(["d", &subscription_artifact::id(channel, agent).to_string()]).unwrap(),
