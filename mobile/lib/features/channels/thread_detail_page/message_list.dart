@@ -248,8 +248,8 @@ class _ThreadMessageList extends HookWidget {
                       // the content, which jammed the head against the composer
                       // whenever a thread had only a handful of replies.
                       padding: EdgeInsets.only(
-                        left: Grid.gutter,
-                        right: Grid.gutter,
+                        left: messageListHorizontalGutter,
+                        right: messageListHorizontalGutter,
                         top: frostedAppBarHeight(context),
                         bottom: Grid.xs + bottomInset,
                       ),
@@ -413,8 +413,8 @@ class _ThreadMessageList extends HookWidget {
                 // Keep one live head in a stable subtree. Only its paint position
                 // follows the list, so media and reaction ownership never transfer.
                 Positioned(
-                  left: Grid.gutter,
-                  right: Grid.gutter,
+                  left: messageListHorizontalGutter,
+                  right: messageListHorizontalGutter,
                   top: frostedAppBarHeight(context),
                   child: CompositedTransformTarget(
                     link: loadingHeadLink,
@@ -422,8 +422,8 @@ class _ThreadMessageList extends HookWidget {
                   ),
                 ),
                 Positioned(
-                  left: Grid.gutter,
-                  right: Grid.gutter,
+                  left: messageListHorizontalGutter,
+                  right: messageListHorizontalGutter,
                   top: 0,
                   child: CompositedTransformFollower(
                     link: visible ? headLink : loadingHeadLink,

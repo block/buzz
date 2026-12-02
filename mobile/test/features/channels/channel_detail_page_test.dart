@@ -20,6 +20,8 @@ import 'package:buzz/features/channels/bestie_welcome.dart';
 import 'package:buzz/features/channels/bestie_welcome_storage.dart';
 import 'package:buzz/shared/me/default_agent.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/solo_follow_ups.dart';
+import 'package:buzz/features/channels/solo_queue_store.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/agent_reply_handoff.dart';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
@@ -8005,6 +8007,238 @@ void main() {
       );
     });
 
+    testWidgets('existing Solo with no agent keeps its landscape picker', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(844, 390);
+
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _buildTestable(personalChat: true, messages: [], members: []),
+      );
+      await tester.pumpAndSettle();
+      final header = tester.element(find.byType(FrostedAppBar));
+      await tester.tap(find.byKey(const ValueKey('collapsed-composer-input')));
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField).first;
+      for (final keyboard in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.enterText(field, 'Sounds good');
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        await tester.tapAt(
+          tester.getRect(editor).centerLeft + const Offset(1, 0),
+        );
+        expect(
+          tester.widget<EditableText>(editor).controller.selection.extentOffset,
+          0,
+        );
+        expect(find.byType(FrostedAppBar), findsNothing);
+        expect(
+          tester.element(find.byType(FrostedAppBar, skipOffstage: false)),
+          same(header),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }
+      void pressSend() => tester
+          .widget<IosGlassNavigationButton>(
+            find.byWidgetPredicate(
+              (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Send',
+            ),
+          )
+          .onPressed!();
+      pressSend();
+      await tester.pumpAndSettle();
+      final picker = find.byType(MeAssistantPickerSheet);
+      expect(picker, findsOneWidget);
+      Navigator.of(tester.element(picker)).pop();
+      await tester.pumpAndSettle();
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(
+          find.byKey(const ValueKey('collapsed-composer-input')),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(tester.widget<TextField>(field).controller!.text, 'Sounds good');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.element(find.byType(FrostedAppBar)), same(header));
+
+      final queue = find.byType(SoloFollowUps);
+      final store = ProviderScope.containerOf(
+        tester.element(queue),
+      ).read(soloQueueStore(tester.widget<SoloFollowUps>(queue).scope));
+      store.rows.add({
+        'text': 'Queued follow-up',
+        'agent': 'departed-agent',
+        'mentions': <String>[],
+        'media': <List<String>>[],
+      });
+      store.changed();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Queued follow-up'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Revised follow-up');
+      await tester.pumpAndSettle();
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsNothing);
+      expect(store.editing, isNull);
+      expect(store.rows.single['text'], 'Revised follow-up');
+      expect(store.rows.single['agent'], 'departed-agent');
+
+      for (final text in ['Second follow-up', 'Third follow-up']) {
+        store.rows.add({...store.rows.first, 'text': text});
+      }
+      store.changed();
+      await tester.pumpAndSettle();
+      final collapsed = find.byKey(const ValueKey('collapsed-composer-input'));
+      if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Next message');
+      for (final height in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: height);
+        await tester.pumpAndSettle();
+        final send = find.byTooltip('Send');
+        expect(tester.getRect(send).bottom, lessThanOrEqualTo(390 - height));
+        expect(send.hitTestable(), findsOneWidget);
+      }
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    for (final (size, inset) in [
+      (const Size(667, 375), 0.0),
+      (const Size(800, 500), 200.0),
+      (const Size(1024, 596), 336.0),
+    ]) {
+      testWidgets('long landscape draft stays below the header at $size', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = size;
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pumpWidget(_buildTestable(messages: []));
+        await tester.pumpAndSettle();
+        final collapsed = find.byKey(
+          const ValueKey('collapsed-composer-input'),
+        );
+        if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField).first,
+          'long draft ' * 85,
+        );
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        final header = find.byType(FrostedAppBar).last;
+        expect(
+          tester.getRect(editor).top,
+          greaterThanOrEqualTo(tester.getRect(header).bottom),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+
+    for (final host in ['channel', 'thread', 'forum']) {
+      testWidgets(
+        'landscape keyboard leaves the $host draft caret and Send reachable',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(844, 390);
+          addTearDown(tester.view.reset);
+          final messages = [
+            _textMsg(
+              id: 'root',
+              pubkey: 'author',
+              content: 'Opening post',
+              createdAt: 1,
+            ),
+          ];
+          final timeline = formatTimeline(messages, currentPubkey: 'self');
+          await tester.pumpWidget(
+            _buildTestable(
+              messages: messages,
+              channel: host == 'forum'
+                  ? Channel.fromJson({
+                      ..._testChannel.toJson(),
+                      'channel_type': 'forum',
+                    })
+                  : null,
+              home: host == 'thread'
+                  ? ThreadDetailPage(
+                      threadHead: timeline.first,
+                      allMessages: timeline,
+                      channelId: _channelId,
+                      currentPubkey: null,
+                      isMember: true,
+                      isArchived: false,
+                    )
+                  : null,
+            ),
+          );
+          await tester.pumpAndSettle();
+          if (host == 'forum') {
+            await tester.tap(find.byTooltip('New post'));
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(
+            find.byKey(const ValueKey('collapsed-composer-input')),
+          );
+          await tester.pumpAndSettle();
+          final header = tester.element(find.byType(FrostedAppBar).last);
+          final field = find.byType(TextField).first;
+          for (final withPhoto in [false, true]) {
+            if (withPhoto) {
+              tester
+                  .widget<TextField>(field)
+                  .contentInsertionConfiguration!
+                  .onContentInserted(
+                    KeyboardInsertedContent(
+                      mimeType: 'image/png',
+                      uri: 'content://clipboard/photo.png',
+                      data: _transparentPng,
+                    ),
+                  );
+              await tester.pumpAndSettle();
+              expect(find.byTooltip('Remove attachment'), findsOneWidget);
+            }
+            for (final inset in [210.0, 224.0, 273.0]) {
+              await tester.enterText(field, 'Sounds good');
+              tester.view.viewInsets = FakeViewPadding(bottom: inset);
+              await tester.pumpAndSettle();
+              expect(header.mounted, isTrue);
+              expect(
+                find.byType(FrostedAppBar).evaluate(),
+                isNot(contains(header)),
+              );
+              final editor = find.byType(EditableText).first;
+              await tester.tapAt(
+                tester.getRect(editor).centerLeft + const Offset(1, 0),
+              );
+              await tester.pumpAndSettle();
+              expect(
+                tester
+                    .widget<EditableText>(editor)
+                    .controller
+                    .selection
+                    .extentOffset,
+                0,
+              );
+              expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+            }
+          }
+          tester.view.viewInsets = FakeViewPadding.zero;
+          await tester.pumpAndSettle();
+          expect(find.byType(FrostedAppBar).evaluate(), contains(header));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
     testWidgets(
       'keeps the followed tail anchored through composer and keyboard resize',
       (tester) async {
@@ -8062,7 +8296,12 @@ void main() {
         }
         await tester.pumpAndSettle();
 
-        expect(tester.getSize(composerDock).height, equals(compactDockHeight));
+        expect(
+          tester.getSize(composerDock).height,
+          defaultTargetPlatform == TargetPlatform.iOS
+              ? greaterThan(compactDockHeight)
+              : equals(compactDockHeight),
+        );
         expect(
           tester.getBottomLeft(latestMessage).dy,
           closeTo(tester.getTopLeft(composerDock).dy, 1),
@@ -8103,15 +8342,7 @@ void main() {
         );
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           final originalBottom = tester.getBottomLeft(latestMessage).dy;
-          tester
-              .widget<IosGlassNavigationButton>(
-                find.byWidgetPredicate(
-                  (widget) =>
-                      widget is IosGlassNavigationButton &&
-                      widget.semanticLabel == 'Add attachment',
-                ),
-              )
-              .onPressed!();
+          await tester.tap(find.byTooltip('Add attachment'));
           await tester.pump();
           for (var frame = 0; frame < 14; frame++) {
             await tester.pump(const Duration(milliseconds: 16));
@@ -16824,9 +17055,7 @@ void main() {
       expect(
         payload()['titleMaxWidth'],
         closeTo(
-          tester
-                  .getSize(find.byKey(const ValueKey('ios-composer-controls')))
-                  .width *
+          tester.getSize(find.byKey(const ValueKey('composer-surface'))).width *
               2 /
               3,
           0.5,
@@ -17061,9 +17290,7 @@ void main() {
           payload['titleMaxWidth'],
           closeTo(
             tester
-                    .getSize(
-                      find.byKey(const ValueKey('ios-composer-controls')),
-                    )
+                    .getSize(find.byKey(const ValueKey('composer-surface')))
                     .width *
                 2 /
                 3,

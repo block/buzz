@@ -1724,6 +1724,14 @@ class RunnerTests: XCTestCase {
   func testExpandedAttachmentSurfaceMeasuresKeyboardOverlap() {
     XCTAssertEqual(
       NativeAttachmentExpandedSurfaceBehavior.keyboardOverlap(
+        containerBounds: CGRect(x: 0, y: 0, width: 420, height: 912),
+        keyboardLayoutFrame: CGRect(x: 0, y: 878, width: 420, height: 34),
+        safeAreaBottom: 34
+      ),
+      0
+    )
+    XCTAssertEqual(
+      NativeAttachmentExpandedSurfaceBehavior.keyboardOverlap(
         containerBounds: CGRect(x: 0, y: 0, width: 390, height: 844),
         keyboardLayoutFrame: CGRect(
           x: 0,
@@ -1743,37 +1751,17 @@ class RunnerTests: XCTestCase {
     )
   }
 
-  func testExpandedAttachmentAnchorKeepsTriggerHorizontalPosition() {
-    let anchor = CGRect(x: 0, y: 0, width: 44, height: 44)
-    XCTAssertEqual(
-      NativeAttachmentPopoverAnchorLayout.sourceRect(
-        anchorBounds: anchor,
-        keyboardDismissalOffset: 200,
-        isExpanded: true
-      ),
-      anchor.offsetBy(dx: 0, dy: 240)
-    )
-  }
-
-  func testAttachmentMenuReturnsToKeyboardDismissedAnchor() {
-    let anchorBounds = CGRect(x: 0, y: 0, width: 44, height: 44)
-
-    XCTAssertEqual(
-      NativeAttachmentPopoverAnchorLayout.sourceRect(
-        anchorBounds: anchorBounds,
-        keyboardDismissalOffset: 300,
-        isExpanded: true
-      ),
-      anchorBounds.offsetBy(dx: 0, dy: 340)
-    )
-    XCTAssertEqual(
-      NativeAttachmentPopoverAnchorLayout.sourceRect(
-        anchorBounds: anchorBounds,
-        keyboardDismissalOffset: 300,
-        isExpanded: false
-      ),
-      anchorBounds.offsetBy(dx: 0, dy: 300)
-    )
+  func testAttachmentPanelsAlignWithComposerBottom() {
+    let composer = CGRect(x: 36, y: 812, width: 348, height: 44)
+    for width in [CGFloat(210), composer.width] {
+      for offset in [CGFloat.zero, 200] {
+        let anchor = NativeAttachmentPopoverAnchorLayout.sourceRect(
+          composerBounds: composer, panelWidth: width, keyboardDismissalOffset: offset
+        )
+        XCTAssertEqual(anchor.midX - width / 2, composer.minX)
+        XCTAssertEqual(anchor.maxY, composer.maxY + offset)
+      }
+    }
   }
 
   func testAttachmentMenuKeepsKeyboardWhenMenuFitsAboveTrigger() {
@@ -1875,8 +1863,6 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(font.fontName.hasPrefix("Inter"))
     XCTAssertTrue(titleLabel?.font.fontName.hasPrefix("Inter") == true)
     XCTAssertEqual(NativeAttachmentPopoverStyle.cornerRadius, 20)
-    XCTAssertEqual(NativeAttachmentPopoverStyle.borderWidth, 1)
-    XCTAssertEqual(NativeAttachmentPopoverStyle.shadowOpacity, 0.18)
 
     button.sendActions(for: .primaryActionTriggered)
     XCTAssertTrue(didSelect)
