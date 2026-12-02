@@ -71,6 +71,19 @@ def violations(packages: list[dict]) -> list[str]:
                 section = f"target.{dependency['target']}.{section}"
             key = dependency["rename"] or dependency["name"]
             found.append(f"{package['name']} [{section}] {key}{problem}")
+        # A crate's own `[features]` can also turn the feature on, as
+        # `buzz-db/test-support` or `buzz-db?/test-support`. Cargo reports that
+        # only in the package's features, not on the dependency.
+        keys = {
+            dependency["rename"] or dependency["name"]
+            for dependency in package["dependencies"]
+            if dependency["kind"] in SECTIONS and dependency["name"] == "buzz-db"
+        }
+        for feature, enables in sorted(package["features"].items()):
+            for entry in enables:
+                key, _, enabled = entry.partition("/")
+                if enabled == "test-support" and key.removesuffix("?") in keys:
+                    found.append(f"{package['name']} [features] {feature} = {entry}")
     return found
 
 

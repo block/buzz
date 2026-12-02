@@ -157,6 +157,18 @@ class SqlxBoundaryTests(unittest.TestCase):
                 '[build-dependencies]\nbuzz-db = { workspace = true, features = ["test-support"] }',
                 "[build-dependencies] buzz-db (test-support feature)",
             ),
+            (
+                "own feature",
+                '[dependencies]\nbuzz-db = { workspace = true }\n\n'
+                '[features]\ndefault = ["buzz-db/test-support"]',
+                '[features] default = buzz-db/test-support',
+            ),
+            (
+                "own weak feature on a renamed dependency",
+                '[dependencies]\ndb = { package = "buzz-db", path = "../buzz-db", optional = true }\n\n'
+                '[features]\nfixtures = ["db?/test-support"]',
+                '[features] fixtures = db?/test-support',
+            ),
         ]
         for name, sections, diagnostic in cases:
             with self.subTest(name=name):
