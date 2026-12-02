@@ -25,7 +25,6 @@
 //! - HMAC binds callback to the specific push operation
 //! - Fail-closed: any error → 403
 
-use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
