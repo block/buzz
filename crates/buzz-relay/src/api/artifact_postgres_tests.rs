@@ -244,6 +244,109 @@ async fn artifact_summaries_use_current_revisions_and_channel_access() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn artifact_summary_rejects_invalid_requests() {
+    let f = Fixture::new().await;
+    let id = Uuid::new_v4();
+    let home = f.home;
+    let current = json!({"artifact":"current","#h":[home],"#d":[id]});
+    let history = json!({"artifact":"history","#h":[home],"#d":[id]});
+    let invalid = [
+        ("/count", json!({"artifact":"summary","query":current})),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"current","limit":101}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":current,"extra":true}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#d":[id]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home,f.private],"#d":[id]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home],"#d":[id.simple().to_string()]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home],"#d":[id],"offset":1}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":current,"cursor":"invalid"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"cursor":"invalid"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"cursor":format!("-1:{}", "0".repeat(64))}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"bodyContains":"text"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"current","#d":[id]},"bodyContains":"text"}),
+        ),
+    ];
+    for (path, filter) in invalid {
+        let (status, body) = f.request(path, json!([&filter])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {filter}: {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summary_requires_one_nonempty_bounded_preview() {
+    let f = Fixture::new().await;
+    let bounded = "é".repeat(256);
+    let oversized = "é".repeat(257);
+    let cases = [
+        (vec![vec!["preview", bounded.as_str()]], json!(bounded)),
+        (vec![vec!["preview", ""]], Value::Null),
+        (vec![vec!["preview", oversized.as_str()]], Value::Null),
+        (
+            vec![vec!["preview", "First"], vec!["preview", "Second"]],
+            Value::Null,
+        ),
+        (vec![vec!["preview", "Text", "extra"]], Value::Null),
+    ];
+    for (preview_tags, expected) in cases {
+        let id = Uuid::new_v4();
+        let tags = [
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &id.to_string()]).unwrap(),
+            Tag::parse(["h", &f.home.to_string()]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["op", "create"]).unwrap(),
+            Tag::parse(["title", "A document"]).unwrap(),
+        ];
+        let revision = EventBuilder::new(Kind::Custom(45010), "A document body")
+            .tags(
+                tags.into_iter()
+                    .chain(preview_tags.into_iter().map(|tag| Tag::parse(tag).unwrap())),
+            )
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        f.publish(&revision).await;
+        let filter = json!([{"artifact":"summary","query":{"artifact":"current","#d":[id]}}]);
+        let (status, body) = f.request("/query", filter).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(body["summaries"][0]["revision"], revision.id.to_hex());
+        assert_eq!(body["summaries"][0]["preview"], expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn project_filter_survives_artifact_query_hook() {
     let f = Fixture::new().await;
     let home = f.home.to_string();

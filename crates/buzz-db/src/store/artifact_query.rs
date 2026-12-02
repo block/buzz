@@ -12,7 +12,7 @@ use uuid::Uuid;
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
 
-/// A relay-asserted view of the accepted head, never a signed event.
+/// A relay-asserted summary of one accepted revision.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactSummary {

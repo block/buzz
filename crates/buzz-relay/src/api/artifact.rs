@@ -2,7 +2,7 @@
 use super::api_error;
 use crate::state::AppState;
 use axum::{http::StatusCode, Json};
-use buzz_core::artifact::{route_filter, ArtifactView, FilterRoute};
+use buzz_core::artifact::{canonical_uuid, event_id, route_filter, ArtifactView, FilterRoute};
 use buzz_core::TenantContext;
 use serde_json::Value;
 use std::sync::Arc;
@@ -131,7 +131,7 @@ async fn summaries(
         && (query.offset != 0
             || !["d", "h"].iter().all(|tag| {
                 query.tags.iter().any(|(name, values)| {
-                    name == tag && values.len() == 1 && uuid::Uuid::parse_str(&values[0]).is_ok()
+                    name == tag && values.len() == 1 && canonical_uuid(&values[0]).is_ok()
                 })
             }))
     {
@@ -148,14 +148,14 @@ async fn summaries(
                 .ok_or_else(|| invalid("invalid history cursor"))?;
             let (time, id) = cursor
                 .split_once(':')
-                .filter(|(_, id)| id.len() == 64)
                 .ok_or_else(|| invalid("invalid history cursor"))?;
             let time = time
-                .parse()
+                .parse::<i64>()
                 .ok()
+                .filter(|time| *time >= 0)
                 .and_then(chrono::DateTime::from_timestamp_micros)
                 .ok_or_else(|| invalid("invalid history cursor"))?;
-            let id = hex::decode(id).map_err(|_| invalid("invalid history cursor"))?;
+            let id = event_id(id).map_err(|_| invalid("invalid history cursor"))?;
             Ok::<_, (StatusCode, Json<Value>)>((time, id))
         })
         .transpose()?;
