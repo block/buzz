@@ -71,6 +71,9 @@
 //!    process and git is the reader. Blocking on stdout would indicate git itself
 //!    is hung, which is outside our control.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;

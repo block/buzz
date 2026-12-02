@@ -361,8 +361,11 @@ void checkScheduledDraftPayload(NostrEvent event) {
 }
 
 /// Retain unchanged uploaded references and custom emoji after a text edit.
-List<List<String>> retainedScheduledMedia(NostrEvent event, String text) => [
-  for (final tag in event.tags)
+List<List<String>> retainedScheduledMedia(
+  List<List<String>> tags,
+  String text,
+) => [
+  for (final tag in tags)
     if (tag.firstOrNull == 'imeta' &&
         tag.any(
           (field) =>

@@ -8,6 +8,16 @@ final authority = VerifiedProfileAuthority(
   pubkey: relayKeys.public,
   multipleIssuers: false,
 );
+Map<String, Object> discoveryDocument(VerifiedProfileAuthority authority) => {
+  'self': authority.pubkey,
+  'federated_identity': {
+    'public_profile': {
+      'kind': verifiedProfileKind,
+      'multiple_issuers': authority.multipleIssuers,
+    },
+  },
+};
+
 final subjectA = 'a' * 64;
 final subjectB = 'b' * 64;
 

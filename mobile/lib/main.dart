@@ -1,3 +1,5 @@
+import 'package:path_provider/path_provider.dart';
+import 'features/channels/solo_queue_store.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -55,6 +57,7 @@ Future<void> _startApp(Widget app, DiagnosticReporter reporter) async {
   runApp(
     buildRootProviderScope(
       prefs: prefs,
+      queueDirectory: await getApplicationSupportDirectory(),
       mediaCacheRoot: _mediaCacheRoot,
       reporter: reporter,
       child: app,
@@ -76,6 +79,7 @@ Future<Directory?> _mediaCacheRoot() async {
 /// asserted rather than re-declared.
 ProviderScope buildRootProviderScope({
   required SharedPreferences prefs,
+  Directory? queueDirectory,
   required Widget child,
   Future<Directory?> Function()? mediaCacheRoot,
   DiagnosticReporter reporter = const NoopDiagnosticReporter(),
@@ -97,6 +101,10 @@ ProviderScope buildRootProviderScope({
     diagnosticReporterProvider.overrideWithValue(reporter),
     diagnosticScreenClassifierProvider.overrideWithValue(diagnosticScreenOf),
     savedPrefsProvider.overrideWithValue(prefs),
+    if (queueDirectory != null)
+      queueDatabasePath.overrideWithValue(
+        '${queueDirectory.path}/solo-follow-ups.sqlite',
+      ),
     if (mediaCacheRoot != null)
       mediaCacheRootProvider.overrideWith((ref) => mediaCacheRoot()),
     inviteJoinRecoveryProvider.overrideWith(

@@ -9,14 +9,16 @@ appears at its originally selected time in event history.
 
 ## Using scheduled messages
 
-Scheduling is available when the community relay advertises support. In the
-desktop and web composer, open the menu beside Send. On mobile, open the
+Scheduling is available when the community relay advertises support. On desktop,
+install and enable the optional Scheduled messages plugin; on web, enable it in
+the plugin catalog. Then open the menu beside Send. On mobile, open the
 composer's calendar menu and choose **Schedule message**. Select a future local
 date and time, check the timezone, and wait for confirmation. Uploads finish
 before the message is scheduled.
 
 Open **View scheduled messages** from the desktop or web Send menu, or the
-**Scheduled** tab in **Drafts & sent** when that page is enabled. On mobile,
+plugin's **Scheduled** page. Disabling the plugin keeps accepted schedules on
+the relay. On mobile,
 open **Activity → Scheduled** or use the composer menu.
 
 - **Edit** and save changes to keep the selected delivery time. If that time has
@@ -45,16 +47,18 @@ ingest authorization reads use another.
 
 1. Deploy the separate deletion compatibility release to **every relay, deletion
    executor and operator CLI** before applying the expansion. That release lists
-   `scheduled_messages` in both `PENDING_SCOPED_TABLES` and
-   `APPROVAL_FORWARD_TABLES` and is the minimum rollback version after expansion.
+   `scheduled_messages` in `PENDING_SCOPED_TABLES` and is the minimum rollback
+   version after expansion. Current deletion executors skip unlisted expansion
+   tables, but rollback binaries must purge queue rows after newer writers have
+   created them.
    Build that release from current main so it also recognizes all tenant tables
    already deployed, including the search tables; an older compatibility branch
    snapshot is not a supported rollback binary.
-2. Apply migrations 0109 and 0110 or their matching desired-state table and indexes.
-   Migration 0110 verifies an existing exact expiry index before accepting it.
+2. Apply migrations 0112 and 0113 or their matching desired-state table and indexes.
+   Migration 0113 verifies an existing exact expiry index before accepting it.
    For an out-of-band build that needs to keep writers active, prebuild
    the declared `scheduled_messages_expiry` index with
-   `CREATE INDEX CONCURRENTLY`, then apply 0110.
+   `CREATE INDEX CONCURRENTLY`, then apply 0113.
 3. Replace **every relay process sharing this writer**, with the feature still
    off, so every replica-fence probe understands pending queue reservations.
    Confirm that no older probe process remains, including workers and canaries.
@@ -71,7 +75,7 @@ when scheduling resumes. Keep reservation-aware probes deployed while pending
 rows exist. To downgrade to an older version, close replica routing and
 explicitly resolve all queued work first.
 
-Keep the expanded schema during rollback. After 0109 and 0110 have applied,
+Keep the expanded schema during rollback. After 0112 and 0113 have applied,
 disable startup auto-migration (`BUZZ_AUTO_MIGRATE=off`) for older binaries.
 The older SQLx migrator otherwise refuses the unrecognized versions at startup.
 Keep scheduling-aware user deletion executors and operator tools while the

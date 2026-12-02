@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/mentions/mention_tags.dart';
@@ -13,6 +14,7 @@ import 'me/me_messages_provider.dart';
 import 'channel_messages_provider.dart';
 import 'message_mention_pubkeys.dart';
 import 'local_message_send_animation_provider.dart';
+import 'queued_event_journal.dart';
 
 /// Sends messages by signing an event with the user's nsec and publishing it
 /// over the relay's NIP-42-authenticated WebSocket session.
@@ -293,21 +295,63 @@ extension PreparedMessageSender on SendMessage {
     _ensureDeliveryValid();
     NostrEvent? localMessage;
     try {
-      await _signedEventRelay.submit(
-        kind: EventKind.streamMessage,
-        content: content,
-        tags: tags,
-        onSigned: (event) async {
-          await beforePublish?.call(event);
+      final journal = QueuedEventJournal.current;
+      final saved = journal?.event;
+      Future<void> insert(NostrEvent event) async {
+        await beforePublish?.call(event);
+        _ensureDeliveryValid();
+        validateDelivery?.call();
+        localMessage = event;
+        _markLocalMessageForAnimation(channelId, event.id);
+        _addLocalMessage(channelId, event);
+        ComposerSendOrigin.didInsertLocalMessage();
+      }
+
+      Future<void> signAndSend() async {
+        await _signedEventRelay.submit(
+          kind: EventKind.streamMessage,
+          content: content,
+          tags: tags,
+          onSigned: (event) async {
+            await journal?.persist(event);
+            await insert(event);
+          },
+          mayPublish: mayPublish,
+        );
+      }
+
+      if (saved == null) {
+        await signAndSend();
+      } else {
+        if (saved.pubkey != _signedEventRelay.pubkey ||
+            saved.kind != EventKind.streamMessage ||
+            saved.content != content ||
+            saved.tags.length != tags.length ||
+            !Iterable<int>.generate(
+              tags.length,
+            ).every((i) => listEquals(saved.tags[i], tags[i]))) {
+          throw StateError(
+            'Queued message recipients or content have changed.',
+          );
+        }
+        await insert(saved);
+        try {
+          await _signedEventRelay.publishExisting(
+            saved,
+            mayPublish: mayPublish,
+          );
+        } catch (failure) {
+          if (!failure.toString().contains(
+            'invalid: event timestamp too far from server time',
+          )) {
+            rethrow;
+          }
           _ensureDeliveryValid();
-          validateDelivery?.call();
-          localMessage = event;
-          _markLocalMessageForAnimation(channelId, event.id);
-          _addLocalMessage(channelId, event);
-          ComposerSendOrigin.didInsertLocalMessage();
-        },
-        mayPublish: mayPublish,
-      );
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
+          }
+        }
+      }
       final event = localMessage;
       if (event != null) _completeLocalMessage(channelId, event.id);
     } catch (_) {

@@ -60,7 +60,13 @@ extension on ComposeBar {
 
     final draftStore = ref.read(composeDraftsProvider.notifier);
     final source = draftStore.draftFor(draftKey);
-    final retained = source?.scheduledEvent;
+    final queuedDraft = queuedPreparedDraft;
+    final retained =
+        queuedDraft?.message ??
+        switch (source?.scheduledEvent) {
+          final event? => (content: event.content, tags: event.tags),
+          null => null,
+        };
     final sender = scheduledAt == null && retained == null
         ? null
         : ref.read(sendMessageProvider);
@@ -75,24 +81,31 @@ extension on ComposeBar {
     final mentions = controller.mentions;
     final code = controller._styledCodeRanges(draft);
     final submittedOrigin = ComposerSendOrigin.capture(sendSurfaceKey);
-    Future<void> sendWithOrigin(
-      String content,
-      List<String> mentionPubkeys, {
-      List<List<String>> mediaTags = const [],
+    final bindings = [
+      for (final mention in editorSnapshot.mentions) mention.toJson(),
+    ];
+    Future<void> sendPrepared(
+      PreparedComposerMessage message, {
+      required String wireText,
     }) => ComposerSendOrigin.run(
       submittedOrigin,
-      () => retained == null
-          ? onSend(content, mentionPubkeys, mediaTags: mediaTags)
-          : _publishRecoveredMessage(
-              sender!,
-              retained,
-              content,
-              mentionPubkeys,
-              mediaTags,
-              schedulingChannel,
-              channelId,
-              threadHeadId,
-              rootId,
+      () => soloChannel == null
+          ? sender!.publishPrepared(
+              channelId: channelId,
+              content: message.content,
+              tags: message.tags,
+            )
+          : ComposerSendOrigin.withDraft(
+              draft,
+              bindings,
+              wireText,
+              () => ComposerSendOrigin.withPreparedTags(
+                message.tags,
+                () => onSend(
+                  message.content,
+                  readMentionTags(message.tags).mentions,
+                ),
+              ),
             ),
     );
     final cleanupStoredDraft = ref
@@ -103,24 +116,17 @@ extension on ComposeBar {
     final messenger = ScaffoldMessenger.maybeOf(context);
 
     if (retained != null &&
-        source!.revisionToken == null &&
-        draft == source.text &&
+        source?.revisionToken == null &&
+        draft == (queuedDraft?.text ?? source?.text) &&
         attachments.value.isEmpty &&
         listEquals(
-          controller.bindings.map((chip) => chip.toDraft()).toList(),
-          source.mentions,
+          editorSnapshot.mentions,
+          queuedDraft?.bindings ?? source?.mentions,
         )) {
       isSending.value = true;
       try {
         if (scheduledAt == null) {
-          await ComposerSendOrigin.run(
-            submittedOrigin,
-            () => sender!.publishPrepared(
-              channelId: channelId,
-              content: retained.content,
-              tags: retained.tags,
-            ),
-          );
+          await sendPrepared(retained, wireText: retained.content);
           if (current()) {
             clearComposer();
           } else {
@@ -151,6 +157,8 @@ extension on ComposeBar {
             context,
             error is ScheduledFailure
                 ? error.message
+                : scheduledAt == null
+                ? _sendFailureMessage(error)
                 : 'Couldn’t confirm delivery. Check Scheduled before retrying.',
             kind: ToastKind.error,
           );
@@ -215,6 +223,37 @@ extension on ComposeBar {
       nameEnds: nameEnds,
       displayOnly: displayOnly,
     ).trim();
+    Future<void> sendWithOrigin(
+      String content,
+      List<String> mentionPubkeys, {
+      List<List<String>> mediaTags = const [],
+    }) async {
+      if (retained == null) {
+        await ComposerSendOrigin.run(
+          submittedOrigin,
+          () => ComposerSendOrigin.withDraft(
+            draft,
+            bindings,
+            text,
+            () => onSend(content, mentionPubkeys, mediaTags: mediaTags),
+          ),
+        );
+        return;
+      }
+      final tags = await _prepareRecoveredOrNew(
+        sender!,
+        retained,
+        content,
+        mentionPubkeys,
+        mediaTags,
+        schedulingChannel ?? soloChannel,
+        channelId,
+        threadHeadId,
+        rootId,
+      );
+      await sendPrepared((content: content, tags: tags), wireText: text);
+    }
+
     final outsideScan = selectedMentions
         .where(
           (mention) =>
@@ -318,6 +357,7 @@ extension on ComposeBar {
           final uploadService = ref.read(mediaUploadServiceProvider);
           final uploaded = <BlobDescriptor>[];
           for (final attachment in queuedAttachments) {
+            if (attachment.gif != null) continue;
             uploaded.add(
               await _uploadPendingAttachment(
                 uploadService,
@@ -330,7 +370,7 @@ extension on ComposeBar {
           await addMentionedNonMembers();
           if (!current()) return;
           final payload = _ComposeDraftPayload.fromDraft(
-            text: text,
+            text: _withGifMarkdown(text, queuedAttachments),
             attachments: uploaded,
             customEmoji: customEmoji,
           );
@@ -447,7 +487,7 @@ extension on ComposeBar {
       final draftAttachments = List<_PendingAttachment>.of(attachments.value);
       final draftMentions = controller.bindings;
       final draftMentionsInvalid = controller.mentionsInvalid;
-      clearComposer();
+      if (queuedEditText == null) clearComposer();
       final clearedDraftRevision = draftRevision.value;
       uploadingCount.value += 1;
       uploadProgress.value = 0;
@@ -456,13 +496,13 @@ extension on ComposeBar {
       final cancellation = UploadCancellationToken();
       final uploadService = ref.read(mediaUploadServiceProvider);
       activeUploadCancellation.value = cancellation;
-      final delivery = sendWithOrigin;
       unawaited(() async {
         var retainedForRetry = false;
         try {
           final uploaded = <BlobDescriptor>[];
           for (var index = 0; index < queuedAttachments.length; index++) {
             final attachment = queuedAttachments[index];
+            if (attachment.gif != null) continue;
             final descriptor = await _uploadPendingAttachment(
               uploadService,
               attachment,
@@ -481,18 +521,19 @@ extension on ComposeBar {
             }
           }
           final payload = _ComposeDraftPayload.fromDraft(
-            text: text,
+            text: _withGifMarkdown(text, queuedAttachments),
             attachments: uploaded,
             customEmoji: customEmoji,
           );
           if (queueGeneration != uploadGeneration.value) return;
           await addMentionedNonMembers();
           if (queueGeneration != uploadGeneration.value) return;
-          await delivery(
+          await sendWithOrigin(
             payload.content,
             outgoing.pubkeys,
             mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
           );
+          _reportSentGifs(queuedAttachments);
         } catch (error) {
           if (cancellation.isCancelled) return;
           if (context.mounted) uploadError.value = _formatUploadError(error);
@@ -550,34 +591,9 @@ class _ScheduledComposerMenu extends StatelessWidget {
   );
 }
 
-Future<void> _publishRecoveredMessage(
-  SendMessage sender,
-  NostrEvent event,
-  String text,
-  List<String> mentions,
-  List<List<String>> mediaTags,
-  Channel? channel,
-  String channelId,
-  String? parentId,
-  String? rootId,
-) async {
-  final tags = await _prepareRecoveredOrNew(
-    sender,
-    event,
-    text,
-    mentions,
-    mediaTags,
-    channel,
-    channelId,
-    parentId,
-    rootId,
-  );
-  await sender.publishPrepared(channelId: channelId, content: text, tags: tags);
-}
-
 Future<List<List<String>>> _prepareRecoveredOrNew(
   SendMessage sender,
-  NostrEvent? retained,
+  PreparedComposerMessage? retained,
   String text,
   List<String> mentions,
   List<List<String>> mediaTags,
@@ -607,11 +623,11 @@ Future<List<List<String>>> _prepareRecoveredOrNew(
       if (const {'h', 'e', 'broadcast'}.contains(tag.firstOrNull)) tag,
     ..._recoveredRecipientTags(
       tags,
-      retained,
+      retained.tags,
       mentions,
       isDm: channel?.isDm == true,
     ).where((tag) => !const {'h', 'e'}.contains(tag.firstOrNull)),
-    for (final tag in retainedScheduledMedia(retained, text))
+    for (final tag in retainedScheduledMedia(retained.tags, text))
       if (!tags.any(
         (prepared) =>
             listEquals(prepared, tag) ||
@@ -628,11 +644,11 @@ Future<List<List<String>>> _prepareRecoveredOrNew(
 /// notification, including p-tags added implicitly by ordinary DM preparation.
 Iterable<List<String>> _recoveredRecipientTags(
   List<List<String>> tags,
-  NostrEvent original,
+  List<List<String>> original,
   List<String> selected, {
   required bool isDm,
 }) {
-  final previous = readMentionTags(original.tags);
+  final previous = readMentionTags(original);
   return tags.where(
     (tag) =>
         tag.firstOrNull != 'p' ||

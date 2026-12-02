@@ -323,7 +323,7 @@ class _MessageEditSheet extends HookConsumerWidget {
         final media = [
           ...references,
           ...emoji,
-          for (final tag in retainedScheduledMedia(row.event, text))
+          for (final tag in retainedScheduledMedia(row.event.tags, text))
             if (!emoji.any(
               (choice) => tag[0] == 'emoji' && choice[1] == tag[1],
             ))
@@ -348,7 +348,7 @@ class _MessageEditSheet extends HookConsumerWidget {
               if (const {'h', 'e', 'broadcast'}.contains(tag.firstOrNull)) tag,
             ..._recoveredRecipientTags(
               tags,
-              row.event,
+              row.event.tags,
               notify,
               isDm: channel.isDm,
             ).where((tag) => tag.firstOrNull != 'h'),
@@ -426,7 +426,6 @@ class _MessageEditSheet extends HookConsumerWidget {
                   },
                   userCache: userCache,
                   currentPubkey: currentPubkey,
-                  isDmChannel: channel?.isDm ?? false,
                   onChannelSelect: (_) {},
                   onMentionSelect: chooser.insert,
                 ),

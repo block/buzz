@@ -3,15 +3,24 @@ import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:buzz/features/activity/activity_page.dart';
+import 'package:buzz/features/channels/agent_activity/observer_models.dart';
+import 'package:buzz/features/channels/agent_activity/observer_subscription.dart';
 import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/me/me_messages_provider.dart';
+import 'package:buzz/features/channels/queued_follow_up_row.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/shared/crypto/event_signing.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/hosted/hosted_relay_auth.dart';
 import 'package:buzz/shared/http/app_http_client.dart';
+import 'package:buzz/shared/me/me_assistants.dart';
+import 'package:buzz/shared/me/me_groups.dart';
+import 'package:buzz/shared/me/me_sync.dart';
+import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/scheduled/scheduled_presentation.dart';
@@ -44,6 +53,205 @@ final _alex = '3' * 64;
 final _agent = '4' * 64;
 
 void main() {
+  for (final edit in [false, true]) {
+    testWidgets(
+      'recovered Solo draft queues behind earlier follow-ups (edited: $edit)',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({'solo-queue-follow-ups': true});
+        final prefs = await SharedPreferences.getInstance();
+        final relay = FakeRelay();
+        final server = _QueueBoundary(relay.pubkey);
+        final activity = _SoloActivity();
+        final channel = Channel(
+          id: _channelId,
+          name: 'Example Solo',
+          channelType: 'stream',
+          visibility: 'private',
+          labels: const ['buzz.solo'],
+          description: '',
+          createdBy: relay.pubkey,
+          createdAt: DateTime(2026),
+          memberCount: 2,
+          isMember: true,
+        );
+        const imageUrl = 'https://relay.test/media/image.png';
+        final scheduled = relay.sign(
+          kind: EventKind.streamMessage,
+          author: relay.keys,
+          content: '@Agent ![report]($imageUrl)',
+          createdAt:
+              DateTime.now()
+                  .add(const Duration(hours: 1))
+                  .millisecondsSinceEpoch ~/
+              1000,
+          tags: [
+            ['h', _channelId],
+            ['p', _agent],
+            ['mention', _agent],
+            ['imeta', 'url $imageUrl', 'm image/png'],
+          ],
+        );
+        const queueId = 'c1612a94-4403-40a9-becd-0251196c7390';
+        server.rows[queueId] = {
+          'id': queueId,
+          'revision': 1,
+          'event': scheduled.toJson(),
+          'send_at': scheduled.createdAt,
+          'status': 'scheduled',
+        };
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...relay.overrides,
+              ...server.overrides,
+              savedPrefsProvider.overrideWithValue(prefs),
+              appLifecycleProvider.overrideWith(_Resumed.new),
+              recoverScheduledDraftProvider.overrideWithValue(
+                recoverScheduledDraft,
+              ),
+              channelsProvider.overrideWith(() => _ChannelDirectory(channel)),
+              channelDetailsProvider(
+                _channelId,
+              ).overrideWith((_) async => ChannelDetails.fromChannel(channel)),
+              meGroupsProvider.overrideWith(
+                (_) => Stream.value(const MeGroups()),
+              ),
+              meAssistantsProvider.overrideWith(
+                (_) async => [
+                  AgentDirectoryEntry(pubkey: _agent, displayName: 'Agent'),
+                ],
+              ),
+              meAssistantOwnershipProvider(
+                _agent,
+              ).overrideWith((_) async => true),
+              channelMembersProvider(_channelId).overrideWith(
+                (_) async => [
+                  ChannelMember(
+                    pubkey: _agent,
+                    role: 'bot',
+                    joinedAt: DateTime(2026),
+                    displayName: 'Agent',
+                  ),
+                ],
+              ),
+              observerRelayProvider.overrideWith(() => activity),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(disableAnimations: true),
+                child: child!,
+              ),
+              home: ChannelDetailPage(
+                channel: channel,
+                initialAssistant: _agent,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final composer = find.byType(ComposeBar);
+        final context = tester.element(composer);
+        final container = ProviderScope.containerOf(context);
+        final field = find.descendant(
+          of: composer,
+          matching: find.byType(EditableText),
+        );
+        Future<void> openEditor() async {
+          if (field.evaluate().isEmpty) {
+            await tester.tap(
+              find.byKey(const ValueKey('collapsed-composer-input')),
+            );
+            await tester.pumpAndSettle();
+          }
+        }
+
+        Future<void> appendToDraft(String text) async {
+          await tester.showKeyboard(field);
+          final editor = tester.widget<EditableText>(field).controller;
+          final edited = '${editor.text}$text';
+          tester.testTextInput.updateEditingValue(
+            TextEditingValue(
+              text: edited,
+              selection: TextSelection.collapsed(offset: edited.length),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        Iterable<NostrEvent> sent() => relay.published.where(
+          (event) => event.kind == EventKind.streamMessage,
+        );
+        activity.setTurn(seq: 1, running: true);
+        await tester.pumpAndSettle();
+        await openEditor();
+        await tester.enterText(field, 'Earlier follow-up');
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(find.byType(QueuedFollowUpRow), findsOneWidget);
+        expect(sent(), isEmpty);
+
+        openScheduledActivity(context);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Scheduled message actions'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Move to drafts'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Move to drafts').last);
+        await tester.pumpAndSettle();
+        expect(server.rows, isEmpty);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        await openEditor();
+        final draft = tester.widget<EditableText>(field).controller.text;
+        expect(draft, scheduled.content);
+        if (edit) await appendToDraft(' later');
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(sent(), isEmpty, reason: 'the recovered draft waits for Solo');
+        expect(find.byType(QueuedFollowUpRow), findsNWidgets(2));
+        expect(container.read(composeDraftsProvider), isEmpty);
+        if (edit) {
+          await tester.tap(find.text('${scheduled.content} later'));
+          await tester.pumpAndSettle();
+          await appendToDraft(' today');
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pumpAndSettle();
+          expect(sent(), isEmpty);
+          expect(find.byType(QueuedFollowUpRow), findsNWidgets(2));
+        }
+
+        activity.setTurn(seq: 2, running: false);
+        await tester.pumpAndSettle();
+        expect(sent().single.content, 'Earlier follow-up');
+        final ok = relay.holdOk();
+        final echo = relay.holdEcho();
+        activity.setTurn(seq: 3, running: false);
+        await tester.pump();
+        await tester.pump();
+        final message = sent().last;
+        expect(sent(), hasLength(2));
+        expect(
+          message.content,
+          edit ? '${scheduled.content} later today' : scheduled.content,
+        );
+        expect(message.tags, scheduled.tags);
+        expect(
+          container
+              .read(meMessagesProvider(_channelId))
+              .requireValue
+              .any((event) => event.id == message.id),
+          isTrue,
+          reason: 'the optimistic row is visible in Solo before the relay echo',
+        );
+        ok.complete();
+        echo.complete();
+        await tester.pumpAndSettle();
+        expect(find.byType(QueuedFollowUpRow), findsNothing);
+      },
+    );
+  }
+
   for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
     testWidgets(
       'schedule, edit, reschedule and recover a thread draft on $platform',
@@ -142,6 +350,9 @@ void main() {
           of: composer,
           matching: find.byType(EditableText),
         );
+        final collapsedInput = find.byKey(
+          const ValueKey('collapsed-composer-input'),
+        );
         final semantics = tester.ensureSemantics();
         await tester.tap(find.text('Message'));
         await tester.pumpAndSettle();
@@ -237,17 +448,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(ActivityPage), findsNothing);
         if (field.evaluate().isEmpty) {
-          await tester.tap(
-            find
-                .ancestor(
-                  of: find.text('**Schedule edited**'),
-                  matching: find.byWidgetPredicate(
-                    (widget) =>
-                        widget is GestureDetector && widget.onTap != null,
-                  ),
-                )
-                .first,
-          );
+          await tester.tap(collapsedInput);
           await tester.pumpAndSettle();
         }
         expect(
@@ -353,17 +554,7 @@ void main() {
           ]);
           await leaveQueue();
           if (field.evaluate().isEmpty) {
-            await tester.tap(
-              find
-                  .ancestor(
-                    of: find.textContaining('@Sam ($_samA)'),
-                    matching: find.byWidgetPredicate(
-                      (widget) =>
-                          widget is GestureDetector && widget.onTap != null,
-                    ),
-                  )
-                  .first,
-            );
+            await tester.tap(collapsedInput);
             await tester.pumpAndSettle();
           }
           final editor = tester.widget<EditableText>(field);
@@ -753,6 +944,32 @@ void main() {
 }
 
 SendPort _currentIsolatePort() => Isolate.current.controlPort;
+
+class _Resumed extends AppLifecycleNotifier {
+  @override
+  AppLifecycleState build() => AppLifecycleState.resumed;
+}
+
+class _SoloActivity extends ObserverRelayNotifier {
+  @override
+  ObserverRelayState build() => const ObserverRelayState.initial();
+
+  void setTurn({required int seq, required bool running}) {
+    state = ObserverRelayState(
+      connection: ObserverConnectionState.open,
+      framesByAgent: {
+        _agent: [
+          ObserverFrame(
+            seq: seq,
+            timestamp: DateTime.utc(2026, 1, 1, 0, 0, seq).toIso8601String(),
+            kind: running ? 'turn_started' : 'turn_completed',
+            channelId: _channelId,
+          ),
+        ],
+      },
+    );
+  }
+}
 
 class _ChannelDirectory extends ChannelsNotifier {
   _ChannelDirectory(this.channel);

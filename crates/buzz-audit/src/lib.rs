@@ -17,6 +17,9 @@
 //! The `audit_log` table is owned by `migrations/` — this crate is pure chain
 //! logic and ships no DDL.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Audit action types recorded in the log.
 pub mod action;
 /// Audit log entry types (stored and input).
