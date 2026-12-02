@@ -30,3 +30,7 @@ CREATE INDEX idx_event_mentions_community_event
     ON event_mentions (community_id, event_id);
 CREATE INDEX idx_event_mentions_pubkey_received
     ON event_mentions (community_id, pubkey_hex, received_at DESC, event_id);
+-- Mentions read on their own, for "mark unread from here".
+CREATE INDEX idx_event_mentions_read_own
+    ON event_mentions (community_id, pubkey_hex, channel_id, received_at DESC)
+    WHERE read_at IS NOT NULL;

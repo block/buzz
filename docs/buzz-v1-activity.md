@@ -520,14 +520,17 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
   eight-second request deadline bound the work.
 
-Apply migrations 0114, 0115 and 0116 (or the equivalent desired schema).
+Apply migrations 0114 to 0117 (or the equivalent desired schema).
 0116 adds two nullable columns, `event_mentions.read_at` and
 `personal_read_accounts.carry_closed_at`, with no default and no index. 0114 creates
 `channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
 the three existing tables and makes `personal_read_frontiers.through_timestamp`
 nullable. The two shared tables have no index beyond their primary key: every
 read reaches them by key from the person's own rows. 0115 builds the one new index, on
-`event_mentions` by person and arrival, inline and verifies it.
+`event_mentions` by person and arrival, inline and verifies it. 0117 does the
+same for a partial index on the mentions read on their own, which "mark unread
+from here" scans; it holds only rows with `read_at` set, so it starts empty
+and ingest never writes it.
 0115's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -545,7 +548,9 @@ next reads the feed.
 0. **Large deployments, before the migrations.** `event_mentions` is large.
    Apply 0114, build the index with `CREATE INDEX CONCURRENTLY` (the
    statement is in 0115's header), then apply 0115, which verifies it and
-   skips an index that already exists.
+   skips an index that already exists. Do the same for 0117: apply 0116,
+   build its index concurrently (the statement is in 0117's header), then
+   apply 0117.
 1. `psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill-activity.sql`.
    For messages of the last 30 days it fills the arrival time and thread root
    of mention rows, and makes people part of the threads they replied in, were
