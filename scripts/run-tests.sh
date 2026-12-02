@@ -411,6 +411,9 @@ run_unit_tests() {
   run_test_step "buzz-relay readiness tests" \
     cargo test -p buzz-relay --lib readiness::tests:: -- --nocapture
 
+  run_test_step "buzz-relay thread-window error mapping tests" \
+    cargo test -p buzz-relay --lib api::bridge::thread_window::tests:: -- --nocapture
+
   run_test_step "buzz-relay accessible-channel cache tests" \
     cargo test -p buzz-relay --lib -- --exact --nocapture \
       state::tests::accessible_channel_invalidation_is_scoped_to_community \

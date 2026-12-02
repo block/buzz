@@ -753,6 +753,101 @@ pub async fn parked_counts(pool: &PgPool) -> Result<Vec<(CommunityId, u64)>> {
         .collect())
 }
 
+/// One reading of the active (unparked) queue, from
+/// [`SearchOutboxStore::stats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutboxStats {
+    /// Queued rows, at most the cap passed to [`SearchOutboxStore::stats`].
+    pub depth: i64,
+    /// Age of the oldest queued row; zero when the queue is empty.
+    pub lag: std::time::Duration,
+}
+
+/// The search indexer's handle to the queue and its backfill, over the
+/// writer pool. Clone is cheap.
+#[derive(Debug, Clone)]
+pub struct SearchOutboxStore {
+    pool: PgPool,
+}
+
+impl crate::Db {
+    /// The search outbox and backfill, for the search indexer.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl SearchOutboxStore {
+    /// See [`claim_batch_share`].
+    pub async fn claim_batch_share(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+        workers: usize,
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_batch_share(&self.pool, limit, skip, workers).await
+    }
+
+    /// See [`claim_parked_batch`].
+    pub async fn claim_parked_batch(
+        &self,
+        limit: i64,
+        cooldown: std::time::Duration,
+        skip: &[CommunityId],
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+    }
+
+    /// See [`parked_counts`].
+    pub async fn parked_counts(&self) -> Result<Vec<(CommunityId, u64)>> {
+        parked_counts(&self.pool).await
+    }
+
+    /// The active queue's depth, counted up to `depth_cap` rows so a long
+    /// outage cannot make the count itself slow, and the age of its oldest
+    /// row, read through the queue's `created_at` index.
+    pub async fn stats(&self, depth_cap: i64) -> Result<OutboxStats> {
+        let (depth, lag_seconds): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT \
+                 (SELECT count(*) FROM (SELECT 1 FROM search_outbox WHERE parked_at IS NULL LIMIT $1) AS capped), \
+                 (SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM search_outbox WHERE parked_at IS NULL)",
+        )
+        .bind(depth_cap)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(OutboxStats {
+            depth,
+            lag: std::time::Duration::from_secs_f64(lag_seconds.unwrap_or(0.0).max(0.0)),
+        })
+    }
+
+    /// See [`crate::search_backfill::outbox_below`].
+    pub async fn backfill_outbox_below(&self, bound: i64) -> Result<bool> {
+        crate::search_backfill::outbox_below(&self.pool, bound).await
+    }
+
+    /// See [`crate::search_backfill::step`].
+    pub async fn backfill_step(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+    ) -> Result<Option<crate::search_backfill::BackfillStep>> {
+        crate::search_backfill::step(&self.pool, limit, skip).await
+    }
+
+    /// See [`crate::search_backfill::remaining`].
+    pub async fn backfill_remaining(&self) -> Result<u64> {
+        crate::search_backfill::remaining(&self.pool).await
+    }
+
+    /// See [`crate::search_backfill::reset`].
+    pub async fn backfill_reset(&self) -> Result<u64> {
+        crate::search_backfill::reset(&self.pool).await
+    }
+}
+
 fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| crate::DbError::InvalidData(format!("expected 32 bytes, got {}", bytes.len())))
