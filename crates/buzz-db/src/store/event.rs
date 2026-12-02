@@ -3562,6 +3562,66 @@ mod scope_rejection_tests {
             .expect_err("a user scope cannot own a replaceable event");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
+
+    /// An artifact is accepted in its own home channel only. A scope for any
+    /// other channel is refused before a transaction opens.
+    #[tokio::test]
+    async fn artifact_acceptance_rejects_a_scope_that_is_not_the_home() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30023), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let env = buzz_core::artifact::ArtifactEnvelope {
+            id: Uuid::new_v4(),
+            home: Uuid::new_v4(),
+            artifact_type: "test".to_owned(),
+            op: buzz_core::artifact::ArtifactOp::Create,
+            prev: None,
+            root: None,
+        };
+
+        let err = db
+            .accept_artifact(
+                Scope::Channel(community, Uuid::new_v4()),
+                &event,
+                &env,
+                None,
+                &keys,
+            )
+            .await
+            .expect_err("a scope for another channel is not the artifact home");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    /// A thread window is read in the request's channel only. A scope for any
+    /// other channel is refused before a statement runs.
+    #[tokio::test]
+    async fn thread_window_rejects_a_scope_for_another_channel() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let request = buzz_core::thread_window::Request {
+            channel: Uuid::new_v4(),
+            root: "00".repeat(32),
+            limit: 10,
+            depth: 1,
+            kinds: vec![9],
+            cursor: None,
+            include_aux: false,
+        };
+        let mut budget = crate::thread_window::ScanBudget::default();
+
+        let err = db
+            .get_thread_window_with_session(
+                Scope::Channel(community, Uuid::new_v4()),
+                &request,
+                &mut budget,
+            )
+            .await
+            .expect_err("a scope for another channel is not the request channel");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
 }
 
 #[cfg(test)]

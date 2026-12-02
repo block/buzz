@@ -1823,6 +1823,49 @@ mod postgres_tests {
         tx.rollback().await.expect("roll back missing revision tx");
     }
 
+    /// A transaction writes one community. A scope for another community is
+    /// refused, and the transaction stays usable and unchanged.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn parameterized_replacement_rejects_a_scope_from_another_community() {
+        use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+        let db = setup_db().await;
+        let community = CommunityId::from_uuid(make_community(&db.pool).await);
+        let other = CommunityId::from_uuid(make_community(&db.pool).await);
+        let keys = Keys::generate();
+        let d_tag = format!("cross-community-{}", Uuid::new_v4().simple());
+        let event = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_PROJECT as u16), "x")
+            .tags(vec![Tag::parse(["d", d_tag.as_str()]).expect("d tag")])
+            .custom_created_at(Timestamp::now())
+            .sign_with_keys(&keys)
+            .expect("sign project");
+
+        let mut tx = db
+            .begin_event_write_transaction(Scope::Home(community))
+            .await
+            .expect("begin tx");
+        let err = db
+            .replace_parameterized_event_in_transaction(
+                Scope::Home(other),
+                &mut tx,
+                &event,
+                &d_tag,
+                replaceable::ParameterizedReplacePrecondition::Unconditional,
+            )
+            .await
+            .expect_err("a scope for another community cannot use this transaction");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+        tx.rollback().await.expect("roll back tx");
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id=$1")
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(&db.pool)
+            .await
+            .expect("count events");
+        assert_eq!(rows, 0, "a refused replacement writes nothing");
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn parameterized_replacement_rolls_back_when_mention_indexing_fails() {
