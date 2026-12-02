@@ -1032,7 +1032,21 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     f.delete(&typo).await;
     let row = f.conversation().await;
     assert_eq!(preview_text(&row), Some("root"));
+    // Deleting a thread's only reply takes it off the list, and a `since`
+    // read says so: nothing of mine changed, only the shared row.
+    let marker = f.list().await.marker.expect("marker");
     f.delete(&reply).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(page.rows.iter().all(|row| row.kind != RowKind::Thread));
+    assert!(page.removed.contains(&Removed {
+        kind: RowKind::Thread,
+        id: root.id.to_hex()
+    }));
     assert!(f
         .list()
         .await
