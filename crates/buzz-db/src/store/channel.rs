@@ -3934,6 +3934,7 @@ mod scope_tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
             .expect("lazy pool");
+        pool.close().await;
         let db = Db::from_pool(pool);
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let channel = Uuid::new_v4();
