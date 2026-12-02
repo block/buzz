@@ -418,7 +418,9 @@ that a decided deadline is right, nor that `main_seat`/`side_decision`
 checks beyond the table (expiry, parent binding, presence) excluded a seat:
 the relay tests must establish those checks separately. No step carries
 `buzz.fi`. A failed removal emits nothing, so its obligation stays open until
-a later pass.
+a later pass. A trace that ends at shutdown or a crash can end inside an
+unfinished pass, so replay it up to its last finished pass; the next pass
+judges those seats again.
 Bad fixtures for each live beside the existing ones.
 
 ## Verification
