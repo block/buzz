@@ -1099,6 +1099,52 @@ pub fn build_create_channel(
     Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
 }
 
+/// Most people a group create may name beside its creator; the relay
+/// refuses more.
+pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
+
+/// Build a create event (kind 9007) for a group: a named list of people
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open and
+/// has `admin_adds` on, so the event says both. `members` are people added
+/// as members beside the creator, who becomes the owner; the relay refuses
+/// the create if any of them, or the creator, is an agent. Check the relay's
+/// NIP-11 `buzz-groups` extension first: a relay without it refuses the type.
+pub fn build_create_group(
+    channel_id: Uuid,
+    name: &str,
+    about: Option<&str>,
+    members: &[&str],
+) -> Result<EventBuilder, SdkError> {
+    let name = buzz_core::channel::canonical_channel_name(name);
+    if name.trim().is_empty() {
+        return Err(SdkError::InvalidTag("group name is required".into()));
+    }
+    if members.len() > MAX_GROUP_INITIAL_MEMBERS {
+        return Err(SdkError::InvalidInput(format!(
+            "a group may start with at most {MAX_GROUP_INITIAL_MEMBERS} members (got {})",
+            members.len()
+        )));
+    }
+    let mut tags = vec![
+        tag(&["h", &channel_id.to_string()])?,
+        tag(&["name", name])?,
+        tag(&["channel_type", ChannelKind::Group.as_str()])?,
+        tag(&["visibility", Visibility::Open.as_str()])?,
+        tag(&["admin_adds", "true"])?,
+    ];
+    if let Some(about) = about {
+        tags.push(tag(&["about", about])?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for pubkey in members {
+        let pubkey = check_pubkey_hex(pubkey, "member")?;
+        if seen.insert(pubkey.clone()) {
+            tags.push(tag(&["p", &pubkey])?);
+        }
+    }
+    Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
+}
+
 /// Build a NIP-29 join-request event (kind 9021).
 pub fn build_join(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
     let tags = vec![tag(&["h", &channel_id.to_string()])?];
@@ -4420,6 +4466,36 @@ mod tests {
         assert!(has_tag(&ev, "visibility", "open"));
         assert!(has_tag(&ev, "channel_type", "stream"));
         assert!(has_tag(&ev, "about", "General chat"));
+    }
+
+    #[test]
+    fn create_group_is_open_with_admin_adds_and_its_members() {
+        let cid = uuid();
+        let member = "a".repeat(64);
+        let ev = sign(
+            build_create_group(
+                cid,
+                "# reviewers",
+                Some("Design reviewers"),
+                &[&member, &member],
+            )
+            .unwrap(),
+        );
+        assert_eq!(ev.kind.as_u16(), 9007);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+        assert!(has_tag(&ev, "admin_adds", "true"));
+        assert!(has_tag(&ev, "about", "Design reviewers"));
+        let p_tags = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "p")
+            .count();
+        assert_eq!(p_tags, 1, "a repeated member is named once");
+        assert!(build_create_group(cid, "##", None, &[]).is_err());
+        assert!(build_create_group(cid, "g", None, &["not-hex"]).is_err());
     }
 
     #[test]
