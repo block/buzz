@@ -2281,7 +2281,9 @@ impl crate::Db {
     /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost,
     /// and the NIP-PM pin list the delete rewrote.
     ///
-    /// Scope: [`Scope::Home`].
+    /// Scope: [`Scope::Home`]: an admin action is a community row. A
+    /// cross-scope write: it soft-deletes the target event by id and updates
+    /// its thread counters and pin list, in whatever channel the target is.
     #[datastore_span(name = "execute_delete_with_marker", system = "postgresql")]
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_delete_with_marker(
