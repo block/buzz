@@ -34,6 +34,9 @@ const MAX_STAGED_THREADS: usize = 256;
 const MAX_STAGED_PEOPLE: usize = 1024;
 /// Most people one message pulls into its thread by tagging them.
 const MAX_TAGGED: usize = 64;
+/// Most thread rows one community's round marks unverified. Past it, a
+/// dropped reply's thread row waits for the thread's next reply.
+const MAX_DISTRUSTED_ROOTS: usize = 65_536;
 
 /// Shared-row contributions dropped: a bound was hit or every attempt failed.
 /// The next read that checks the row rebuilds it.
@@ -345,10 +348,33 @@ impl Staged {
     }
 }
 
+/// Rows whose contributions were dropped, to mark unverified: the channels'
+/// rows, and the rows of the threads those contributions touched.
+#[derive(Default)]
+struct Distrust {
+    channels: BTreeSet<Uuid>,
+    roots: BTreeSet<Id>,
+}
+
+impl Distrust {
+    fn add(&mut self, channel: Uuid, staged: &Staged) {
+        self.channels.insert(channel);
+        for root in staged.threads.keys() {
+            if self.roots.len() >= MAX_DISTRUSTED_ROOTS {
+                break;
+            }
+            self.roots.insert(*root);
+        }
+    }
+}
+
 /// Committed contributions not yet written, per community.
 #[derive(Default)]
 struct Pending {
     communities: BTreeMap<Uuid, (sqlx::PgPool, BTreeMap<Uuid, Staged>)>,
+    /// Dropped contributions, per community: each round marks one
+    /// community's rows in one statement per table, however many drops.
+    distrust: BTreeMap<Uuid, (sqlx::PgPool, Distrust)>,
     channels: usize,
     /// Count of hand-offs accepted so far.
     submitted: u64,
@@ -442,7 +468,7 @@ fn enqueue(
     community: Uuid,
     staged: BTreeMap<Uuid, Staged>,
 ) {
-    let (mut dropped, mut people_dropped) = (Vec::new(), 0u64);
+    let (mut dropped, mut people_dropped) = (0u64, 0u64);
     for (channel, staged) in staged {
         let total = pending.channels;
         let (_, channels) = pending
@@ -456,38 +482,34 @@ fn enqueue(
                 pending.channels += 1;
             }
             std::collections::btree_map::Entry::Vacant(_) => {
-                dropped.push(channel);
+                // Its rows no longer follow the event log: the next read of
+                // each rebuilds it.
+                dropped += 1;
                 people_dropped += u64::from(staged.has_people());
+                pending
+                    .distrust
+                    .entry(community)
+                    .or_insert_with(|| (pool.clone(), Distrust::default()))
+                    .1
+                    .add(channel, &staged);
             }
         }
     }
-    if !dropped.is_empty() {
-        metrics::counter!(SHARED_DROPPED).increment(dropped.len() as u64);
-        // Their rows no longer follow the event log: the next read of each
-        // rebuilds it.
-        distrust_later(pool.clone(), CommunityId::from_uuid(community), dropped);
+    if dropped > 0 {
+        metrics::counter!(SHARED_DROPPED).increment(dropped);
     }
     if people_dropped > 0 {
         metrics::counter!(PEOPLE_DROPPED).increment(people_dropped);
     }
 }
 
-/// Mark the channels' rows unverified without holding up the writer.
-fn distrust_later(pool: sqlx::PgPool, community: CommunityId, channels: Vec<Uuid>) {
-    tokio::spawn(async move {
-        if let Err(error) = distrust(pool, community, channels).await {
-            tracing::warn!(error_kind = %error.kind(), %community, "activity rows not marked unverified");
-        }
-    });
-}
-
 async fn drain(draining: Draining) {
     let writer = writer();
     loop {
         tokio::time::sleep(WRITE_INTERVAL).await;
-        let (communities, submitted) = {
+        let (communities, mut distrusts, submitted) = {
             let mut pending = lock_pending(writer);
-            if pending.communities.is_empty() {
+            if pending.communities.is_empty() && pending.distrust.is_empty() {
                 // Checked under the lock `submit` takes: nothing is stranded,
                 // and nothing is in flight, so every hand-off is done.
                 writer.applied.send_replace(pending.submitted);
@@ -496,7 +518,11 @@ async fn drain(draining: Draining) {
                 return;
             }
             pending.channels = 0;
-            (std::mem::take(&mut pending.communities), pending.submitted)
+            (
+                std::mem::take(&mut pending.communities),
+                std::mem::take(&mut pending.distrust),
+                pending.submitted,
+            )
         };
         // Whether any of this round's work went back on the queue.
         let mut requeued = false;
@@ -525,7 +551,6 @@ async fn drain(draining: Draining) {
             // so a later write cannot move `seen_at` past a missed message.
             // After the last attempt the rows are left to the next read.
             let mut again = BTreeMap::new();
-            let mut given_up = Vec::new();
             for (channel, people_unwritten) in failed {
                 let Some(mut staged) = channels.remove(&channel) else {
                     continue;
@@ -538,14 +563,21 @@ async fn drain(draining: Draining) {
                     if people_unwritten && staged.has_people() {
                         metrics::counter!(PEOPLE_DROPPED).increment(1);
                     }
-                    given_up.push(channel);
+                    distrusts
+                        .entry(community_id)
+                        .or_insert_with(|| (pool.clone(), Distrust::default()))
+                        .1
+                        .add(channel, &staged);
                 }
-            }
-            if !given_up.is_empty() {
-                distrust_later(pool.clone(), community, given_up);
             }
             requeued |= !again.is_empty();
             enqueue(&mut lock_pending(writer), &pool, community_id, again);
+        }
+        for (community_id, (pool, rows)) in distrusts {
+            let community = CommunityId::from_uuid(community_id);
+            if let Err(error) = distrust(pool, community, rows).await {
+                tracing::warn!(error_kind = %error.kind(), %community, "activity rows not marked unverified");
+            }
         }
         // Hand-offs are done only once no part of them waits for a retry. A
         // later round that takes the retry off the queue reports them, after
@@ -569,7 +601,10 @@ pub async fn flush_pending(timeout: std::time::Duration) -> bool {
     loop {
         let (idle, waiting) = {
             let pending = lock_pending(writer);
-            (pending.communities.is_empty(), pending.channels)
+            (
+                pending.communities.is_empty() && pending.distrust.is_empty(),
+                pending.channels,
+            )
         };
         if idle && *writer.applied.borrow() >= target {
             return true;
@@ -688,8 +723,13 @@ pub(super) async fn admitted_writes_for_test(
         )]),
         ..Staged::default()
     };
+    let distrusted_rows = {
+        let mut rows = Distrust::default();
+        rows.add(channel, &staged);
+        rows
+    };
     let written = write(pool, community, &BTreeMap::from([(channel, staged)])).await;
-    let distrusted = distrust(pool.clone(), community, vec![channel]).await;
+    let distrusted = distrust(pool.clone(), community, distrusted_rows).await;
     (written, distrusted)
 }
 
@@ -763,10 +803,14 @@ async fn apply_staged(
 
 /// Mark rows this process gave up writing as unverified, so the next read
 /// rebuilds them even after a later write lands. `updated_at` moves too, so a
-/// `since` read that looks up only changed rows finds them. Waits longer for
-/// the rows than a write does; if it also fails, the rows wait for the next
-/// message.
-async fn distrust(pool: sqlx::PgPool, community: CommunityId, channels: Vec<Uuid>) -> Result<()> {
+/// `since` read that looks up only changed rows finds them. Every row is
+/// found by its primary key. Waits longer for the rows than a write does; if
+/// it also fails, the rows wait for the next message.
+async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) -> Result<()> {
+    #[cfg(test)]
+    DISTRUSTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let channels: Vec<Uuid> = rows.channels.into_iter().collect();
+    let roots: Vec<Vec<u8>> = rows.roots.iter().map(|root| root.to_vec()).collect();
     let mut tx = crate::begin_community_write_transaction(
         &pool,
         community,
@@ -784,15 +828,56 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, channels: Vec<Uuid
     .bind(&channels)
     .execute(tx.conn())
     .await?;
-    sqlx::query(
-        "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
-         WHERE community_id = $1 AND channel_id = ANY($2) AND seen_at IS NOT NULL",
-    )
-    .bind(community.as_uuid())
-    .bind(&channels)
-    .execute(tx.conn())
-    .await?;
+    if !roots.is_empty() {
+        sqlx::query(
+            "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+             WHERE community_id = $1 AND root_id = ANY($2) AND seen_at IS NOT NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(&roots)
+        .execute(tx.conn())
+        .await?;
+    }
     tx.commit().await
+}
+
+/// Distrust runs so far, for the test that one round runs one per community.
+#[cfg(test)]
+static DISTRUSTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Distrust runs so far in this process.
+#[cfg(test)]
+pub(super) fn distrusts_for_test() -> usize {
+    DISTRUSTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hand the writer one channel's contribution, touching thread `root`, while
+/// its queue is full, as a burst past [`PENDING_CHANNELS`] does.
+#[cfg(test)]
+pub(super) fn overflow_for_test(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channel: Uuid,
+    root: Id,
+) {
+    let mut pending = lock_pending(writer());
+    pending.submitted += 1;
+    let queued = std::mem::replace(&mut pending.channels, PENDING_CHANNELS);
+    let staged = Staged {
+        threads: BTreeMap::from([(root, StagedThread::default())]),
+        ..Staged::default()
+    };
+    enqueue(
+        &mut pending,
+        pool,
+        *community.as_uuid(),
+        BTreeMap::from([(channel, staged)]),
+    );
+    pending.channels = queued;
+    if !pending.draining {
+        pending.draining = true;
+        tokio::spawn(drain(Draining));
+    }
 }
 
 /// A signed time may be ahead of the clock. A row never claims to account
