@@ -180,9 +180,9 @@ also matches words one or two typos away, and a query of three or more
 words needs only three quarters of them, when sorted by relevance. So
 shadow overlap drops for searches that touch edited messages, misspell a
 word or name more words than a message holds, and moving to `2` changes
-their results. Prefix searches overlap less too: OpenSearch
-completes a last word from 2 characters where Postgres needs 3 (a shorter
-one finds nothing there), and the two rank prefix matches differently.
+their results. Prefix searches overlap less too: Postgres completes a
+trailing word from 3 characters, whereas OpenSearch matches whole words,
+stems and typos without prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
 every 30 seconds on a self-hosted cluster, on its own schedule on
@@ -190,7 +190,7 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v3`), and a relay
+The index name carries its mapping version (`buzz-messages-v4`), and a relay
 never writes into an index of another version: if the alias `buzz-messages`
 points elsewhere, every indexing pass fails, searches through OpenSearch
 fail, and the outbox grows. To move to a new version:

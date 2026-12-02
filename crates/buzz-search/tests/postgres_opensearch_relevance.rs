@@ -1,5 +1,5 @@
 //! OpenSearch ranking: typos, rare words, phrases, word parts, accents,
-//! markdown, stems, prefixes and recency, each checked through
+//! markdown, stems and recency, each checked through
 //! [`SearchService::search`] against a real cluster.
 //!
 //! Needs Postgres (run through `scripts/postgres-test-run.sh -p buzz-search
@@ -117,15 +117,13 @@ fn ranks_above(hits: &[[u8; 32]], better: &[u8; 32], worse: &[u8; 32], what: &st
 }
 
 /// One- and two-letter typos still find a message, below an exact match, in
-/// either mode; the first letter is never a typo, and an unfinished word of
-/// three letters gets none.
+/// either mode; the first letter is never a typo.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn typos_find_the_message_below_an_exact_match() {
     let (pool, fx, c) = setup().await;
     let exact = post(&pool, c, "kubernetes upgrade tonight", DAY).await;
     let misspelt = post(&pool, c, "kubernates upgrade tonight", DAY).await;
-    let log = post(&pool, c, "deploy log attached", DAY).await;
 
     for mode in [SearchMode::FullText, SearchMode::Prefix] {
         for typo in ["kubernates", "kubarnates", "kubrenetes"] {
@@ -138,12 +136,6 @@ async fn typos_find_the_message_below_an_exact_match() {
         let hits = ranked(&fx, c, "kubernetes", mode).await;
         ranks_above(&hits, &exact, &misspelt, "exact above typo");
     }
-    assert!(
-        !ranked(&fx, c, "lag", SearchMode::Prefix)
-            .await
-            .contains(&log),
-        "an unfinished three-letter word gets no typos"
-    );
     // Kept well apart, not just below: a typo is worth under half a word.
     let scores = query_match(&fx, c, "kubernetes").await;
     let (exact_q, typo_q) = (
@@ -213,7 +205,6 @@ async fn an_identifier_outranks_its_parts_side_by_side_then_apart() {
             snake,
             snake_parts,
         ),
-        ("rename retry_bud", SearchMode::Prefix, snake, snake_parts),
         ("OutboxBatch", SearchMode::FullText, camel, camel_parts),
         (
             "rename OutboxBatch",
@@ -285,7 +276,7 @@ async fn a_short_exact_phrase_outranks_long_messages_repeating_the_words() {
 
 /// Words are OR-ed with a minimum: most of the words is enough, one is not.
 /// Sorted by time, with no score to rank a partial match lower, every word
-/// is needed; in prefix mode the word being typed always is.
+/// is needed.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn most_query_words_are_enough() {
@@ -307,12 +298,6 @@ async fn most_query_words_are_enough() {
         .await
         .expect("search");
     assert!(newest.hits.is_empty(), "newest order needs every word");
-    let typed = |q: &'static str| ranked(&fx, c, q, SearchMode::Prefix);
-    assert_eq!(typed("quarterly budget rev").await, vec![most]);
-    assert!(
-        typed("quarterly budget meet").await.is_empty(),
-        "the word being typed is required"
-    );
     fx.teardown(pool).await;
 }
 
@@ -403,69 +388,40 @@ async fn stems_match_below_the_exact_form() {
     fx.teardown(pool).await;
 }
 
-/// Prefix mode completes the last word only, and long machine tokens such
-/// as `nostr:` URIs and hex ids get no prefixes while the message's other
-/// words still do.
+/// OpenSearch does not index prefixes: `SearchMode::Prefix` matches whole
+/// words, stems and compound parts, not unfinished partial words.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn prefix_mode_completes_the_last_word_but_not_long_tokens() {
+async fn prefix_mode_matches_whole_words_without_prefix_expansion() {
     let (pool, fx, c) = setup().await;
-    let planning = post(
-        &pool,
-        c,
-        "project planning milestone transcontinentalrailways",
-        DAY,
-    )
-    .await;
-    let archive = post(&pool, c, "project archive", DAY).await;
-    let npub = format!("npub1{}", "q".repeat(58));
+    let planning = post(&pool, c, "project planning milestone", DAY).await;
     let hex = "a3f9b2c4".repeat(8);
-    let machine = post(
-        &pool,
-        c,
-        &format!("ping nostr:{npub} about event {hex} and the roadmap"),
-        DAY,
-    )
-    .await;
+    let machine = post(&pool, c, &format!("about event {hex} and the roadmap"), DAY).await;
+    let failure = post(&pool, c, "authentication_failure retry_budget", DAY).await;
 
     let prefix = |q: &'static str| ranked(&fx, c, q, SearchMode::Prefix);
-    assert_eq!(prefix("project pla").await, vec![planning]);
-    let pro = prefix("pro").await;
-    assert!(pro.contains(&planning) && pro.contains(&archive));
     assert!(
-        ranked(&fx, c, "pro", SearchMode::FullText).await.is_empty(),
-        "full text does not complete words"
+        prefix("pro").await.is_empty(),
+        "partial prefix does not match"
+    );
+    assert!(
+        prefix("roadm").await.is_empty(),
+        "unfinished word does not match"
     );
     assert_eq!(
-        prefix("transcontinentalrailw").await,
+        prefix("project planning").await,
         vec![planning],
-        "a partial word longer than the longest prefix matches by its start"
+        "whole words match in prefix mode"
     );
-    assert_eq!(prefix("roadm").await, vec![machine]);
-    let variable = post(
-        &pool,
-        c,
-        "set BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE to aoss",
-        DAY,
-    )
-    .await;
-    assert_eq!(
-        prefix("set BUZZ_OPENSEARCH_AW").await,
-        vec![variable],
-        "part of an identifier too long for its own prefixes"
-    );
-    let failure = post(&pool, c, "authentication_failure retry_budget", DAY).await;
-    post(&pool, c, "authentication works", DAY).await;
     assert_eq!(
         prefix("authentication_failure").await,
         vec![failure],
-        "every part of an identifier longer than the longest prefix"
+        "compound identifiers match whole"
     );
-    assert_eq!(prefix("retry_bud").await, vec![failure]);
-    assert!(prefix("npub1qqq").await.is_empty(), "no prefixes of a key");
-    assert!(
-        prefix("a3f9b2c4a3").await.is_empty(),
-        "no prefixes of an id"
+    assert_eq!(
+        prefix("retry").await,
+        vec![failure],
+        "split identifier parts match"
     );
     assert_eq!(
         words(&fx, c, &hex).await,
@@ -498,7 +454,7 @@ async fn prefix_mode_ranks_a_strong_match_older_than_the_newest_thousand() {
     .await
     .expect("store 1000 newer, weaker matches");
 
-    let hits = ranked(&fx, c, "plan", SearchMode::Prefix).await;
+    let hits = ranked(&fx, c, "planning", SearchMode::Prefix).await;
     assert_eq!(hits.first(), Some(&old));
     fx.teardown(pool).await;
 }

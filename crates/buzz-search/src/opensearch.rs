@@ -48,7 +48,8 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
-pub const MAPPING_VERSION: u32 = 3;
+/// 4: drop the `content.prefix` edge n-gram subfield.
+pub const MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -777,9 +778,9 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
-            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
-        }) else {
+        let Some(text) = normalized_search_text(&query.q)
+            .and_then(|text| relevance::text_query(&text, query.sort == SearchSort::Relevance))
+        else {
             return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {

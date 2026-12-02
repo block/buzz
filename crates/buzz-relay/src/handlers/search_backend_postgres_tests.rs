@@ -899,14 +899,13 @@ async fn prefix_searches_follow_the_flag() {
     let c = f.community().await;
 
     // Postgres holds `pg_word`; the index holds the message under `os_word`.
-    // Both stay short enough for the index to keep their prefixes.
     let pg_word = word("prefixpg")[..16].to_owned();
     let os_word = word("prefixos")[..16].to_owned();
     let message = f.post(&c, c.private, &pg_word).await;
     f.index_as(&c, &message, &os_word, c.private).await;
-    let query = |word: &str| buzz_search::SearchQuery {
+    let query = |q: &str| buzz_search::SearchQuery {
         community: c.tenant.community(),
-        q: word[..12].to_owned(),
+        q: q.to_owned(),
         channel_scope: buzz_search::ChannelScope::Channels(vec![c.private]),
         kinds: Some(vec![9]),
         authors: None,
@@ -926,7 +925,7 @@ async fn prefix_searches_follow_the_flag() {
     let hits = f
         .state
         .search
-        .search(&query(&pg_word))
+        .search(&query(&pg_word[..12]))
         .await
         .expect("search");
     assert_eq!(found(hits), vec![message.id.to_bytes()], "Postgres serves");
