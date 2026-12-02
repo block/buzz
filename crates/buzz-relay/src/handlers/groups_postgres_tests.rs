@@ -275,6 +275,22 @@ async fn a_group_holds_only_people_added_by_its_admins() {
             .is_err(),
         "a non-member joined on their own"
     );
+    // A non-member cannot write a no-op kind:9000 into the group either:
+    // naming a current member with no role changes nothing, but the event
+    // would still be stored and fanned out.
+    let stranger = Keys::generate();
+    assert!(
+        try_publish(
+            &state,
+            &tenant,
+            &stranger,
+            9000,
+            &[&["h", &h], &["p", &person_hex]]
+        )
+        .await
+        .is_err(),
+        "a non-member wrote a no-op kind:9000 into the group"
+    );
     // The owner adds a person, one at a time or beside a refused agent.
     try_publish(
         &state,
