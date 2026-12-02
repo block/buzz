@@ -1223,9 +1223,10 @@ async fn apply_people(
     .execute(&mut *conn)
     .await?;
     // `seq` is left alone: a `since` read finds these rows through the shared
-    // row this same transaction updates. A manual unread is left alone: this
-    // write runs after its message committed and cannot tell whether the flag
-    // was set before or after it. Only `mark_through` clears it.
+    // row this same transaction updates. A manual unread is left alone, and so
+    // is the position while it is set: this write runs after its message
+    // committed and cannot tell whether the flag, or a rewind with it, came
+    // before or after it. Only `mark_through` clears the flag and moves on.
     sqlx::query(
         "INSERT INTO personal_read_frontiers AS f (community_id, actor, channel_id, root_id, \
             through_timestamp, through_message_id, engaged_at) \
@@ -1234,10 +1235,11 @@ async fn apply_people(
             AS t(actor, root, read_at, read_id) \
          ORDER BY t.actor, t.root \
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE SET \
-            through_message_id = CASE WHEN EXCLUDED.through_timestamp \
+            through_message_id = CASE WHEN NOT f.marked_unread AND EXCLUDED.through_timestamp \
                     > COALESCE(f.through_timestamp, '-infinity') \
                 THEN EXCLUDED.through_message_id ELSE f.through_message_id END, \
-            through_timestamp = GREATEST(f.through_timestamp, EXCLUDED.through_timestamp), \
+            through_timestamp = CASE WHEN f.marked_unread THEN f.through_timestamp \
+                ELSE GREATEST(f.through_timestamp, EXCLUDED.through_timestamp) END, \
             engaged_at = EXCLUDED.engaged_at",
     )
     .bind(community.as_uuid())
