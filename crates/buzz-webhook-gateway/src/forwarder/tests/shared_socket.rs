@@ -282,3 +282,59 @@ async fn active_subscription_retires_for_fresh_custody_admission() {
     assert!(denied.is_err());
     server.abort();
 }
+
+/// One forwarder batch can hold more publishes for an agent than the socket
+/// keeps unacknowledged. The surplus waits for a slot instead of failing.
+#[tokio::test]
+async fn publishes_beyond_the_receipt_limit_wait_for_a_slot() {
+    use crate::relay_ws::shared::CAPACITY;
+    const BATCH: usize = 2 * CAPACITY + 1;
+
+    let keys = Keys::generate();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/events", relay.local_addr().unwrap())).unwrap();
+    let (remote, server) = custody(&keys, usize::MAX).await;
+    let author = Identity::Remote {
+        agent: keys.public_key(),
+        custodian: remote,
+    };
+    let client = Arc::new(NetworkRelayClient::new().unwrap());
+    // The relay answers only once a full window is unacknowledged.
+    let peer = tokio::spawn(async move {
+        let mut ws = admit(&relay).await;
+        let mut seen = 0;
+        while seen < BATCH {
+            let mut window = Vec::new();
+            while window.len() < CAPACITY.min(BATCH - seen) {
+                let frame = read(&mut ws).await;
+                assert_eq!(frame[0], "EVENT");
+                window.push(frame[1]["id"].clone());
+            }
+            // Nothing more is sent until an acknowledgement frees a slot.
+            assert!(timeout(Duration::from_millis(20), ws.next()).await.is_err());
+            seen += window.len();
+            for id in window {
+                ws.send(Message::text(json!(["OK", id, true, ""]).to_string()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let mut sends = tokio::task::JoinSet::new();
+    for index in 0..BATCH {
+        let (client, url, author) = (client.clone(), url.clone(), author.clone());
+        let event = EventBuilder::new(Kind::Custom(9), index.to_string())
+            .sign_with_keys(&keys)
+            .unwrap();
+        sends.spawn(async move { client.submit(&url, &event, &author).await });
+    }
+    timeout(Duration::from_secs(5), async {
+        while let Some(result) = sends.join_next().await {
+            assert_eq!(result.unwrap(), SubmitResult::Accepted);
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

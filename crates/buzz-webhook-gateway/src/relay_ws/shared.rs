@@ -1,20 +1,27 @@
 //! One authenticated socket per community and source agent within a custodian.
 //! A single task reads frames. Publish receipts use event IDs, while every
-//! reader gets its own wire subscription IDs and bounded inbox.
+//! reader gets its own wire subscription IDs and bounded inbox. A publish
+//! beyond the receipt limit waits for an earlier one to be acknowledged.
 use crate::{channel_subscriptions::REFRESH_INTERVAL, remote_signer::RemoteSigner};
 use buzz_ws_client::{
     connection::PUBLISH_OK_TIMEOUT_SECS, NostrWsConnection, OkResponse, RelayMessage, WsClientError,
 };
 use nostr::{Event, PublicKey, Url};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, timeout, Instant},
 };
 use uuid::Uuid;
 
-const CAPACITY: usize = 64;
+/// The commands queued, the subscriptions open and the publishes awaiting an
+/// acknowledgement on one socket are each bounded by this.
+pub(crate) const CAPACITY: usize = 64;
 const MAX_SOCKETS: usize = 4096;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(PUBLISH_OK_TIMEOUT_SECS);
 const INBOX: usize = 1024; // the largest initial membership snapshot is 1000 events
@@ -28,6 +35,8 @@ pub(crate) struct SharedSockets(Arc<Mutex<HashMap<Key, Endpoint>>>);
 struct Endpoint {
     commands: mpsc::Sender<Command>,
     ready: watch::Receiver<bool>,
+    /// One permit for each publish queued or awaiting its acknowledgement.
+    slots: Arc<Semaphore>,
 }
 
 impl SharedSockets {
@@ -59,6 +68,7 @@ impl SharedSockets {
         let (inbox, messages) = mpsc::channel(INBOX);
         Ok(SharedSession {
             commands: endpoint.commands,
+            slots: endpoint.slots,
             inbox,
             messages,
             ids: HashMap::new(),
@@ -94,6 +104,7 @@ impl SharedSockets {
         Endpoint {
             commands,
             ready: state,
+            slots: Arc::new(Semaphore::new(CAPACITY)),
         }
     }
 }
@@ -101,6 +112,7 @@ impl SharedSockets {
 /// A caller's view of the shared socket. Dropping it closes its subscriptions.
 pub(crate) struct SharedSession {
     commands: mpsc::Sender<Command>,
+    slots: Arc<Semaphore>,
     inbox: mpsc::Sender<RelayMessage>,
     messages: mpsc::Receiver<RelayMessage>,
     ids: HashMap<String, String>,
@@ -118,8 +130,15 @@ enum Command {
         filters: Vec<Value>,
     },
     Close(String),
-    Publish(Box<Event>, oneshot::Sender<OkResponse>),
+    Publish(Box<Event>, Receipt),
     Sweep,
+}
+
+/// A publisher's claim on the relay's answer. Its slot is free again once the
+/// answer arrives, the publish is discarded or the socket closes.
+struct Receipt {
+    reply: oneshot::Sender<OkResponse>,
+    _slot: OwnedSemaphorePermit,
 }
 
 fn busy() -> WsClientError {
@@ -136,13 +155,24 @@ impl SharedSession {
             })
     }
 
+    /// Publish within the response timeout, which includes any wait for a slot.
     pub(super) async fn publish(&self, event: Event) -> Result<OkResponse, WsClientError> {
-        let (reply, result) = oneshot::channel();
-        self.queue(Command::Publish(Box::new(event), reply))?;
-        timeout(RESPONSE_TIMEOUT, result)
-            .await
-            .map_err(|_| WsClientError::Timeout)?
-            .map_err(|_| WsClientError::ConnectionClosed)
+        timeout(RESPONSE_TIMEOUT, async {
+            // A closing socket frees its slots, so no publisher waits on one for long.
+            let slot = self.slots.clone().acquire_owned().await;
+            let (reply, result) = oneshot::channel();
+            let receipt = Receipt {
+                reply,
+                _slot: slot.map_err(|_| WsClientError::ConnectionClosed)?,
+            };
+            self.commands
+                .send(Command::Publish(Box::new(event), receipt))
+                .await
+                .map_err(|_| WsClientError::ConnectionClosed)?;
+            result.await.map_err(|_| WsClientError::ConnectionClosed)
+        })
+        .await
+        .map_err(|_| WsClientError::Timeout)?
     }
 
     pub(super) fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
@@ -200,7 +230,7 @@ pub(super) async fn send(
 #[derive(Default)]
 struct Pending {
     routes: HashMap<String, Route>,
-    receipts: HashMap<String, (Instant, oneshot::Sender<OkResponse>)>,
+    receipts: HashMap<String, (Instant, Receipt)>,
 }
 
 impl Pending {
@@ -238,14 +268,13 @@ impl Pending {
             Command::Close(wire) if self.routes.remove(&wire).is_some() => {
                 send(connection, json!(["CLOSE", wire])).await
             }
-            Command::Publish(event, reply) if !reply.is_closed() => {
-                let id = event.id.to_hex();
-                if self.receipts.len() < CAPACITY && !self.receipts.contains_key(&id) {
-                    self.receipts
-                        .insert(id, (Instant::now() + RESPONSE_TIMEOUT, reply));
+            Command::Publish(event, receipt) if !receipt.reply.is_closed() => {
+                // The slots bound the receipts. A dropped receipt makes the
+                // outbox retry an ID that still awaits its previous answer.
+                if let Entry::Vacant(pending) = self.receipts.entry(event.id.to_hex()) {
+                    pending.insert((Instant::now() + RESPONSE_TIMEOUT, receipt));
                     send(connection, json!(["EVENT", event])).await?;
                 }
-                // A dropped reply makes the outbox retry an already pending ID or a full socket.
                 Ok(())
             }
             _ => Ok(()),
@@ -255,8 +284,8 @@ impl Pending {
     fn received(&mut self, mut message: RelayMessage) -> Result<(), WsClientError> {
         match &mut message {
             RelayMessage::Ok(ok) => {
-                if let Some((_, reply)) = self.receipts.remove(&ok.event_id) {
-                    let _ = reply.send(ok.clone());
+                if let Some((_, receipt)) = self.receipts.remove(&ok.event_id) {
+                    let _ = receipt.reply.send(ok.clone());
                 }
             }
             RelayMessage::Event {
