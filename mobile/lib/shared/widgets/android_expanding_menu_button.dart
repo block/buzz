@@ -246,7 +246,15 @@ class _CreateMenuRoute extends PopupRoute<int> {
                     ? anchor.right - width
                     : anchor.center.dx - width / 2))
             .clamp(
-              media.padding.left + Grid.xs,
+              // Controls in a tablet's sidebar sit nearer the edge than the
+              // usual gutter; the menu still lines up with them.
+              math.min(
+                media.padding.left + Grid.xs,
+                math.max(
+                  media.padding.left,
+                  expansionBounds?.left ?? double.infinity,
+                ),
+              ),
               media.size.width - media.padding.right - Grid.xs - width,
             )
             .toDouble();

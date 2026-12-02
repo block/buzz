@@ -87,6 +87,9 @@ class HomePage extends HookConsumerWidget {
         ? 375.0
         : null;
     final showWorkspaceNavigation = wide || conversations.selectedId == null;
+    // A phone's tab bar spans the window. Side by side, it belongs to the
+    // sidebar, so it never covers the conversation's composer.
+    final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
 
     final communitySurfaceProgress = useState(0.0);
     final recordingFocus = useState(false);
@@ -411,7 +414,7 @@ class HomePage extends HookConsumerWidget {
       body: Scaffold(
         resizeToAvoidBottomInset: false,
         extendBody: true,
-        bottomNavigationBar: strip == null && showWorkspaceNavigation
+        bottomNavigationBar: phoneNavigation
             ? Padding(
                 padding: EdgeInsets.only(bottom: bottom),
                 child: SizedBox(
@@ -444,14 +447,14 @@ class HomePage extends HookConsumerWidget {
                 padding: media.padding.copyWith(
                   bottom:
                       media.padding.bottom +
-                      (strip == null && showWorkspaceNavigation
+                      (phoneNavigation
                           ? mobileTabBarHeight + mobileTabBarBottomGap
                           : 0),
                 ),
                 viewPadding: media.viewPadding.copyWith(
                   bottom:
                       media.viewPadding.bottom +
-                      (strip == null && showWorkspaceNavigation
+                      (phoneNavigation
                           ? mobileTabBarHeight + mobileTabBarBottomGap
                           : 0),
                 ),
@@ -474,7 +477,7 @@ class HomePage extends HookConsumerWidget {
                           colorBlendMode: BlendMode.srcIn,
                           semanticLabel: 'Buzz',
                         ),
-                  list: wide && strip != null
+                  list: wide
                       ? Builder(
                           builder: (paneContext) {
                             final paneMedia = MediaQuery.of(paneContext);
@@ -522,8 +525,13 @@ class HomePage extends HookConsumerWidget {
                                   bottom: mobileTabBarBottom(paneContext),
                                   height: mobileTabBarHeight,
                                   child: _NativeControlsGate(
+                                    // Only iOS hides its native controls
+                                    // under a covering route; Android's
+                                    // New menu opens from this button.
                                     builder: (_, nativeControlsVisible) =>
-                                        nativeControlsVisible
+                                        defaultTargetPlatform !=
+                                                TargetPlatform.iOS ||
+                                            nativeControlsVisible
                                         ? Center(
                                             child: navigationBar(
                                               Axis.horizontal,
@@ -540,7 +548,7 @@ class HomePage extends HookConsumerWidget {
                 ),
               ),
             ),
-            if (strip == null && showWorkspaceNavigation)
+            if (phoneNavigation)
               Positioned(
                 left: 0,
                 right: 0,
