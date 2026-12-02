@@ -1000,3 +1000,168 @@ async fn accessory_cursors_markers_and_the_mention_feed_round_trip() {
     let unread = get("/buzz/v1/me/mentions?unread=true".into()).await;
     assert_eq!(ids(&unread), newest_first[1..]);
 }
+
+/// The intents a message names, and the NIP-RS carryover, over the wire: a
+/// mention read on its own and unread from a message, a carryover that flags
+/// a conversation the floor made read, and one in the same batch after a mark
+/// that changes nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_message_intents_and_the_carryover_round_trip() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
+    let state = Arc::new(state);
+    let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let actor = Keys::generate();
+    let other = Keys::generate();
+    let channel = state
+        .db
+        .create_channel(
+            Scope::Home(community),
+            "messages",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Open,
+            None,
+            &actor.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let base = nostr::Timestamp::now().as_secs() - 600;
+    let post = |text: &'static str, offset: u64, tagged: bool| {
+        let state = state.clone();
+        let mut tags = vec![Tag::parse(["h", &channel.to_string()]).unwrap()];
+        if tagged {
+            tags.push(Tag::public_key(actor.public_key()));
+        }
+        let event = EventBuilder::new(Kind::Custom(9), text)
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(base + offset))
+            .sign_with_keys(&other)
+            .unwrap();
+        async move {
+            state
+                .db
+                .insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            state
+                .db
+                .insert_mentions(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            event.id.to_hex()
+        }
+    };
+    let old = post("before the account", 1, false).await;
+    let get = |path: &'static str| {
+        let (state, host, auth) = (
+            state.clone(),
+            host.clone(),
+            proof(&actor, &host, path, "GET", None),
+        );
+        async move {
+            let (status, body) = request(state, &host, path, "GET", Some(&auth), b"").await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+    };
+    let write = |intents: Value| {
+        let state = state.clone();
+        let host = host.clone();
+        let path = "/buzz/v1/me/read-state";
+        let body = serde_json::to_vec(&json!({ "intents": intents })).unwrap();
+        let auth = proof(&actor, &host, path, "POST", Some(&body));
+        async move {
+            let (status, result) = request(state, &host, path, "POST", Some(&auth), &body).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            result
+        }
+    };
+    let unread_mentions = || async {
+        get("/buzz/v1/me/mentions?unread=true").await["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let target = json!({ "channel_id": channel });
+    let carry = json!({"type":"carry_unread","target":target});
+
+    // The account starts now: what came before is read by the floor.
+    let list = get("/buzz/v1/me/activity?kinds=channel").await;
+    assert_eq!(list["rows"][0]["unread"], false, "{list}");
+    assert!(unread_mentions().await.is_empty());
+
+    // The carryover flags it, and a retry is harmless. It names no message.
+    let result = write(json!([
+        carry,
+        carry,
+        {"type":"carry_unread","target":target,"message_id":old}
+    ]))
+    .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"},{"status":"invalid"}])
+    );
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    // A mark later in the same batch closes the carryover: the carry after
+    // it is applied and changes nothing, and the row returned is the one
+    // after all three.
+    let result = write(json!([
+        carry,
+        {"type":"mark_through","target":target,"message_id":old},
+        carry
+    ]))
+    .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"},{"status":"applied"}])
+    );
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["rows"][0]["unread"], false, "{result}");
+
+    // A mention, read with the conversation.
+    let ping = post("for you", 2, true).await;
+    let later = post("later", 3, false).await;
+    assert_eq!(unread_mentions().await, [ping.as_str()]);
+    let result = write(json!([
+        {"type":"mark_through","target":target,"message_id":later}
+    ]))
+    .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert!(unread_mentions().await.is_empty());
+    // Mark unread from the mention: the conversation and the mention are
+    // unread again.
+    let result = write(json!([
+        {"type":"mark_unread","target":target,"message_id":ping}
+    ]))
+    .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    assert_eq!(unread_mentions().await, [ping.as_str()]);
+    // Reading the mention on its own leaves the conversation unread.
+    let result = write(json!([
+        {"type":"mark_read","target":target,"message_id":ping}
+    ]))
+    .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    assert!(unread_mentions().await.is_empty());
+    // mark_read names a message.
+    let result = write(json!([{"type":"mark_read","target":target}])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+}
