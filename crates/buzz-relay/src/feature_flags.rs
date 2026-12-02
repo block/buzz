@@ -141,7 +141,7 @@ impl FeatureFlags {
     }
 
     /// A handle to the shared evaluator, for consumers that outlive a borrow
-    /// (the search service reads `search.backend` on every search).
+    /// (the search service reads `buzz.relay.search.backend` on every search).
     pub fn shared_evaluator(&self) -> Arc<dyn FlagEvaluator> {
         Arc::clone(&self.evaluator)
     }
