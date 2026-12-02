@@ -9680,6 +9680,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("publication boundary");
         // A stored channel message leaves an activity row behind.
+        crate::store::activity::set_writer_enabled(true);
         let head_channel = Uuid::new_v4();
         let message = |text: &str| {
             nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
