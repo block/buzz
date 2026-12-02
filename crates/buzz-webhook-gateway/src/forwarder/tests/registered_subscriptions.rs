@@ -61,6 +61,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
     };
     let fanout = Fanout {
         store: store.clone(),
+        subscriptions: subscriptions.clone(),
         concurrency: 1,
         retry_max_age: Duration::hours(1),
         now: one_second_later,
@@ -79,7 +80,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
     };
 
     store.insert_delivery(item("person")).await.unwrap();
-    fanout.run_once(&subscriptions).await.unwrap();
+    fanout.run_once().await.unwrap();
     let claim = || store.claim_due_messages(one_second_later(), Duration::minutes(1), 1);
     let message = claim().await.unwrap().pop().unwrap();
     assert!(matches!(
@@ -114,7 +115,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
     }
 
     store.insert_delivery(item("journal")).await.unwrap();
-    fanout.run_once(&subscriptions).await.unwrap();
+    fanout.run_once().await.unwrap();
     let previous = claim().await.unwrap().pop().unwrap();
     let now = one_second_later() + Duration::minutes(2);
     let current = store
@@ -187,7 +188,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
             ApplyOutcome::BindingConflict
         );
         store.insert_delivery(item("channel")).await.unwrap();
-        fanout.run_once(&subscriptions).await.unwrap();
+        fanout.run_once().await.unwrap();
         let message = claim().await.unwrap().pop().unwrap();
         assert_eq!(message.required_author, Some(agent.public_key()));
         let outcome = sender.attempt(&message).await;

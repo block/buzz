@@ -21,9 +21,7 @@ impl OutboxStore for PostgresStore {
     ) -> Result<FanoutCommit, StoreError> {
         let mut tx = self.pool.begin().await?;
         let (state, error, messages, author) = match outcome {
-            FanoutOutcome::FannedFromRelay { messages } => {
-                (DeliveryState::Accepted, None, messages, None)
-            }
+            FanoutOutcome::Fanned { messages } => (DeliveryState::Accepted, None, messages, None),
             FanoutOutcome::Directed { message, author } => (
                 DeliveryState::Accepted,
                 None,
@@ -418,11 +416,12 @@ mod postgres_tests {
         }
         let fanout = Fanout {
             store: store.clone(),
+            subscriptions: subscriptions.clone(),
             concurrency: 64,
             retry_max_age: Duration::hours(1),
             now: Utc::now,
         };
-        while fanout.run_once(&subscriptions).await.unwrap() > 0 {}
+        while fanout.run_once().await.unwrap() > 0 {}
         let key = |delivery_id: &str, subscription_id| MessageKey {
             integration_id,
             delivery_id: delivery_id.to_owned(),
@@ -520,7 +519,7 @@ mod postgres_tests {
             .await
             .unwrap()
             .remove(0);
-        let fanned = || FanoutOutcome::FannedFromRelay {
+        let fanned = || FanoutOutcome::Fanned {
             messages: vec![crate::store::NewMessage {
                 group: None,
                 subscription_id: all,

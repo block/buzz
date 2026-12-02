@@ -170,7 +170,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
             integration_id,
             "early",
             2,
-            FanoutOutcome::FannedFromRelay { messages: vec![] },
+            FanoutOutcome::Fanned { messages: vec![] },
             at(92),
         )
         .await
@@ -335,7 +335,7 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
         (claim.attempts, FanoutCommit::Settled, "current"),
         (claim.attempts, FanoutCommit::Lost, "settled once"),
     ] {
-        let outcome = FanoutOutcome::FannedFromRelay {
+        let outcome = FanoutOutcome::Fanned {
             messages: messages.clone(),
         };
         assert_eq!(
