@@ -11,7 +11,11 @@ use super::{
     model::{FILL_SCAN, HORIZON_SECONDS, PREVIEW_CHARS},
     writer::{channel_merge_sql, not_future, thread_merge_sql},
 };
-use crate::{observability, store::personal_read::ELIGIBLE_KINDS, Db, Result};
+use crate::{
+    observability,
+    store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
+    Db, Result,
+};
 
 /// Rows rebuilt per transaction.
 const FILL_BATCH: usize = 64;
@@ -165,11 +169,12 @@ pub(super) async fn wanting(
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                AND c.deleted_at IS NULL
+                AND c.deleted_at IS NULL AND {legacy}
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
             ORDER BY c.id LIMIT $4"#,
         wanting = channel_wanting(),
+        legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
@@ -190,7 +195,7 @@ pub(super) async fn wanting(
                 JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
                 JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
-                    AND c.deleted_at IS NULL
+                    AND c.deleted_at IS NULL AND {legacy}
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
                     AND (f.state <> 'default' OR f.marked_unread
                         OR f.engaged_at >= clock_timestamp() - make_interval(secs => $5))
@@ -202,6 +207,7 @@ pub(super) async fn wanting(
                 ELSE false END
             ORDER BY f.channel_id, f.root_id LIMIT $4"#,
         wanting = thread_wanting("f.root_id", "f.channel_id"),
+        legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())

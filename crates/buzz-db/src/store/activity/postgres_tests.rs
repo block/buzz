@@ -771,6 +771,58 @@ async fn activity_since_returns_changes_and_removals() {
     let marker = page.marker.expect("marker");
     age().await;
     assert!(f.read(&since(marker)).await.totals.is_none());
+    // A tag in a private channel I'm not in changes no total of mine, so
+    // nothing is counted again.
+    let closed =
+        f.db.create_channel(
+            crate::Scope::Home(f.community),
+            &format!("closed-{}", Uuid::new_v4().simple()),
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &f.other.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    let aside = f.event(&f.other, 9, "not for you", 55, vec![f.tag_me()]);
+    f.store(&aside, closed, None).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.rows.is_empty() && page.removed.is_empty());
+    assert!(page.totals.is_none(), "a tag outside my channels");
+    // Nor does a reply, or a tag, in a channel of a type the list leaves out.
+    let system =
+        f.db.create_channel(
+            crate::Scope::Home(f.community),
+            &format!("system-{}", Uuid::new_v4().simple()),
+            ChannelType::System,
+            ChannelVisibility::Private,
+            None,
+            &f.other.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, sync_modified_at) \
+         VALUES ($1, $2, $3, now() - interval '1 hour')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(system)
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("join system channel");
+    let question = f.event(&f.me, 9, "for the system", 56, vec![]);
+    f.store(&question, system, None).await;
+    let aside = f.event(&f.other, 9, "noted", 57, vec![f.tag_me()]);
+    f.store(&aside, system, Some((&question, false))).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.rows.is_empty() && page.removed.is_empty());
+    assert!(page.totals.is_none(), "a tag in an unlisted channel type");
+    age().await;
     // Marking the channel read reads the mention; the channel's row reports
     // it and the totals follow.
     assert_eq!(f.mark_through(None, &ping).await, IntentOutcome::Applied);
@@ -863,6 +915,28 @@ async fn activity_since_returns_changes_and_removals() {
     let mut expected = vec![f.channel.to_string(), root.id.to_hex()];
     expected.sort();
     assert_eq!(ids, expected);
+    let marker = page.marker.expect("marker");
+
+    // Deleting a channel removes its row for its members only: I left
+    // `quiet` long ago and was told then.
+    age().await;
+    sqlx::query(
+        "UPDATE channels SET deleted_at = clock_timestamp() \
+         WHERE community_id = $1 AND id = ANY($2)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(vec![quiet, joined])
+    .execute(&f.pool)
+    .await
+    .expect("delete channels");
+    let page = f.read(&since(marker)).await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Channel,
+            id: joined.to_string()
+        }]
+    );
     let marker = page.marker.expect("marker");
 
     // A marker past the horizon, or from another counter, starts over.
