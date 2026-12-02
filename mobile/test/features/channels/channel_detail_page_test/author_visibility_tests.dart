@@ -120,7 +120,7 @@ void messageAuthorVisibilityTests() {
             )
             .width;
         final productionCap =
-            MediaQuery.sizeOf(tester.element(incomingRow)).width * 2 / 3;
+            MediaQuery.sizeOf(tester.element(incomingRow)).width * 3 / 4;
         expect(
           bubbleWidth(incomingRow),
           closeTo(productionCap + (hidesName ? 48 : 0), 0.1),

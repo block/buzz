@@ -3,7 +3,7 @@
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
-`search.backend` flag says otherwise.
+`buzz.relay.search.backend` flag says otherwise.
 
 | Variable | Meaning |
 | --- | --- |
@@ -118,7 +118,7 @@ Use the `buzz-admin` of the relay release that should write the new index:
 it names the new index with its own mapping version, and a relay of another
 version refuses to write it.
 
-1. Set `search.backend` to `0` (or `1`). Searches read the new index as soon
+1. Set `buzz.relay.search.backend` to `0` (or `1`). Searches read the new index as soon
    as it is recorded, and it is empty until its backfill completes.
 2. Find the active generation: `buzz-admin search-index list`.
 3. Record its replacement: `buzz-admin search-index replace --active <N>`.
@@ -127,7 +127,7 @@ version refuses to write it.
    The indexer lease holder creates the new index, waits 30 seconds, and
    backfills every community into it.
 4. Wait until `buzz_search_backfill_remaining_communities` is `0` and active
-   `search_outbox` rows have emptied, then set `search.backend` back.
+   `search_outbox` rows have emptied, then set `buzz.relay.search.backend` back.
 5. Retire the old generation: `buzz-admin search-index retire --generation
    <N>`. It deletes that index and marks the generation `retired` only once
    the cluster answers that the index is gone; if it still answers, run the
@@ -193,12 +193,12 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
 | `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has another mapping version, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
-| `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `search.backend` to `0` and turn indexing off until that is fixed. |
+| `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. |
-| `buzz_search_backend_flag_invalid_total` | It is not zero: `search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+| `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
 which has a series only for a community with parked rows (one whose rows
@@ -232,7 +232,7 @@ message is edited or deleted), the relay indexes the row on its own and
 
 ## Choosing the search backend
 
-The integer flag `search.backend` holds one value for the whole relay, so a
+The integer flag `buzz.relay.search.backend` holds one value for the whole relay, so a
 relay never serves some communities from one backend and some from the
 other:
 
@@ -247,7 +247,7 @@ Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkl
 provider is read at startup, so a change there takes a restart:
 
 ```sh
-BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_SEARCH_BACKEND=1 just relay
+BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=1 just relay
 ```
 
 Searches that name a kind other than a message kind (people search) or no
@@ -276,7 +276,7 @@ relay never writes into or searches an index of another version: while the
 active generation has another version, every indexing pass fails, searches
 through OpenSearch fail, and the outbox grows. To move to a new version:
 
-1. Set `search.backend` to `0`.
+1. Set `buzz.relay.search.backend` to `0`.
 2. Upgrade every relay. While it holds the indexer lease, a relay still on
    the old version refuses to write the new generation and reports it
    unavailable.

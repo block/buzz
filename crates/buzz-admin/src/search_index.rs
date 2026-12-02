@@ -17,7 +17,7 @@ pub enum SearchIndexCommand {
     /// active one; the current one becomes `retiring`. The indexer lease
     /// holder creates the new index and backfills every community into it.
     /// Searches read the new index at once, so serve them from Postgres
-    /// (`search.backend` 0 or 1) until the backfill completes.
+    /// (`buzz.relay.search.backend` 0 or 1) until the backfill completes.
     Replace {
         /// The generation active now. The command refuses if another one
         /// is, so running it twice replaces once.

@@ -5,7 +5,7 @@
 //! [`SearchService`] answers from one of two backends: Postgres full-text
 //! search, described below, or the [`opensearch`] index, which
 //! [`indexer::Indexer`] keeps in sync from the `search_outbox` queue. With
-//! OpenSearch configured, the `search.backend` flag picks for the whole relay
+//! OpenSearch configured, the `buzz.relay.search.backend` flag picks for the whole relay
 //! between them, or runs OpenSearch as a shadow of Postgres ([`backend`]).
 //!
 //! ## Postgres full-text search

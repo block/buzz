@@ -2818,7 +2818,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     active.delete().await.expect("delete index");
 }
 
-/// `search.backend` fixed at one value, for every relay.
+/// `buzz.relay.search.backend` fixed at one value, for every relay.
 struct BackendFlag(i64);
 
 impl buzz_feature_flags::FlagEvaluator for BackendFlag {
@@ -2839,7 +2839,7 @@ impl buzz_feature_flags::FlagEvaluator for BackendFlag {
     }
 }
 
-/// With the registry unreachable, searches at `search.backend` 0 and 1
+/// With the registry unreachable, searches at `buzz.relay.search.backend` 0 and 1
 /// (shadow) are still served by Postgres; only 2, which serves from
 /// OpenSearch, fails.
 #[tokio::test]
@@ -2868,7 +2868,7 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
         assert_eq!(
             find(&service(value), community, "registryword").await,
             vec![*stored.id.as_bytes()],
-            "search.backend {value}"
+            "buzz.relay.search.backend {value}"
         );
     }
     search(&service(2), community, "registryword")
