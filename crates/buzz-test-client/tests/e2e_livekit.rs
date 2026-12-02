@@ -725,11 +725,13 @@ async fn participant(room: &str, identity: &str) -> Option<Value> {
         .cloned()
 }
 
+/// The seat's effective deadline: a side seat also carries its agent's lease.
 fn seat_deadline(p: &Value) -> i64 {
-    p["attributes"]["buzz.deadline"]
-        .as_str()
-        .unwrap()
-        .parse()
+    ["buzz.deadline", "buzz.agent.deadline"]
+        .iter()
+        .filter_map(|key| p["attributes"][key].as_str())
+        .map(|raw| raw.parse::<i64>().unwrap())
+        .min()
         .unwrap()
 }
 

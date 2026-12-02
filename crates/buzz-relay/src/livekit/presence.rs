@@ -8,14 +8,24 @@ use crate::{api::relay_members, state::AppState};
 
 pub(super) struct Seat {
     pub party: Party,
+    /// The holder's own lease, `buzz.deadline`.
     pub deadline: u64,
+    /// A side seat's agent lease, `buzz.agent.deadline`; a main seat's own.
+    pub agent_deadline: u64,
     pub parent: Uuid,
 }
 
+/// Each admission writes only its own lease on a seat, so no renewal reads
+/// another's. A seat lasts until the earlier of the two.
 pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64) -> Option<Seat> {
     let (key, admission) = parse_identity(&info.identity)?;
-    let deadline = info.attributes.get("buzz.deadline")?.parse::<u64>().ok()?;
-    if deadline <= now || info.attributes.get("buzz.deadline")? != &deadline.to_string() {
+    let parse = |raw: &String| raw.parse::<u64>().ok().filter(|d| d.to_string() == *raw);
+    let deadline = parse(info.attributes.get("buzz.deadline")?)?;
+    let agent_deadline = match info.attributes.get("buzz.agent.deadline") {
+        Some(raw) => parse(raw)?,
+        None => deadline,
+    };
+    if deadline.min(agent_deadline) <= now {
         return None;
     }
     let parent_raw = info.attributes.get("buzz.parent")?;
@@ -42,6 +52,7 @@ pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64) -> Option<
             authorized: false,
         },
         deadline,
+        agent_deadline,
         parent,
     })
 }
@@ -237,7 +248,7 @@ async fn check(
         _ => ControlError::Unavailable,
     })?;
     drop(tx);
-    if seat.deadline > chrono::Utc::now().timestamp() as u64 {
+    if seat.deadline.min(seat.agent_deadline) > chrono::Utc::now().timestamp() as u64 {
         Ok(())
     } else {
         Err(ControlError::Denied)
@@ -349,6 +360,15 @@ mod tests {
         assert!(seat(&info, 3, 101).is_none());
         info.attributes
             .insert("buzz.deadline".into(), "0100".into());
+        assert!(seat(&info, 3, 99).is_none());
+        info.attributes.insert("buzz.deadline".into(), "200".into());
+        info.attributes
+            .insert("buzz.agent.deadline".into(), "100".into());
+        assert!(seat(&info, 3, 99)
+            .is_some_and(|seat| (seat.deadline, seat.agent_deadline) == (200, 100)));
+        assert!(seat(&info, 3, 100).is_none());
+        info.attributes
+            .insert("buzz.agent.deadline".into(), "0100".into());
         assert!(seat(&info, 3, 99).is_none());
     }
 }

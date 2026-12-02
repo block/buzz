@@ -10,7 +10,8 @@ pub(super) struct Update {
     pub room: String,
     pub identity: String,
     pub deadline: u64,
-    pub fi: String,
+    /// The caller's own attributes on this seat, never another admission's.
+    pub attributes: HashMap<String, String>,
     pub decision: buzz_conformance::livekit::Decision,
     pub seat: buzz_conformance::livekit::Wire,
 }
@@ -47,7 +48,6 @@ impl Control {
             .await
             .map_err(|_| ControlError::Unavailable)?;
         let mut mains = HashMap::<(String, String), Seat>::new();
-        let mut proofs = HashMap::new();
         for info in &infos {
             let Some(candidate) = super::presence::seat(info, community, decided_at) else {
                 continue;
@@ -62,10 +62,6 @@ impl Control {
             self.renewal_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(seat) = main_seat(state, community, huddle.as_u128(), info).await? {
-                proofs.insert(
-                    info.identity.clone(),
-                    info.attributes.get("buzz.fi").cloned().unwrap_or_default(),
-                );
                 mains.insert((main.clone(), info.identity.clone()), seat);
             }
         }
@@ -89,7 +85,14 @@ impl Control {
             },
         );
         let old_deadline = holder.deadline;
-        let new_fi = attributes.get("buzz.fi").cloned().unwrap_or_default();
+        // LiveKit removes attributes whose update value is empty.
+        let own_attributes = HashMap::from([
+            ("buzz.deadline".to_string(), deadline.to_string()),
+            (
+                "buzz.fi".to_string(),
+                attributes.get("buzz.fi").cloned().unwrap_or_default(),
+            ),
+        ]);
         let mut sides = Vec::new();
         for seat in mains.values().filter(|seat| {
             seat.party.owner.is_some()
@@ -119,29 +122,20 @@ impl Control {
                 else {
                     continue;
                 };
-                let holder = &mains[&(main.clone(), info.identity.clone())];
-                let agent = &mains[&(main.clone(), agent_id.clone())];
-                let holder_deadline = if info.identity == own {
-                    deadline
-                } else {
-                    holder.deadline
-                };
-                let agent_deadline = if agent_id == own {
-                    deadline
-                } else {
-                    agent.deadline
-                };
+                let mut written = HashMap::new();
+                if info.identity == own {
+                    written.extend(own_attributes.clone());
+                }
+                if agent_id == own {
+                    written.insert("buzz.agent.deadline".into(), deadline.to_string());
+                }
                 sides.push(Update {
                     room: room.clone(),
                     identity: info.identity.clone(),
-                    deadline: holder_deadline.min(agent_deadline),
+                    deadline,
+                    attributes: written,
                     decision: super::trace::decision(&judged, &judged_room),
                     seat: super::trace::wire(info.permission.as_ref().ok_or(ControlError::Denied)?),
-                    fi: if info.identity == own {
-                        new_fi.clone()
-                    } else {
-                        proofs[&info.identity].clone()
-                    },
                 });
             }
         }
@@ -152,7 +146,7 @@ impl Control {
                 room: main,
                 identity: own,
                 deadline,
-                fi: new_fi,
+                attributes: own_attributes,
                 decision: main_decision,
                 seat: main_wire,
             },
@@ -196,11 +190,7 @@ impl Control {
                 &update.room,
                 &update.identity,
                 UpdateParticipantOptions {
-                    // LiveKit removes attributes whose update value is empty.
-                    attributes: HashMap::from([
-                        ("buzz.deadline".into(), update.deadline.to_string()),
-                        ("buzz.fi".into(), update.fi.clone()),
-                    ]),
+                    attributes: update.attributes.clone(),
                     ..Default::default()
                 },
             )

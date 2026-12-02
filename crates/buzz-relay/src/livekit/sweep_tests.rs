@@ -585,6 +585,25 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .insert(side_name.clone(), vec![owner_side.clone(), expired_side]);
     assert!(mock.control.sweep(&state).await.is_err());
     let expired_removals = removals(&mock);
+    // The owner renewed alone, then the main room became unreadable: the
+    // owner's side seat still carries the agent's lease, which has passed.
+    let mut owner_renewed_alone = owner_side.clone();
+    owner_renewed_alone
+        .attributes
+        .insert("buzz.deadline".into(), (deadline + 60).to_string());
+    owner_renewed_alone
+        .attributes
+        .insert("buzz.agent.deadline".into(), "1".into());
+    mock.rooms.lock().unwrap().insert(
+        side_name.clone(),
+        vec![owner_renewed_alone, agent_side.clone()],
+    );
+    assert!(mock.control.sweep(&state).await.is_err());
+    assert_eq!(
+        removals(&mock),
+        vec![(side_name.clone(), owner_side.identity.clone())],
+        "an unreadable main must not keep a side seat past its agent's lease"
+    );
     assert_eq!(
         (deletion_result.is_ok(), deleted_removals, expired_removals),
         (true, deleted_expected, vec![(side_name.clone(), agent_side.identity.clone())]),

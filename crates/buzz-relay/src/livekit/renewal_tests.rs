@@ -35,7 +35,14 @@ fn take_updates(
             (
                 update.room.clone(),
                 update.identity.clone(),
-                update.attributes["buzz.deadline"].parse::<u64>().unwrap(),
+                // An agent renewal writes only the agent lease on its owner's seat.
+                update
+                    .attributes
+                    .get("buzz.deadline")
+                    .or(update.attributes.get("buzz.agent.deadline"))
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap(),
             )
         })
         .collect();
@@ -167,12 +174,9 @@ pub(super) async fn router_renewal(
         3,
         "owner renewal must include both side seats"
     );
-    assert_eq!(snapshot.updates[0].2, snapshot.decided_at + 20);
-    for (_, _, deadline) in &snapshot.updates[1..] {
-        assert_eq!(
-            *deadline,
-            mains[1].attributes["buzz.deadline"].parse::<u64>().unwrap()
-        );
+    // Each seat gets the caller's own deadline; the agent's stays its own.
+    for (_, _, deadline) in &snapshot.updates {
+        assert_eq!(*deadline, snapshot.decided_at + 20);
     }
     assert!(mock.updates.lock().unwrap().is_empty());
     {
@@ -200,12 +204,12 @@ pub(super) async fn router_renewal(
         assert!(update.permission.is_none());
     }
     assert_eq!(sent.len(), 3);
-    let holder_proof = format!("issuer-a {}", snapshot.decided_at);
     {
         let mut rooms = mock.rooms.lock().unwrap();
-        rooms.get_mut(&sent[0].room).unwrap()[0]
-            .attributes
-            .insert("buzz.fi".into(), holder_proof.clone());
+        rooms.get_mut(&sent[0].room).unwrap()[0].attributes.insert(
+            "buzz.fi".into(),
+            format!("issuer-a {}", snapshot.decided_at),
+        );
         for grant in grants {
             rooms.get_mut(grant["room"].as_str().unwrap()).unwrap()[0]
                 .attributes
@@ -228,12 +232,17 @@ pub(super) async fn router_renewal(
     assert_eq!(sent[0].identity, mains[1].identity);
     assert_eq!(sent[1].identity, mains[0].identity);
     assert_eq!(
-        sent[1].attributes["buzz.deadline"],
-        snapshot.updates[0].2.to_string()
+        sent[1].attributes,
+        std::collections::HashMap::from([(
+            "buzz.agent.deadline".to_string(),
+            response["deadline"].to_string()
+        )]),
+        "an agent renewal writes only its own deadline on the owner's seat"
     );
     assert_eq!(
-        sent[1].attributes["buzz.fi"], holder_proof,
-        "dependent seat must use holder-main proof, not trigger or stale side proof"
+        mock.rooms.lock().unwrap()[&sent[1].room][0].attributes["buzz.fi"],
+        format!("issuer-b {}", snapshot.decided_at),
+        "the owner's proof on its side seat is the owner's to write"
     );
     assert_eq!(sent[0].attributes["buzz.fi"], "");
     // The agent may renew itself while a dependent has lost authority. Neither
@@ -297,7 +306,8 @@ pub(super) async fn router_renewal(
     mock.fail_updates.lock().unwrap().clear();
     take_updates(mock, &mut trace_cursor);
     let side_key = (sent[1].room.clone(), sent[1].identity.clone());
-    let previous = mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.deadline"].clone();
+    let previous =
+        mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.agent.deadline"].clone();
     mock.fail_updates.lock().unwrap().insert(side_key.clone());
     let signed = proof(agent, host, path, &body);
     assert_eq!(
@@ -307,7 +317,7 @@ pub(super) async fn router_renewal(
         StatusCode::OK
     );
     assert_eq!(
-        mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.deadline"],
+        mock.rooms.lock().unwrap()[&side_key.0][0].attributes["buzz.agent.deadline"],
         previous
     );
     assert_eq!(mock.updates.lock().unwrap().len(), 2);
@@ -337,6 +347,56 @@ pub(super) async fn router_renewal(
     mock.rooms.lock().unwrap().insert(side_key.0.clone(), side);
     mock.fail_rooms
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    // Owner and agent renew concurrently: each decides before the other's
+    // main write lands. The owner's side seat must then stay valid until both
+    // new deadlines, not fall back to the older one (soak run, 2026-12-02).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let agent_old = mock.rooms.lock().unwrap()[&sent[0].room][1].attributes["buzz.deadline"]
+        .parse::<u64>()
+        .unwrap();
+    let (barrier, arrived) = RenewalBarrier::arm();
+    *mock.control.renewal_barrier.lock().unwrap() = Some(barrier.clone());
+    let owner_body = serde_json::to_vec(&json!({"op":"renew","admission":admission})).unwrap();
+    let owner_signed = proof(owner, host, path, &owner_body);
+    let (request_state, request_host, request_path) =
+        (state.clone(), host.to_string(), path.to_string());
+    let owner_renew = tokio::spawn(async move {
+        request_with_tag(
+            request_state,
+            &request_host,
+            &request_path,
+            &owner_signed,
+            &owner_body,
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let signed = proof(agent, host, path, &body);
+    let (status, agent_response) =
+        request_with_tag(state.clone(), host, path, &signed, &body, Some(&tag)).await;
+    assert_eq!(status, StatusCode::OK, "{agent_response:?}");
+    barrier.release.notify_one();
+    let (status, owner_response) = owner_renew.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{owner_response:?}");
+    take_updates(mock, &mut trace_cursor);
+    let both = owner_response["deadline"]
+        .as_u64()
+        .unwrap()
+        .min(agent_response["deadline"].as_u64().unwrap());
+    assert!(agent_old < both, "renewals landed in the same second");
+    let owner_side = mock.rooms.lock().unwrap()[&side_key.0]
+        .iter()
+        .find(|info| info.identity == side_key.1)
+        .unwrap()
+        .clone();
+    assert!(
+        super::presence::seat(&owner_side, 0, agent_old).is_some(),
+        "concurrent renewals left the owner's side seat at the agent's old deadline {agent_old}, not {both}"
+    );
     mock.rooms.lock().unwrap().get_mut(&sent[0].room).unwrap()[1]
         .attributes
         .insert("buzz.deadline".into(), "1".into());

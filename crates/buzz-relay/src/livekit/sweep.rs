@@ -157,7 +157,7 @@ impl Control {
                         let agent_invalid = !unknown(&agent)
                             && !mains
                                 .get(&agent)
-                                .is_some_and(|agent| seat.deadline <= agent.deadline);
+                                .is_some_and(|agent| seat.agent_deadline <= agent.deadline);
                         holder_invalid || agent_invalid
                     });
                     if !invalid && (unknown(&holder) || unknown(&agent)) {
@@ -240,7 +240,8 @@ impl Control {
         let now = chrono::Utc::now().timestamp() as u64;
         if holder.deadline <= now
             || agent.deadline <= now
-            || seat.deadline > holder.deadline.min(agent.deadline)
+            || seat.deadline > holder.deadline
+            || seat.agent_deadline > agent.deadline
             || seat.party.owner != holder.party.owner
             || seat.parent != holder.parent
         {

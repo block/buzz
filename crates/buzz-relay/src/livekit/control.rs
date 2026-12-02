@@ -223,6 +223,13 @@ fn mint(
     if deadline <= now || deadline > now.saturating_add(config.lease.as_secs()) {
         return Err(ControlError::Denied);
     }
+    // A side seat also carries its agent's deadline, which only the agent's
+    // renewals move (presence::seat).
+    if matches!(room, Room::Side { .. }) {
+        attributes.insert("buzz.agent.deadline".into(), deadline.to_string());
+    } else {
+        attributes.remove("buzz.agent.deadline");
+    }
     let name = match room {
         Room::Main { community, huddle } => Name::Main {
             community: *community,
@@ -435,6 +442,12 @@ mod tests {
             .claims;
             assert_eq!(claims["sub"], response.identity);
             assert_eq!(claims["exp"], now + 120);
+            let deadline = (now + 120).to_string();
+            assert_eq!(claims["attributes"]["buzz.deadline"], deadline);
+            assert_eq!(
+                claims["attributes"].get("buzz.agent.deadline"),
+                matches!(room, Room::Side { .. }).then_some(&serde_json::json!(deadline))
+            );
             assert_eq!(claims["nbf"], now);
             let video = &claims["video"];
             assert_eq!(video["room"], response.room);

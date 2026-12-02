@@ -70,9 +70,12 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
 `exp` = `deadline`, and attributes the client cannot change:
 
 - `buzz.deadline`: Unix seconds, now + 120 s at mint. The admission ends here
-  unless renewed. A side seat's deadline is the earlier of its two
-  admissions' (the agent's and the seat holder's), so a side seat never
-  outlives either one.
+  unless renewed.
+- `buzz.agent.deadline`: side seats only, the agent admission's deadline.
+  Each admission writes only its own deadline, so a side seat ends at the
+  earlier of the two and never outlives either one. A single shared
+  deadline would need each renewal to read the other's, and two concurrent
+  renewals would then each write the other's old value.
 - `buzz.owner`: agent seats only, the owner pubkey from verified FI delegation
   or the verified NIP-OA tag; this also binds side-room seats.
 - `buzz.parent`: the lifecycle parent validated at admission (the huddle's
@@ -130,8 +133,9 @@ included dependent must pass `main_seat` and `side_decision` during that decisio
 The plan freezes this set; application does not rediscover or add dependents.
 A seat invalidated after the decision can receive that already-decided update,
 but a new decision cannot include it while it remains invalid.
-Each seat's deadline is the minimum over its exact dependencies' current
-deadlines, capped by `VerifiedAssertion::authority_deadlines()`. An admission
+Each renewal writes the caller's own new deadline, capped by
+`VerifiedAssertion::authority_deadlines()`: `buzz.deadline` on the caller's
+seats, and `buzz.agent.deadline` on the seats in an agent's side room. An admission
 whose deadline has passed is not renewable; the client joins again. Each seat
 is a separate RPC, and a partial failure only leaves a seat at its older,
 shorter deadline, which is safe; the response reports the admission's own

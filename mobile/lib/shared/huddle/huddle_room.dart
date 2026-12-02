@@ -86,7 +86,7 @@ final class LiveKitHuddleRoom implements HuddleRoom {
       ..on<lk.ParticipantAttributesChanged>((event) {
         if (_publishOnly &&
             event.participant == _room.localParticipant &&
-            event.attributes.containsKey(_deadlineAttribute)) {
+            _deadlineAttributes.any(event.attributes.containsKey)) {
           _changes.add(HuddleRoomChange.deadline);
         }
       })
@@ -97,7 +97,8 @@ final class LiveKitHuddleRoom implements HuddleRoom {
       });
   }
 
-  static const _deadlineAttribute = 'buzz.deadline';
+  // A side seat also carries its agent's lease; the seat ends at the earlier.
+  static const _deadlineAttributes = ['buzz.deadline', 'buzz.agent.deadline'];
 
   final bool _publishOnly;
   final lk.Room _room;
@@ -131,8 +132,15 @@ final class LiveKitHuddleRoom implements HuddleRoom {
 
   @override
   DateTime? get admissionDeadline {
-    final value = _room.localParticipant?.attributes[_deadlineAttribute];
-    final seconds = value == null ? null : int.tryParse(value);
+    final attributes = _room.localParticipant?.attributes ?? const {};
+    int? seconds;
+    for (final key in _deadlineAttributes) {
+      final value = attributes[key];
+      if (value == null) continue;
+      final parsed = int.tryParse(value);
+      if (parsed == null) return null;
+      if (seconds == null || parsed < seconds) seconds = parsed;
+    }
     return seconds == null ? null : huddleDeadline(seconds);
   }
 
