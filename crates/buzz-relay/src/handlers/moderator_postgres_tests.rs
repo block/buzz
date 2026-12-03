@@ -620,6 +620,11 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list() {
+    assert_removal_orders_channel_row_before_membership_list(false).await;
+    assert_removal_orders_channel_row_before_membership_list(true).await;
+}
+
+async fn assert_removal_orders_channel_row_before_membership_list(archived: bool) {
     let state = state().await;
     let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
     let home = Community::new(
@@ -631,24 +636,26 @@ async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list(
     .await;
     home.appoint_moderator(&state, &moderator).await;
     let message = home.post(&state, &member).await.expect("member posts");
-    sqlx::query("UPDATE channels SET ttl_seconds = 3600 WHERE community_id = $1 AND id = $2")
+    edit_channel(
+        &state,
+        &home.tenant,
+        &owner,
+        home.channel,
+        &[&["ttl", "3600"]],
+    )
+    .await
+    .expect("set a one-hour expiry");
+    let mut target = state.db.pool().begin().await.expect("begin target write");
+    let writer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *target)
+        .await
+        .expect("target writer backend");
+    sqlx::query("SELECT 1 FROM events WHERE community_id = $1 AND id = $2 FOR UPDATE")
         .bind(home.tenant.community().as_uuid())
-        .bind(home.channel)
-        .execute(state.db.pool())
+        .bind(message.id.as_bytes().as_slice())
+        .execute(&mut *target)
         .await
-        .expect("make the channel ephemeral");
-
-    let mut settings = state.db.pool().begin().await.expect("begin settings edit");
-    let editor: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *settings)
-        .await
-        .expect("settings backend");
-    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE")
-        .bind(home.tenant.community().as_uuid())
-        .bind(home.channel)
-        .execute(&mut *settings)
-        .await
-        .expect("hold the channel row");
+        .expect("hold the target until the removal passes admission");
 
     let removal = tokio::spawn({
         let (state, home, moderator, message) = (
@@ -666,13 +673,14 @@ async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list(
             home.remove(&state, &moderator, &message).await
         }
     });
-    let blocked = async {
+    let pool = state.db.pool();
+    let blocked = |blocker| async move {
         loop {
             let waits: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
             )
-            .bind(editor)
-            .fetch_one(state.db.pool())
+            .bind(blocker)
+            .fetch_one(pool)
             .await
             .expect("read lock waits");
             if waits > 0 {
@@ -681,7 +689,30 @@ async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list(
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked(writer))
+        .await
+        .expect("the admitted removal waits on its target");
+    if archived {
+        state
+            .db
+            .archive_channel(home.tenant.community(), home.channel)
+            .await
+            .expect("archive the expiring channel after admission");
+    }
+
+    let mut settings = state.db.pool().begin().await.expect("begin settings edit");
+    let editor: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *settings)
+        .await
+        .expect("settings backend");
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE")
+        .bind(home.tenant.community().as_uuid())
+        .bind(home.channel)
+        .execute(&mut *settings)
+        .await
+        .expect("hold the channel row");
+    target.commit().await.expect("release the target");
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked(editor))
         .await
         .expect("the removal waits on the settings edit's channel row");
 
