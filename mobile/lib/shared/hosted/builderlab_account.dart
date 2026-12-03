@@ -102,7 +102,9 @@ class BuilderlabAccountClient {
 
   /// Remote-agent registry routes, shared with desktop.
   /// Safe request diagnostics: no headers, credentials, bodies or user data.
-  ({String path, int status})? lastRejectedRequest;
+  /// [reason] is the server's error code for a conflict (409), when its body
+  /// could be read.
+  ({String path, int status, String? reason})? lastRejectedRequest;
 
   /// Why the last request failed as [AccountFailure.unavailable]: a transport
   /// failure (`unreachable`, `insecure`, `timedOut`, `network`) or an
@@ -135,6 +137,14 @@ class BuilderlabAccountClient {
     '/v3/beekeeper/attest-agent',
     '/v3/beekeeper/list-agents',
   };
+
+  /// Routes whose callers act on a conflict's error code. Every other 409
+  /// fails on its headers, so a slow error body never holds the queue.
+  static const _conflictReasonPaths = {'/v1/buzz/nostr-identities/verify'};
+
+  /// How long a conflict's body may take after its headers before the
+  /// conflict is reported without its reason.
+  static const conflictBodyTimeout = Duration(seconds: 2);
 
   /// Agent listings carry each agent's instructions (up to 20,000 characters
   /// apiece), so they get room for many full agents; every other route keeps
@@ -670,10 +680,15 @@ class BuilderlabAccountClient {
         }
       }
       // Classified from the headers, so a lost, slow or oversized error body
-      // never hides the status.
-      final response = await boundedHttpResponse(
+      // never hides the status. Only a verify conflict's body is read, for its
+      // reason, and only for [conflictBodyTimeout] after its headers.
+      var conflict = false;
+      final bodyDeadline = Completer<void>();
+      Timer? bodyTimer;
+      final pending = boundedHttpResponse(
         _http,
         request,
+        cancel: bodyDeadline.future,
         maxBytes: _responseLimit(path),
         onHeaders: (headers) {
           final status = headers.statusCode;
@@ -695,13 +710,44 @@ class BuilderlabAccountClient {
           }
           if (status == 401) throw AccountFailure.signedOut;
           if (status == 403) throw AccountFailure.denied;
-          if (const {400, 404, 409, 422}.contains(status)) {
-            lastRejectedRequest = (path: path, status: status);
+          if (status == 409) {
+            lastRejectedRequest = (path: path, status: status, reason: null);
+            if (!_conflictReasonPaths.contains(path)) {
+              throw AccountFailure.rejected;
+            }
+            conflict = true;
+            bodyTimer = Timer(conflictBodyTimeout, bodyDeadline.complete);
+            return;
+          }
+          if (const {400, 404, 422}.contains(status)) {
+            lastRejectedRequest = (path: path, status: status, reason: null);
             throw AccountFailure.rejected;
           }
           _unavailable(path, 'http$status');
         },
       );
+      final http.Response response;
+      try {
+        response = await Future.any([
+          pending,
+          bodyDeadline.future.then<http.Response>(
+            (_) => throw AccountFailure.rejected,
+          ),
+        ]);
+      } catch (error, stackTrace) {
+        if (conflict) throw AccountFailure.rejected;
+        Error.throwWithStackTrace(error, stackTrace);
+      } finally {
+        bodyTimer?.cancel();
+      }
+      if (conflict) {
+        lastRejectedRequest = (
+          path: path,
+          status: 409,
+          reason: _errorCode(response.bodyBytes),
+        );
+        throw AccountFailure.rejected;
+      }
       final Object? value;
       try {
         value = jsonDecode(utf8.decode(response.bodyBytes));
@@ -726,6 +772,20 @@ class BuilderlabAccountClient {
       _unavailable(path, 'timedOut');
     } catch (error) {
       _unavailable(path, transportFailure(error)?.name ?? 'network');
+    }
+  }
+
+  /// The `error.code` of an error body, or null when it is unreadable.
+  static String? _errorCode(List<int> body) {
+    try {
+      final value = jsonDecode(utf8.decode(body));
+      if (value is! Map<String, dynamic>) return null;
+      final error = value['error'];
+      if (error is! Map<String, dynamic>) return null;
+      final code = error['code'];
+      return code is String ? code : null;
+    } on FormatException {
+      return null;
     }
   }
 

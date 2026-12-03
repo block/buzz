@@ -19,6 +19,10 @@
 //!   cargo build --release -p buzz-agent -p buzz-dev-mcp
 //!   cargo run -p buzz-relay --example mesh_agent_e2e
 //! Env: MESH_E2E_MODEL overrides the served model ref.
+
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::process::Stdio;
 use std::time::Duration;
 

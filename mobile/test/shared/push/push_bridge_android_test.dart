@@ -1,11 +1,19 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/push/android_push_authority.dart';
+import 'package:buzz/shared/push/android_push_gateway.dart';
 import 'package:buzz/shared/push/android_push_keystore.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import '../../helpers/android_push_fakes.dart';
+import '../../helpers/recording_diagnostics.dart';
 
 const _channel = MethodChannel('buzz/push_registration');
 
@@ -148,7 +156,6 @@ void main() {
     final grant = (await enrollBuzzPush(
       'wss://relay.example/',
       'https://gateway.example/',
-      relayOrigin: 'wss://relay.example',
       relayPubkey: 'a' * 64,
       desiredRelays: () => {'wss://relay.example'},
     ))!;
@@ -161,6 +168,79 @@ void main() {
       (await readBuzzPushEndpointGrants()).single.installationId,
       grant.installationId,
     );
+  });
+
+  test('records the relay metadata key the descriptor advertised', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var now = 1_750_000_000;
+    final store = _MemoryStore();
+    debugAndroidPushAuthority = AndroidPushAuthority(
+      keystore: FakeAndroidKeystore(),
+      gateway: fakeGatewayClient(
+        FakePushGateway(nowSeconds: () => now),
+        baseUrl: 'https://gateway.example',
+      ),
+      store: store,
+      now: () => DateTime.fromMillisecondsSinceEpoch(now * 1000),
+      sleep: (_) async {},
+    );
+    fcmDeviceToken.value = 'fcm-token';
+
+    await enrollBuzzPush(
+      'wss://relay.example/',
+      'https://gateway.example/',
+      relayPubkey: 'a' * 64,
+      relayMetadataPubkey: 'c' * 64,
+      desiredRelays: () => {'wss://relay.example'},
+    );
+
+    expect(
+      await readAndroidPushRelayMetadataKeys(
+        store,
+        gatewayUrl: Uri.parse('https://gateway.example'),
+      ),
+      {'wss://relay.example': 'c' * 64},
+    );
+  });
+
+  test('the key is recorded under the configured relay origin', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var now = 1_750_000_000;
+    final store = _MemoryStore();
+    debugAndroidPushAuthority = AndroidPushAuthority(
+      keystore: FakeAndroidKeystore(),
+      gateway: fakeGatewayClient(
+        FakePushGateway(nowSeconds: () => now),
+        baseUrl: 'https://gateway.example',
+      ),
+      store: store,
+      now: () => DateTime.fromMillisecondsSinceEpoch(now * 1000),
+      sleep: (_) async {},
+    );
+    fcmDeviceToken.value = 'fcm-token';
+    Future<void> enroll(String relayUrl, String metadataKey) => enrollBuzzPush(
+      relayUrl,
+      'https://gateway.example/',
+      relayPubkey: 'a' * 64,
+      relayMetadataPubkey: metadataKey,
+      desiredRelays: () => {'wss://relay-a.example', 'wss://relay-b.example'},
+    ).then((_) {});
+    Future<Map<String, String>> keys() => readAndroidPushRelayMetadataKeys(
+      store,
+      gatewayUrl: Uri.parse('https://gateway.example'),
+    );
+
+    // A join link can carry the default port, which the relay leaves out.
+    await enroll('wss://relay-a.example:443', 'c' * 64);
+    expect(await keys(), {'wss://relay-a.example': 'c' * 64});
+
+    // Relay B shares relay A's executor key, and its key is recorded for B
+    // only.
+    await enroll('wss://relay-b.example', 'd' * 64);
+    expect(await keys(), {
+      'wss://relay-a.example': 'c' * 64,
+      'wss://relay-b.example': 'd' * 64,
+    });
   });
 
   test('a phone that cannot attest reports push as unavailable', () async {
@@ -179,7 +259,6 @@ void main() {
       enrollBuzzPush(
         'wss://relay.example/',
         'https://gateway.example/',
-        relayOrigin: 'wss://relay.example',
         relayPubkey: 'a' * 64,
         desiredRelays: () => {'wss://relay.example'},
       ),
@@ -189,6 +268,65 @@ void main() {
     expect(pushUnavailableReason.value, isNotNull);
   });
 
+  test('only a gateway reply the app cannot read is reported', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    fcmDeviceToken.value = 'fcm-token';
+    final diagnostics = RecordingDiagnostics();
+
+    Future<void> enroll() => enrollBuzzPush(
+      'wss://relay.example/',
+      'https://gateway.example/',
+      relayPubkey: 'a' * 64,
+      desiredRelays: () => {'wss://relay.example'},
+      diagnostics: diagnostics,
+    ).then((_) {});
+
+    for (final (reply, reported) in [
+      // A refusal and gateway trouble are routine.
+      (http.Response(jsonEncode({'error': 'unavailable'}), 503), false),
+      // Even when the refusal's body is too large to read.
+      (http.Response('x' * 65537, 503), false),
+      // A challenge with no fields, and a body that is not JSON, are not.
+      (http.Response(jsonEncode({}), 200), true),
+      (http.Response('<html>', 200), true),
+      (http.Response('x' * 65537, 200), true),
+    ]) {
+      diagnostics.errors.clear();
+      debugAndroidPushAuthority = AndroidPushAuthority(
+        keystore: FakeAndroidKeystore(),
+        gateway: AndroidPushGatewayClient(
+          baseUrl: Uri.parse('https://push.example'),
+          client: MockClient((_) async => reply),
+        ),
+        store: _MemoryStore(),
+        sleep: (_) async {},
+      );
+      await expectLater(enroll(), throwsA(anything));
+      expect(diagnostics.errors, [
+        if (reported)
+          (
+            AndroidPushGatewayResponseInvalid,
+            DiagnosticOperation.pushGatewayResponse,
+          ),
+      ], reason: '${reply.statusCode} ${reply.body.length} bytes');
+    }
+  });
+
+  test('a gateway call that times out is aborted, not abandoned', () async {
+    final aborted = Completer<void>();
+    final gateway = AndroidPushGatewayClient(
+      baseUrl: Uri.parse('https://push.example'),
+      timeout: const Duration(milliseconds: 10),
+      client: _HangingClient(aborted),
+    );
+
+    await expectLater(
+      gateway.post('/v1/installations/challenges', {'v': 1}),
+      throwsA(isA<TimeoutException>()),
+    );
+    await aborted.future.timeout(const Duration(seconds: 1));
+  });
+
   test('enrolling without a token fails loudly', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
 
@@ -196,7 +334,6 @@ void main() {
       enrollBuzzPush(
         'wss://relay.example/',
         'https://gateway.example/',
-        relayOrigin: 'wss://relay.example',
         relayPubkey: 'a' * 64,
         desiredRelays: () => {'wss://relay.example'},
       ),
@@ -213,4 +350,20 @@ class _MemoryStore implements AndroidPushStateStore {
 
   @override
   Future<void> write(String? next) async => value = next;
+}
+
+/// Never answers, and completes [aborted] when the request's abort trigger
+/// fires.
+class _HangingClient extends http.BaseClient {
+  _HangingClient(this.aborted);
+
+  final Completer<void> aborted;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    final trigger = (request as http.Abortable).abortTrigger;
+    if (trigger == null) throw StateError('the request is not abortable');
+    trigger.then((_) => aborted.complete());
+    return Completer<http.StreamedResponse>().future;
+  }
 }

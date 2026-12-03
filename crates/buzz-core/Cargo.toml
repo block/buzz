@@ -9,6 +9,7 @@ description = "Core types, event verification, and filter matching for Buzz"
 
 [features]
 test-utils = []
+http-client = ["dep:reqwest"]
 
 [dependencies]
 base64     = { workspace = true }
@@ -26,5 +27,10 @@ subtle            = { workspace = true }
 zeroize           = { workspace = true }
 percent-encoding  = "2.3"
 url               = { workspace = true }
+reqwest           = { workspace = true, optional = true }
 
-# NO tokio, NO sqlx, NO redis, NO axum — zero I/O dependencies
+# NO default tokio, NO sqlx, NO redis, NO axum — zero default I/O dependencies
+# (`http-client` is opt-in for crates that already depend on reqwest)
+
+[dev-dependencies]
+tokio = { workspace = true }

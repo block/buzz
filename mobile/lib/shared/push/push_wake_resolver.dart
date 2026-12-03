@@ -8,6 +8,7 @@ import '../community/community.dart';
 import '../community/community_storage.dart';
 import '../crypto/event_signing.dart' show verifySchnorrHex;
 import '../relay/nostr_models.dart';
+import '../relay/relay_call_error.dart' show RelayCall;
 import '../relay/relay_client.dart' show RelayException;
 import '../relay/relay_http_query_client.dart';
 import '../relay/relay_provider.dart';
@@ -40,6 +41,11 @@ const pushWakeMessagePageSize = 50;
 /// Most pages one community's message fetch may take, however many events a
 /// relay holds. A fetch that stops there leaves the community unfinished.
 const pushWakeMaxMessagePages = 5;
+
+/// How long the relay keeps a wake deliverable after its message was sent
+/// (`EVENT_USEFUL_SECS` in the relay's push runtime). No wake is caused by an
+/// older message.
+const pushWakeDeliveryWindow = Duration(hours: 1);
 
 /// How a notification is categorized, which is the Android channel the user
 /// may have silenced. A message in a direct-message channel is a
@@ -130,6 +136,7 @@ class PushWakeResult {
     required this.notifications,
     this.failedCommunityIds = const [],
     this.interrupted = false,
+    this.unreported = false,
   });
 
   /// Every eligible unshown message, newest first, within the caps.
@@ -142,6 +149,12 @@ class PushWakeResult {
   /// Whether a pass failed before it could look anywhere, so the wake can't
   /// say which communities it missed.
   final bool interrupted;
+
+  /// Whether a claim was still running when the wake stopped waiting for it.
+  /// If it wins, its message is recorded as shown but was never returned, so
+  /// no later wake finds it, and the caller shows its generic notification
+  /// beside any others. Unlike [incomplete], a retry can't recover it.
+  final bool unreported;
 
   /// Whether the wake could not look everywhere. With no [notifications] the
   /// caller shows its generic notification, so the wake is never silent.
@@ -207,7 +220,10 @@ class PushWakeTimeouts {
 /// (self-authored, muted channels, hellthreads) and build title, body and
 /// target for each message. [relayHeaders] supplies the headers a community's
 /// relay needs beyond the request signature, such as the account assertion an
-/// organization relay requires.
+/// organization relay requires. [relayMetadataKey] says which key a community's
+/// relay signs its channel metadata with (NIP-11 `self`); channel titles come
+/// only from that key's events, so a community whose key it doesn't know (or
+/// that has none) gets no titles.
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
 /// in a background engine. Callers run it one at a time per process; see
@@ -217,6 +233,7 @@ Future<PushWakeResult> resolvePushWake({
   Future<List<Community>> Function()? loadCommunities,
   http.Client? httpClient,
   Future<Map<String, String>> Function(Community community)? relayHeaders,
+  Future<String?> Function(Community community)? relayMetadataKey,
   PushWakeTimeouts timeouts = const PushWakeTimeouts(),
   DateTime Function()? now,
 }) async {
@@ -250,6 +267,7 @@ Future<PushWakeResult> resolvePushWake({
           store: store,
           client: client,
           relayHeaders: relayHeaders,
+          relayMetadataKey: relayMetadataKey,
           timeouts: timeouts,
           clock: clock,
         ).catchError((Object _) {
@@ -264,6 +282,13 @@ Future<PushWakeResult> resolvePushWake({
     await Future.wait(
       run.claims,
     ).timeout(_claimGrace, onTimeout: () => const []);
+    // Read with the claimed snapshot below, with no await between: a claim
+    // that finishes after this point is not returned, so it is unreported.
+    // A message with nothing to show would not be returned anyway. Its body
+    // is formatted only here, so claims that answer in time never pay for it.
+    final unreported = run.claiming.values.any(
+      (event) => notificationBody(event.content).isNotEmpty,
+    );
     for (final community in eligible) {
       if (!run.done.contains(community.id)) run.failed.add(community.id);
     }
@@ -275,6 +300,7 @@ Future<PushWakeResult> resolvePushWake({
     return PushWakeResult(
       notifications: capPushWakeNotifications(run.notifications),
       failedCommunityIds: run.failed.toSet().toList()..sort(),
+      unreported: unreported,
     );
   } finally {
     timer.cancel();
@@ -293,6 +319,10 @@ class _WakeRun {
   final failed = <String>[];
   final done = <String>{};
   final claims = <Future<void>>[];
+
+  /// The message each community is claiming now, until its claim answers.
+  /// A community claims one message at a time.
+  final claiming = <String, NostrEvent>{};
 
   /// What each community running now has claimed so far, which is returned if
   /// the wake ends before the community does.
@@ -319,6 +349,7 @@ Future<void> _resolveCommunity(
   required RelayHttpQueryClient client,
   required Future<Map<String, String>> Function(Community community)?
   relayHeaders,
+  required Future<String?> Function(Community community)? relayMetadataKey,
   required PushWakeTimeouts timeouts,
   required DateTime Function() clock,
 }) async {
@@ -363,6 +394,7 @@ Future<void> _resolveCommunity(
       request,
       maxBytes: pushWakeMaxResponseBytes,
       timeout: timeout < left ? timeout : left,
+      call: RelayCall.query,
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw RelayException(response.statusCode, '');
@@ -381,11 +413,25 @@ Future<void> _resolveCommunity(
   }
 
   final newest = await store.newestShown(community.id);
-  // Without a record there is no history to bound the fetch, and the message
-  // that caused this wake is recent, so look back one reorder window only.
+  final now = clock();
+  // A community without a record has no history to bound the fetch, and the
+  // message that caused this wake is recent, so look back one reorder window
+  // only. Enrolling starts the record at the time push was set up, so a wake
+  // that comes long after still reaches back towards it, but no further than
+  // the relay keeps a wake deliverable: the message that caused a wake is
+  // never older than that, and only a shown message moves the record, so a
+  // community whose messages never notify would otherwise read everything
+  // since enrollment on every wake.
+  final from = switch (newest) {
+    null => now,
+    (at: final at, baseline: false) => at,
+    (at: final at, baseline: true) =>
+      at.isAfter(now.subtract(pushWakeDeliveryWindow))
+          ? at
+          : now.subtract(pushWakeDeliveryWindow),
+  };
   final since =
-      (newest ?? clock()).millisecondsSinceEpoch ~/ 1000 -
-      shownMessageReorderWindow.inSeconds;
+      from.millisecondsSinceEpoch ~/ 1000 - shownMessageReorderWindow.inSeconds;
   // Reads every subscription's messages since [since], newest first, a page
   // at a time. A relay answers a filter's newest `limit` events, so when
   // messages that can't notify (already shown, muted, or my own) fill a page,
@@ -468,6 +514,19 @@ Future<void> _resolveCommunity(
     return (events: found.values.toList(), complete: complete);
   }
 
+  // The relay's metadata key is read alongside the message fetch, and the
+  // names step uses it only if it has arrived by then: it never waits for it.
+  // A read that fails or hasn't finished means no key, so the channel title
+  // falls back and the sender names don't depend on it.
+  String? relayKey;
+  if (relayMetadataKey != null) {
+    unawaited(
+      Future.sync(() => relayMetadataKey(community)).then<void>(
+        (key) => relayKey = key?.toLowerCase(),
+        onError: (Object _) {},
+      ),
+    );
+  }
   final fetch = await fetchMessages();
   final selected = <({NostrEvent event, PushWakeCategory category})>[];
   for (final event in fetch.events) {
@@ -521,12 +580,19 @@ Future<void> _resolveCommunity(
       // A claim that fails (storage full, say) ends this community's run.
       // The messages claimed before it are returned, since they are already
       // recorded as shown, and the community is reported as incomplete.
+      final bool won;
+      run.claiming[community.id] = event;
       try {
-        if (!await store.claim(community.id, event.id, createdAt)) continue;
+        won = await store.claim(community.id, event.id, createdAt);
       } on Object {
         complete = false;
         break;
+      } finally {
+        // Nothing awaits between here and adding the message to `claimed`,
+        // so a claim the wake has stopped waiting for is still counted.
+        run.claiming.remove(community.id);
       }
+      if (!won) continue;
       final body = notificationBody(event.content);
       // A message with no text (only markup) has nothing to show, but it is
       // recorded so it is not looked at again.
@@ -564,27 +630,42 @@ Future<void> _resolveCommunity(
         ? timeouts.metadata
         : run.remaining(timeouts);
     if (kept.isNotEmpty && metadataBudget > Duration.zero) {
+      // Only a mention shows a channel title.
+      final titleKey =
+          kept.any((n) => n.category != PushWakeCategory.directMessage)
+          ? relayKey
+          : null;
       try {
         final people = {for (final n in kept) senders[n.eventId]!}.toList();
         final channelIds = {for (final n in kept) n.target.channelId}.toList();
+        // A channel's kind 39000 is signed by the relay, so its titles are
+        // asked of the relay's own key only. Without that key there is
+        // nobody to trust for them, and the profile lookup goes alone.
         final metadata = await query([
           {
             'kinds': [EventKind.profile],
             'authors': people,
             'limit': people.length,
           },
-          {
-            'kinds': [39000],
-            '#d': channelIds,
-            'limit': channelIds.length,
-          },
+          if (titleKey != null)
+            {
+              'kinds': [39000],
+              'authors': [titleKey],
+              '#d': channelIds,
+              'limit': channelIds.length,
+            },
         ], timeout: metadataBudget);
         // A relay can't put words in a person's mouth: a profile must be
-        // signed by its author. A channel's kind 39000 is signed by the relay,
-        // and only its id and signature are checked here, not that the key is
-        // the relay's own. That check comes with the enrollment work (ticket 7
-        // in PLANS/ANDROID_PUSH.md), which knows the relay key.
-        final verified = metadata.where(_hasValidIdAndSignature).toList();
+        // signed by its author. A channel's title must be signed by the
+        // relay's key, whatever the relay answered the filter with.
+        final verified = metadata
+            .where(
+              (event) =>
+                  _hasValidIdAndSignature(event) &&
+                  (event.kind != 39000 ||
+                      event.pubkey.toLowerCase() == titleKey),
+            )
+            .toList();
         names = _profileNames(verified);
         channels = _channelNames(verified);
       } on Object {

@@ -56,13 +56,14 @@ pub(crate) fn db_read_error(
     read_error(context, e.is_statement_cancelled(), e.kind())
 }
 
-/// [`db_read_error`] for a search: a search cancelled by the search pool's
-/// statement timeout gets the same 503 `query timed out`.
+/// [`db_read_error`] for a search: a search that ran out of time (the
+/// Postgres statement timeout or an OpenSearch timeout) gets the same 503
+/// `query timed out`.
 pub(crate) fn search_read_error(
     context: &str,
     e: &buzz_search::SearchError,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    read_error(context, e.is_statement_cancelled(), e.kind())
+    read_error(context, e.is_timeout(), e.kind())
 }
 
 /// Only the error kind is logged: DB error text can repeat a bound value.
@@ -838,7 +839,7 @@ mod db_read_error_tests {
             sqlx::Error::PoolClosed,
             sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         ] {
-            let (status, body) = db_read_error("ctx", &buzz_db::DbError::Sqlx(error));
+            let (status, body) = db_read_error("ctx", &buzz_db::DbError::from(error));
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body.0["error"], DATABASE_UNAVAILABLE);
         }
@@ -848,7 +849,7 @@ mod db_read_error_tests {
     fn non_cancel_search_error_stays_generic_500() {
         let (status, body) = search_read_error(
             "ctx",
-            &buzz_search::SearchError::Db(sqlx::Error::PoolTimedOut),
+            &buzz_search::SearchError::Db(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)),
         );
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0["error"], "internal server error");

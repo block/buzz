@@ -68,8 +68,8 @@ class ChannelSortStore {
   }
 
   /// Reads a `channel-workspace-sort` payload. Register metadata, when
-  /// present, is authoritative over the plain `groups` map; a null register
-  /// clears that section's choice.
+  /// present, takes precedence over the plain `groups` map. A null register
+  /// records an explicit return to alphabetical order.
   factory ChannelSortStore.fromWorkspaceJson(Map<String, dynamic> json) {
     final meta = json['meta'];
     if (meta is! Map) return ChannelSortStore.fromJson(json);
@@ -82,7 +82,9 @@ class ChannelSortStore {
         for (final MapEntry(:key, :value)
             in (registers as Map? ?? const {}).entries)
           if (key is String && value is List && value.length == 3)
-            key: ?ChannelSortMode.fromWire(value[2]),
+            key: ?(value[2] == null
+                ? ChannelSortMode.alpha
+                : ChannelSortMode.fromWire(value[2])),
       },
     );
   }
@@ -245,6 +247,11 @@ class ChannelSortStorage {
   }
 
   /// The last unified sort head, so a cold start sorts as desktop does.
+  ///
+  /// Builds before [_workspaceCacheVersion] wrote no version, and their
+  /// decoder dropped desktop's null (A–Z) registers. Such a cache keeps its
+  /// store, so legacy edits stay locked, but loses its cursor, so the startup
+  /// fetch decodes the same signed head again.
   ({ChannelSortStore store, int createdAt, String eventId})? readWorkspace(
     String pubkey,
     String relayUrl,
@@ -252,15 +259,17 @@ class ChannelSortStorage {
     final raw = _prefs.getString(_workspaceKey(pubkey, relayUrl));
     if (raw == null) return null;
     try {
-      if (jsonDecode(raw) case {
+      final cache = jsonDecode(raw);
+      if (cache case {
         'store': final Map<String, dynamic> store,
         'createdAt': final int createdAt,
         'eventId': final String eventId,
       }) {
+        final current = cache['cacheVersion'] == _workspaceCacheVersion;
         return (
           store: ChannelSortStore.fromJson(store),
-          createdAt: createdAt,
-          eventId: eventId,
+          createdAt: current ? createdAt : 0,
+          eventId: current ? eventId : '',
         );
       }
     } on FormatException {
@@ -279,12 +288,17 @@ class ChannelSortStorage {
     _prefs.setString(
       _workspaceKey(pubkey, relayUrl),
       jsonEncode({
+        'cacheVersion': _workspaceCacheVersion,
         'store': store.toJson(),
         'createdAt': createdAt,
         'eventId': eventId,
       }),
     );
   }
+
+  /// Bump when the head decoder changes what it keeps, so caches written by
+  /// the old decoder are rebuilt from the relay head.
+  static const _workspaceCacheVersion = 2;
 
   String _workspaceKey(String pubkey, String relayUrl) =>
       '${channelSortKey(pubkey, relayUrl)}:workspace';

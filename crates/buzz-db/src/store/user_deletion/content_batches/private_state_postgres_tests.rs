@@ -162,6 +162,9 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
     assert!(preview
         .excluded_event_kinds
         .contains(&json!({"kind":30622,"count":1})));
+    assert!(preview
+        .excluded_event_kinds
+        .contains(&json!({"kind":40100,"count":1})));
     let records: Vec<Value> = std::str::from_utf8(&output)
         .unwrap()
         .lines()

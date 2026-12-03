@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args as ClapArgs, Subcommand};
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
-use reqwest::{redirect::Policy, Method};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -158,8 +158,7 @@ async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Val
         Method::GET
     };
     let auth = authorization(keys, &method, &url, body.as_deref())?;
-    let client = reqwest::Client::builder()
-        .redirect(Policy::none())
+    let client = buzz_core::http::client_builder()
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(30))
         .build()?;

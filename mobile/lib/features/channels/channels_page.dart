@@ -32,7 +32,7 @@ import '../../shared/hosted/organization_sign_in.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' show Random, max, min;
+import 'dart:math' show max, min;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -64,8 +64,6 @@ import '../../shared/theme/theme.dart';
 import '../../shared/widgets/avatar_image.dart';
 import '../../shared/widgets/bee_refresh_indicator.dart';
 import '../../shared/widgets/buzz_loading_indicator.dart';
-import '../../shared/widgets/buzz_toast.dart';
-import '../../shared/widgets/ios_composition_layer.dart';
 import '../../shared/widgets/buzz_setting_menu.dart';
 import '../../shared/widgets/buzz_titled_sheet_layout.dart';
 import '../../shared/widgets/ios_glass_navigation_action.dart';
@@ -83,6 +81,7 @@ import '../../shared/profile/user_cache_provider.dart';
 import '../../onboarding_app_entry.dart';
 import '../pairing/pairing_provider.dart';
 import 'channel.dart';
+import 'create_channel_error.dart';
 import 'ios_create_channel_sheet.dart';
 import 'ios_add_members_sheet.dart';
 import 'channel_actions_sheet.dart';
@@ -115,7 +114,6 @@ import '../../shared/read_state/read_state_time.dart';
 
 part 'channels_page/body.dart';
 part 'channels_page/home_buckets.dart';
-part 'channels_page/activity_recovery.dart';
 part 'channels_page/sections.dart';
 part 'channels_page/section_chats.dart';
 part 'channels_page/rename_section.dart';
@@ -237,7 +235,7 @@ class ChannelsPage extends HookConsumerWidget {
       bottomHeight: headerBottomPadding + expandedTitleHeight,
       useNativeNavigation: !messages || largeMessagesTitle,
       nativeLargeTitle: largeMessagesTitle,
-      alignWithStatusRegion: messages && !largeMessagesTitle,
+      alignWithStatusRegion: messages,
     );
     // A sheet's dim barrier can't composite over Home's native soft edge, so
     // use the Flutter backdrop while another route covers this page.
@@ -608,13 +606,13 @@ class ChannelsPage extends HookConsumerWidget {
           child: SheetActionSection(
             children: [
               ListTile(
-                leading: const Icon(BuzzIcons.hash),
+                leading: const AppListRowIcon(BuzzIcons.hash),
                 title: const Text('New channel'),
                 onTap: () =>
                     Navigator.pop(sheetContext, _QuickAction.createChannel),
               ),
               ListTile(
-                leading: const Icon(BuzzIcons.messageSquare),
+                leading: const AppListRowIcon(BuzzIcons.messageSquare),
                 title: const Text('New DM'),
                 onTap: () => Navigator.pop(sheetContext, _QuickAction.newDm),
               ),
@@ -663,7 +661,6 @@ class ChannelsPage extends HookConsumerWidget {
         onRefresh: () async {
           // Restart the reader for Solo chat and project placement.
           if (soloSliver != null) ref.invalidate(meGroupsProvider);
-          ref.invalidate(channelFilterActivityProvider);
           await Future.wait([
             ref.read(channelsProvider.notifier).refresh(),
             if (ref.read(channelFilterProvider) case final manager?)
@@ -685,7 +682,7 @@ class ChannelsPage extends HookConsumerWidget {
           nativeLargeTitleWithActions: largeMessagesTitle,
           useNativeNavigation: !messages || largeMessagesTitle,
           nativeLargeTitle: largeMessagesTitle,
-          alignWithStatusRegion: messages && !largeMessagesTitle,
+          alignWithStatusRegion: messages,
           nativeViewSuppressed: headerNativeSuppressed,
           alignLargeTitleWithActions: coverOptions,
           nativeLeading: coverOptions
@@ -747,7 +744,10 @@ class ChannelsPage extends HookConsumerWidget {
                     ],
                   ),
                 ],
-          horizontalInset: messages ? Grid.gutter : _kTopSectionInset,
+          horizontalInset:
+              messages || defaultTargetPlatform == TargetPlatform.android
+              ? Grid.gutter
+              : _kTopSectionInset,
           // Let the full Buzz gradient show at rest. Once the list begins to
           // move beneath this row, build up blur over the first 64dp of scroll
           // without adding the usual white frosted wash. The Buzz list is
