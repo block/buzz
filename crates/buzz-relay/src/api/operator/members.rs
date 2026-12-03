@@ -139,9 +139,16 @@ pub async fn write_community_member(
             .map_err(database)?,
         Action::Remove => {
             let cause_id = Uuid::new_v4().to_string();
-            match remove_member(&tenant, &state, &pubkey, RemoveAs::Owner, &cause_id)
-                .await
-                .map_err(revoke_incomplete)?
+            match remove_member(
+                &tenant,
+                &state,
+                &pubkey,
+                RemoveAs::Owner,
+                &operator.to_hex(),
+                &cause_id,
+            )
+            .await
+            .map_err(revoke_incomplete)?
             {
                 RemoveResult::Removed => true,
                 RemoveResult::NotFound => {

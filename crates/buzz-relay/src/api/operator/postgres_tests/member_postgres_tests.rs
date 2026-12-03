@@ -212,11 +212,17 @@ mod postgres_tests {
             (StatusCode::FORBIDDEN, Some("not_operator"))
         );
         assert_eq!(f.role(&target).await, None);
-        let (status, json) = f.list(&f.owner, "").await;
+        let (status, json) = f.list(&f.owner, "&limit=nope").await;
         assert_eq!(
             (status, json["code"].as_str()),
             (StatusCode::FORBIDDEN, Some("not_operator"))
         );
+
+        let upper = target.public_key().to_hex().to_ascii_uppercase();
+        let (status, json) = f.write_as(&f.operator, &upper, "add").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["pubkey"], target.public_key().to_hex());
+        assert_eq!(f.role(&target).await.as_deref(), Some("member"));
 
         let (status, json) = f.write_as(&f.operator, "not-a-key", "add").await;
         assert_eq!(
@@ -231,6 +237,101 @@ mod postgres_tests {
                 "{query}"
             );
         }
+    }
+
+    /// A removal whose owned-agent lookup fails reports `revoke_incomplete`,
+    /// even when the row is already gone, and a retry once the lookup works
+    /// closes the agent. The lookup fails because `users` is renamed in an
+    /// isolated schema, so the member write itself still succeeds.
+    /// Mutation: ignore the revoke error on the already-removed arm → 200 → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn retried_removal_reports_and_finishes_an_incomplete_revoke() {
+        use sqlx::postgres::PgConnectOptions;
+
+        let operator = Keys::generate();
+        let Some(mut state) = operator_test_state(std::slice::from_ref(&operator)).await else {
+            return;
+        };
+        let admin = state.db.pool().clone();
+        let schema = format!("member_revoke_{}", Uuid::new_v4().simple());
+        let tables = [
+            "users",
+            "community_bans",
+            "relay_invites",
+            "relay_members",
+            "join_policy_acceptances",
+            "communities",
+            "events",
+            "event_mentions",
+        ];
+        let mut ddl = format!("CREATE SCHEMA {schema};");
+        for table in tables {
+            ddl += &format!(" CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);");
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+            .execute(&admin)
+            .await
+            .expect("create schema");
+        let pool = sqlx::PgPool::connect_with(
+            crate::test_support::database_url()
+                .parse::<PgConnectOptions>()
+                .expect("database url")
+                .options([("search_path", schema.as_str())]),
+        )
+        .await
+        .expect("schema pool");
+        Arc::get_mut(&mut state).expect("unique state").db = buzz_db::Db::from_pool(pool);
+
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let host = format!("member-revoke-{}.example", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {schema}.communities (id, host) VALUES ($1, $2)"
+        )))
+        .bind(community.as_uuid())
+        .bind(&host)
+        .execute(&admin)
+        .await
+        .expect("seed community");
+        let f = Fixture {
+            state,
+            operator,
+            owner: Keys::generate(),
+            community,
+        };
+        let (member, agent) = (Keys::generate(), Keys::generate());
+        assert_eq!(f.write(&member, "add").await.0, StatusCode::OK);
+        f.own_agent(&member, &agent).await;
+        assert_eq!(f.write(&member, "remove").await.0, StatusCode::OK);
+
+        // The row is gone; a late agent socket remains, and the lookup that
+        // would find it fails.
+        let (agent_socket, _guard) = f.socket(&agent);
+        let rename = |from: &str, to: &str| format!("ALTER TABLE {schema}.{from} RENAME TO {to}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rename("users", "users_unavailable")))
+            .execute(&admin)
+            .await
+            .expect("break the owned-agent lookup");
+        let (status, json) = f.write(&member, "remove").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "revoke_incomplete");
+        assert!(!agent_socket.cancellation_token().is_cancelled());
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rename("users_unavailable", "users")))
+            .execute(&admin)
+            .await
+            .expect("restore the owned-agent lookup");
+        let (status, json) = f.write(&member, "remove").await;
+        assert_eq!(
+            (status, &json["changed"]),
+            (StatusCode::OK, &Value::Bool(false))
+        );
+        assert!(agent_socket.cancellation_token().is_cancelled());
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("drop schema");
     }
 
     /// Keyset pages cover every member once, and an exact-multiple last page

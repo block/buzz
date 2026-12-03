@@ -9,7 +9,8 @@ owner.
 Both routes take NIP-98 requests for the URL under `RELAY_OPERATOR_API_ORIGIN`,
 signed by a key in `RELAY_OPERATOR_PUBKEYS`, like the other
 `/operator/communities` routes. Any other signer gets `403` with code
-`not_operator`. A community that is archived, deleting or deleted gets `404`
+`not_operator`. A malformed body or query, a pubkey that is not 64 hex
+characters, or an out-of-range `limit` gets `400` `invalid_request`. A community that is archived, deleting or deleted gets `404`
 `community_not_found`, and a host this relay does not serve in single-community
 mode gets `403` `community_not_served`.
 
