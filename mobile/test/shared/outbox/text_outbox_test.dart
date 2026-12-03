@@ -69,6 +69,10 @@ class _Relay extends RelaySessionNotifier {
   final published = <NostrEvent>[];
   final queries = <List<NostrFilter>>[];
   final stored = <NostrEvent>[];
+  final deletions = <NostrEvent>[];
+
+  /// Holds each publish where the session waits on the relay's rate limit.
+  Future<void>? gate;
 
   /// Runs once the event is on the wire, before the outcome.
   FutureOr<void> Function(NostrEvent)? onPublish;
@@ -82,11 +86,16 @@ class _Relay extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
     Future<bool> Function()? mayPublish,
   }) async {
+    await gate;
+    if (mayPublish != null && !await mayPublish()) {
+      throw StateError('Event no longer wanted');
+    }
     published.add(event);
     await onPublish?.call(event);
     final outcome = outcomes.isEmpty ? null : outcomes.removeAt(0);
     if (outcome != null) throw outcome;
-    stored.add(event);
+    // Like the relay, a republished event is a duplicate of the stored one.
+    if (!stored.any((copy) => copy.id == event.id)) stored.add(event);
     return event;
   }
 
@@ -96,7 +105,19 @@ class _Relay extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     queries.add(filters);
-    return stored;
+    return [
+      for (final filter in filters) ...[
+        if (filter.ids != null)
+          ...stored.where((event) => filter.ids!.contains(event.id)),
+        if (filter.tags['#e'] case final targets?)
+          ...deletions.where(
+            (deletion) => deletion.tags.any(
+              (tag) =>
+                  tag.length > 1 && tag[0] == 'e' && targets.contains(tag[1]),
+            ),
+          ),
+      ],
+    ];
   }
 }
 
@@ -146,9 +167,15 @@ void main() {
     await store.enqueue(_scope, 'two', _draft('second'));
     await store.enqueue(_otherSigner, 'orphan', _draft('removed signer'));
     await store.enqueue(_scope, 'three', _draft('third'));
+    await store.enqueue(_scope, 'again', _draft('third'));
     reopen();
     final beforeConnect = await store.list(_scope);
-    expect(beforeConnect.map((row) => row.id), ['one', 'two', 'three']);
+    expect(beforeConnect.map((row) => row.id), [
+      'one',
+      'two',
+      'three',
+      'again',
+    ]);
     expect(beforeConnect.every((row) => row.signedEvent == null), isTrue);
     expect(beforeConnect.first.draft.text, 'first');
 
@@ -175,13 +202,18 @@ void main() {
       'first',
       'second',
       'third',
+      'third',
     ]);
     expect(relay.published.first.tags, [
       ['h', 'channel'],
       ['e', 'root', '', 'root'],
       ['e', 'parent', '', 'reply'],
       ['mention', _reference],
+      ['client-id', 'one'],
     ]);
+    // The same text sent twice stays two messages, even signed in one second.
+    expect(relay.published.last.tags.last, ['client-id', 'again']);
+    expect(relay.stored.map((event) => event.id).toSet(), hasLength(4));
     expect(accepted.map((event) => event.id), [
       for (final event in relay.published) event.id,
     ]);
@@ -224,7 +256,7 @@ void main() {
     expect(await store.list(_scope), isEmpty);
   });
 
-  for (final relayHas in ['exact', 'forged copy', 'nothing']) {
+  for (final relayHas in ['exact', 'deleted', 'forged copy', 'nothing']) {
     test('an expiry refusal asks a strong read: relay has $relayHas', () async {
       // Signed before a long outage.
       final draft = _draft('keep my message');
@@ -243,6 +275,23 @@ void main() {
       expect(await delivery(relay).drain(_scope, () => true), isTrue);
       final first = relay.published.single;
       if (relayHas == 'exact') relay.stored.add(first);
+      if (relayHas == 'deleted') {
+        // Stored, then deleted from another device: the id no longer reads.
+        relay.deletions.add(
+          NostrEvent(
+            id: 'd' * 64,
+            pubkey: first.pubkey,
+            createdAt: first.createdAt,
+            kind: EventKind.deletion,
+            tags: [
+              ['h', 'channel'],
+              ['e', first.id],
+            ],
+            content: '',
+            sig: '0' * 128,
+          ),
+        );
+      }
       if (relayHas == 'forged copy') {
         relay.stored.add(
           NostrEvent(
@@ -263,13 +312,29 @@ void main() {
       );
 
       // Only the writer's copy decides: a replica may not have caught up.
-      expect(relay.queries.single.single.toJson(), {
-        'kinds': [EventKind.streamMessage],
-        'limit': 1,
-        'ids': [first.id],
-        'consistency': 'strong',
-      });
+      expect(relay.queries.single.map((filter) => filter.toJson()), [
+        {
+          'kinds': [EventKind.streamMessage],
+          'limit': 1,
+          'ids': [first.id],
+          'since': first.createdAt,
+          'until': first.createdAt,
+          'consistency': 'strong',
+        },
+        {
+          'kinds': [EventKind.deletion, EventKind.nip29DeleteEvent],
+          'limit': 1,
+          '#e': [first.id],
+          'consistency': 'strong',
+        },
+      ]);
       expect(relay.published.map((event) => event.id), [first.id, first.id]);
+      if (relayHas == 'deleted') {
+        // Delivered and then deleted: never shown, never sent again.
+        expect(accepted, isEmpty);
+        expect(await store.list(_scope), isEmpty);
+        return;
+      }
       if (relayHas == 'exact') {
         expect(accepted.single.id, first.id);
         expect(await store.list(_scope), isEmpty);
@@ -323,9 +388,9 @@ void main() {
   }
 
   for (final cause in ['content changed', 'recipient left']) {
-    for (final onRelay in [true, false]) {
+    for (final relayHas in ['stored', 'deleted', 'nothing']) {
       test('a saved send that no longer validates is looked up first: '
-          '$cause, on relay $onRelay', () async {
+          '$cause, relay has $relayHas', () async {
         final draft = _draft(
           'hello',
           recipients: [if (cause == 'recipient left') 'c' * 64],
@@ -337,7 +402,23 @@ void main() {
         await store.enqueue(_scope, 'saved', draft, possiblySent: saved);
         await store.enqueue(_scope, 'next', _draft('next in line'));
         final relay = _Relay();
-        if (onRelay) relay.stored.add(saved);
+        if (relayHas == 'stored') relay.stored.add(saved);
+        if (relayHas == 'deleted') {
+          relay.deletions.add(
+            NostrEvent(
+              id: 'd' * 64,
+              pubkey: saved.pubkey,
+              createdAt: saved.createdAt,
+              kind: EventKind.nip29DeleteEvent,
+              tags: [
+                ['h', 'channel'],
+                ['e', saved.id],
+              ],
+              content: '',
+              sig: '0' * 128,
+            ),
+          );
+        }
         final accepted = <NostrEvent>[];
 
         expect(
@@ -345,16 +426,16 @@ void main() {
           isFalse,
         );
 
-        expect(relay.queries.single.single.ids, [saved.id]);
+        expect(relay.queries.single.first.ids, [saved.id]);
         // The saved event is never published again in its changed form, and
         // it never blocks the rows behind it.
         expect(relay.published.map((event) => event.content), ['next in line']);
         expect(accepted.map((event) => event.id), [
-          if (onRelay) saved.id,
+          if (relayHas == 'stored') saved.id,
           relay.published.single.id,
         ]);
         final remaining = await store.list(_scope);
-        if (onRelay) {
+        if (relayHas != 'nothing') {
           expect(remaining, isEmpty);
         } else {
           expect(remaining.single.id, 'saved');
@@ -364,6 +445,24 @@ void main() {
       });
     }
   }
+
+  test('sign-out confirmed while a send waits on the rate limit stops it at '
+      'the socket', () async {
+    await store.enqueue(_scope, 'send', _draft('held at the gate'));
+    final relay = _Relay();
+    final gate = Completer<void>();
+    relay.gate = gate.future;
+
+    final drained = delivery(relay).drain(_scope, () => true);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    store.beginRemoval(_scope.communityId);
+    gate.complete();
+
+    expect(await drained, isTrue);
+    expect(relay.published, isEmpty);
+    expect((await store.list(_scope)).single.signedEvent, isNotNull);
+    store.endRemoval(_scope.communityId);
+  });
 
   test('a failed check before signing keeps unsigned text pending', () async {
     await store.enqueue(_scope, 'one', _draft('ownership was settled'));

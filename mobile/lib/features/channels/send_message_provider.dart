@@ -122,8 +122,15 @@ class SendMessage {
         rethrow;
       }
       _ensureDeliveryValid();
-      if (await _signedEventRelay.containsEvent(saved)) return;
-      rethrow;
+      switch (await _signedEventRelay.findEvent(saved)) {
+        case RelayCopy.stored:
+          return;
+        case RelayCopy.deleted:
+          journal!.deleted = true;
+          return;
+        case RelayCopy.missing:
+          rethrow;
+      }
     }
 
     _ensureDeliveryValid();
@@ -168,8 +175,15 @@ class SendMessage {
             rethrow;
           }
           _ensureDeliveryValid();
-          if (!await _signedEventRelay.containsEvent(saved)) {
-            throw QueuedDeliveryUnconfirmed();
+          switch (await _signedEventRelay.findEvent(saved)) {
+            case RelayCopy.stored:
+              break;
+            case RelayCopy.deleted:
+              journal!.deleted = true;
+              localMessage = null;
+              _removeLocalMessage(channelId, saved.id);
+            case RelayCopy.missing:
+              throw QueuedDeliveryUnconfirmed();
           }
         }
       }

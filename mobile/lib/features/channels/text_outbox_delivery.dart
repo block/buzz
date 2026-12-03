@@ -72,6 +72,7 @@ final class TextOutboxDelivery {
         if (message.signedEvent == null) await prepare?.call(message);
         validateScope();
         final draft = message.draft;
+        final saved = message.signedEvent;
         // The recipients were settled when the text was queued. Passing no
         // channel keeps a later member read from changing them, so a saved
         // signature still matches the message it was made for.
@@ -81,11 +82,30 @@ final class TextOutboxDelivery {
           mentionPubkeys: draft.recipients,
           parentEventId: draft.parentId,
           rootEventId: draft.rootId,
-          mediaTags: draft.tags,
+          mediaTags: [
+            ...draft.tags,
+            // The row id keeps two sends of the same text signed in the same
+            // second apart; a saved event keeps the identity it was signed
+            // with.
+            if (saved == null)
+              ['client-id', message.id]
+            else
+              for (final tag in saved.tags)
+                if (tag.isNotEmpty && (tag[0] == 'client-id' || tag[0] == 'ms'))
+                  tag,
+          ],
           validateDelivery: validateScope,
+          // Sign-out can begin while the publish waits on the relay's rate
+          // limit, so the fence is checked again right before the socket.
+          mayPublish: () async =>
+              isCurrent() && !store.isRetiring(scope.communityId),
         );
       });
       validateScope();
+      if (journal.deleted) {
+        await store.remove(scope, message.id);
+        return false;
+      }
       showAccepted(message, signed);
       await store.remove(scope, message.id);
       return false;

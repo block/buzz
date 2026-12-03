@@ -7,6 +7,10 @@ class QueuedEventJournal {
   final NostrEvent? event;
   final Future<void> Function(NostrEvent) persist;
 
+  /// Set when the relay deleted the saved event: it was delivered, and the
+  /// send settles without showing it.
+  bool deleted = false;
+
   static QueuedEventJournal? get current =>
       Zone.current[QueuedEventJournal] as QueuedEventJournal?;
   Future<void> run(Future<void> Function() send) =>

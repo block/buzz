@@ -76,25 +76,61 @@ class SignedEventRelay {
   }
 }
 
+/// What the relay holds for a saved event.
+enum RelayCopy {
+  /// These exact signed bytes.
+  stored,
+
+  /// A deletion of it, so it was delivered and must not be sent again.
+  deleted,
+
+  /// Nothing: the event was never stored.
+  missing,
+}
+
 extension PublishExistingEvent on SignedEventRelay {
-  /// Whether the relay stores these exact signed bytes. The read is pinned to
-  /// the writer: a replica that has not caught up would report a miss for an
-  /// event the relay already accepted, and the caller would sign it again.
-  Future<bool> containsEvent(NostrEvent event) async {
+  /// What the relay holds for these exact signed bytes. The reads are pinned
+  /// to the writer: a replica that has not caught up would report a miss for
+  /// an event the relay already accepted, and the caller would sign it again.
+  /// A deleted event no longer matches its id, so a deletion naming it counts
+  /// too; the relay only stores deletions of events it has.
+  Future<RelayCopy> findEvent(NostrEvent event) async {
+    const strong = {'consistency': 'strong'};
     final result = await _session.queryRelay([
       NostrFilter(
         ids: [event.id],
         kinds: [event.kind],
+        since: event.createdAt,
+        until: event.createdAt,
         limit: 1,
-        extensions: const {'consistency': 'strong'},
+        extensions: strong,
+      ),
+      NostrFilter(
+        kinds: const [EventKind.deletion, EventKind.nip29DeleteEvent],
+        tags: {
+          '#e': [event.id],
+        },
+        limit: 1,
+        extensions: strong,
       ),
     ]);
-    return result.any(
+    if (result.any(
       (candidate) =>
           candidate.id == event.id &&
           candidate.sig == event.sig &&
           candidate.pubkey == event.pubkey,
+    )) {
+      return RelayCopy.stored;
+    }
+    final deleted = result.any(
+      (candidate) =>
+          (candidate.kind == EventKind.deletion ||
+              candidate.kind == EventKind.nip29DeleteEvent) &&
+          candidate.tags.any(
+            (tag) => tag.length > 1 && tag[0] == 'e' && tag[1] == event.id,
+          ),
     );
+    return deleted ? RelayCopy.deleted : RelayCopy.missing;
   }
 
   Future<NostrEvent> publishExisting(
