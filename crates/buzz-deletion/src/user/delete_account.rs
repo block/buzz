@@ -47,15 +47,14 @@ pub(super) async fn handle(
         skipped == options.identity.is_none(),
         "identity provider configuration changed since the block stage"
     );
-    // Earlier block receipts predate endpoint recording. Their manual verification
-    // still uses the operator-configured provider.
-    if let Some(endpoint) = gate.metadata_json["result"].get("provider_endpoint") {
+    if let Some(provider) = &options.identity {
+        let endpoint = gate.metadata_json["result"]["provider_endpoint"]
+            .as_str()
+            .context(
+                "inspect the original provider: the block receipt predates endpoint recording",
+            )?;
         ensure!(
-            endpoint.as_str()
-                == options
-                    .identity
-                    .as_ref()
-                    .map(|provider| provider.provider_endpoint()),
+            endpoint == provider.provider_endpoint(),
             "identity provider endpoint changed since the block stage"
         );
     }

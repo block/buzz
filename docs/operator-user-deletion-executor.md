@@ -312,7 +312,10 @@ The final response must match the request ID and key and confirm account deletio
 The operator's cleanup verification stays local to Buzz. If a call has an uncertain
 outcome, the worker saves an inspection marker and stops. Check the original
 account before taking further action. A partially completed deletion started
-by the older three-call worker also requires inspection.
+by the older three-call worker also requires inspection. Earlier block receipts
+did not record which provider was called. Those requests stop before a new
+external deletion so the operator can reconcile the original provider and
+account. A saved, completed deletion continues to final review without another call.
 
 Approval creates no stages. The first delete step saves the verified block receipt
 for `gate_user` and advances to `wait_for_draining`. The second step checks

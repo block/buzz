@@ -488,6 +488,18 @@ async fn swapped_deletion_routes_are_rejected_before_http() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn legacy_partial_deletion_stays_paused_and_completed_deletion_never_repeats() {
+    let unbound = at_final_stage(false).await;
+    sqlx::query("UPDATE entity_deletion_stage_history SET metadata_json = metadata_json #- '{result,provider_endpoint}' WHERE request_id = $1 AND stage = 'gate_user'")
+        .bind(unbound.id).execute(unbound.db.pool()).await.unwrap();
+    let mut options = unbound.options();
+    options.cleanup_verified = true;
+    assert!(unbound
+        .run("unbound", &options)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("inspect the original provider"));
+    unbound.assert_no_more_http().await;
     let f = at_final_stage(true).await;
     let mut options = f.options();
     options.cleanup_verified = true;
