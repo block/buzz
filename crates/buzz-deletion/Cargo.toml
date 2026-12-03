@@ -37,5 +37,7 @@ libc = "0.2"
 buzz-db = { workspace = true, features = ["test-support"] }
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.
+axum = { workspace = true }
+reqwest = { workspace = true }
 sqlx = { workspace = true }
 url = { workspace = true }
