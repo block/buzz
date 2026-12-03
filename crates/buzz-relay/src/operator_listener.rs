@@ -85,10 +85,7 @@ pub async fn run_delivery_worker(state: Arc<AppState>) {
 }
 
 fn build_delivery_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    buzz_core::http::client_builder().timeout(timeout).build()
 }
 
 async fn run_delivery_once(state: &AppState, http: &reqwest::Client) -> WorkerIteration {
