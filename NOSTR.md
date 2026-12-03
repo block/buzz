@@ -261,11 +261,10 @@ tries that channel again.
 ### Community maintainers
 
 A community member has one role (`owner`, `admin` or `member`) and any number
-of **grants**. A grant adds one area of authority without the rest of an
-admin's, and never changes a channel role:
+of **grants**. Grants are independent of community and channel roles.
 
-- `maintainer` — curates the community's channels; the sections below say
-  what it allows.
+- `maintainer` — identifies a community channel curator. Individual channel
+  operations document when they consult this grant.
 
 Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
 `["grant", "maintainer", "true"|"false"]`. The target must already
@@ -275,8 +274,8 @@ decides the sender's and the target's roles with both roster rows locked, so
 a demotion or removal racing the change either refuses it or waits for it. The kind:13534 roster
 lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
 A relay older than this feature that rebuilds the roster leaves the `grant`
-tags out until the next change; the relay enforces grants from its own table
-either way.
+tags out until the next change. The relay records grant changes in its
+membership table and publishes them in the roster.
 
 ### Group Discovery
 
