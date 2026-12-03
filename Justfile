@@ -98,7 +98,14 @@ build-release:
     cargo build --workspace --release
 
 # Run repo lint, formatting, and repository policy checks
-check: fmt-check clippy desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
+check: fmt-check clippy sqlx-boundary-check desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
+
+# Fail when a crate other than buzz-db (and the separate push gateway) depends
+# on SQLx, or turns on buzz-db's test-support feature, outside its
+# dev-dependencies, and test that check.
+sqlx-boundary-check:
+    python3 scripts/check-sqlx-boundary.py
+    python3 scripts/test-sqlx-boundary.py
 
 # Validate the trusted security-review workflow support and renderer contract.
 security-review-check:
@@ -455,6 +462,7 @@ test-unit:
         # Feature-gated suites that --workspace default features do not cover.
         # buzz-feature-flags is excluded from unit-ci because --workspace
         # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
+        cargo nextest run -p buzz-core --features http-client
         cargo nextest run -p buzz-feature-flags --features launchdarkly
         cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
         # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`

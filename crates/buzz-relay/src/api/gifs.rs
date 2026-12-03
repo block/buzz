@@ -39,9 +39,8 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// a non-success status that the handlers map to a generic `502`, and the
 /// `Location` target is never read or forwarded.
 pub fn build_gif_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    buzz_core::http::client_builder()
         .timeout(UPSTREAM_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("static GIF HTTP client configuration")
 }
@@ -376,7 +375,7 @@ mod tests {
                 .expect("test pubsub"),
         );
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),

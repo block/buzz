@@ -199,9 +199,8 @@ impl AdapterSession {
                 "{FEDERATED_IDENTITY_TOKEN_ENV} is not a usable token"
             )));
         }
-        let http = reqwest::Client::builder()
+        let http = buzz_core::http::client_builder()
             // NIP-FA: never replay the session token or proof to a redirect target.
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
             .build()?;
