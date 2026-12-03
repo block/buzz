@@ -6,7 +6,7 @@
 (*                                                                         *)
 (*   community admins ──► floor, protected labels, trusted checks          *)
 (*   repo admins      ──► repo rules, channel roles, binding, HEAD         *)
-(*   owners           ──► agent grants, signed tags the agent carries       *)
+(*   owners           ──► agent grants, stored and revocable               *)
 (*   anyone           ──► pushes, approvals, check results, reads          *)
 (*                              │                                          *)
 (*                              ▼                                          *)
@@ -41,10 +41,9 @@
 (*     that owner, at the lesser of the grant's level and the owner's      *)
 (*     role, and takes the higher of the two routes.  A grant never        *)
 (*     narrows, and it reaches the repo, not the channel.  An owner ban    *)
-(*     ends both routes.  The agent's work is its owner's work.  A grant   *)
-(*     is a tag the owner signs for the window it states and the agent     *)
-(*     carries on each request.  Nothing ends it early but a ban of the    *)
-(*     agent's key or its owner's.                                         *)
+(*     ends both routes.  The agent's work is its owner's work.            *)
+(*     Stored grants cover one repo or every repo in the community. The    *)
+(*     issuer or a direct admin of the grant's scope may revoke it.        *)
 (*   - A push lands whole or not at all, and its commits stay in           *)
 (*     quarantine, visible to no one, until it lands.  A repo has at most  *)
 (*     one accepted push waiting to publish.                               *)
@@ -104,7 +103,7 @@ CONSTANTS
     RoleChanges,   \* <<channel, key, role>> a channel admin may apply
     Bans,          \* <<admin, key>>
     Registrations, \* <<agent, person>>: attestations an agent may present
-    GrantChoices,  \* <<agent, repo, level>> an owner may grant
+    GrantChoices,  \* <<agent, repo or "*", level>> an owner may grant
     Proposals,     \* <<key, repo, {<<ref, new commit>>, ...}>>: pushes
     Reviews,       \* <<key, repo, ref, commit, owner>>: approvals; owner is the
                    \* person an attestation on the approval names, or None;
@@ -153,7 +152,7 @@ VARIABLES
     chanRole,   \* chanRole[ch][k]: k's role in channel ch
     archived,   \* archived[ch]: channel ch is archived
     owner,      \* owner[a]: the first owner recorded for agent a, or None
-    grants,     \* live grants: <<agent, repo, level>>, level a channel role
+    grants,     \* live grants: <<agent, repo or "*", channel role>>
     gov,        \* gov[d]: the name of governance document d's current body
     ver,        \* ver[d]: how many commands have replaced d
     sent,       \* every command ever signed; anyone may deliver one again
@@ -221,14 +220,14 @@ Principal(k) ==
 
 Owned(k) == k \in Agents /\ owner[k] # None
 
+CoversRepo(g, r) == g[2] \in {r, "*"}
+
 \* The role a live grant from k's owner credits k with in repo r: the
 \* highest level among k's grants for r, capped by the owner's role there.
-\* The relay sees one tag per request, so "highest" only matters here,
-\* where an agent may hold several; check.sh does not guard the choice.
 ViaGrant(k, r) ==
     LET ch == ChanOf(r)
         levels == {IF "grant-level-ignored" \in Faults THEN "admin" ELSE x[3] :
-                     x \in {x \in grants : x[1] = k /\ (x[2] = r \/ "grant-any-repo" \in Faults)}}
+                     x \in {x \in grants : x[1] = k /\ (CoversRepo(x, r) \/ "grant-any-repo" \in Faults)}}
         level == IF levels = {} THEN "none" ELSE CHOOSE l \in levels : \A l2 \in levels : Rank[l] >= Rank[l2]
     IN IF ~Owned(k) THEN "none"
        ELSE IF "grant-uncapped" \in Faults THEN level
@@ -430,8 +429,7 @@ SetRole(k, x) ==
     /\ act' = [kind |-> "role", by |-> k, ch |-> x[1]]
     /\ UNCHANGED <<archived, commRole, owner, grants, gov, ver, sent, govlog, gitVars, receipts, audit>>
 
-\* A community admin bans a key: it holds no authority anywhere.  Banning
-\* an agent is how a grant it carries is stopped before its window ends.
+\* A community ban suspends the key's authority on both routes.
 Ban(x) ==
     /\ commRole[x[1]] = "admin" /\ x[1] # x[2] /\ commRole[x[2]] # "none"
     /\ reserved = {} \/ "ban-unfenced" \in Faults
@@ -449,14 +447,31 @@ Register(g) ==
     /\ act' = [kind |-> "register"]
     /\ UNCHANGED <<archived, commRole, chanRole, grants, gov, ver, sent, govlog, gitVars, receipts, audit>>
 
-\* An owner signs its agent a grant for a repo at a level.  It is a tag, not
-\* a relay write, so the owner can sign one at any time and nothing waits
-\* for it.  What it gives is capped by the owner's role, judged when the
-\* agent uses it; it never takes away the agent's own role.
-Grant(g) ==
-    /\ g \notin grants /\ owner[g[1]] # None
+\* A tuple represents a live delegation at one level. The recorded owner
+\* is immutable; equal rows are abstracted to a single effective grant.
+GrantWritable(g) == IF g[2] = "*" THEN reserved = {} ELSE ~Fenced(g[2])
+IssueLevel(k, g) ==
+    IF g[2] = "*" THEN TRUE ELSE Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+ScopeAdmin(k, g) ==
+    /\ ~Owned(k) /\ commRole[k] # "none"
+    /\ IF g[2] = "*" THEN commRole[k] = "admin" ELSE chanRole[ChanOf(g[2])][k] = "admin"
+
+Grant(k, g) ==
+    /\ g \notin grants /\ ~Owned(k) /\ commRole[k] # "none"
+    /\ owner[g[1]] = k \/ "issue-by-nonowner" \in Faults
+    /\ IssueLevel(k, g) /\ GrantWritable(g)
     /\ grants' = grants \cup {g}
-    /\ act' = [kind |-> "grant"]
+    /\ act' = [kind |-> "grant", by |-> k, grant |-> g]
+    /\ UNCHANGED <<archived, commRole, chanRole, owner, gov, ver, sent, govlog, gitVars, receipts, audit>>
+
+Revoke(k, g) ==
+    /\ GrantWritable(g)
+    /\ \/ k = owner[g[1]] \/ ScopeAdmin(k, g)
+       \/ "revoke-by-outsider" \in Faults
+       \/ /\ "repo-admin-revokes-wildcard" \in Faults /\ g[2] = "*"
+          /\ \E r \in Repos : chanRole[ChanOf(r)][k] = "admin"
+    /\ grants' = grants \ {g}
+    /\ act' = [kind |-> "revoke", by |-> k, grant |-> g]
     /\ UNCHANGED <<archived, commRole, chanRole, owner, gov, ver, sent, govlog, gitVars, receipts, audit>>
 
 \* Grants expire, any number at the same moment.  Expiry needs no one to
@@ -655,7 +670,8 @@ Next ==
     \/ \E x \in RoleChanges, k \in Keys : SetRole(k, x)
     \/ \E x \in Bans : Ban(x)
     \/ \E g \in Registrations : Register(g)
-    \/ \E g \in GrantChoices : Grant(g)
+    \/ \E g \in GrantChoices, k \in Keys : Grant(k, g)
+    \/ \E g \in grants, k \in Keys : Revoke(k, g)
     \/ \E G \in SUBSET grants : G # {} /\ Expire(G)
     \/ \E x \in TagChoices : ChannelTag(x[1], x[2], x[3])
     \/ \E r \in Archives : Archive(r)
@@ -678,7 +694,7 @@ TypeOK ==
     /\ chanRole \in [Channels -> [Keys -> ChanRoles]]
     /\ archived \in [Channels -> BOOLEAN]
     /\ owner \in [Agents -> People \cup {None}]
-    /\ grants \subseteq Agents \X Repos \X (ChanRoles \ {"none"})
+    /\ grants \subseteq Agents \X (Repos \cup {"*"}) \X (ChanRoles \ {"none"})
     /\ refs \in [Repos -> [Refs -> CommitOrNone]]
     /\ \A r \in Repos : visible[r] \subseteq Commits /\ ChanOf(r) \in Channels
     /\ \A x \in receipts : x.for \in Keys
@@ -694,7 +710,7 @@ MayAct(k, r, n) ==
     /\ k \in Agents /\ owner[k] # None => commRole[owner[k]] # "none"
     /\ \/ Rank[chanRole[ch][k]] >= Rank[n]
        \/ /\ k \in Agents /\ owner[k] # None
-          /\ \E x \in grants : x[1] = k /\ x[2] = r /\ Rank[x[3]] >= Rank[n]
+          /\ \E x \in grants : x[1] = k /\ CoversRepo(x, r) /\ Rank[x[3]] >= Rank[n]
           /\ Rank[chanRole[ch][owner[k]]] >= Rank[n]
 
 Person(k) == IF k \in Agents /\ owner[k] # None THEN owner[k] ELSE k
@@ -827,6 +843,19 @@ GovernanceByCurrentAuthority ==
 GovernedDocsOnlyByCommand ==
     [][gov' # gov => act'.kind = "govern"]_vars
 
+GrantCommandsAuthorized ==
+    [][CASE act'.kind = "grant" ->
+               LET k == act'.by  g == act'.grant IN
+               /\ k = owner[g[1]] /\ ~Owned(k) /\ commRole[k] # "none"
+               /\ g[2] \in Repos => Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+         [] act'.kind = "revoke" ->
+               LET k == act'.by  g == act'.grant IN
+               k # owner[g[1]] =>
+                   /\ ~Owned(k) /\ commRole[k] # "none"
+                   /\ g[2] = "*" => commRole[k] = "admin"
+                   /\ g[2] \in Repos => chanRole[ChanOf(g[2])][k] = "admin"
+         [] OTHER -> TRUE]_vars
+
 \* An agent's recorded owner never changes.
 OwnerPinned == [][\A a \in Agents : owner[a] # None => owner'[a] = owner[a]]_vars
 
@@ -878,15 +907,14 @@ ReceiptsMatchDecisions ==
 \* While a push of repo r waits to publish, nothing its judgment rests on
 \* changes: no community role, no recorded owner, no role in r's channel,
 \* no governance document of the community or of r, and no grant for r
-\* ends except by expiry.  A new grant can be signed, which takes nothing
-\* away.  Other repos stay writable.
+\* changes except by expiry. Other repos stay writable.
 ReservationsFenced ==
     [][\A r \in Repos : Fenced(r) =>
           /\ commRole' = commRole /\ owner' = owner
           /\ chanRole'[ChanOf(r)] = chanRole[ChanOf(r)]
           /\ archived'[ChanOf(r)] = archived[ChanOf(r)]
           /\ \A d \in DocIds : d[2] \in {None, r} => gov'[d] = gov[d]
-          /\ act'.kind # "expire" => {x \in grants : x[2] = r} \subseteq grants']_vars
+          /\ act'.kind # "expire" => {x \in grants : CoversRepo(x, r)} = {x \in grants' : CoversRepo(x, r)}]_vars
 
 \* Every change of who may act in a channel is made by an admin of that
 \* channel in its own right, not through a grant, and not while it or its
@@ -919,7 +947,7 @@ NeverLandsByAgent == ~\E x \in receipts : x.ok /\ x.by \in Agents
 \* the repo; and one is accepted with no role in the channel at all.
 NeverLandsByMemberAgentWithoutGrant ==
     [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None =>
-          \E x \in grants : x[1] = p.by /\ x[2] = p.repo]_vars
+          \E x \in grants : x[1] = p.by /\ CoversRepo(x, p.repo)]_vars
 NeverLandsByGrantOnlyAgent ==
     [][\A p \in pending : Accepted(p) /\ p.by \in Agents =>
           chanRole[ChanOf(p.repo)][p.by] # "none"]_vars
@@ -929,8 +957,8 @@ NeverLandsByGrantOnlyAgent ==
 NeverLandsOverLowerGrant ==
     [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None
           /\ chanRole[ChanOf(p.repo)][owner[p.by]] # "none"
-          /\ (\E x \in grants : x[1] = p.by /\ x[2] = p.repo) =>
-          \E x \in grants : /\ x[1] = p.by /\ x[2] = p.repo
+          /\ (\E x \in grants : x[1] = p.by /\ CoversRepo(x, p.repo)) =>
+          \E x \in grants : /\ x[1] = p.by /\ CoversRepo(x, p.repo)
                            /\ \A c \in p.cmds : Rank[x[3]] >= Rank[Baseline(c)]]_vars
 \* A member agent keeps its own role when its owner leaves the channel.
 NeverLandsWithOwnerOutside ==

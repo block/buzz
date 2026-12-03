@@ -86,9 +86,10 @@ MCInit ==
      chanRole |-> [ch \in Channels |-> [k \in Keys |->
                      CASE ch = ch1 /\ k = a -> "admin"
                        [] ch = ch1 /\ k = b -> IF S \in {"governance", "roles"} THEN "admin" ELSE "member"
+                       [] S = "stored" /\ ch = ch1 /\ k = c -> "admin"
                        [] ch = ch1 /\ k \in {c, d, ci, t2} -> "member"
                        [] ch = ch1 /\ k = g -> CASE S = "authority" -> "guest"
-                                                   [] S \in {"roles", "fence"} -> "none"
+                                                   [] S \in {"roles", "fence", "stored"} -> "none"
                                                    [] OTHER -> "member"
                        [] ch = ch2 /\ k = a -> "admin"
                        [] OTHER -> "none"]],
@@ -115,6 +116,7 @@ One(f, x) == {<<f, x>>}
 
 MCProposals ==
     CASE S = "authority" -> {Push(b, One(main, c1)), Push(g, One(main, c1)), Push(m, One(main, c1))}
+      [] S = "stored" -> {<<g, r2, One(feat, c1)>>, <<g, r2, One(main, c2)>>}
       [] S = "review"    -> {Push(a, One(feat, c1)), Push(g, One(feat, c2)),
                              Push(c, One(main, c1)), Push(c, One(main, c2))}
       [] S = "named"     -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
@@ -161,7 +163,9 @@ MCBans == CASE S = "authority" -> {<<a, b>>} [] S = "fence" -> {<<a, g>>} [] OTH
 
 MCRegistrations == IF S = "authority" THEN {<<g, b>>, <<g, m>>} ELSE {}
 MCGrantChoices ==
-    IF S = "authority" THEN {<<g, r1, "member">>, <<g, r1, "guest">>, <<g, r2, "member">>} ELSE {}
+    CASE S = "authority" -> {<<g, r1, "member">>, <<g, r1, "guest">>, <<g, r2, "member">>}
+      [] S = "stored" -> {<<g, "*", "member">>}
+      [] OTHER -> {}
 
 MCReadChoices ==
     CASE S = "reads"   -> {<<k, r1, x>> : k \in {b, m}, x \in Doors}
@@ -189,6 +193,14 @@ MCArchives == IF S = "reads" THEN {r1} ELSE {}
 MCRepoKey == [r \in Repos |-> IF S = "governance" THEN m ELSE g]
 
 ASSUME \A e \in MCReviews : e[1] \in Agents => e[5] # None
+
+\* Only wildcard authority can land here. After its land, revocation
+\* removes that route from another pending push which otherwise could land.
+NeverStopsAfterWildcardLand ==
+    [][~(act.kind = "revoke" /\ act.grant = <<g, "*", "member">>
+         /\ (\E rec \in receipts : rec.ok /\ rec.repo = r2 /\ rec.by = g)
+         /\ act'.kind = "accept" /\ ~act'.ok /\ act'.p.by = g /\ act'.p.repo = r2
+         /\ \A cmd \in act'.p.cmds : cmd.old = refs[r2][cmd.ref])]_vars
 
 Bounded ==
     /\ Cardinality(receipts) <= MaxDecisions /\ Cardinality(audit) <= MaxDecisions

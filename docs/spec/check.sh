@@ -142,7 +142,7 @@ gcheck() {
   [ "$expect" != pass ] && args+=(-e '/^INVARIANT /d' -e '/^PROPERTY /d')
   sed "${args[@]}" MCGitGovernance.cfg >"$cfg"
   if [ "$expect" != pass ]; then
-    if temporal "$expect" GitGovernance.tla; then
+    if temporal "$expect" GitGovernance.tla || temporal "$expect" MCGitGovernance.tla; then
       echo "PROPERTY $expect" >>"$cfg"
     else
       echo "INVARIANT $expect" >>"$cfg"
@@ -267,6 +267,7 @@ check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 
 echo
 echo "Governance as specified (must satisfy every property)"
+gcheck gov-stored pass stored
 gcheck gov-authority     pass authority
 gcheck gov-review        pass review
 gcheck gov-fresh-target  pass fresh
@@ -289,6 +290,9 @@ gcheck announcer-is-owner        LandsUnderCurrentAuthority    authority  announ
 gcheck owner-borrows-agent-repo  LandsUnderCurrentAuthority    authority  owner-borrows-agent-repo
 gcheck agent-uses-owner          LandsUnderCurrentAuthority    authority  agent-uses-owner
 gcheck grant-uncapped            LandsUnderCurrentAuthority    authority  grant-uncapped
+gcheck issue-by-nonowner GrantCommandsAuthorized stored issue-by-nonowner
+gcheck revoke-by-outsider GrantCommandsAuthorized stored revoke-by-outsider
+gcheck repo-admin-revokes-wildcard GrantCommandsAuthorized stored repo-admin-revokes-wildcard
 gcheck grant-any-repo            LandsUnderCurrentAuthority    authority  grant-any-repo
 gcheck grant-level-ignored       LandsUnderCurrentAuthority    authority  grant-level-ignored
 gcheck owner-ban-ignored         LandsUnderCurrentAuthority    authority  owner-ban-ignored
@@ -351,6 +355,7 @@ gcheck accept-after-expiry       LandsUnderCurrentAuthority    fence      author
 
 echo
 echo "Governance coverage (behaviors of the design that must be reachable)"
+gcheck wildcard-land-revoked NeverStopsAfterWildcardLand stored
 gcheck lands-reviewed      NeverLandsReviewed review
 gcheck lands-checked       NeverLandsChecked  check
 gcheck lands-owned         NeverLandsOwned    owners
