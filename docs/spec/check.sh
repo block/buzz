@@ -234,7 +234,7 @@ SAFETY_ONLY='/^PROPERTY /d'
 SNAPSHOTS='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotSpec/'
 MISSING_MAIN='s/SnapshotStartsMissing = FALSE/SnapshotStartsMissing = TRUE/'
 SNAPSHOT_RECOVERY='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotRecoverySpec/; s/^PROPERTY .*$/PROPERTY RecoversAfterCutoff/'
-SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT NoStaleMainDenial/'
+SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT SnapshotSafety/'
 
 echo
 echo "LiveKit huddles as specified (must satisfy every property)"
@@ -266,13 +266,14 @@ livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked
 echo
 livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)"
 livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
+livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
+livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
 
 echo
 echo "LiveKit coverage (the races must be reachable)"
 livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
 livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
-livekit livekit-sweep-unfenced    NoValidSeatRemoved   "$SNAPSHOTS"
-livekit livekit-sweep-stale-expiry NoStaleSideExpiryRemoval "$SNAPSHOTS"
+livekit livekit-sweep-unfenced    NoRemovalAfterMainRegisters "$SNAPSHOTS"
 
 echo
 if [ "$failures" -ne 0 ]; then

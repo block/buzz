@@ -121,7 +121,8 @@ FaultNames ==
     {"client-community", "room-no-community", "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
-     "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread"}
+     "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
+     "sweep-no-side-reread", "sweep-parallel-rereads"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -462,6 +463,9 @@ SnapshotInit ==
                     sideLease |-> IF SnapshotStartsMissing THEN 0 ELSE 1,
                     mainRead |-> Unread,
                     sideRead |-> Unread,
+                    freshMain |-> Unread,
+                    freshSide |-> Unread,
+                    sideAtRecheck |-> 0,
                     now |-> 0,
                     decision |-> "pending",
                     staleMainDenial |-> FALSE,
@@ -496,6 +500,10 @@ RegisterSide ==
     /\ snapshot.decision # "applied"
     /\ snapshot' = [snapshot EXCEPT !.sideLease = snapshot.mainLease]
 
+DisconnectSide ==
+    /\ snapshot.sideLease # 0
+    /\ snapshot' = [snapshot EXCEPT !.sideLease = 0]
+
 \* renew.rs writes main first. A side listing can see the dependent write
 \* even though the pass already listed the old main participant.
 RenewMain ==
@@ -510,20 +518,48 @@ PassOldDeadline ==
     /\ snapshot.now = 0
     /\ snapshot' = [snapshot EXCEPT !.now = 1]
 
-DecideSideRemoval ==
+StartSideJudgment ==
     /\ snapshot.decision = "pending"
     /\ snapshot.mainRead # Unread
     /\ snapshot.sideRead \in {1, 2}
     /\ LET expired == snapshot.sideRead <= snapshot.now
-           mismatch == ~ConsistentSeat(snapshot.mainRead, snapshot.sideRead)
-           deny == expired \/
-                   (mismatch /\ (Fault("sweep-no-main-reread")
-                                 \/ ~ConsistentSeat(MainView, snapshot.sideRead)))
-           validNow == ConsistentSeat(MainView, snapshot.sideLease)
+           deny == ~ConsistentSeat(snapshot.mainRead, snapshot.sideRead)
+           legacy == Fault("sweep-no-main-reread")
        IN snapshot' = [snapshot EXCEPT
-                           !.decision = IF deny THEN "remove" ELSE "keep",
-                           !.staleMainDenial = ~expired /\ deny /\ validNow,
-                           !.staleExpiryDenial = expired /\ validNow]
+                           !.decision = CASE ~deny -> "keep"
+                                           [] legacy -> "remove"
+                                           [] OTHER -> "recheck",
+                           !.sideAtRecheck = snapshot.sideLease,
+                           !.staleMainDenial =
+                               legacy /\ ~expired /\ deny
+                               /\ ConsistentSeat(MainView, snapshot.sideLease)]
+
+ReadFreshSide ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshSide = Unread
+    /\ snapshot' = [snapshot EXCEPT
+                        !.freshSide = IF Fault("sweep-no-side-reread")
+                                      THEN snapshot.sideRead ELSE snapshot.sideLease]
+
+ReadFreshMain ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshMain = Unread
+    /\ snapshot.freshSide # Unread \/ Fault("sweep-parallel-rereads")
+    /\ snapshot' = [snapshot EXCEPT !.freshMain = MainView]
+
+DecideSideRemoval ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshMain # Unread
+    /\ snapshot.freshSide # Unread
+    /\ LET side == snapshot.freshSide
+           expired == side <= snapshot.now
+           deny == ~ConsistentSeat(snapshot.freshMain, side)
+       IN snapshot' = [snapshot EXCEPT
+                           !.decision = CASE side = 0 -> "gone"
+                                           [] deny -> "remove"
+                                           [] OTHER -> "keep",
+                           !.staleExpiryDenial =
+                               side # 0 /\ expired /\ snapshot.sideAtRecheck > snapshot.now]
 
 ApplySideRemoval ==
     /\ snapshot.decision = "remove"
@@ -547,26 +583,31 @@ RetrySide ==
 
 SnapshotNext ==
     \/ ReadMain \/ ReadSide \/ RegisterMain \/ DisconnectMain \/ RegisterSide
-    \/ RenewMain \/ RenewSide \/ PassOldDeadline \/ DecideSideRemoval \/ ApplySideRemoval
+    \/ DisconnectSide \/ RenewMain \/ RenewSide \/ PassOldDeadline
+    \/ StartSideJudgment \/ ReadFreshSide \/ ReadFreshMain
+    \/ DecideSideRemoval \/ ApplySideRemoval
     \/ PassCutoff \/ RetrySide
 
 snapshotVars == <<vars, snapshot>>
 SnapshotSpec == SnapshotInit /\ [][SnapshotNext /\ UNCHANGED vars]_snapshotVars
 
-\* A fresh read prevents deciding to remove based solely on a stale main
-\* snapshot. A side row already expired in its own snapshot is a direct
-\* denial and does not take the main mismatch path.
+\* A confirmed denial never relies on an already stale main row from the
+\* first pass, an inverted pair of re-read leases, or a side lease superseded
+\* before revalidation started. A participant may still change after a read.
 NoStaleMainDenial == ~snapshot.staleMainDenial
+NoFreshRenewalInversion == ~(snapshot.freshMain = 1 /\ snapshot.freshSide = 2)
+NoStaleSideExpiryDenial == ~snapshot.staleExpiryDenial
+SnapshotSafety == NoStaleMainDenial /\ NoFreshRenewalInversion /\ NoStaleSideExpiryDenial
+
 NoStaleMainRemoval == snapshot.decision = "applied" => NoStaleMainDenial
 NoRenewalSkewRemoval == snapshot.mainRead = 1 /\ snapshot.sideRead = 2 => NoStaleMainRemoval
 NoMissingMainRemoval == snapshot.mainRead = 0 => NoStaleMainRemoval
 
-\* Coverage: the main can recover after a deny and before removal takes
-\* effect. RoomService cannot atomically compare dependencies and remove.
+\* Coverage: an exact main dependency can register after the fresh read
+\* and before the removal. RoomService has no conditional remove.
 NoValidSeatRemoved == ~snapshot.removedValid
-\* Coverage: an in-flight side update can extend a sampled expired lease
-\* before the decision. That direct denial does not re-read the side seat.
-NoStaleSideExpiryRemoval == ~snapshot.staleExpiryDenial \/ NoValidSeatRemoved
+NoFreshRenewalSkewRemoval == NoFreshRenewalInversion \/ NoValidSeatRemoved
+NoRemovalAfterMainRegisters == snapshot.freshMain = 0 => NoValidSeatRemoved
 
 \* Conditional recovery: time passes, the client retries, and the main
 \* dependency stays valid. RetrySide abstracts a new mint and registration.

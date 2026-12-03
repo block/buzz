@@ -453,17 +453,25 @@ Seeded design errors and the property each must break:
 | `side-agent-unbound`: a side seat outlives the agent admission | `Retirement` |
 | `renew-unchecked`: renew without `decide` | `Eviction` |
 | `sweep-no-main-reread`: remove using an older main listing | `NoRenewalSkewRemoval`, `NoMissingMainRemoval` |
+| `sweep-no-side-reread`: reuse an expired side listing after renewal | `NoStaleSideExpiryDenial` |
+| `sweep-parallel-rereads`: allow the fresh main read to precede the fresh side read | `NoFreshRenewalSkewRemoval` |
 
 The focused sweep model samples main and side presence separately.
 The configuration supplies two communities, two human keys and one agent,
 but holds the authority state fixed. The check varies one side seat and
 one exact main dependency in a single community. The other main dependency
-stays valid.
-`NoStaleMainDenial` checks that a fresh main read prevents a denial based
-only on a stale main deadline or a missing main row. The two seeded runs
-(`livekit-sweep-stale-renew` and `livekit-sweep-stale-join`) show both errors
-through removal. The initial authority model above uses atomic reads and
-covers a different set of guarantees.
+stays valid, and modeled RoomService reads succeed. Relay tests cover failed
+reads and their fallback behavior.
+After an initial denial, the sweep reads the exact side participant before
+listing its main dependencies. A renewal writes main before side, so this
+order prevents one renewal from leaving the new side read ahead of the new
+main read. `livekit-sweep-parallel` demonstrates the removal that parallel
+reads can cause. `livekit-sweep-stale-expiry` shows why the sweep re-reads
+the side too. `livekit-sweep-stale-renew` and `livekit-sweep-stale-join`
+retain the original controls for stale main reads. The model assumes
+monotone deadlines for this check. Two overlapping renewal requests can
+write older deadlines after newer ones because their RoomService updates
+have no shared write fence.
 
 ## Implementation correspondence
 
@@ -485,13 +493,13 @@ covers a different set of guarantees.
   by T1). LiveKit closes established media only on removal.
 - A LiveKit server whose clock is more than 60 s off the relay's: every
   removal then fails loudly, and the sweep keeps retrying.
-- RoomService removal cannot fence its deciding read. An exact main seat
+- RoomService removal cannot fence its deciding reads. An exact main seat
   can reconnect between revalidation and the removal RPC
-  (`livekit-sweep-unfenced`). A side renewal already in flight can also
-  extend a sampled deadline before a removal takes effect
-  (`livekit-sweep-stale-expiry`). Both are expected TLC counterexamples.
-  The removal uses a 30 s future revocation cutoff. After the cutoff, a
-  freshly minted token can rejoin if both main admissions remain valid.
+  (`livekit-sweep-unfenced`, an expected TLC counterexample). A side
+  renewal already in flight can still extend the deadline after the fresh
+  side read and before removal. The removal uses a 30 s future revocation
+  cutoff. After the cutoff, a freshly minted token can rejoin if both main
+  admissions remain valid.
   `livekit-sweep-recovery` checks eventual recovery given fair retries.
   Mobile requests new side grants after a side disconnect and backs off
   from 1 s to 30 s on retryable failures. A terminal grant refusal ends
