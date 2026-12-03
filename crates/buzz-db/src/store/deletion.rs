@@ -5278,6 +5278,7 @@ pub(crate) mod owner_provenance_contract {
 pub(crate) mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
+    use crate::Scope;
     use crate::{
         relay_members::{ProvisionOwnerResult, TransferResult},
         CreateCommunityWithOwnerResult, Db, DbConfig, UnarchiveCommunityResult,
@@ -8796,7 +8797,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .id;
 
         let writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("open writer transaction with community lock");
 
@@ -8856,7 +8857,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         store.fence(&claim.lease).await.expect("fence");
 
         let error = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect_err("fenced community must reject fresh write admission");
         assert!(
@@ -8895,7 +8896,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         let mut admitted_writer = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect("open admitted writer");
         let updated = sqlx::query(
@@ -9926,7 +9927,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         let mut writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("admit child seed");
         sqlx::query(
@@ -10581,7 +10582,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("sign")
         };
         for owner in [community, bystander] {
-            db.insert_event(owner, &message("queued"), None)
+            db.insert_event(Scope::Home(owner), &message("queued"))
                 .await
                 .expect("insert");
         }
@@ -10632,7 +10633,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 2);
 
         let token = fence_and_drain(&store, &request, &inventory).await;
-        db.insert_event(community, &message("after fence"), None)
+        db.insert_event(Scope::Home(community), &message("after fence"))
             .await
             .expect_err("a fenced community admits no writes");
         assert_eq!(queued(community).await, 2);

@@ -853,6 +853,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   required List<MentionCandidate> selectedMentions,
   required String? currentPubkey,
   List<ChannelMember>? draftMembers,
+  bool queuesOffline = false,
 }) async {
   if (draftMembers != null) {
     return _NonMemberMentionScan.draft(
@@ -890,6 +891,13 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     }
   } else {
     members = await ref.read(channelMembersProvider(channelId).future);
+    // Offline without a saved roster, nobody is known to be outside. The
+    // queued send checks membership when it is delivered.
+    if (queuesOffline &&
+        members.isEmpty &&
+        ref.read(relaySessionProvider).status != SessionStatus.connected) {
+      return none;
+    }
   }
   final memberPubkeys = {
     if (channel.isDm)

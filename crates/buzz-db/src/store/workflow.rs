@@ -915,7 +915,7 @@ pub async fn disable_workflows_for_owner_in_channel(
 /// so the disable executes on the fence's own connection, avoiding a second
 /// pool acquisition while the fence holds one connection.
 pub async fn disable_workflows_for_owner_in_channel_on_conn(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     channel_id: Uuid,
     owner_pubkey: &[u8],

@@ -22,7 +22,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
     for community in [f.options.community, f.other] {
         let mut tx = crate::begin_community_event_write_transaction(
             &f.pool,
-            CommunityId::from_uuid(community),
+            crate::WriteScope::Community(CommunityId::from_uuid(community)),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
