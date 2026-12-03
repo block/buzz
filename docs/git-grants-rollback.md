@@ -2,7 +2,7 @@
 
 Stored grants (kind:9062, the `git_grants` table) replaced the NIP-OA `git=`
 tag grant. This is how to return to the tag grant on a database that has
-already applied migrations 0114 and 0115.
+already applied migrations 0115 and 0116.
 
 ## Rolling out
 
@@ -11,7 +11,7 @@ A deletion executor from a release before stored grants doesn't purge
 community's grants behind. So follow the rollout order in
 [database.md](database.md#checklist-adding-a-tenant-owned-community_id-table):
 
-1. Apply migrations 0114 and 0115.
+1. Apply migrations 0115 and 0116.
 2. Upgrade every deletion executor that can run, including a drain job
    pinned to its own image, or suspend them and wait until no run is in
    flight.
@@ -28,10 +28,13 @@ executor after it still purges the table.
 A plain `git revert` of the grant commits removes three things that a
 database which ran them still needs:
 
-- `migrations/0114_git_grants.sql` and
-  `migrations/0115_git_grants_revoke_event.sql`. With auto-migration on, a
-  relay without them refuses to start: `migration 114 was previously applied
-  but is missing in the resolved migrations`.
+- `migrations/0115_git_grants.sql` and
+  `migrations/0116_git_grants_revoke_event.sql`. With auto-migration on, a
+  relay without them refuses to start: `migration 115 was previously applied
+  but is missing in the resolved migrations`. The grant commits added these
+  files as 0114 and 0115, and the merge of `main` moved them after `main`'s
+  0112. Reverting the commits that added them deletes the moved files or
+  stops on a conflict, so keep all of `migrations/` as it is.
 - The `git_grant_changed` audit action in `crates/buzz-audit/src/action.rs`.
   Without it, `buzz-admin audit-verify` fails with `unknown audit action in
   database` for any community that ever issued or revoked a grant. Keep the
@@ -67,21 +70,20 @@ finishes. Then put back what stays and make one commit:
 ```sh
 git reset --soft "$base"
 git restore --source="$base" --staged --worktree -- \
-  migrations/0114_git_grants.sql migrations/0115_git_grants_revoke_event.sql \
-  schema/schema.sql schema/tables/public/git_grants.sql \
+  migrations schema \
   crates/buzz-audit \
   crates/buzz-db/src/store/deletion.rs \
   crates/buzz-db/src/runtime/migration.rs
 git commit --signoff -m "Roll back stored Git grants"
 ```
 
-`migration.rs` is kept for its 0114 and 0115 assertions. Everything else returns to
+`migration.rs` is kept for its migration assertions. Everything else returns to
 the tag grant. Agents must then carry a NIP-OA `git=` grant again, since
 stored grants no longer count.
 
 ## Check it
 
-On a copy of a database that has applied 0114 and 0115 and holds grants:
+On a copy of a database that has applied 0115 and 0116 and holds grants:
 
 1. `buzz-admin migrate` completes.
 2. `buzz-admin audit-verify` reports `"verified": true`.

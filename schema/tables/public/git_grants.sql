@@ -1,5 +1,5 @@
--- Git grants (migrations 0114 and 0115): see migrations/0114_git_grants.sql
--- and migrations/0115_git_grants_revoke_event.sql.
+-- Git grants (migrations 0115 and 0116): see migrations/0115_git_grants.sql
+-- and migrations/0116_git_grants_revoke_event.sql.
 CREATE TABLE git_grants (
     community_id     UUID NOT NULL,
     grant_event_id   TEXT NOT NULL,

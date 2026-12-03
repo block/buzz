@@ -107,6 +107,10 @@ jobs:
             desktop-rust:
               - 'desktop/src-tauri/**'
             web:
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/_ci-clients.yml'
+              - 'scripts/ci-apt-retry.sh'
+              - 'Justfile'
               - 'web/**'
               - 'pnpm-lock.yaml'
             mobile:

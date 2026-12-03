@@ -46,6 +46,15 @@ void _useComposerFocusRestorer({
     onChanged(restoreFocus);
     return () => isCurrent = false;
   }, [onChanged, focusNode]);
+  // Mod+L on a hardware keyboard focuses the composer the same way.
+  final latestExpand = useRef(expand)..value = expand;
+  final context = useContext();
+  useEffect(
+    () => registerShortcutComposer(context, () {
+      isExpanded.value ? focusNode.requestFocus() : latestExpand.value();
+    }),
+    [focusNode],
+  );
 }
 
 void _useComposerChannelNames(
