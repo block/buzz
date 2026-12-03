@@ -5,12 +5,15 @@
 use std::sync::Arc;
 
 use buzz_core::community::CommunityGrant;
+use buzz_core::kind::{KIND_CHANNEL_PINS, KIND_PIN_MESSAGE};
 use buzz_core::TenantContext;
 use buzz_db::relay_members::GrantResult;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
-use crate::handlers::group_state_postgres_tests::{community, create_channel, http_auth, state};
+use crate::handlers::group_state_postgres_tests::{
+    community, create_channel, edit_channel, http_auth, state,
+};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -99,6 +102,18 @@ impl Community {
             .sign_with_keys(keys)
             .expect("sign message");
         self.send(state, keys, event.clone()).await.map(|()| event)
+    }
+
+    async fn pin(&self, state: &Arc<AppState>, keys: &Keys, target: &Event) {
+        let pin = EventBuilder::new(Kind::Custom(KIND_PIN_MESSAGE as u16), "")
+            .tags([
+                Tag::parse(["h", &self.channel.to_string()]).unwrap(),
+                Tag::parse(["e", &target.id.to_hex()]).unwrap(),
+                Tag::parse(["client-id", &Uuid::new_v4().to_string()]).unwrap(),
+            ])
+            .sign_with_keys(keys)
+            .expect("sign pin");
+        self.send(state, keys, pin).await.expect("pin message");
     }
 
     async fn remove(
@@ -476,17 +491,7 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
     home.send(&state, &member, message.clone())
         .await
         .expect("member replies to the reply");
-    let pin = EventBuilder::new(Kind::Custom(40010), "")
-        .tags([
-            Tag::parse(["h", &home.channel.to_string()]).unwrap(),
-            Tag::parse(["e", &message.id.to_hex()]).unwrap(),
-            Tag::parse(["client-id", &Uuid::new_v4().to_string()]).unwrap(),
-        ])
-        .sign_with_keys(&owner)
-        .expect("sign pin");
-    home.send(&state, &owner, pin)
-        .await
-        .expect("owner pins the nested reply");
+    home.pin(&state, &owner, &message).await;
     let snapshot = || async {
         let mut counters = Vec::new();
         for id in [root.id, parent.id] {
@@ -506,7 +511,7 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
              AND channel_id = $3 AND deleted_at IS NULL",
         )
         .bind(home.tenant.community().as_uuid())
-        .bind(buzz_core::kind::KIND_CHANNEL_PINS as i32)
+        .bind(KIND_CHANNEL_PINS as i32)
         .bind(home.channel)
         .fetch_one(state.db.pool())
         .await
@@ -700,6 +705,82 @@ async fn a_removal_waiting_on_a_settings_edit_does_not_hold_the_membership_list(
         .await
         .expect("removal task")
         .expect("the removal completes after the edit");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn moderator_removal_updates_pins_and_expiry_in_an_expiring_channel() {
+    let state = state().await;
+    let (owner, moderator, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let home = Community::new(
+        &state,
+        "moderator-expiring-pins",
+        &owner,
+        &[(&moderator, "member"), (&member, "member")],
+    )
+    .await;
+    home.appoint_moderator(&state, &moderator).await;
+    edit_channel(
+        &state,
+        &home.tenant,
+        &owner,
+        home.channel,
+        &[&["ttl", "3600"]],
+    )
+    .await
+    .expect("set a one-hour expiry");
+    let removed = home.post(&state, &member).await.expect("member posts");
+    let kept = home.post(&state, &owner).await.expect("owner posts");
+    home.pin(&state, &owner, &kept).await;
+    home.pin(&state, &owner, &removed).await;
+
+    let community_id = home.tenant.community();
+    let pins = || async {
+        let tags: sqlx::types::Json<Vec<Vec<String>>> = sqlx::query_scalar(
+            "SELECT tags FROM events WHERE community_id = $1 AND kind = $2 \
+             AND channel_id = $3 AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(KIND_CHANNEL_PINS as i32)
+        .bind(home.channel)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read pin list");
+        tags.0
+            .into_iter()
+            .filter_map(|tag| match tag.as_slice() {
+                [name, id, ..] if name == "e" => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pins().await, [removed.id.to_hex(), kept.id.to_hex()]);
+    let previous_deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE channels SET ttl_deadline = clock_timestamp() + interval '5 minutes' \
+         WHERE community_id = $1 AND id = $2 RETURNING ttl_deadline",
+    )
+    .bind(community_id.as_uuid())
+    .bind(home.channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("set a deadline five minutes ahead");
+
+    home.remove(&state, &moderator, &removed)
+        .await
+        .expect("moderator removes the pinned message");
+
+    assert_eq!(pins().await, [kept.id.to_hex()]);
+    let deadline = state
+        .db
+        .get_channel_for_event_write(community_id, home.channel)
+        .await
+        .expect("read expiring channel")
+        .ttl_deadline
+        .expect("channel still has an expiry deadline");
+    assert!(
+        deadline >= previous_deadline + chrono::Duration::minutes(55),
+        "removal refreshes the channel's one-hour TTL"
+    );
 }
 
 /// A moderated removal takes the channel's pin list before its channel row,
