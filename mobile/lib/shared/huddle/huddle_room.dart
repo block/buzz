@@ -107,6 +107,8 @@ final class LiveKitHuddleRoom implements HuddleRoom {
   Future<void>? _closing;
   bool _joined = false;
   lk.LocalAudioTrack? _microphone;
+  // A mute failure retires this room. Propagate it to queued changes so a
+  // pending unmute cannot restart audio while the session closes the room.
   Future<void> _muteChange = Future.value();
 
   @override
