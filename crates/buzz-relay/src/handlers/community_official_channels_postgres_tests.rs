@@ -132,6 +132,12 @@ async fn maintainers_designate_official_channels_members_can_find() {
         req_event_ids(&state, &a, &newcomer, official_read.clone()).await,
         expected
     );
+    let namespace_read =
+        serde_json::json!({"kinds": [39000], "#L": ["buzz.community"], "limit": 1});
+    assert_eq!(
+        req_event_ids(&state, &a, &newcomer, namespace_read).await,
+        expected
+    );
     assert!(req_event_ids(&state, &b, &newcomer, official_read.clone())
         .await
         .is_empty());

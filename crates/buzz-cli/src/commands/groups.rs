@@ -306,6 +306,7 @@ pub async fn cmd_update_group(
         None,
         None,
         None,
+        None,
     )
     .await
 }
