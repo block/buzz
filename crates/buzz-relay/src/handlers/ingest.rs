@@ -3723,6 +3723,9 @@ async fn ingest_event_inner(
                 buzz_db::DbError::AccessDenied(reason) => {
                     IngestError::Rejected(format!("restricted: {reason}"))
                 }
+                buzz_db::DbError::SharedChannelCreationRestricted => {
+                    IngestError::Rejected(format!("restricted: {e}"))
+                }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })? {
             buzz_db::channel::ChannelCreate::Created(stored) => {
@@ -3785,6 +3788,9 @@ async fn ingest_event_inner(
         )
         .await
         .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+            Some(buzz_db::DbError::SharedChannelCreationRestricted) => {
+                IngestError::Rejected(format!("restricted: {e}"))
+            }
             Some(buzz_db::DbError::AccessDenied(reason)) => {
                 IngestError::Rejected(format!("invalid: {reason}"))
             }
@@ -3817,6 +3823,9 @@ async fn ingest_event_inner(
         crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+                Some(buzz_db::DbError::SharedChannelCreationRestricted) => {
+                    IngestError::Rejected(format!("restricted: {e}"))
+                }
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }

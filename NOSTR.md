@@ -283,19 +283,21 @@ membership table and publishes them in the roster.
 with their roster row locked, so a demotion or removal racing it either
 refuses it or waits for it. `members`, the default, keeps today's behavior. Under
 `maintainers`, only owners, admins and maintainers may make a **shared**
-channel: a stream, forum, system or workflow channel that is open, or private
-with a member who is neither its creator nor one of the creator's own NIP-OA
-agents. Guests count: a Viewing-only reader is a reader. Everyone else may
-still create DMs and **personal** channels (private, holding only the creator
-and the creator's agents), such as a Solo chat. The relay judges what an
+channel. An open channel is shared regardless of type. A private channel
+other than a DM is shared if it includes someone besides its creator or the
+creator's own NIP-OA agents. Guests count as readers. Everyone else may
+still create private DMs and **personal** channels (private, holding only
+the creator and the creator's agents), such as a Solo chat. A kind:9007 DM
+defaults to private. A linked huddle's backing channel is private and its
+join flow uses the parent channel's access rules. The relay judges what an
 operation produces, never a label, and refuses with `restricted: only
 community owners, admins and maintainers may create shared channels`:
 
 - kind:9007 that would create a shared channel;
 - kind:9002 that would open a personal channel, decided under the channel row
   lock on the visibility the event leaves behind;
-- kind:9000 that would add someone other than the creator's own agents to a
-  personal channel, decided under the channel membership lock.
+- kind:9000 that would successfully add an outside reader to a personal
+  channel, decided under the channel membership lock.
 
 The policy and the actor's role and grants are read in the same transaction:
 the policy under a lock kind:9037 holds while it changes, the role and grants

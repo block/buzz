@@ -13,6 +13,7 @@ use crate::handlers::community_grants_postgres_tests::{
 use crate::handlers::group_state_postgres_tests::{community, edit_channel, http_auth, state};
 use crate::handlers::ingest::ingest_event;
 use crate::handlers::relay_admin::handle_relay_admin_event;
+use crate::handlers::side_effects::{handle_side_effects, persist_put_user, validate_put_user};
 use crate::state::AppState;
 async fn set_creation(
     state: &Arc<AppState>,
@@ -71,7 +72,7 @@ async fn link_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
 }
 
 fn is_refusal(result: &Result<impl std::fmt::Debug, String>) -> bool {
-    matches!(result, Err(message) if message.contains("may create shared channels"))
+    matches!(result, Err(message) if message.contains("restricted: only community owners, admins and maintainers may create shared channels"))
 }
 
 /// The default policy keeps every member's creation rights. Under
@@ -143,7 +144,7 @@ async fn restricted_creation_allows_only_personal_channels_for_members() {
     )
     .await
     .expect("a private channel with the member's own agent");
-    create(
+    let dm = create(
         &state,
         &a,
         &member,
@@ -151,6 +152,28 @@ async fn restricted_creation_allows_only_personal_channels_for_members() {
     )
     .await
     .expect("a DM");
+    assert_eq!(
+        state
+            .db
+            .get_channel_for_event_write(a.community(), dm)
+            .await
+            .expect("DM row")
+            .visibility,
+        "private"
+    );
+    assert!(is_refusal(
+        &create(
+            &state,
+            &a,
+            &member,
+            &[
+                &["channel_type", "dm"],
+                &["visibility", "open"],
+                &["p", &friend_hex]
+            ],
+        )
+        .await
+    ));
     create(&state, &a, &maintainer, &[])
         .await
         .expect("maintainer");
@@ -173,7 +196,7 @@ async fn restricted_creation_allows_only_personal_channels_for_members() {
 /// allowed, and a channel already shared before the restriction keeps its
 /// membership changes.
 /// Mutations: drop the visibility check from `apply_channel_metadata_event`
-/// or `would_make_shared` from `put_members_with_event` → RED.
+/// or the conversion check from `put_members_with_event` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn restricted_creation_gates_converting_personal_channels() {
@@ -264,6 +287,109 @@ async fn restricted_creation_gates_converting_personal_channels() {
     )
     .await
     .expect("a maintainer may open");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
+    let state = state().await;
+    let tenant = community(&state, "conversion-batch").await;
+    let (owner, member, agent, outsider) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    seed(&state, &tenant, &owner, "owner").await;
+    for keys in [&member, &agent, &outsider] {
+        seed(&state, &tenant, keys, "member").await;
+    }
+    link_agent(&state, &tenant, &agent, &member).await;
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+    let channel = create(
+        &state,
+        &tenant,
+        &member,
+        &[
+            &["visibility", "private"],
+            &["p", &agent.public_key().to_hex()],
+        ],
+    )
+    .await
+    .expect("create personal channel");
+    let event = sign(
+        &member,
+        9000,
+        vec![
+            strs(&["h", &channel.to_string()]),
+            strs(&["p", &agent.public_key().to_hex(), "guest"]),
+            strs(&["p", &outsider.public_key().to_hex(), "member"]),
+        ],
+    );
+    let validated = validate_put_user(&tenant, &event, &state)
+        .await
+        .expect("validate before archiving");
+    state
+        .db
+        .archive_channel(tenant.community(), channel)
+        .await
+        .expect("archive before the write");
+    let (_, inserted, report) = persist_put_user(&tenant, &event, &state, validated, None)
+        .await
+        .expect("apply the valid role change");
+    assert!(inserted);
+    assert!(report.contains("archived"), "{report}");
+    assert_eq!(
+        state
+            .db
+            .get_member_role(tenant.community(), channel, agent.public_key().as_bytes())
+            .await
+            .expect("agent role")
+            .as_deref(),
+        Some("guest")
+    );
+    assert!(state
+        .db
+        .get_member_role(
+            tenant.community(),
+            channel,
+            outsider.public_key().as_bytes()
+        )
+        .await
+        .expect("outsider role")
+        .is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn create_side_effects_do_not_provision_a_missing_channel() {
+    let state = state().await;
+    let tenant = community(&state, "missing-create").await;
+    let (owner, member) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &member, "member").await;
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+    let id = Uuid::new_v4();
+    let event = sign(
+        &member,
+        9007,
+        vec![
+            strs(&["h", &id.to_string()]),
+            strs(&["name", "missing-create"]),
+            strs(&["unlisted", "true"]),
+        ],
+    );
+    let failure = handle_side_effects(&tenant, 9007, &event, &state)
+        .await
+        .expect_err("side effects require the channel created by ingest");
+    assert!(matches!(
+        failure.downcast_ref::<buzz_db::DbError>(),
+        Some(buzz_db::DbError::ChannelNotFound(_))
+    ));
 }
 
 /// A create that would make a shared channel reads the maintainer grant at

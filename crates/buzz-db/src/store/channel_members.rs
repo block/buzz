@@ -899,12 +899,10 @@ pub(crate) async fn put_members_with_event(
     .await?;
     tx.set_push_enqueue(push_enqueue);
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    let shared_under_policy = match creation_policy_relay {
-        Some(relay) if would_make_shared(&mut tx, channel_id, targets).await? => Some((
-            relay,
-            crate::relay_members::channel_creation_policy_on(&mut tx).await?,
-        )),
-        _ => None,
+    let personal_creator = if creation_policy_relay.is_some() {
+        personal_channel_creator(&mut tx, channel_id).await?
+    } else {
+        None
     };
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -930,28 +928,29 @@ pub(crate) async fn put_members_with_event(
         ));
     }
     // Last, so the membership-list lock is the final lock this write takes.
-    if let Some((relay, policy)) = shared_under_policy {
-        crate::relay_members::require_shared_creation_at_commit(
-            &mut tx,
-            policy,
-            relay.as_bytes(),
-            &actor,
-        )
-        .await?;
+    if let (Some(relay), Some(creator)) = (creation_policy_relay, personal_creator) {
+        if crate::channel::has_member_besides_person_and_agents(&mut tx, channel_id, &creator)
+            .await?
+        {
+            let policy = crate::relay_members::channel_creation_policy_on(&mut tx).await?;
+            crate::relay_members::require_shared_creation_at_commit(
+                &mut tx,
+                policy,
+                relay.as_bytes(),
+                &actor,
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
 }
 
-/// Whether adding `targets` turns a personal channel into a shared one: the
-/// channel is private, not a DM, has only ever held its creator and the
-/// creator's own agents, and a target is someone else. Runs under the
-/// membership lock, so the member set it reads stays the same until commit.
-async fn would_make_shared(
+/// The creator of a private non-DM that has only held the creator and their agents.
+async fn personal_channel_creator(
     tx: &mut AdmittedTx,
     channel_id: Uuid,
-    targets: &[MemberPut<'_>],
-) -> Result<bool> {
+) -> Result<Option<Vec<u8>>> {
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
     if channel.visibility != "private"
@@ -959,26 +958,9 @@ async fn would_make_shared(
         || crate::channel::has_member_besides_person_and_agents(tx, channel_id, &channel.created_by)
             .await?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let outsiders: Vec<Vec<u8>> = targets
-        .iter()
-        .filter(|t| t.pubkey != channel.created_by.as_slice())
-        .map(|t| t.pubkey.to_vec())
-        .collect();
-    if outsiders.is_empty() {
-        return Ok(false);
-    }
-    let own_agents: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users \
-         WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey = $3",
-    )
-    .bind(community_id.as_uuid())
-    .bind(&outsiders)
-    .bind(&channel.created_by)
-    .fetch_one(tx.conn())
-    .await?;
-    Ok(own_agents < outsiders.len() as i64)
+    Ok(Some(channel.created_by))
 }
 
 /// Take the locks of a [`put_members`] write on `tx`, in the channel lock

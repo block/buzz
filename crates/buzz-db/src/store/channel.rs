@@ -290,7 +290,7 @@ pub struct NewChannel<'a> {
     /// The relay's pubkey, set for a user-signed create: the community's
     /// channel creation policy then decides whether the creator may make a
     /// shared channel, with the creator's authority read at commit under this
-    /// relay's membership-list lock. A DM, or a private channel whose members
+    /// relay's membership-list lock. A private DM, or a private channel whose members
     /// are only the creator and the creator's own agents, is never shared.
     /// Trusted provisioning leaves it unset.
     pub creation_policy_relay: Option<nostr::PublicKey>,
@@ -329,9 +329,9 @@ pub(crate) async fn create_channel_with_event(
     let creator = channel.created_by;
     let shared_under_policy = match channel.creation_policy_relay {
         Some(relay)
-            if channel.channel_type != ChannelType::Dm
-                && (channel.visibility == ChannelVisibility::Open
-                    || !all_agents_of(&mut tx, channel.members, creator).await?) =>
+            if channel.visibility == ChannelVisibility::Open
+                || (channel.channel_type != ChannelType::Dm
+                    && !all_agents_of(&mut tx, channel.members, creator).await?) =>
         {
             Some(relay)
         }
@@ -1819,11 +1819,6 @@ pub struct ChannelMetadataWrite {
     pub previous_visibility: String,
 }
 
-/// The refusal of an operation that would make a shared channel, from a
-/// member the community's channel creation policy does not allow to.
-pub const SHARED_CREATION_REFUSAL: &str =
-    "only community owners, admins and maintainers may create shared channels";
-
 /// The refusal of a private-to-open change on a channel that holds, or once
 /// held, someone besides the sender and the sender's own agents.
 const PRIVATE_TO_OPEN_REFUSAL: &str =
@@ -2002,7 +1997,7 @@ pub(crate) async fn apply_channel_metadata_event(
         )
         .await?;
         if !authority.may_create_shared_channel(creation_policy) {
-            return Err(DbError::AccessDenied(SHARED_CREATION_REFUSAL.to_string()));
+            return Err(DbError::SharedChannelCreationRestricted);
         }
         if needs_steward && !authority.is_steward() {
             return Err(DbError::AccessDenied(
