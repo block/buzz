@@ -45,6 +45,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true }
