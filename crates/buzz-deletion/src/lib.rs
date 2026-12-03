@@ -1030,6 +1030,10 @@ async fn run_loop(
 ) -> Result<i32> {
     let shutdown = shutdown_token();
     let mut ran = false;
+    // Re-sweeps this drain has tried, so one that keeps failing cannot hold
+    // back the requests behind it.
+    let mut resweeps_tried = Vec::new();
+    let mut resweep_failed = false;
     loop {
         if shutdown.is_cancelled() {
             services
@@ -1067,19 +1071,21 @@ async fn run_loop(
                     .store
                     .claim_search_index_resweep(
                         None,
+                        &resweeps_tried,
                         &executor_id,
                         DEFAULT_LEASE_DURATION,
                         search_resweep::SEARCH_INDEX_RESWEEP_DELAY,
                     )
                     .await?
                 {
+                    resweeps_tried.push(resweep.request.id);
                     let output =
                         search_resweep::resweep_search_index(&services, mode, resweep, &shutdown)
                             .await?;
                     print_json(&output)?;
-                    let failed = output.error.is_some();
-                    if failed || shutdown.is_cancelled() {
-                        return Ok(i32::from(failed));
+                    resweep_failed |= output.error.is_some();
+                    if shutdown.is_cancelled() {
+                        return Ok(i32::from(resweep_failed));
                     }
                     continue;
                 }
@@ -1089,7 +1095,7 @@ async fn run_loop(
                     "deletion request is not runnable, is blocked, or is leased by another executor"
                 );
             }
-            return Ok(0);
+            return Ok(i32::from(resweep_failed));
         };
         ran = true;
         if claim.request.stage == DeletionStage::Submitted {
@@ -2006,12 +2012,25 @@ async fn purge_search_index(
                     .map_err(anyhow::Error::from)
             })
             .await?;
+        // OpenSearch applies a bulk request item by item, so the items that
+        // did not fail are deleted even when the request as a whole failed.
+        // Record them first: they count as progress, and a later scan cannot
+        // see them to count them again.
+        let unapplied = outcome.failed.len() + outcome.rejected.len();
+        let applied = event_ids.len().saturating_sub(unapplied) as u64;
+        if applied > 0 {
+            services
+                .store
+                .record_search_index_purge_progress(token, expected_stage, applied)
+                .await?;
+        }
+        deleted += applied;
         if outcome.throttled {
             return Err(transient(
                 "search index throttled community purge bulk delete",
             ));
         }
-        if !outcome.failed.is_empty() || !outcome.rejected.is_empty() {
+        if unapplied > 0 {
             return Err(transient(format!(
                 "search index failed to delete {} documents ({} rejected) for community {} ({})",
                 outcome.failed.len(),
@@ -2020,12 +2039,6 @@ async fn purge_search_index(
                 outcome.reason.as_deref().unwrap_or("unknown"),
             )));
         }
-        let batch = event_ids.len() as u64;
-        services
-            .store
-            .record_search_index_purge_progress(token, expected_stage, batch)
-            .await?;
-        deleted += batch;
         if event_ids.len() < SEARCH_PURGE_PAGE_SIZE {
             break;
         }

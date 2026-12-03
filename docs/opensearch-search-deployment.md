@@ -220,7 +220,8 @@ fail, and the outbox grows. To move to a new version:
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
   For a deleted community, the deletion drain's late re-sweep removes such
-  documents (see [Community deletion](#community-deletion)).
+  documents if they land within 15 minutes of the deletion finishing (see
+  [Community deletion](#community-deletion)).
 - **Lease drop during index deletion.** The indexer re-checks its lease
   between steps and batches, but a single bulk batch already in flight when
   the lease drops during an index deletion could still land on a newly
@@ -253,14 +254,19 @@ verification would bring documents back, and nothing else removes them. So
 once a request has been `retention_pending` for 15 minutes, the next drain
 purges the community's documents once more and records the count, including
 documents deleted by a failed attempt, in the request's `search_index_resweep`
-checkpoint (`buzz-admin deletions inspect`).
-This runs once per request, after any other drain work, and also covers
-requests that finished before the re-sweep existed. A failed re-sweep is
-recorded on that checkpoint, never blocks the request, and is retried by a
-later drain. A re-sweep that removes documents logs `community deletion
-search re-sweep removed documents written after verification` at warn level
-and adds them to `buzz_deletion_search_resweep_deleted_documents_total`. The
-drain process exports no metrics, so alert on that log line.
+checkpoint (`buzz-admin deletions inspect`). This runs once per request, after
+any other drain work, and also covers requests that finished before the
+re-sweep existed. A failed re-sweep is recorded on that checkpoint, never
+blocks the request, and is retried by a later drain; the drain still tries
+every other due request and then exits non-zero. A re-sweep that removes
+documents logs `community deletion search re-sweep removed documents written
+after verification` at warn level. Alert on that line: the drain exports no
+metrics.
+
+The re-sweep narrows the gap but does not close it. The indexer's 60-second
+bulk timeout bounds how long it waits for a response, not how long OpenSearch
+keeps the request queued. A write OpenSearch applies after the re-sweep stays
+in the index.
 
 ## Local run
 

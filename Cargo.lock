@@ -1605,8 +1605,6 @@ dependencies = [
  "fs2",
  "hex",
  "libc",
- "metrics",
- "metrics-util",
  "nostr 0.44.7",
  "redis",
  "serde",

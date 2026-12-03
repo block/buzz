@@ -87,7 +87,7 @@ impl DeletionStore {
     }
 
     /// Lease the request whose search-index re-sweep has waited longest, or
-    /// `request_id` alone.
+    /// `request_id` alone, skipping the requests in `exclude`.
     ///
     /// A request is due once it has been `retention_pending` for `due_after`
     /// and has no completed [`SEARCH_INDEX_RESWEEP_UNIT`] checkpoint. Like
@@ -97,6 +97,7 @@ impl DeletionStore {
     pub async fn claim_search_index_resweep(
         &self,
         request_id: Option<Uuid>,
+        exclude: &[Uuid],
         owner: &str,
         lease_duration: Duration,
         due_after: Duration,
@@ -111,6 +112,7 @@ impl DeletionStore {
                  AND approval.community_id = request.community_id
                  AND approval.inventory_digest = request.inventory_digest
                 WHERE ($1::uuid IS NULL OR request.id = $1)
+                  AND NOT (request.id = ANY($6))
                   AND request.stage = 'retention_pending'
                   AND request.fence_generation IS NOT NULL
                   AND request.completed_at <= now() - make_interval(secs => $4)
@@ -134,6 +136,7 @@ impl DeletionStore {
         .bind(lease_seconds)
         .bind(due_seconds)
         .bind(SEARCH_INDEX_RESWEEP_UNIT)
+        .bind(exclude)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;

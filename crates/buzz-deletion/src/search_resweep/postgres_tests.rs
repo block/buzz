@@ -8,13 +8,12 @@ use buzz_db::deletion::{
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::Db;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{resweep_search_index, RESWEEP_DELETED_METRIC, SEARCH_INDEX_RESWEEP_DELAY};
+use super::{resweep_search_index, SEARCH_INDEX_RESWEEP_DELAY};
 use crate::postgres_tests::{claimed_test_deletion, empty_storage_manifest};
-use crate::{purge_search_index, LoopMode, Services, RETRY_DELAY};
+use crate::{purge_search_index, run_loop, LoopMode, Services, RETRY_DELAY};
 
 /// A deletion at `postgres_purged` whose community and a bystander each
 /// have documents in a fresh OpenSearch index.
@@ -27,9 +26,14 @@ struct Fixture {
     bystander: CommunityId,
 }
 
-fn document(seed: u8, text: &str) -> SearchDocument {
+/// A document with a fresh event ID, so fixtures sharing an index never
+/// overwrite each other's documents.
+fn document(text: &str) -> SearchDocument {
+    let mut event_id = [0; 32];
+    event_id[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    event_id[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     SearchDocument {
-        event_id: [seed; 32],
+        event_id,
         kind: 9,
         pubkey: [0x33; 32],
         channel_id: None,
@@ -44,10 +48,6 @@ fn document(seed: u8, text: &str) -> SearchDocument {
 
 impl Fixture {
     async fn postgres_purged(prefix: &str, target_documents: u8) -> Self {
-        let (db, mut services, claim) = claimed_test_deletion(prefix).await;
-        db.enable_search_outbox()
-            .await
-            .expect("enable search outbox");
         let index = SearchIndex::new(&OpenSearchConfig {
             url: std::env::var("BUZZ_TEST_OPENSEARCH_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string()),
@@ -57,6 +57,15 @@ impl Fixture {
         })
         .expect("create OpenSearch test client");
         index.ensure().await.expect("ensure test index");
+        Self::postgres_purged_in(prefix, target_documents, index).await
+    }
+
+    /// [`Self::postgres_purged`] with its documents in `index`.
+    async fn postgres_purged_in(prefix: &str, target_documents: u8, index: SearchIndex) -> Self {
+        let (db, mut services, claim) = claimed_test_deletion(prefix).await;
+        db.enable_search_outbox()
+            .await
+            .expect("enable search outbox");
         services.search = Some(index.clone());
         let mut fixture = Self {
             target: claim.request.community_id,
@@ -67,11 +76,11 @@ impl Fixture {
             index,
         };
         let documents = (1..=target_documents)
-            .map(|seed| document(seed, "resweep target"))
+            .map(|_| document("resweep target"))
             .collect::<Vec<_>>();
         fixture.write(fixture.target, &documents).await;
         fixture
-            .write(fixture.bystander, &[document(200, "resweep bystander")])
+            .write(fixture.bystander, &[document("resweep bystander")])
             .await;
 
         let store = &fixture.services.store;
@@ -104,6 +113,11 @@ impl Fixture {
             .next_search_index_version()
             .await
             .expect("version");
+        self.write_at(community, documents, version).await;
+    }
+
+    /// Index `documents` for `community` at `version`.
+    async fn write_at(&self, community: CommunityId, documents: &[SearchDocument], version: i64) {
         let outcome = self
             .index
             .write(community, documents, &[], version)
@@ -151,13 +165,14 @@ impl Fixture {
             .expect("retention pending");
     }
 
-    /// Make the finished request due for its re-sweep.
-    async fn age(&self) {
+    /// Make the finished request due for its re-sweep, finished `minutes` ago.
+    async fn age(&self, minutes: i32) {
         sqlx::query(
             "UPDATE community_deletion_requests \
-             SET completed_at = now() - interval '16 minutes' WHERE id = $1",
+             SET completed_at = now() - make_interval(mins => $2) WHERE id = $1",
         )
         .bind(self.token.request_id)
+        .bind(minutes)
         .execute(self.db.pool())
         .await
         .expect("age the finished request");
@@ -168,6 +183,7 @@ impl Fixture {
             .store
             .claim_search_index_resweep(
                 Some(self.token.request_id),
+                &[],
                 "resweep-executor",
                 DEFAULT_LEASE_DURATION,
                 SEARCH_INDEX_RESWEEP_DELAY,
@@ -189,12 +205,8 @@ impl Fixture {
     }
 }
 
-/// Capture this module's warnings and the metrics recorded on this thread.
-fn capture() -> (
-    CapturedLogs,
-    tracing::subscriber::DefaultGuard,
-    DebuggingRecorder,
-) {
+/// Capture this module's warnings on this thread.
+fn capture() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -202,21 +214,7 @@ fn capture() -> (
         .with_max_level(tracing::Level::WARN)
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
-    (logs, guard, DebuggingRecorder::new())
-}
-
-fn counter(recorder: &DebuggingRecorder, name: &str) -> u64 {
-    recorder
-        .snapshotter()
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .filter(|(key, _, _, _)| key.key().name() == name)
-        .map(|(_, _, _, value)| match value {
-            DebugValue::Counter(count) => count,
-            other => panic!("{name} is a counter, got {other:?}"),
-        })
-        .sum()
+    (logs, guard)
 }
 
 /// Log output captured from a test subscriber.
@@ -256,8 +254,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 /// A bulk write that lands after verification passed is removed by the
 /// drain's re-sweep once the request has been finished long enough, counted
 /// on its checkpoint, and reported. Mutation oracles: drop the re-sweep's
-/// purge → the planted document survives; drop the warning or the counter →
-/// RED; purge without the community filter → the bystander is gone.
+/// purge → the planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn resweep_removes_documents_written_after_verification() {
@@ -274,7 +271,7 @@ async fn resweep_removes_documents_written_after_verification() {
 
     // A timed-out indexer bulk request lands after verification.
     fixture
-        .write(fixture.target, &[document(9, "late resweep target")])
+        .write(fixture.target, &[document("late resweep target")])
         .await;
     assert_eq!(fixture.count(fixture.target).await, 1);
 
@@ -282,10 +279,9 @@ async fn resweep_removes_documents_written_after_verification() {
         fixture.claim_resweep().await.is_none(),
         "a write can still land right after the request finished"
     );
-    fixture.age().await;
+    fixture.age(16).await;
 
-    let (logs, _logs, recorder) = capture();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let (logs, _logs) = capture();
     let resweep = fixture.claim_resweep().await.expect("re-sweep is due");
     let output = resweep_search_index(
         &fixture.services,
@@ -318,7 +314,6 @@ async fn resweep_removes_documents_written_after_verification() {
         serde_json::json!({"search_index": true, "deleted_search_documents": 1})
     );
 
-    assert_eq!(counter(&recorder, RESWEEP_DELETED_METRIC), 1);
     let warnings = logs.records();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["level"], "WARN");
@@ -333,7 +328,7 @@ async fn resweep_removes_documents_written_after_verification() {
 
 /// A re-sweep attempt that deletes documents and then fails, for example on
 /// the index refresh, leaves nothing for the retry to find. The retry still
-/// reports what the failed attempt deleted, and the failure neither blocks
+/// reports and warns about what the failed attempt deleted, and the failure neither blocks
 /// the finished request nor records an error on it. Mutation oracle: report
 /// only the finishing attempt's purge → it reports 0 → RED.
 #[tokio::test]
@@ -341,11 +336,11 @@ async fn resweep_removes_documents_written_after_verification() {
 async fn resweep_retry_reports_documents_a_failed_attempt_deleted() {
     let fixture = Fixture::postgres_purged("deletion-search-resweep-retry", 1).await;
     fixture.finish().await;
-    fixture.age().await;
+    fixture.age(16).await;
     fixture
         .write(
             fixture.target,
-            &[document(9, "late target"), document(10, "late target")],
+            &[document("late target"), document("late target")],
         )
         .await;
     let store = &fixture.services.store;
@@ -376,8 +371,7 @@ async fn resweep_retry_reports_documents_a_failed_attempt_deleted() {
         .await;
     assert_eq!(failed.status, "failed");
 
-    let (logs, _logs, recorder) = capture();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let (logs, _logs) = capture();
     let retry = fixture
         .claim_resweep()
         .await
@@ -399,17 +393,16 @@ async fn resweep_retry_reports_documents_a_failed_attempt_deleted() {
             .detail,
         serde_json::json!({"search_index": true, "deleted_search_documents": 2})
     );
-    assert_eq!(counter(&recorder, RESWEEP_DELETED_METRIC), 2);
     let warnings = logs.records();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["fields"]["deleted"], 2);
     fixture.index.delete().await.expect("delete test index");
 }
 
-/// An OpenSearch purge attempt that deleted documents made progress, so its
-/// failure does not count toward the eight-attempt block. Mutation oracle:
-/// drop `record_search_index_purge_progress` from the purge loop → the eighth
-/// attempt blocks → RED.
+/// A bulk delete that removes some documents and fails on others made
+/// progress, so its failure does not count toward the eight-attempt block.
+/// Mutation oracle: record progress only for a fully applied batch → the
+/// eighth attempt blocks → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn search_purge_progress_keeps_the_retry_streak_from_blocking() {
@@ -425,14 +418,41 @@ async fn search_purge_progress_keeps_the_retry_streak_from_blocking() {
     .execute(fixture.db.pool())
     .await
     .expect("seed retry streak");
+    // Newer than any purge version, so its delete in the same bulk request
+    // conflicts while the other three apply.
+    fixture
+        .write_at(
+            fixture.target,
+            &[document("conflicting target")],
+            i64::MAX / 2,
+        )
+        .await;
 
-    assert_eq!(fixture.purge(DeletionStage::PostgresPurged).await, 3);
+    let error = purge_search_index(
+        &fixture.services,
+        &fixture.index,
+        token,
+        DeletionStage::PostgresPurged,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("the conflicting delete fails the batch");
+    // The failed purge returns before its refresh.
+    fixture.index.refresh().await.expect("refresh");
+    assert_eq!(fixture.count(fixture.target).await, 1);
+    assert_eq!(
+        fixture
+            .checkpoint("postgres_purged", "search_index_purge")
+            .await
+            .detail["rows"],
+        3
+    );
     store
         .record_retry(
             token,
             DeletionStage::PostgresPurged,
             "stage",
-            "OpenSearch bulk delete timed out",
+            &format!("{error:#}"),
             RETRY_DELAY,
         )
         .await
@@ -443,4 +463,46 @@ async fn search_purge_progress_keeps_the_retry_streak_from_blocking() {
     assert_eq!(request.retry_count, 0);
     assert_eq!(fixture.count(fixture.bystander).await, 1);
     fixture.index.delete().await.expect("delete test index");
+}
+
+/// A re-sweep that keeps failing does not hold back the requests behind it:
+/// the drain tries each due request once, re-sweeps the newer one, and still
+/// exits non-zero. Mutation oracle: stop the drain at the first failed
+/// re-sweep → the newer request is never re-swept → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn drain_resweeps_past_a_failing_request() {
+    let older = Fixture::postgres_purged("deletion-resweep-older", 1).await;
+    let newer = Fixture::postgres_purged_in("deletion-resweep-newer", 1, older.index.clone()).await;
+    older.finish().await;
+    newer.finish().await;
+    older.age(20).await;
+    newer.age(16).await;
+    // Newer than any purge version, so every re-sweep of the older request
+    // fails on it.
+    older
+        .write_at(older.target, &[document("stuck late target")], i64::MAX / 2)
+        .await;
+    newer.write(newer.target, &[document("late target")]).await;
+
+    let exit = run_loop(
+        older.services.clone(),
+        LoopMode::Drain,
+        None,
+        "resweep-drain".to_string(),
+    )
+    .await
+    .expect("drain");
+    assert_eq!(exit, 1, "a failed re-sweep still fails the drain");
+
+    assert_eq!(newer.count(newer.target).await, 0);
+    let swept = newer
+        .checkpoint("retention_pending", SEARCH_INDEX_RESWEEP_UNIT)
+        .await;
+    assert_eq!(swept.status, "completed");
+    let stuck = older
+        .checkpoint("retention_pending", SEARCH_INDEX_RESWEEP_UNIT)
+        .await;
+    assert_eq!(stuck.status, "failed");
+    older.index.delete().await.expect("delete test index");
 }

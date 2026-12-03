@@ -450,7 +450,9 @@ impl SearchIndex {
 
     /// How long ago the versioned index was created, by the cluster's
     /// creation time and this host's clock; zero if that time is ahead.
-    pub(crate) async fn age(&self) -> Result<Duration, SearchError> {
+    /// `None` if the cluster does not report it, as OpenSearch Serverless
+    /// never does.
+    pub(crate) async fn age(&self) -> Result<Option<Duration>, SearchError> {
         let response = self
             .client
             .indices()
@@ -462,14 +464,18 @@ impl SearchIndex {
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        let created = body[self.index.as_str()]["settings"]["index"]["creation_date"]
+        let Some(created) = body[self.index.as_str()]["settings"]["index"]["creation_date"]
             .as_str()
             .and_then(|millis| millis.parse().ok())
-            .ok_or_else(|| SearchError::Engine("index creation date missing".into()))?;
+        else {
+            return Ok(None);
+        };
         let created = std::time::UNIX_EPOCH + Duration::from_millis(created);
-        Ok(std::time::SystemTime::now()
-            .duration_since(created)
-            .unwrap_or_default())
+        Ok(Some(
+            std::time::SystemTime::now()
+                .duration_since(created)
+                .unwrap_or_default(),
+        ))
     }
 
     /// Delete the versioned index. For tests and tools.

@@ -7,6 +7,11 @@
 //! the scheduled consistency check samples messages from Postgres. So once a
 //! request has been `retention_pending` for [`SEARCH_INDEX_RESWEEP_DELAY`], the
 //! drain purges the community's documents once more and records the count.
+//!
+//! This narrows the gap rather than closing it. The indexer's bulk timeout
+//! bounds how long it waits for a response, not how long OpenSearch keeps the
+//! request queued, so a write OpenSearch applies after the re-sweep stays: the
+//! re-sweep runs once per request.
 
 use std::time::Duration;
 
@@ -21,15 +26,12 @@ use crate::{
     stop_claim_executor, LoopMode, Services, StageOutcome, RETRY_DELAY,
 };
 
-/// How long a request stays `retention_pending` before its re-sweep. It must
-/// exceed the longest time an indexer bulk write can still land: the
-/// indexer's bulk timeout (60 s) and the verification settle window (90 s)
-/// are far shorter. If indexer claims become leases, it must exceed the lease.
+/// How long a request stays `retention_pending` before its re-sweep: far
+/// longer than the indexer's bulk timeout (60 s) and the verification settle
+/// window (90 s), so a bulk request OpenSearch queued for that long is still
+/// removed. Nothing bounds how long OpenSearch can hold one; see the module
+/// docs. If indexer claims become leases, it must exceed the lease.
 pub(crate) const SEARCH_INDEX_RESWEEP_DELAY: Duration = Duration::from_secs(15 * 60);
-
-/// Counter of documents a re-sweep removed. Any increase means a late write
-/// outlived a community purge's verification.
-const RESWEEP_DELETED_METRIC: &str = "buzz_deletion_search_resweep_deleted_documents_total";
 
 /// One re-sweep's result, printed by the drain.
 #[derive(Debug, Serialize)]
@@ -94,8 +96,8 @@ pub(crate) async fn resweep_search_index(
                 .await;
             if let Ok(deleted) = completed {
                 output.deleted_search_documents = deleted;
+                // The drain exports no metrics, so this line is the alert.
                 if deleted > 0 {
-                    metrics::counter!(RESWEEP_DELETED_METRIC).increment(deleted);
                     tracing::warn!(
                         request_id = %token.request_id,
                         community_id = %community,

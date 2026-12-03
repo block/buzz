@@ -606,12 +606,18 @@ impl Indexer {
         } else if !*settled {
             // The relay that created the index may have lost the lease before
             // its wait ended. Without the creation time, wait the whole time.
-            // OpenSearch Serverless never reports the creation time, so this
-            // is expected there rather than worth a warning.
-            let age = self.index.age().await.unwrap_or_else(|error| {
-                debug!(error = %error.kind(), "could not read when the search index was created");
-                Duration::ZERO
-            });
+            let age = match self.index.age().await {
+                Ok(Some(age)) => age,
+                // OpenSearch Serverless never reports the creation time.
+                Ok(None) => {
+                    debug!("search index reports no creation time");
+                    Duration::ZERO
+                }
+                Err(error) => {
+                    warn!(error = %error.kind(), "could not read when the search index was created");
+                    Duration::ZERO
+                }
+            };
             tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
         }
         *settled = true;
