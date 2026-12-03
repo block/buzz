@@ -1651,5 +1651,63 @@ mod wrong_scope_tests {
             db.get_admin_action(Scope::Home(community), Uuid::new_v4())
                 .await,
         );
+
+        // Calls whose input also names a community reject a home scope for
+        // another community.
+        let other = Scope::Home(CommunityId::from_uuid(Uuid::new_v4()));
+        let policy = crate::store::community_auth::PolicyRequest {
+            tuple: crate::store::community_auth::UpgradeRequest {
+                operation_id: Uuid::new_v4(),
+                community_id: *community.as_uuid(),
+                expected_host: "example.test".into(),
+                actor_pubkey: "a".repeat(64),
+                expected_owner_pubkey: "a".repeat(64),
+                expected_issuer: "issuer".into(),
+                operator_pubkey: "b".repeat(64),
+            },
+            requires_nip_fi: true,
+            expected_policy_generation: 0,
+            expected_requires_nip_fi: false,
+        };
+        invalid_data(
+            db.set_community_nip_fi_policy(other.clone(), &policy, Ok(()))
+                .await,
+        );
+
+        let direct = crate::store::relay_admin_actions::DirectActionInput {
+            community_id: community,
+            request_id: Uuid::new_v4(),
+            actor_pubkey: &pubkey,
+            actor_role: "operator",
+            actor_authority: "relay_operator",
+            action: "ban",
+            reason: None,
+            timeout_secs: None,
+            timeout_until: None,
+            target_pubkey: Some(&[8u8; 32]),
+            target_event_id: None,
+            channel_id: None,
+        };
+        invalid_data(db.claim_direct_action(other.clone(), &direct).await);
+        invalid_data(db.find_direct_action(other.clone(), &direct).await);
+
+        let now = chrono::Utc::now();
+        let profile = crate::store::verified_profiles::ProfileAdmission {
+            community,
+            issuer: "issuer",
+            pubkey: "a",
+            issued_at: now,
+            admitted_at: now,
+            display_name: "Name",
+            username: "name",
+            full_name: None,
+            label: "Label",
+            refresh_seconds: 60,
+            membership_required: false,
+        };
+        invalid_data(
+            db.publish_verified_profile(other, profile, &nostr::Keys::generate())
+                .await,
+        );
     }
 }
