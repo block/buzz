@@ -46,7 +46,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::{EventQuery, Scope};
+use buzz_db::EventQuery;
 
 use crate::state::AppState;
 
@@ -474,6 +474,7 @@ pub fn generate_hook_hmac(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     fn make_request() -> HookCallbackRequest {
         HookCallbackRequest {

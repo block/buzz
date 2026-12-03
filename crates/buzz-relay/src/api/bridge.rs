@@ -1013,7 +1013,7 @@ impl AuxReader<'_> {
     ) -> buzz_db::Result<Vec<buzz_core::StoredEvent>> {
         match self {
             AuxReader::Session(session) => session.query_events(query).await,
-            AuxReader::Routed(db, path) => db.query_events_routed(path.scope(), path, query).await,
+            AuxReader::Routed(db, path) => db.query_events_routed(query.scope(), path, query).await,
             #[cfg(test)]
             AuxReader::Fake(fetch) => Ok(fetch(query)),
         }
