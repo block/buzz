@@ -4052,6 +4052,94 @@ void main() {
       expect(readState.state.isForcedUnread('msg:shown'), isFalse);
     });
 
+    testWidgets('Mark unread from the message sheet holds after it closes', (
+      tester,
+    ) async {
+      final readState = _SynchronousReadStateNotifier(
+        const ReadStateState(
+          isReady: true,
+          pubkey: 'self',
+          contexts: {_channelId: 1200},
+          version: 0,
+        ),
+      );
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _textMsg(
+              id: 'shown',
+              pubkey: 'alice',
+              content: 'Here',
+              createdAt: 1200,
+            ),
+          ],
+          readStateNotifier: readState,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.longPress(findRichText('Here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Mark unread'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(readState.state.isForcedUnread('msg:shown'), isTrue);
+    });
+
+    testWidgets('Mark unread on a reply holds after the sheet closes', (
+      tester,
+    ) async {
+      final readState = _SynchronousReadStateNotifier(
+        const ReadStateState(
+          isReady: true,
+          pubkey: 'self',
+          contexts: {_channelId: 1200},
+          version: 0,
+        ),
+      );
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _textMsg(
+              id: threadIdRoot,
+              pubkey: 'alice',
+              content: 'Root',
+              createdAt: 1000,
+            ),
+            _textMsg(
+              id: threadIdR1,
+              pubkey: 'bob',
+              content: 'Answer',
+              createdAt: 1100,
+              extraTags: const [
+                ['e', threadIdRoot, '', 'reply'],
+              ],
+            ),
+          ],
+          readStateNotifier: readState,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.longPress(
+        find.descendant(
+          of: find.byType(ThreadDetailPage),
+          matching: findRichText('Answer'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Mark unread'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
+    });
+
     testWidgets('displaying a message ends its Inbox mark unread', (
       tester,
     ) async {
@@ -23583,6 +23671,17 @@ class _SynchronousReadStateNotifier extends ReadStateNotifier {
   /// Marks [contextId] unread on this device, as the message action does.
   void force(String contextId) =>
       _setForced({...state.forcedUnreadContexts, contextId: _channelId});
+
+  @override
+  bool markContextUnread(
+    String contextId, {
+    required String channelId,
+    String? threadRootId,
+    bool channelCatchUp = false,
+  }) {
+    force(contextId);
+    return true;
+  }
 
   void _setForced(Map<String, String> forced) => state = ReadStateState(
     isReady: state.isReady,
