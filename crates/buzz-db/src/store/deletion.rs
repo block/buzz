@@ -103,6 +103,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] are accepted present
 /// or absent and are not listed here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
+    "operator_listener_threads",
     "nip_fi_profile_heads",
     "api_tokens",
     "archived_identities",
@@ -212,6 +213,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// key needs the order, but the list must stay complete
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
+    "operator_listener_threads",
     "nip_fi_profile_heads",
     "personal_read_frontiers",
     "personal_read_accounts",
@@ -12062,6 +12064,13 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .as_uuid()
             .to_owned();
         seed_relay_admin_rows(&db, bystander).await;
+        // Thread watches are tenant-owned and must be purged without touching
+        // the bystander's same listener/agent/channel/root tuple.
+        for tenant in [community, bystander] {
+            sqlx::query("INSERT INTO operator_listener_threads (community_id,listener_pubkey,target_pubkey,channel_id,root_event_id,expires_at) VALUES ($1,decode(repeat('ab',32),'hex'),decode(repeat('cd',32),'hex'),'00000000-0000-0000-0000-000000000001',decode(repeat('ef',32),'hex'),now()+interval '1 day')")
+                .bind(tenant).execute(&db.pool).await.unwrap();
+        }
+
         // Operator workflow history is retained even when its provenance
         // community is purged; it is not a tenant-owned serving table.
         let entity = db
@@ -12144,6 +12153,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        let retained_watches: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT community_id FROM operator_listener_threads WHERE community_id IN ($1,$2)",
+        )
+        .bind(community)
+        .bind(bystander)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(retained_watches, vec![bystander]);
 
         let upgrade = db
             .community_auth_policy_status(upgrade_id, "operator")
@@ -12266,6 +12284,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings");
         store.purge_postgres(&token).await.expect("purge postgres");
+
         store
             .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
             .await

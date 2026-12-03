@@ -1200,7 +1200,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, 112);
+        assert!(migrations[111]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE operator_listener_threads"));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
@@ -1893,6 +1898,7 @@ mod postgres_tests {
             "media_publications",
             "search_outbox",
             "search_backfill",
+            "operator_listener_threads",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -3950,6 +3956,8 @@ mod postgres_tests {
             .expect("apply migrations for schema parity");
 
         for table in [
+            "operator_listener_threads",
+            "operator_listener_outbox",
             "community_serving_write_leases",
             "media_uploaders",
             "audit_log",
@@ -4950,7 +4958,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=operator_listener_threads,search_backfill,search_outbox, unknown=)"
+            ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -5039,7 +5049,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=operator_listener_threads,search_backfill,search_outbox, unknown=)"
+            ),
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
