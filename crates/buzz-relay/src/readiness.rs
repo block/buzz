@@ -396,7 +396,9 @@ async fn deletion_catalog_check(db: &Db, deadline: Instant) -> DeletionCatalogOu
 
 fn classify_deletion_catalog_result(result: buzz_db::Result<()>) -> DeletionCatalogOutcome {
     match result {
-        Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)) => DeletionCatalogOutcome::OperationTimeout,
+        // The check's own deadline comes back as a pool timeout. An
+        // unreachable database counts the same way.
+        Err(DbError::Unavailable(_)) => DeletionCatalogOutcome::OperationTimeout,
         Err(error) => {
             tracing::debug!(error = %error, "Deletion catalog readiness validation failed");
             DeletionCatalogOutcome::OperationError
@@ -850,10 +852,16 @@ mod tests {
 
     #[test]
     fn deletion_catalog_deadline_is_a_timeout_not_an_operation_error() {
-        assert_eq!(
-            classify_deletion_catalog_result(Err(DbError::Sqlx(sqlx::Error::PoolTimedOut))),
-            DeletionCatalogOutcome::OperationTimeout
-        );
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            assert_eq!(
+                classify_deletion_catalog_result(Err(DbError::from(error))),
+                DeletionCatalogOutcome::OperationTimeout
+            );
+        }
         assert_eq!(
             classify_deletion_catalog_result(Err(DbError::InvalidData("catalog".into()))),
             DeletionCatalogOutcome::OperationError

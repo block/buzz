@@ -703,12 +703,10 @@ async fn open(cfg: &Config) -> anyhow::Result<NostrWsConnection> {
 fn nip11_request(cfg: &Config) -> anyhow::Result<reqwest::RequestBuilder> {
     let url = http_url(&cfg.relay_url)?;
     let Some(addr) = &cfg.connect_addr else {
-        return Ok(reqwest::Client::new().get(url));
+        let client = buzz_core::http::client_builder().build()?;
+        return Ok(client.get(url));
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = buzz_core::http::client_builder().no_proxy().build()?;
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
     let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
     Ok(client
