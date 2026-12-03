@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hooks/flutter_hooks.dart';
 
 import '../theme/theme.dart';
 import '../widgets/modal_presentation.dart';
@@ -247,7 +248,7 @@ const _conversationSteps = {
 /// Option+Arrow steps conversations from the composer. A key it has no
 /// action for, or one an input method is composing with, reaches the focused
 /// widget as usual.
-class AppKeyboardShortcuts extends StatefulWidget {
+class AppKeyboardShortcuts extends HookWidget {
   const AppKeyboardShortcuts({
     required this.actionFor,
     required this.child,
@@ -278,26 +279,20 @@ class AppKeyboardShortcuts extends StatefulWidget {
   final Widget child;
 
   @override
-  State<AppKeyboardShortcuts> createState() => _AppKeyboardShortcutsState();
-}
-
-class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
-  late final KeyEventResult Function(KeyEvent) _handler = _handle;
-
-  @override
-  void initState() {
-    super.initState();
-    FocusManager.instance.addEarlyKeyEventHandler(_handler);
+  Widget build(BuildContext context) {
+    // The handler outlives builds; it reads the newest widget's callbacks.
+    final latest = useRef(this)..value = this;
+    useEffect(() {
+      KeyEventResult handler(KeyEvent event) =>
+          latest.value._handle(context, event);
+      FocusManager.instance.addEarlyKeyEventHandler(handler);
+      return () => FocusManager.instance.removeEarlyKeyEventHandler(handler);
+    }, const []);
+    return child;
   }
 
-  @override
-  void dispose() {
-    FocusManager.instance.removeEarlyKeyEventHandler(_handler);
-    super.dispose();
-  }
-
-  KeyEventResult _handle(KeyEvent event) {
-    if (event is KeyUpEvent || !mounted || !widget.enabled) {
+  KeyEventResult _handle(BuildContext context, KeyEvent event) {
+    if (event is KeyUpEvent || !context.mounted || !enabled) {
       return KeyEventResult.ignored;
     }
     final editable = FocusManager.instance.primaryFocus?.context
@@ -310,18 +305,18 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
     final current = ModalRoute.of(context)?.isCurrent ?? true;
     if (!current) {
       if (AppShortcut.back.accepts(event, keyboard) &&
-          (widget.onBackWhenCovered?.call() ?? false)) {
+          (onBackWhenCovered?.call() ?? false)) {
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
     }
     final route = ModalRoute.of(context);
-    if (route != null && (widget.coveredWithin?.call(route) ?? false)) {
+    if (route != null && (coveredWithin?.call(route) ?? false)) {
       return KeyEventResult.ignored;
     }
     final community = communityShortcutIndex(event, keyboard);
     if (community != null) {
-      return widget.onCommunity?.call(community) ?? false
+      return onCommunity?.call(community) ?? false
           ? KeyEventResult.handled
           : KeyEventResult.ignored;
     }
@@ -335,7 +330,7 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
       }
       final action = switch (shortcut) {
         AppShortcut.help => handles(() => showKeyboardShortcutsHelp(context)),
-        _ => widget.actionFor(shortcut),
+        _ => actionFor(shortcut),
       };
       return action?.call() ?? false
           ? KeyEventResult.handled
@@ -343,9 +338,6 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
     }
     return KeyEventResult.ignored;
   }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
 }
 
 /// Readable key names for a binding, such as `⌘ K` or `Ctrl K`.
