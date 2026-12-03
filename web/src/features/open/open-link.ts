@@ -7,8 +7,6 @@ type NavigationForm = {
   required: readonly string[];
   /** Query keys that may appear at most once. */
   optional: readonly string[];
-  /** Whether Buzz mobile opens it; it opens channel links without an event only. */
-  mobile: boolean;
 };
 
 export type OpenLink = { href: string; opensInMobileApp: boolean };
@@ -18,6 +16,7 @@ export type OpenLink = { href: string; opensInMobileApp: boolean };
  * destination in the selected community. Keep in sync with `parseBuzzLink` in
  * block/buzz-app src/features/navigation/buzz-links.ts and the navigation arms
  * of `handle_deep_link_url` in desktop/src-tauri/src/deep_link.rs.
+ * `opensInMobileApp` mirrors mobile/lib/shared/deeplink/deep_link.dart.
  */
 const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
   [
@@ -26,17 +25,15 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["channel", "id"],
       optional: ["thread"],
-      mobile: true,
     },
   ],
-  ["channel", { path: "ids", required: [], optional: [], mobile: true }],
+  ["channel", { path: "ids", required: [], optional: [] }],
   [
     "repo",
     {
       path: "none",
       required: ["owner", "d"],
       optional: ["tab", "commit"],
-      mobile: false,
     },
   ],
   [
@@ -45,7 +42,6 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["owner", "d", "id"],
       optional: [],
-      mobile: false,
     },
   ],
   [
@@ -54,7 +50,6 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["owner", "d", "id"],
       optional: [],
-      mobile: false,
     },
   ],
 ]);
@@ -66,6 +61,27 @@ function pathFits(form: NavigationForm, segments: string[]) {
     segments.length >= 1 &&
     segments.length <= 2 &&
     segments.every((segment) => segment !== "")
+  );
+}
+
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EVENT_ID = /^[0-9a-f]{64}$/i;
+const MOBILE_MESSAGE_KEYS = new Set(["channel", "id", "thread"]);
+
+function opensInMobileApp(host: string, segments: string[], search: string) {
+  if (host === "channel")
+    return !search && segments.length === 1 && UUID.test(segments[0]);
+  if (host !== "message" || segments.length > 0) return false;
+  const params = new URLSearchParams(search);
+  const keys = [...params.keys()];
+  const thread = params.get("thread");
+  return (
+    keys.every((key) => MOBILE_MESSAGE_KEYS.has(key)) &&
+    new Set(keys).size === keys.length &&
+    UUID.test(params.get("channel") ?? "") &&
+    EVENT_ID.test(params.get("id") ?? "") &&
+    (thread === null || EVENT_ID.test(thread))
   );
 }
 
@@ -99,6 +115,6 @@ export function openLinkFromUrl(
     return null;
   return {
     href: `buzz://${rest}${search}`,
-    opensInMobileApp: form.mobile && segments.length <= 1,
+    opensInMobileApp: opensInMobileApp(host, segments, search),
   };
 }

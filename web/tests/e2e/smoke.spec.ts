@@ -701,12 +701,28 @@ for (const phone of phones) {
     const owner = "cd".repeat(32);
     const event = "ef".repeat(32);
 
-    await page.goto("/open/channel/general");
-    await expect(
-      page.getByRole("link", { name: "Open in Buzz" }),
-    ).toHaveAttribute("href", "buzz://channel/general");
+    const channel = "4f1c2a9e-0000-4000-8000-000000000001";
 
     for (const rest of [
+      `channel/${channel}`,
+      `message${openQuery}&thread=${event}`,
+    ]) {
+      await page.goto(`/open/${rest}`);
+      await expect(
+        page.getByRole("link", { name: "Open in Buzz" }),
+        rest,
+      ).toHaveAttribute("href", `buzz://${rest}`);
+    }
+    await page.goto(`/open/message/${openQuery}`);
+    await expect(
+      page.getByRole("link", { name: "Open in Buzz" }),
+    ).toHaveAttribute("href", `buzz://message${openQuery}`);
+
+    for (const rest of [
+      "channel/general",
+      `channel/${channel}?x=1`,
+      `message?channel=${channel}&id=${event}&utm_source=chat`,
+      `message?channel=general&id=${event}`,
       `channel/general/${event}`,
       `repo?owner=${owner}&d=demo-repo`,
       `pr?owner=${owner}&d=demo-repo&id=${event}`,
