@@ -344,9 +344,23 @@ relay always keeps three rules for it:
   stays in the group.
 
 Anyone can create a group and becomes its owner. A group is a list, not a
-chat: clients do not show it as one. The relay still accepts messages from
-its members, and because the group is open, anyone who names it can read
-them.
+chat. It is open, so anything stored in it could be read by anyone who names
+it, and the relay takes only the kinds that manage it: kind:5, 9000, 9001,
+9002, 9005, 9007, 9008, 9021 and 9022. Anything else naming a group, such as
+a message, forum post, canvas or huddle event, is refused with `invalid: a
+group is a list of people and takes no posts`. A reaction takes its channel
+from its target, so one on a group event gets the reaction's own refusal,
+`invalid: reaction target event not found`.
+
+Group names are unique among groups, ignoring case:
+`invalid: a group named "<name>" already exists`. An archived group keeps
+its name. A group may still share a name with a stream or forum.
+
+Owners and admins can also archive a group or set `["join_role", "guest"]`,
+as on any channel. While a group is archived, nobody can be added or
+removed, but members can still leave, and a kind:9002 can unarchive it.
+`join_role` is only the role a person gets when the kind:9000 that adds
+them names none.
 
 Groups are **named-only**, like system channels
 ([NIP-CL](docs/nips/NIP-CL.md#groups)): every read that does not name them

@@ -3477,6 +3477,22 @@ async fn ingest_event_in_mode(
                 }
             }
         }
+
+        // A group is a list, not a chat. It is open, so anything stored in
+        // it would be readable by anyone who names it.
+        if let Some(channel) = &channel_row {
+            if super::groups::is_group(&channel.channel_type)
+                && !super::groups::takes_kind(kind_u32)
+            {
+                return Err(match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected(format!(
+                        "invalid: {}",
+                        super::groups::GROUP_TAKES_NO_POSTS
+                    )),
+                });
+            }
+        }
     }
 
     // An event that takes its channel from its target is stored in that
@@ -4011,7 +4027,7 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -4116,9 +4132,10 @@ async fn ingest_event_in_mode(
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
-                Some(taken @ buzz_db::DbError::ChannelNameTaken(_)) => {
-                    IngestError::Rejected(format!("invalid: {taken}"))
-                }
+                Some(
+                    taken @ (buzz_db::DbError::ChannelNameTaken(_)
+                    | buzz_db::DbError::GroupNameTaken(_)),
+                ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {

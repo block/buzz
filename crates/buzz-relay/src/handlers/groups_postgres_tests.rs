@@ -1,6 +1,7 @@
 //! Postgres-backed tests for groups (`channel_type = group`) through the
 //! real ingest and REQ paths: a group is open with `admin_adds` on, holds
-//! only people, and is read only by naming it or with `#t:["group"]`.
+//! only people, takes no posts, has a name no other group has, and is read
+//! only by naming it or with `#t:["group"]`.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use super::group_state_postgres_tests::{
 };
 use super::groups::{
     GROUP_ADMIN_ADDS_REQUIRED, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN, GROUP_NEVER_EXPIRES,
-    GROUP_PEOPLE_ONLY,
+    GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -393,4 +394,144 @@ async fn groups_are_read_by_name_or_by_the_group_opt_in() {
     )
     .await;
     assert!(not_member.is_empty(), "{not_member:?}");
+}
+
+/// A group is a list, not a chat: its owner cannot post, react, comment,
+/// open a forum thread, draw on a canvas or start a huddle in it, while the
+/// same post in a stream goes through and the group still takes the kinds
+/// that manage it (an edit and an add).
+/// Mutation: drop the `takes_kind` check from ingest, or add
+/// `KIND_STREAM_MESSAGE` to `takes_kind` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_takes_no_posts() {
+    let state = state().await;
+    let tenant = community(&state, "groups-no-posts").await;
+    let owner = Keys::generate();
+    let (group, created) = try_create_group(&state, &tenant, &owner, &[]).await;
+    created.expect("create group");
+    let h = group.to_string();
+    // The group's own edit is something a reaction or comment could target.
+    let edit = EventBuilder::new(Kind::Custom(9002), "")
+        .tags([
+            Tag::parse(["h", h.as_str()]).expect("tag"),
+            Tag::parse(["about", "Reviewers"]).expect("tag"),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign");
+    let target = edit.id.to_hex();
+    match ingest_event(&state, &tenant, edit, http_auth(&owner)).await {
+        Ok(result) => assert!(result.accepted, "{}", result.message),
+        Err(error) => panic!("edit the group: {error:?}"),
+    }
+
+    // A reaction takes its channel from its target, so its refusal is the
+    // reaction's own not-found denial rather than one naming the group.
+    for (kind, extra, reason) in [
+        (9, None, GROUP_TAKES_NO_POSTS),
+        (
+            7,
+            Some(["e", target.as_str()]),
+            "reaction target event not found",
+        ),
+        (45001, None, GROUP_TAKES_NO_POSTS),
+        (45003, Some(["e", target.as_str()]), GROUP_TAKES_NO_POSTS),
+        (40100, None, GROUP_TAKES_NO_POSTS),
+        (48101, None, GROUP_TAKES_NO_POSTS),
+    ] {
+        let h_tag = ["h", h.as_str()];
+        let mut tags: Vec<&[&str]> = vec![&h_tag];
+        if let Some(tag) = &extra {
+            tags.push(tag);
+        }
+        refused_with(
+            try_publish(&state, &tenant, &owner, kind, &tags).await,
+            reason,
+        );
+    }
+
+    let stream = create_channel(&state, &tenant, &owner, &[])
+        .await
+        .to_string();
+    try_publish(&state, &tenant, &owner, 9, &[&["h", stream.as_str()]])
+        .await
+        .expect("a stream takes posts");
+
+    let person = Keys::generate().public_key().to_hex();
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", h.as_str()], &["p", person.as_str()]],
+    )
+    .await
+    .expect("a group still takes adds");
+}
+
+/// Two groups never share a name, ignoring case, at create or by rename.
+/// A group may share a stream's name, since a group is mentioned with `@`
+/// and a channel with `#`.
+/// Mutation: drop migration 0116's index, or the `GROUP_NAME_INDEX` arm of
+/// `listed_name_taken`, or the `GroupNameTaken` arms in ingest → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn group_names_are_unique_among_groups() {
+    let state = state().await;
+    let tenant = community(&state, "groups-names").await;
+    let owner = Keys::generate();
+    let name = format!("Reviewers-{}", Uuid::new_v4().simple());
+    let create = |name: String| {
+        let (state, tenant, owner) = (&state, &tenant, &owner);
+        async move {
+            let id = Uuid::new_v4().to_string();
+            try_publish(
+                state,
+                tenant,
+                owner,
+                9007,
+                &[
+                    &["h", id.as_str()],
+                    &["name", name.as_str()],
+                    &["channel_type", "group"],
+                ],
+            )
+            .await
+        }
+    };
+
+    let name_taken = |result: Result<(), String>, name: String| {
+        let refused = result.expect_err("a second group with the name");
+        assert!(
+            refused.contains("a group named") && refused.contains(&name),
+            "{refused}"
+        );
+    };
+    create(name.clone()).await.expect("create the first group");
+    name_taken(create(name.to_lowercase()).await, name.to_lowercase());
+
+    let (other, created) = try_create_group(&state, &tenant, &owner, &[]).await;
+    created.expect("create another group");
+    name_taken(
+        edit_channel(
+            &state,
+            &tenant,
+            &owner,
+            other,
+            &[&["name", name.to_uppercase().as_str()]],
+        )
+        .await,
+        name.to_uppercase(),
+    );
+
+    let stream = Uuid::new_v4().to_string();
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9007,
+        &[&["h", stream.as_str()], &["name", name.as_str()]],
+    )
+    .await
+    .expect("a stream may share a group's name");
 }
