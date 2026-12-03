@@ -33,8 +33,11 @@ fs2 = "0.4"
 libc = "0.2"
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.
+axum = { workspace = true }
+reqwest = { workspace = true }
 sqlx = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }

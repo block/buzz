@@ -105,6 +105,28 @@ async fn driver_operation(error: buzz_db::DbError) -> Result<(), buzz_db::DbErro
     Err(error)
 }
 
+/// An error outside buzz-db that wraps a `DbError`, as `AuditError` and the
+/// relay's persist error do. It reaches the span only through
+/// `span_db_error`.
+#[derive(Debug, thiserror::Error)]
+#[error("wrapped: {0}")]
+struct WrappedError(buzz_db::DbError);
+
+impl DatastoreSpanError for WrappedError {
+    fn span_error_type(&self) -> &'static str {
+        "wrapped"
+    }
+
+    fn span_db_error(&self) -> Option<&buzz_db::DbError> {
+        Some(&self.0)
+    }
+}
+
+#[datastore_span(name = "wrapped_operation", system = "postgresql")]
+async fn wrapped_operation(error: buzz_db::DbError) -> Result<(), WrappedError> {
+    Err(WrappedError(error))
+}
+
 #[datastore_span(name = "search_operation", system = "postgresql", pool = "search")]
 async fn search_operation() -> Result<(), sqlx::Error> {
     Err(sqlx::Error::PoolTimedOut)
@@ -344,8 +366,13 @@ fn driver_errors_export_sqlstate_and_constraint_but_never_text() {
         let tenant_text = buzz_db::DbError::ChannelNameTaken(BOUND_VALUE.to_owned());
         assert!(driver_operation(tenant_text).await.is_err());
         assert!(search_operation().await.is_err());
+        let wrapped = sqlx::Error::database(ServerError {
+            code: "23505",
+            constraint: "idx_channels_listed_name",
+        });
+        assert!(wrapped_operation(wrapped.into()).await.is_err());
     });
-    assert_eq!(spans.len(), 4);
+    assert_eq!(spans.len(), 5);
 
     let unique = attributes(&spans[0]);
     assert_eq!(unique["error.type"], "database");
@@ -365,6 +392,11 @@ fn driver_errors_export_sqlstate_and_constraint_but_never_text() {
     let search = attributes(&spans[3]);
     assert_eq!(search["error.type"], "pool_timed_out");
     assert_eq!(search["db.pool.role"], "search");
+
+    let wrapped = attributes(&spans[4]);
+    assert_eq!(wrapped["error.type"], "wrapped");
+    assert_eq!(wrapped["db.response.status_code"], "23505");
+    assert_eq!(wrapped["db.error.constraint"], "idx_channels_listed_name");
 
     for span in &spans {
         assert_eq!(span.status, Status::error(""));

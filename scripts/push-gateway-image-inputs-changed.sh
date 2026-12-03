@@ -10,8 +10,8 @@
 # docker.yml merge job moves :main only after the image's provenance is
 # attested, so its source label names a completed publication. Comparing with
 # it, not the previous push, keeps a change from being lost when a main run is
-# replaced while pending or fails. The gateway crate depends on no other
-# workspace crate, so only the paths below can change its image. Any doubt
+# replaced while pending or fails. The gateway crate depends only on buzz-core
+# among workspace crates, so only the paths below can change its image. Any doubt
 # builds: an unreadable image, or a source that is unknown or not an ancestor
 # of HEAD_REV.
 set -euo pipefail
@@ -29,6 +29,7 @@ fi
 
 inputs=(
   crates/buzz-push-gateway
+  crates/buzz-core
   Cargo.toml
   Cargo.lock
   .cargo
