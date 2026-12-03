@@ -220,6 +220,9 @@ async fn receive(
             )
                 .into_response()
         }
+        Ok(InsertOutcome::MissingIntegration) => {
+            reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
+        }
         Err(_) => reply(
             IntakeOutcome::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -264,6 +267,7 @@ mod tests {
                     integration_id: id,
                     revision: 1,
                     mutation: Mutation::PutIntegration {
+                        create: true,
                         registration: None,
                         community_host: HOST_NAME.into(),
                         provider: Provider::Github,

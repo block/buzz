@@ -34,15 +34,22 @@ migrations before enabling the route.
 
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
-`["t","buzz:integration-source"]`, then sets the delivery mode in the registration
-PUT. The gateway ignores any delivery mode tag on older profiles.
+`["t","buzz:integration-source"]`, then sets the delivery mode in the create request. The gateway ignores any delivery mode tag on older profiles.
 
-Send `PUT https://gateway.example.org/v1/integrations/{uuid}` with the user's
+Send `POST https://gateway.example.org/v1/integrations` with the user's
 NIP-98 `Authorization` header. Sign the full URL, method and SHA-256 of the exact
 JSON bytes. The agent must have signed its current profile and included a valid
 NIP-OA `auth` tag from the same user. The relay lookup runs on every request,
 including retries. A channel membership or a caller-supplied owner key cannot
 establish individual ownership.
+
+The signed-in owner can list their configurations in this community with
+`GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
+`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+request and include it in the signed URL. To delete one, sign an empty-body
+`POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
+its verification secrets and returns `{"deleted":true}`. A repeat delete returns
+`404`. Previously published messages and relay agent profiles are retained.
 
 ```json
 {
@@ -58,13 +65,17 @@ establish individual ownership.
 }
 ```
 
-A successful PUT returns the saved settings, revision, `has_secret`, and
-`delivery_url`. GitHub registrations require a secret on creation. PagerDuty
+The gateway generates an integration UUID and returns it as `id` alongside
+`delivery_url`, the saved settings, revision and `has_secret`. During the
+gateway's operation retention window, repeat the same signed operation with a
+fresh proof to recover the original response. If the integration was deleted,
+that retry returns `404`. Use `PUT /v1/integrations/{id}` to edit an existing
+integration. GitHub registrations require a secret on creation. PagerDuty
 generates its secret after you add the webhook URL, so create the registration
 without one and send the secret in the next revision. On an edit, omit it to
 keep the current secret or supply a replacement to rotate immediately. For each
 edit use a new operation ID and a higher revision. To retry
-the same operation, keep the body and integration UUID and issue a new proof
+an edit, keep the body and integration UUID and issue a new proof
 (use a unique nonce tag for same-second retries). The gateway rejects a reused
 proof with 401, a different signer with 403, and a conflicting registration or
 revision with 409. Delivery mode is fixed at creation. Switching modes requires
@@ -193,11 +204,10 @@ mgmt() { # METHOD PATH [JSON]
   fi; echo
 }
 
-INTEGRATION=$(uuidgen | tr A-Z a-z)
 openssl rand -hex 20 > $GW/github.secret
-mgmt PUT /v1/integrations/$INTEGRATION "$(jq -nc --arg op $(uuidgen | tr A-Z a-z) '{
+INTEGRATION=$(mgmt POST /v1/integrations "$(jq -nc --arg op $(uuidgen | tr A-Z a-z) '{
   operation_id: $op, revision: 1, community_host: "localhost", provider: "github",
-  message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"}')"
+  message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"}')" | jq -er .id)
 mgmt PUT /v1/integrations/$INTEGRATION/secret \
   "{\"operation_id\":\"$(uuidgen | tr A-Z a-z)\",\"revision\":2,\"secret\":\"$(cat $GW/github.secret)\",\"grace_seconds\":0}"
 BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \

@@ -374,6 +374,7 @@ mod postgres_tests {
                 integration_id: id,
                 revision: 1,
                 mutation: Mutation::PutIntegration {
+                    create: true,
                     registration: None,
                     community_host: "acme.communities.example.org".to_owned(),
                     provider: Provider::Github,
