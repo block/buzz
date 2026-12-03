@@ -1481,7 +1481,7 @@ pub async fn find_by_owner_and_name(
 // Runs and approvals have no `channel_id` column, so calls keyed by a
 // workflow, run or approval id find their rows from the community alone.
 // They take any community scope: the caller passes the workflow's
-// [`Scope::Channel`] when it knows it, else [`Scope::Home`]. These are
+// [`Scope::Channel`] when it knows it, else [`Scope::Community`]. These are
 // cross-scope calls until a later change adds `channel_id` to those rows.
 impl Db {
     /// Create a new workflow run.
@@ -1756,7 +1756,7 @@ impl Db {
     ///
     /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
     /// the workflow's [`Scope::Channel`] when it knows it, else
-    /// [`Scope::Home`].
+    /// [`Scope::Community`].
     #[datastore_span(name = "get_workflow", system = "postgresql")]
     pub async fn get_workflow(
         &self,
@@ -1955,7 +1955,7 @@ impl Db {
     /// NIP-09 a-tag deletion where the d-tag is the workflow name (not UUID).
     ///
     /// Scope: any community scope (cross-scope lookup by owner and name; the workflow's
-    /// channel is not known yet). The caller passes [`Scope::Home`].
+    /// channel is not known yet). The caller passes [`Scope::Community`].
     #[datastore_span(name = "find_workflow_by_owner_and_name", system = "postgresql")]
     pub async fn find_workflow_by_owner_and_name(
         &self,
@@ -3026,7 +3026,7 @@ mod postgres_tests {
 
         crate::Db::from_pool(pool.clone())
             .delete_workflow_by_coordinate(
-                Scope::Home(community_a),
+                Scope::Community(community_a),
                 &[0xb2; 32],
                 &shared_workflow_id.to_string(),
                 chrono::Utc::now().timestamp(),

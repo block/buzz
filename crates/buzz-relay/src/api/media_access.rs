@@ -76,7 +76,7 @@ pub(super) async fn enforce_read(
     let result = state
         .db
         .media_access(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             hash,
             &meta.ext,
             &base,

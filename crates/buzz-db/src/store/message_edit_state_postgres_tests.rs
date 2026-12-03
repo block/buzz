@@ -138,9 +138,14 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         "target must be an index condition: {plan}"
     );
     assert!(!plan.contains("Seq Scan"), "{plan}");
-    db.soft_delete_event_and_update_thread(Scope::Home(community), edit.id.as_bytes(), None, None)
-        .await
-        .unwrap();
+    db.soft_delete_event_and_update_thread(
+        Scope::Community(community),
+        edit.id.as_bytes(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(db
         .message_edit_state(
             Scope::Channel(community, channel),
@@ -153,7 +158,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .edit
         .is_none());
     db.soft_delete_event_and_update_thread(
-        Scope::Home(community),
+        Scope::Community(community),
         original.id.as_bytes(),
         None,
         None,
@@ -271,7 +276,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
         }
         if scenario == "deleted" {
             db.soft_delete_event_and_update_thread(
-                Scope::Home(community),
+                Scope::Community(community),
                 empty.id.as_bytes(),
                 None,
                 None,
@@ -281,7 +286,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
         }
         if scenario == "deleted-original" {
             db.soft_delete_event_and_update_thread(
-                Scope::Home(community),
+                Scope::Community(community),
                 original.id.as_bytes(),
                 None,
                 None,
@@ -291,7 +296,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
         }
         let access = db
             .media_access(
-                Scope::Home(community),
+                Scope::Community(community),
                 &hash,
                 "",
                 "https://preflight.example/media",

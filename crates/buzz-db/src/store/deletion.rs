@@ -8839,7 +8839,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .id;
 
         let writer = db
-            .begin_event_write_transaction(Scope::Home(community))
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("open writer transaction with community lock");
 
@@ -8899,7 +8899,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         store.fence(&claim.lease).await.expect("fence");
 
         let error = db
-            .begin_event_write_transaction(Scope::Home(request.community_id))
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect_err("fenced community must reject fresh write admission");
         assert!(
@@ -8943,7 +8943,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         let mut admitted_writer = db
-            .begin_event_write_transaction(Scope::Home(request.community_id))
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect("open admitted writer");
         let updated = sqlx::query(
@@ -9998,7 +9998,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         let mut writer = db
-            .begin_event_write_transaction(Scope::Home(community))
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("admit child seed");
         sqlx::query(

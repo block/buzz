@@ -17,7 +17,8 @@ pub const HOME_CHANNEL_ID: Uuid = Uuid::nil();
 /// The data a store call touches.
 ///
 /// A store call names one scope, so the caller states which rows it reads or
-/// writes. Each scope maps to one key, or to an explicit list of keys:
+/// writes. Each scope maps to one key, to an explicit list of keys, or to the
+/// whole community:
 ///
 /// | Scope | Rows | Key |
 /// |---|---|---|
@@ -25,10 +26,16 @@ pub const HOME_CHANNEL_ID: Uuid = Uuid::nil();
 /// | [`Scope::User`] | One user's index rows in a community: mentions, notices, "my channels" | community + pubkey |
 /// | [`Scope::Home`] | Small community-wide rows that are listed together: roster, bans, invites, tokens, channel-less events | community + [`HOME_CHANNEL_ID`] |
 /// | [`Scope::Channels`] | An explicit list of channels, such as a REQ over the viewer's readable channels | the listed channel keys |
+/// | [`Scope::Community`] | Rows in any channel of the community, found without a channel key: an unpinned query, a bulk scan, a cross-channel cleanup | every key in the community |
 /// | [`Scope::Fleet`] | Operator and background work across communities | none; the call reads every community |
 ///
-/// A write transaction ([`crate::CommunityTx`]) writes one community. Its
-/// scope is never [`Scope::Fleet`].
+/// [`Scope::Home`] and [`Scope::Community`] are different. A home call
+/// touches one key. A community call touches every key in the community, so
+/// it is the list of calls that still need work before the data can be split
+/// by channel.
+///
+/// A write transaction ([`crate::CommunityTx`]) takes a [`WriteScope`], which
+/// has no variant for [`Scope::Channels`] or [`Scope::Fleet`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
     /// One channel in a community.
@@ -39,6 +46,8 @@ pub enum Scope {
     Home(CommunityId),
     /// An explicit list of channels in a community.
     Channels(CommunityId, Vec<Uuid>),
+    /// Rows in any channel of a community, found without a channel key.
+    Community(CommunityId),
     /// Work across communities.
     Fleet,
 }
@@ -50,7 +59,8 @@ impl Scope {
             Self::Channel(community, _)
             | Self::User(community, _)
             | Self::Home(community)
-            | Self::Channels(community, _) => Some(*community),
+            | Self::Channels(community, _)
+            | Self::Community(community) => Some(*community),
             Self::Fleet => None,
         }
     }
@@ -109,6 +119,15 @@ impl Scope {
         }
     }
 
+    /// The community of a [`Scope::Community`]: a call that reads or writes
+    /// rows in any channel of the community.
+    pub(crate) fn whole_community_key(&self) -> Result<CommunityId> {
+        match self {
+            Self::Community(community) => Ok(*community),
+            _ => Err(self.wrong("a whole-community")),
+        }
+    }
+
     /// The community and channel list of a [`Scope::Channels`].
     pub(crate) fn channels_key(&self) -> Result<(CommunityId, &[Uuid])> {
         match self {
@@ -130,6 +149,68 @@ impl Scope {
     }
 }
 
+/// The scope of a write transaction ([`crate::CommunityTx`]).
+///
+/// A write transaction writes inside one community, so this type has no
+/// [`Scope::Fleet`] variant. It has no [`Scope::Channels`] variant either: a
+/// list of channels is a read fan-out, not one write.
+/// [`WriteScope::Community`] is for a write that touches more than one
+/// channel, such as a cleanup.
+///
+/// These do not compile:
+///
+/// ```compile_fail
+/// let _ = buzz_db::WriteScope::Fleet;
+/// ```
+///
+/// ```compile_fail
+/// let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::nil());
+/// let _ = buzz_db::WriteScope::Channels(community, vec![]);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WriteScope {
+    /// One channel in a community.
+    Channel(CommunityId, Uuid),
+    /// One user's rows in a community.
+    User(CommunityId, PublicKey),
+    /// The community's home: rows with no channel.
+    Home(CommunityId),
+    /// Rows in more than one channel of a community.
+    Community(CommunityId),
+}
+
+impl WriteScope {
+    /// [`WriteScope::Channel`] for a row in a channel, [`WriteScope::Home`]
+    /// for a row with no channel.
+    pub fn channel_or_home(community: CommunityId, channel: Option<Uuid>) -> Self {
+        match channel {
+            Some(channel) => Self::Channel(community, channel),
+            None => Self::Home(community),
+        }
+    }
+
+    /// The community this write is inside.
+    pub fn community(&self) -> CommunityId {
+        match self {
+            Self::Channel(community, _)
+            | Self::User(community, _)
+            | Self::Home(community)
+            | Self::Community(community) => *community,
+        }
+    }
+}
+
+impl From<WriteScope> for Scope {
+    fn from(scope: WriteScope) -> Self {
+        match scope {
+            WriteScope::Channel(community, channel) => Self::Channel(community, channel),
+            WriteScope::User(community, pubkey) => Self::User(community, pubkey),
+            WriteScope::Home(community) => Self::Home(community),
+            WriteScope::Community(community) => Self::Community(community),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +225,7 @@ mod tests {
             Scope::User(community, pubkey),
             Scope::Home(community),
             Scope::Channels(community, vec![channel]),
+            Scope::Community(community),
         ] {
             assert_eq!(scope.community(), Some(community), "{scope:?}");
         }
@@ -173,6 +255,7 @@ mod tests {
         let user = Scope::User(community, pubkey);
         let home = Scope::Home(community);
         let list = Scope::Channels(community, vec![channel]);
+        let whole = Scope::Community(community);
 
         assert_eq!(ch.channel_key().unwrap(), (community, channel));
         assert_eq!(
@@ -184,7 +267,8 @@ mod tests {
         assert_eq!(home.home_key().unwrap(), community);
         assert_eq!(list.channels_key().unwrap(), (community, &[channel][..]));
         assert!(Scope::Fleet.fleet_key().is_ok());
-        for scope in [&ch, &user, &home, &list] {
+        assert_eq!(whole.whole_community_key().unwrap(), community);
+        for scope in [&ch, &user, &home, &list, &whole] {
             assert_eq!(scope.community_key().unwrap(), community);
         }
 
@@ -193,9 +277,37 @@ mod tests {
         wrong(user.channel_or_home_key().map(drop));
         wrong(ch.user_key().map(drop));
         wrong(ch.home_key().map(drop));
+        wrong(whole.home_key().map(drop));
+        wrong(home.whole_community_key().map(drop));
+        wrong(whole.channel_or_home_key().map(drop));
         wrong(ch.channels_key().map(drop));
         wrong(home.fleet_key());
         wrong(Scope::Fleet.community_key().map(drop));
+    }
+
+    #[test]
+    fn write_scope_converts_to_the_same_scope() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let pubkey = nostr::Keys::generate().public_key();
+        for (write, scope) in [
+            (
+                WriteScope::Channel(community, channel),
+                Scope::Channel(community, channel),
+            ),
+            (
+                WriteScope::User(community, pubkey),
+                Scope::User(community, pubkey),
+            ),
+            (WriteScope::Home(community), Scope::Home(community)),
+            (
+                WriteScope::Community(community),
+                Scope::Community(community),
+            ),
+        ] {
+            assert_eq!(write.community(), community, "{write:?}");
+            assert_eq!(Scope::from(write), scope);
+        }
     }
 
     #[test]

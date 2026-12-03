@@ -288,7 +288,7 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     let replay = f
         .state
         .db
-        .query_events(Scope::Home(query.community_id), &query)
+        .query_events(query.scope(), &query)
         .await
         .unwrap();
     assert_eq!(replay.len(), 1);

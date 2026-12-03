@@ -230,7 +230,7 @@ async fn direct_action(
             Kind::Delete => {
                 let event = state
                     .db
-                    .get_event_by_id(Scope::Home(tenant.community()), &target)
+                    .get_event_by_id(Scope::Community(tenant.community()), &target)
                     .await?
                     .ok_or(ApiError {
                         status: StatusCode::NOT_FOUND,

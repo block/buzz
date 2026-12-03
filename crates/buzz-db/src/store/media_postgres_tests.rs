@@ -14,7 +14,7 @@ async fn allowed(
     keys: &Keys,
 ) -> MediaAccess {
     db.media_access(
-        Scope::Home(community),
+        Scope::Community(community),
         hash,
         "bin",
         base,
@@ -379,7 +379,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     assert_eq!(
         db.media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -420,7 +420,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .bind(community.as_uuid()).bind(serde_json::Value::Array(profiles)).execute(db.pool()).await.unwrap();
     let private_denial = db
         .media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -431,7 +431,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .await;
     let absent = db
         .media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &"1".repeat(64),
             "bin",
             &base,
@@ -491,7 +491,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let error = db
         .media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &huge_hash,
             "bin",
             &base,
@@ -511,7 +511,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let error = db
         .media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &hash,
             "bin",
             &base,
@@ -528,7 +528,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // Poll until the request is queued, then release capacity without a delay.
     let reader_pubkey = reader.public_key();
     let waiting = db.media_access(
-        Scope::Home(community),
+        Scope::Community(community),
         &hash,
         "bin",
         &base,
@@ -683,7 +683,7 @@ async fn media_reference_full_query_plans() {
     let production_started = std::time::Instant::now();
     let access = db
         .media_access(
-            Scope::Home(community),
+            Scope::Community(community),
             &url_hash,
             "bin",
             "https://plan.example/media",

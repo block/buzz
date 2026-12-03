@@ -74,7 +74,7 @@ pub(crate) async fn validate_media_references(
             let access = state
                 .db
                 .media_access(
-                    Scope::Home(tenant.community()),
+                    Scope::Community(tenant.community()),
                     hash,
                     &meta.ext,
                     &base,

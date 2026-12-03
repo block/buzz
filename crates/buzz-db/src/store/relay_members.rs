@@ -640,7 +640,7 @@ async fn bootstrap_owner_with_operation(
     let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
-        crate::Scope::Home(community),
+        crate::WriteScope::Home(community),
     )
     .await?;
     commit_membership_write(
@@ -949,7 +949,7 @@ pub async fn transfer_ownership(
     let tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
-        crate::Scope::Home(community),
+        crate::WriteScope::Home(community),
     )
     .await?;
     commit_membership_write(

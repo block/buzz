@@ -7,25 +7,25 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::scope::Scope;
+use super::scope::WriteScope;
 use crate::deletion::{DeletionStore, ServingWriteLease};
 use crate::{DbError, Result};
 
 /// A write transaction that has passed community write admission, for one
-/// [`Scope`].
+/// [`WriteScope`].
 ///
 /// Its only constructors take the shared community admission lock (or
 /// validate a serving write lease) on the transaction they wrap, for the
 /// community of the scope they record, so construction and admission are one
 /// step. Write helpers take `&mut CommunityTx` and read the community from
 /// it, so the compiler rejects a raw [`sqlx::Transaction`] or a transaction
-/// admitted for a different community. A [`Scope::Fleet`] scope names no
-/// community, so admission rejects it.
+/// admitted for a different community. A [`WriteScope`] always names one
+/// community, so the compiler rejects a fleet or channel-list scope.
 ///
 /// A transaction records the scope its caller opened it with. Callers that
 /// have not moved to a narrower scope yet pass the community's
-/// [`Scope::Home`]. That is a default, not a statement about which rows the
-/// transaction writes. Admission is enforced by the scope's community.
+/// [`WriteScope::Community`]: the transaction may write any channel.
+/// Admission is enforced by the scope's community.
 ///
 /// Outside this crate the value exposes neither the inner transaction nor its
 /// connection, so code there can't swap in another connection or run
@@ -68,7 +68,7 @@ use crate::{DbError, Result};
 /// async fn forge(
 ///     tx: sqlx::Transaction<'static, sqlx::Postgres>,
 ///     store: &buzz_db::deletion::DeletionStore,
-///     scope: buzz_db::Scope,
+///     scope: buzz_db::WriteScope,
 /// ) -> buzz_db::Result<buzz_db::CommunityTx> {
 ///     buzz_db::CommunityTx::admit(tx, store, scope).await
 /// }
@@ -85,7 +85,7 @@ use crate::{DbError, Result};
 /// or the scope it was admitted for:
 ///
 /// ```compile_fail
-/// fn widen(admitted: &mut buzz_db::CommunityTx, scope: buzz_db::Scope) {
+/// fn widen(admitted: &mut buzz_db::CommunityTx, scope: buzz_db::WriteScope) {
 ///     admitted.scope = scope;
 /// }
 /// ```
@@ -108,8 +108,7 @@ use crate::{DbError, Result};
 #[must_use = "dropping a CommunityTx rolls it back; call commit()"]
 pub struct CommunityTx {
     tx: Transaction<'static, Postgres>,
-    community: CommunityId,
-    scope: Scope,
+    scope: WriteScope,
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
     push_enqueue: Option<super::push_enqueue::PushEnqueue>,
@@ -123,20 +122,16 @@ struct StagedPushEvent {
 
 impl CommunityTx {
     /// Take the shared admission lock for the community of `scope` on `tx`
-    /// and wrap it. A [`Scope::Fleet`] scope has no community and is rejected
-    /// before any statement runs.
+    /// and wrap it.
     pub(crate) async fn admit(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
-        scope: Scope,
+        scope: WriteScope,
     ) -> Result<Self> {
-        let community = scope.community().ok_or_else(|| {
-            DbError::InvalidData("a write transaction must name one community".into())
-        })?;
+        let community = scope.community();
         store.guard_transaction(&mut tx, community).await?;
         Ok(Self {
             tx,
-            community,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
             push_enqueue: None,
@@ -150,9 +145,9 @@ impl CommunityTx {
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
         lease: &ServingWriteLease,
-        scope: Scope,
+        scope: WriteScope,
     ) -> Result<Self> {
-        if scope.community() != Some(lease.community_id) {
+        if scope.community() != lease.community_id {
             return Err(DbError::InvalidData(
                 "serving write scope is not the lease's community".into(),
             ));
@@ -162,7 +157,6 @@ impl CommunityTx {
             .await?;
         Ok(Self {
             tx,
-            community: lease.community_id,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
             push_enqueue: None,
@@ -197,14 +191,14 @@ impl CommunityTx {
 
     /// The community this transaction was admitted for.
     pub fn community(&self) -> CommunityId {
-        self.community
+        self.scope.community()
     }
 
     /// The scope this transaction was admitted for. Its community is
     /// [`CommunityTx::community`]. See [`CommunityTx`] for the
-    /// [`Scope::Home`] default.
-    pub fn scope(&self) -> &Scope {
-        &self.scope
+    /// [`WriteScope::Community`] default.
+    pub fn scope(&self) -> WriteScope {
+        self.scope
     }
 
     /// The admitted connection, for statements inside this crate.
@@ -234,7 +228,7 @@ impl CommunityTx {
         if !self.ttl_refresh_channels.is_empty() {
             crate::store::event_follow_up::refresh_channel_ttls(
                 &mut self.tx,
-                self.community,
+                self.scope.community(),
                 &self.ttl_refresh_channels,
             )
             .await?;
@@ -242,7 +236,7 @@ impl CommunityTx {
         self.tx.commit().await?;
         if let Some(producer) = self.push_enqueue {
             for event in self.push_events {
-                producer.submit(self.community, event.event_id, event.created_at);
+                producer.submit(self.scope.community(), event.event_id, event.created_at);
             }
         }
         Ok(())

@@ -276,11 +276,7 @@ pub async fn hook_policy_check(
         limit: Some(1),
         ..EventQuery::for_community(community)
     };
-    let repo_event = match state
-        .db
-        .query_events(Scope::Home(query.community_id), &query)
-        .await
-    {
+    let repo_event = match state.db.query_events(query.scope(), &query).await {
         Ok(mut events) => {
             if let Some(event) = events.pop() {
                 event

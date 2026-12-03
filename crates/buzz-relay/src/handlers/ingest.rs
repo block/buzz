@@ -789,7 +789,7 @@ pub(crate) async fn derive_reaction_channel(
     };
 
     match db
-        .get_event_by_id_for_event_write(buzz_db::Scope::Home(community_id), &id_bytes)
+        .get_event_by_id_for_event_write(buzz_db::Scope::Community(community_id), &id_bytes)
         .await
     {
         Ok(Some(target)) if !super::req::event_visible_to_reader(&target.event, reader) => {
@@ -1306,7 +1306,7 @@ async fn derive_ancestry_from_parent_tags(
         // the channel key.
         let root_created = if let Ok(Some(root_ev)) = state
             .db
-            .get_event_by_id_for_event_write(buzz_db::Scope::Home(community_id), &parent_root)
+            .get_event_by_id_for_event_write(buzz_db::Scope::Community(community_id), &parent_root)
             .await
         {
             chrono::DateTime::from_timestamp(root_ev.event.created_at.as_secs() as i64, 0)
@@ -7733,7 +7733,10 @@ mod postgres_tests {
             .expect("author re-deletes a soft-deleted message");
         let stored = state
             .db
-            .get_event_by_id(buzz_db::Scope::Home(community), redeletion.id.as_bytes())
+            .get_event_by_id(
+                buzz_db::Scope::Community(community),
+                redeletion.id.as_bytes(),
+            )
             .await
             .expect("read re-deletion")
             .expect("re-deletion stored");
@@ -7808,7 +7811,10 @@ mod postgres_tests {
             assert!(f
                 .state
                 .db
-                .get_event_by_id(buzz_db::Scope::Home(f.tenant.community()), id.as_bytes())
+                .get_event_by_id(
+                    buzz_db::Scope::Community(f.tenant.community()),
+                    id.as_bytes()
+                )
                 .await
                 .unwrap()
                 .is_none());
@@ -7816,7 +7822,7 @@ mod postgres_tests {
                 .state
                 .db
                 .get_event_by_id(
-                    buzz_db::Scope::Home(f.tenant.community()),
+                    buzz_db::Scope::Community(f.tenant.community()),
                     profile.id.as_bytes(),
                 )
                 .await
@@ -7835,7 +7841,7 @@ mod postgres_tests {
             .state
             .db
             .get_event_by_id(
-                buzz_db::Scope::Home(f.tenant.community()),
+                buzz_db::Scope::Community(f.tenant.community()),
                 f.global.id.as_bytes()
             )
             .await
@@ -8056,7 +8062,7 @@ mod postgres_tests {
             f.state
                 .db
                 .get_event_by_id_including_deleted_for_event_write(
-                    buzz_db::Scope::Home(f.tenant.community()),
+                    buzz_db::Scope::Community(f.tenant.community()),
                     &hex::decode(id).expect("hex id"),
                 )
                 .await

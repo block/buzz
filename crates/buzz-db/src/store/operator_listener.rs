@@ -821,7 +821,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            crate::Scope::Home(CommunityId::from_uuid(community_id)),
+            crate::WriteScope::Community(CommunityId::from_uuid(community_id)),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

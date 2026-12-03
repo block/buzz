@@ -275,7 +275,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     state
         .db
         .soft_delete_event_and_update_thread(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             deleted.id.as_bytes(),
             None,
             None,
@@ -378,7 +378,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     state
         .db
         .soft_delete_event_and_update_thread(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             second.id.as_bytes(),
             None,
             None,

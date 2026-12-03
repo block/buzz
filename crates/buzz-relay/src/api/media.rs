@@ -637,7 +637,7 @@ async fn upload_blob_result(
             let existing = state
                 .db
                 .media_access(
-                    Scope::Home(auth.tenant.community()),
+                    Scope::Community(auth.tenant.community()),
                     &descriptor.sha256,
                     ext,
                     &base,

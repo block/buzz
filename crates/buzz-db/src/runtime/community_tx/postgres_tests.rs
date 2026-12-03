@@ -65,7 +65,7 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     .await
     .unwrap();
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .unwrap();
     assert!(
@@ -128,7 +128,7 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn admission_records_the_scope_and_rejects_fleet() {
+async fn admission_records_the_scope() {
     let db = Db::new(&DbConfig {
         database_url: crate::test_support::database_url(),
         ..DbConfig::default()
@@ -144,29 +144,20 @@ async fn admission_records_the_scope_and_rejects_fleet() {
         .unwrap();
     let store = DeletionStore::new(db.pool().clone());
 
-    let channel = Scope::Channel(community, Uuid::new_v4());
+    let channel = WriteScope::Channel(community, Uuid::new_v4());
     let tx = db.pool().begin().await.unwrap();
-    let admitted = CommunityTx::admit(tx, &store, channel.clone())
-        .await
-        .unwrap();
-    assert_eq!(admitted.scope(), &channel);
+    let admitted = CommunityTx::admit(tx, &store, channel).await.unwrap();
+    assert_eq!(admitted.scope(), channel);
     assert_eq!(admitted.community(), community);
     admitted.rollback().await.unwrap();
 
-    // An event write transaction opened for a community records its home scope.
+    // An event write transaction records the scope its caller names.
     let event_write = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .unwrap();
-    assert_eq!(event_write.scope(), &Scope::Home(community));
+    assert_eq!(event_write.scope(), WriteScope::Community(community));
     event_write.rollback().await.unwrap();
-
-    let tx = db.pool().begin().await.unwrap();
-    let fleet = CommunityTx::admit(tx, &store, Scope::Fleet).await;
-    assert!(
-        matches!(fleet, Err(DbError::InvalidData(_))),
-        "a fleet scope names no community to admit: {fleet:?}"
-    );
 }
 
 #[tokio::test]
@@ -198,14 +189,14 @@ async fn serving_lease_admission_records_the_scope_and_rejects_another_community
         .unwrap();
 
     for scope in [
-        Scope::Channel(community, Uuid::new_v4()),
-        Scope::Home(community),
+        WriteScope::Channel(community, Uuid::new_v4()),
+        WriteScope::Home(community),
     ] {
         let tx = db.pool().begin().await.unwrap();
-        let admitted = CommunityTx::admit_with_serving_lease(tx, &store, &lease, scope.clone())
+        let admitted = CommunityTx::admit_with_serving_lease(tx, &store, &lease, scope)
             .await
             .unwrap();
-        assert_eq!(admitted.scope(), &scope);
+        assert_eq!(admitted.scope(), scope);
         assert_eq!(admitted.community(), community);
         admitted.rollback().await.unwrap();
     }
@@ -213,7 +204,7 @@ async fn serving_lease_admission_records_the_scope_and_rejects_another_community
     let tx = db.pool().begin().await.unwrap();
     let other = CommunityId::from_uuid(Uuid::new_v4());
     let mismatched =
-        CommunityTx::admit_with_serving_lease(tx, &store, &lease, Scope::Home(other)).await;
+        CommunityTx::admit_with_serving_lease(tx, &store, &lease, WriteScope::Home(other)).await;
     let Err(DbError::InvalidData(_)) = mismatched else {
         panic!("a scope for another community must not use this lease");
     };

@@ -795,7 +795,7 @@ pub async fn execute_delete_with_marker(
 ) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2282,9 +2282,10 @@ impl crate::Db {
     /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost,
     /// and the NIP-PM pin list the delete rewrote.
     ///
-    /// Scope: [`Scope::Home`]: an admin action is a community row. A
-    /// cross-scope write: it soft-deletes the target event by id and updates
-    /// its thread counters and pin list, in whatever channel the target is.
+    /// Scope: [`Scope::Community`]. It soft-deletes the target event by id and
+    /// updates its thread counters and pin list, in whatever channel the
+    /// target is. A cross-scope write: it also commits the admin action's step
+    /// marker, a community row ([`Scope::Home`]).
     #[datastore_span(name = "execute_delete_with_marker", system = "postgresql")]
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_delete_with_marker(
@@ -2297,7 +2298,7 @@ impl crate::Db {
         root_event_id: Option<&[u8]>,
         relay_signer: &nostr::Keys,
     ) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
-        let community_id = scope.home_key()?;
+        let community_id = scope.whole_community_key()?;
         execute_delete_with_marker(
             &self.pool,
             action_id,

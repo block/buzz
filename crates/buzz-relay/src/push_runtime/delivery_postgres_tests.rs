@@ -378,7 +378,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             let claimed = state
                 .db
                 .claim_due_push_wakes(
-                    buzz_db::Scope::Home(community),
+                    buzz_db::Scope::Community(community),
                     10,
                     Utc::now() + TimeDelta::seconds(60),
                 )

@@ -325,7 +325,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            Scope::Home(community_id),
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Failed,
                             step_count,
@@ -347,7 +347,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            Scope::Home(community_id),
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Completed,
                             step_count,
@@ -371,7 +371,7 @@ impl WorkflowEngine {
                 if let Err(db_err) = self
                     .db
                     .update_workflow_run(
-                        Scope::Home(community_id),
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         progress.step_index as i32,
@@ -2182,7 +2182,7 @@ steps:
             .await
             .expect("on_event while member");
         let runs = db
-            .list_workflow_runs(Scope::Home(community), workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs");
         assert_eq!(runs.len(), 1, "member owner's workflow must fire");
@@ -2198,7 +2198,7 @@ steps:
             .await
             .expect("on_event after removal");
         let runs = db
-            .list_workflow_runs(Scope::Home(community), workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs after removal");
         assert_eq!(
@@ -2239,7 +2239,7 @@ steps:
             .expect("create workflow");
         let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
         let run_count = || async {
-            db.list_workflow_runs(Scope::Home(community), workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
@@ -2321,7 +2321,7 @@ steps:
             .expect("on_event");
 
         let member_runs = db
-            .list_workflow_runs(Scope::Home(community), wf_member, 10)
+            .list_workflow_runs(Scope::Community(community), wf_member, 10)
             .await
             .expect("member runs");
         assert!(
@@ -2329,7 +2329,7 @@ steps:
             "plain member's call_webhook workflow must not fire"
         );
         let owner_runs = db
-            .list_workflow_runs(Scope::Home(community), wf_owner, 10)
+            .list_workflow_runs(Scope::Community(community), wf_owner, 10)
             .await
             .expect("owner runs");
         assert_eq!(
@@ -2451,7 +2451,7 @@ steps:
         let run_count = |workflow_id| {
             let db = db.clone();
             async move {
-                db.list_workflow_runs(Scope::Home(community), workflow_id, 10)
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                     .await
                     .expect("list runs")
                     .len()
@@ -2554,7 +2554,7 @@ steps:
             WorkflowConfig::default(),
         ));
         let run_count = || async {
-            db.list_workflow_runs(Scope::Home(community), workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
@@ -2662,7 +2662,7 @@ steps:
         let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let runs = db
-                    .list_workflow_runs(Scope::Home(community), step_wf, 10)
+                    .list_workflow_runs(Scope::Community(community), step_wf, 10)
                     .await
                     .expect("list runs");
                 if let Some(run) = runs.into_iter().find(|r| r.status == RunStatus::Failed) {
@@ -2674,7 +2674,7 @@ steps:
         .await
         .expect("the step-condition run must fail");
         let filter_runs = db
-            .list_workflow_runs(Scope::Home(community), filter_wf, 10)
+            .list_workflow_runs(Scope::Community(community), filter_wf, 10)
             .await
             .expect("list filter runs");
         assert!(
@@ -2781,7 +2781,7 @@ steps:
         let latest_cause = |workflow_id| {
             let db = db.clone();
             async move {
-                db.list_workflow_runs(Scope::Home(community), workflow_id, 10)
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                     .await
                     .expect("list runs")
                     .into_iter()

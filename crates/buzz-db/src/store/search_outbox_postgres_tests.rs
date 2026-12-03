@@ -287,7 +287,7 @@ async fn only_committed_searchable_events_queue() {
     assert_eq!(queued(pool, community).await, 0, "kind 7 is not searchable");
 
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin");
     event::insert_event_in_transaction(&mut tx, &signed(&keys, 9, "rolled back", vec![]), None)

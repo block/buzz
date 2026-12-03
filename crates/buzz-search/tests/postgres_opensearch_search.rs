@@ -196,7 +196,7 @@ async fn admitted_messages_become_searchable() {
         .await
         .expect("insert");
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
         .await
         .expect("begin");
     buzz_db::event::insert_event_in_transaction(

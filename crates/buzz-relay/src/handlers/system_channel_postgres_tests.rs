@@ -63,7 +63,7 @@ async fn group_state_id(f: &Fixture, channel: Uuid, kind: i32) -> String {
     f.state
         .db
         .query_events(
-            Scope::Home(f.tenant.community()),
+            Scope::Community(f.tenant.community()),
             &EventQuery {
                 kinds: Some(vec![kind]),
                 d_tag: Some(channel.to_string()),
@@ -1129,7 +1129,7 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
             channels_of(
                 f.state
                     .db
-                    .query_events(Scope::Home(query.community_id), &query)
+                    .query_events(query.scope(), &query)
                     .await
                     .expect("query")
             ),
@@ -1138,7 +1138,7 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         assert_eq!(
             f.state
                 .db
-                .count_events(Scope::Home(query.community_id), &query)
+                .count_events(query.scope(), &query)
                 .await
                 .expect("count"),
             1
@@ -1152,7 +1152,7 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         channels_of(
             f.state
                 .db
-                .query_events(Scope::Home(only_system.community_id), &only_system)
+                .query_events(only_system.scope(), &only_system)
                 .await
                 .expect("query")
         ),
@@ -1161,7 +1161,7 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
     assert_eq!(
         f.state
             .db
-            .count_events(Scope::Home(only_system.community_id), &only_system)
+            .count_events(only_system.scope(), &only_system)
             .await
             .expect("count"),
         1

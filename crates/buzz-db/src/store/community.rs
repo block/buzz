@@ -851,7 +851,7 @@ impl Db {
             let tx = crate::CommunityTx::admit(
                 tx,
                 &self.deletion_store(),
-                crate::Scope::Home(CommunityId::from_uuid(id)),
+                crate::WriteScope::Home(CommunityId::from_uuid(id)),
             )
             .await?;
             let record = CreateCommunityWithOwnerResult::Created(CreatedCommunityRecord {

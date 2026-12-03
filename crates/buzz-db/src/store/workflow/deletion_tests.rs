@@ -66,7 +66,7 @@ async fn seed(
 
 async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
     assert_eq!(
-        db.query_events(Scope::Home(query.community_id), query)
+        db.query_events(query.scope(), query)
             .await
             .expect("fresh definition query")
             .len(),
@@ -77,7 +77,7 @@ async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
 
 async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
     assert!(db
-        .query_events(Scope::Home(query.community_id), query)
+        .query_events(query.scope(), query)
         .await
         .expect("fresh definition query")
         .is_empty());
@@ -107,7 +107,7 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
 
     let unchanged = db
         .delete_workflow_by_coordinate(
-            Scope::Home(community),
+            Scope::Community(community),
             &Keys::generate().public_key().to_bytes(),
             &d_tag,
             now as i64,
@@ -140,8 +140,8 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
     .await
     .expect("scheduled claim linked to run");
     let (first, second) = tokio::join!(
-        db.delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64),
-        db.delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
     );
     let first = first.expect("first deletion");
     let second = second.expect("concurrent deletion");
@@ -157,11 +157,12 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
     assert_absent(&db, &query, id).await;
     assert_present(&db, &other_query, id).await;
     assert!(matches!(
-        db.get_workflow_run(Scope::Home(community), run_id).await,
+        db.get_workflow_run(Scope::Community(community), run_id)
+            .await,
         Err(DbError::NotFound(_))
     ));
     let unchanged = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("repeat deletion");
     assert!(!unchanged.changed);
@@ -179,7 +180,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let now = Timestamp::now().as_secs();
     let query = seed(&db, community, &keys, id, &d_tag, now).await;
     let unchanged = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64 - 1)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64 - 1)
         .await
         .expect("stale deletion");
     assert!(!unchanged.changed);
@@ -193,14 +194,14 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
         .await
         .expect("legacy deletion");
     assert_eq!(
-        db.query_events(Scope::Home(query.community_id), &query)
+        db.query_events(query.scope(), &query)
             .await
             .expect("orphan definition")
             .len(),
         1
     );
     let repaired = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("repair deletion");
     assert!(repaired.changed, "orphan-only cleanup must dispatch");
@@ -210,7 +211,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let legacy_id = Uuid::new_v4();
     let legacy = seed(&db, community, &keys, legacy_id, "legacy-name", now).await;
     db.soft_delete_by_coordinate(
-        Scope::Home(community),
+        Scope::Community(community),
         KIND_WORKFLOW_DEF as i32,
         &owner,
         "legacy-name",
@@ -219,7 +220,12 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     .await
     .expect("remove definition to leave only executable projection");
     let repaired = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, "legacy-name", now as i64)
+        .delete_workflow_by_coordinate(
+            Scope::Community(community),
+            &owner,
+            "legacy-name",
+            now as i64,
+        )
         .await
         .expect("name coordinate deletion");
     assert!(repaired.changed, "projection-only cleanup must dispatch");
@@ -249,7 +255,7 @@ async fn workflow_deletion_rolls_back_both_representations_on_failure() {
     .await
     .expect("install failure trigger");
     let result = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await;
     sqlx::raw_sql(
         "DROP TRIGGER reject_workflow_definition_delete ON events; \
@@ -260,7 +266,7 @@ async fn workflow_deletion_rolls_back_both_representations_on_failure() {
     .expect("remove failure trigger");
     assert!(result.is_err());
     assert_present(&db, &query, id).await;
-    db.delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+    db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("retry after failure");
     assert_absent(&db, &query, id).await;
@@ -290,8 +296,8 @@ async fn legacy_stored_deletion_repair_has_one_committed_dispatch_owner() {
         .await
         .expect("legacy request");
     let (first, second) = tokio::join!(
-        db.insert_workflow_deletion(Scope::Home(community), &deletion, &owner, &d_tag),
-        db.insert_workflow_deletion(Scope::Home(community), &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
     );
     let (_, first_dispatch, _) = first.expect("first repair");
     let (_, second_dispatch, _) = second.expect("concurrent repair");
@@ -301,7 +307,7 @@ async fn legacy_stored_deletion_repair_has_one_committed_dispatch_owner() {
     );
     assert_absent(&db, &query, id).await;
     assert!(
-        !db.insert_workflow_deletion(Scope::Home(community), &deletion, &owner, &d_tag)
+        !db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag)
             .await
             .expect("completed duplicate")
             .1
@@ -345,14 +351,14 @@ async fn quiescing_community_rejects_workflow_deletion_at_admission_before_repla
     let bounded = std::time::Duration::from_secs(5);
     let by_coordinate = tokio::time::timeout(
         bounded,
-        db.delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
     )
     .await
     .expect("admission must reject before waiting on the replacement lock")
     .expect_err("a quiescing community must reject coordinate deletion");
     let with_request = tokio::time::timeout(
         bounded,
-        db.insert_workflow_deletion(Scope::Home(community), &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
     )
     .await
     .expect("admission must reject before any deletion write")
@@ -442,7 +448,7 @@ async fn workflow_deletion_removes_children_without_cascades() {
     }
 
     let outcome = db
-        .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("delete without cascades");
     assert!(outcome.changed);
@@ -497,7 +503,7 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_run() {
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -567,7 +573,7 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_cross_workflow_appro
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -642,7 +648,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(Scope::Home(community), &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -682,7 +688,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
 /// [`delete_workflow_with_children`] and commits.
 async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> CommunityTx {
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin delete");
     sqlx::query("SELECT id FROM workflows WHERE community_id = $1 AND id = $2 FOR UPDATE")
@@ -748,7 +754,7 @@ async fn fire_claim_waits_for_workflow_delete_and_leaves_no_orphan_fire() {
     let claim = write_while_delete_holds_locks(&db, holder, id, move |writer| {
         Box::pin(async move {
             writer
-                .claim_scheduled_workflow_fire(Scope::Home(community), id, chrono::Utc::now())
+                .claim_scheduled_workflow_fire(Scope::Community(community), id, chrono::Utc::now())
                 .await
         })
     })
@@ -795,7 +801,7 @@ async fn run_create_waits_for_workflow_delete_and_leaves_no_orphan_run() {
         Box::pin(async move {
             writer
                 .create_workflow_run(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     id,
                     None,
                     None,
@@ -846,7 +852,7 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
         Box::pin(async move {
             writer
                 .create_approval(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     crate::workflow::CreateApprovalParams {
                         token: "racing-approval",
                         workflow_id: approval_workflow,

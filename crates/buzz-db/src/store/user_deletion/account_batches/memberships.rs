@@ -90,7 +90,7 @@ impl UserDeletionStore {
             let mut tx = crate::CommunityTx::admit(
                 raw,
                 &crate::deletion::DeletionStore::new(self.pool.clone()),
-                crate::Scope::Home(community),
+                crate::WriteScope::Channel(community, channel),
             )
             .await?;
             for kind in [39000, 39001, 39002] {
