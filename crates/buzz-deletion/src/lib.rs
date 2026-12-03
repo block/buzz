@@ -2037,6 +2037,10 @@ async fn purge_search_index(
         })
         .await?;
     }
+    services
+        .store
+        .complete_search_index_purge(token, expected_stage)
+        .await?;
     Ok(deleted)
 }
 

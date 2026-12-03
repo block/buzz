@@ -86,29 +86,25 @@ pub(crate) async fn resweep_search_index(
     let result = match outcome {
         StageOutcome::Completed(purged) => {
             output.search_index = purged.is_some();
-            output.deleted_search_documents = purged.unwrap_or(0);
-            let deleted = output.deleted_search_documents;
-            // Reported before the checkpoint commits: the documents are gone
-            // either way, and a retry would find none to report.
-            if deleted > 0 {
-                metrics::counter!(RESWEEP_DELETED_METRIC).increment(deleted);
-                tracing::warn!(
-                    request_id = %token.request_id,
-                    community_id = %community,
-                    deleted,
-                    "community deletion search re-sweep removed documents written after verification"
-                );
-            }
-            services
+            // The store counts every attempt's deletions, so documents a
+            // failed attempt removed are reported here rather than lost.
+            let completed = services
                 .store
-                .complete_search_index_resweep(
-                    &token,
-                    serde_json::json!({
-                        "search_index": output.search_index,
-                        "deleted_search_documents": deleted,
-                    }),
-                )
-                .await
+                .complete_search_index_resweep(&token, output.search_index)
+                .await;
+            if let Ok(deleted) = completed {
+                output.deleted_search_documents = deleted;
+                if deleted > 0 {
+                    metrics::counter!(RESWEEP_DELETED_METRIC).increment(deleted);
+                    tracing::warn!(
+                        request_id = %token.request_id,
+                        community_id = %community,
+                        deleted,
+                        "community deletion search re-sweep removed documents written after verification"
+                    );
+                }
+            }
+            completed.map(drop)
         }
         StageOutcome::Shutdown => {
             stop_claim_executor(services, mode, &token).await?;

@@ -60,6 +60,32 @@ impl DeletionStore {
         Ok(())
     }
 
+    /// Mark the OpenSearch purge in `stage` finished, if any batch in it has
+    /// deleted documents, so `inspect` does not show it as still running.
+    /// Fails if the lease or fence is no longer current.
+    pub async fn complete_search_index_purge(
+        &self,
+        token: &LeaseToken,
+        stage: DeletionStage,
+    ) -> Result<()> {
+        let generation = require_fence_generation(token)?;
+        let mut tx = self.pool.begin().await?;
+        verify_lease_and_fence(&mut tx, token, stage, generation).await?;
+        sqlx::query(
+            "UPDATE community_deletion_checkpoints \
+             SET status = 'completed', completed_at = now() \
+             WHERE request_id = $1 AND stage = $2 AND unit_key = $3 \
+               AND status <> 'completed'",
+        )
+        .bind(token.request_id)
+        .bind(stage.to_string())
+        .bind(SEARCH_INDEX_PURGE_UNIT)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Lease the request whose search-index re-sweep has waited longest, or
     /// `request_id` alone.
     ///
@@ -125,27 +151,45 @@ impl DeletionStore {
         Ok(Some(ClaimedDeletion { request, lease }))
     }
 
-    /// Record the finished re-sweep under [`SEARCH_INDEX_RESWEEP_UNIT`] and
-    /// release its lease.
+    /// Record the finished re-sweep under [`SEARCH_INDEX_RESWEEP_UNIT`],
+    /// release its lease and return the documents it deleted.
+    ///
+    /// The count covers every attempt, including failed ones: each purge
+    /// batch adds to the `retention_pending` purge checkpoint as it commits,
+    /// so documents an earlier attempt deleted before failing are still
+    /// reported.
     pub async fn complete_search_index_resweep(
         &self,
         token: &LeaseToken,
-        detail: serde_json::Value,
-    ) -> Result<()> {
+        search_index: bool,
+    ) -> Result<u64> {
         let generation = require_fence_generation(token)?;
         let mut tx = self.pool.begin().await?;
         verify_lease_and_fence(&mut tx, token, DeletionStage::RetentionPending, generation).await?;
+        let deleted: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT (detail->>'rows')::bigint \
+               FROM community_deletion_checkpoints \
+               WHERE request_id = $1 AND stage = 'retention_pending' AND unit_key = $2), 0)",
+        )
+        .bind(token.request_id)
+        .bind(SEARCH_INDEX_PURGE_UNIT)
+        .fetch_one(&mut *tx)
+        .await?;
+        let deleted = u64::try_from(deleted).unwrap_or(0);
         checkpoint_completed_tx(
             &mut tx,
             token,
             DeletionStage::RetentionPending,
             SEARCH_INDEX_RESWEEP_UNIT,
-            detail,
+            serde_json::json!({
+                "search_index": search_index,
+                "deleted_search_documents": deleted,
+            }),
         )
         .await?;
         release_resweep_lease_tx(&mut tx, token, None).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(deleted)
     }
 
     /// Record a failed re-sweep on its checkpoint and release the lease until

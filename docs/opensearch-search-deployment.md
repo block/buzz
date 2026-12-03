@@ -251,8 +251,9 @@ attempts.
 A timed-out indexer bulk request that OpenSearch applies after that
 verification would bring documents back, and nothing else removes them. So
 once a request has been `retention_pending` for 15 minutes, the next drain
-purges the community's documents once more and records the count in the
-request's `search_index_resweep` checkpoint (`buzz-admin deletions inspect`).
+purges the community's documents once more and records the count, including
+documents deleted by a failed attempt, in the request's `search_index_resweep`
+checkpoint (`buzz-admin deletions inspect`).
 This runs once per request, after any other drain work, and also covers
 requests that finished before the re-sweep existed. A failed re-sweep is
 recorded on that checkpoint, never blocks the request, and is retried by a

@@ -1,5 +1,10 @@
+use std::time::Duration;
+
 use buzz_core::CommunityId;
-use buzz_db::deletion::{DeletionStage, LeaseToken, DEFAULT_LEASE_DURATION};
+use buzz_db::deletion::{
+    ClaimedDeletion, DeletionCheckpoint, DeletionStage, LeaseToken, DEFAULT_LEASE_DURATION,
+    SEARCH_INDEX_RESWEEP_UNIT,
+};
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::Db;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
@@ -126,6 +131,78 @@ impl Fixture {
         .await
         .expect("purge search index")
     }
+
+    /// Purge the community's documents and finish the deletion.
+    async fn finish(&self) {
+        let store = &self.services.store;
+        let token = &self.token;
+        assert!(self.purge(DeletionStage::PostgresPurged).await > 0);
+        store
+            .mark_cache_purged(token, serde_json::json!({}))
+            .await
+            .expect("cache purged");
+        store
+            .mark_logically_verified(token, serde_json::json!({"search_index": true}))
+            .await
+            .expect("logically verified");
+        store
+            .mark_retention_pending(token, serde_json::json!({}))
+            .await
+            .expect("retention pending");
+    }
+
+    /// Make the finished request due for its re-sweep.
+    async fn age(&self) {
+        sqlx::query(
+            "UPDATE community_deletion_requests \
+             SET completed_at = now() - interval '16 minutes' WHERE id = $1",
+        )
+        .bind(self.token.request_id)
+        .execute(self.db.pool())
+        .await
+        .expect("age the finished request");
+    }
+
+    async fn claim_resweep(&self) -> Option<ClaimedDeletion> {
+        self.services
+            .store
+            .claim_search_index_resweep(
+                Some(self.token.request_id),
+                "resweep-executor",
+                DEFAULT_LEASE_DURATION,
+                SEARCH_INDEX_RESWEEP_DELAY,
+            )
+            .await
+            .expect("claim re-sweep")
+    }
+
+    async fn checkpoint(&self, stage: &str, unit_key: &str) -> DeletionCheckpoint {
+        self.services
+            .store
+            .inspect(self.token.request_id)
+            .await
+            .expect("inspect")
+            .checkpoints
+            .into_iter()
+            .find(|checkpoint| checkpoint.stage == stage && checkpoint.unit_key == unit_key)
+            .unwrap_or_else(|| panic!("{stage}/{unit_key} checkpoint"))
+    }
+}
+
+/// Capture this module's warnings and the metrics recorded on this thread.
+fn capture() -> (
+    CapturedLogs,
+    tracing::subscriber::DefaultGuard,
+    DebuggingRecorder,
+) {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (logs, guard, DebuggingRecorder::new())
 }
 
 fn counter(recorder: &DebuggingRecorder, name: &str) -> u64 {
@@ -185,21 +262,15 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn resweep_removes_documents_written_after_verification() {
     let fixture = Fixture::postgres_purged("deletion-search-resweep", 2).await;
-    let store = &fixture.services.store;
-    let token = &fixture.token;
-    assert_eq!(fixture.purge(DeletionStage::PostgresPurged).await, 2);
-    store
-        .mark_cache_purged(token, serde_json::json!({"deleted_search_documents": 2}))
-        .await
-        .expect("cache purged");
-    store
-        .mark_logically_verified(token, serde_json::json!({"search_index": true}))
-        .await
-        .expect("logically verified");
-    store
-        .mark_retention_pending(token, serde_json::json!({}))
-        .await
-        .expect("retention pending");
+    fixture.finish().await;
+    assert_eq!(
+        fixture
+            .checkpoint("postgres_purged", "search_index_purge")
+            .await
+            .status,
+        "completed",
+        "a finished search purge does not show as running"
+    );
 
     // A timed-out indexer bulk request lands after verification.
     fixture
@@ -207,38 +278,15 @@ async fn resweep_removes_documents_written_after_verification() {
         .await;
     assert_eq!(fixture.count(fixture.target).await, 1);
 
-    let claim = || {
-        store.claim_search_index_resweep(
-            Some(token.request_id),
-            "resweep-executor",
-            DEFAULT_LEASE_DURATION,
-            SEARCH_INDEX_RESWEEP_DELAY,
-        )
-    };
     assert!(
-        claim().await.expect("claim before due").is_none(),
+        fixture.claim_resweep().await.is_none(),
         "a write can still land right after the request finished"
     );
-    sqlx::query(
-        "UPDATE community_deletion_requests \
-         SET completed_at = now() - interval '16 minutes' WHERE id = $1",
-    )
-    .bind(token.request_id)
-    .execute(fixture.db.pool())
-    .await
-    .expect("age the finished request");
+    fixture.age().await;
 
-    let logs = CapturedLogs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(logs.clone())
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _logs = tracing::subscriber::set_default(subscriber);
-    let recorder = DebuggingRecorder::new();
+    let (logs, _logs, recorder) = capture();
     let _metrics = metrics::set_default_local_recorder(&recorder);
-
-    let resweep = claim().await.expect("claim due").expect("re-sweep is due");
+    let resweep = fixture.claim_resweep().await.expect("re-sweep is due");
     let output = resweep_search_index(
         &fixture.services,
         LoopMode::Drain,
@@ -253,15 +301,17 @@ async fn resweep_removes_documents_written_after_verification() {
     assert_eq!(fixture.count(fixture.target).await, 0);
     assert_eq!(fixture.count(fixture.bystander).await, 1);
 
-    let inspection = store.inspect(token.request_id).await.expect("inspect");
-    assert_eq!(inspection.request.stage, DeletionStage::RetentionPending);
-    assert_eq!(inspection.request.lease_owner, None);
-    let checkpoint = inspection
-        .checkpoints
-        .iter()
-        .find(|checkpoint| checkpoint.unit_key == buzz_db::deletion::SEARCH_INDEX_RESWEEP_UNIT)
-        .expect("re-sweep checkpoint");
-    assert_eq!(checkpoint.stage, "retention_pending");
+    let request = fixture
+        .services
+        .store
+        .get(fixture.token.request_id)
+        .await
+        .expect("reload request");
+    assert_eq!(request.stage, DeletionStage::RetentionPending);
+    assert_eq!(request.lease_owner, None);
+    let checkpoint = fixture
+        .checkpoint("retention_pending", SEARCH_INDEX_RESWEEP_UNIT)
+        .await;
     assert_eq!(checkpoint.status, "completed");
     assert_eq!(
         checkpoint.detail,
@@ -275,9 +325,84 @@ async fn resweep_removes_documents_written_after_verification() {
     assert_eq!(warnings[0]["fields"]["deleted"], 1);
 
     assert!(
-        claim().await.expect("claim after re-sweep").is_none(),
+        fixture.claim_resweep().await.is_none(),
         "a finished re-sweep runs once"
     );
+    fixture.index.delete().await.expect("delete test index");
+}
+
+/// A re-sweep attempt that deletes documents and then fails, for example on
+/// the index refresh, leaves nothing for the retry to find. The retry still
+/// reports what the failed attempt deleted, and the failure neither blocks
+/// the finished request nor records an error on it. Mutation oracle: report
+/// only the finishing attempt's purge → it reports 0 → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn resweep_retry_reports_documents_a_failed_attempt_deleted() {
+    let fixture = Fixture::postgres_purged("deletion-search-resweep-retry", 1).await;
+    fixture.finish().await;
+    fixture.age().await;
+    fixture
+        .write(
+            fixture.target,
+            &[document(9, "late target"), document(10, "late target")],
+        )
+        .await;
+    let store = &fixture.services.store;
+
+    let first = fixture.claim_resweep().await.expect("re-sweep is due");
+    let deleted = purge_search_index(
+        &fixture.services,
+        &fixture.index,
+        &first.lease,
+        DeletionStage::RetentionPending,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("first attempt purges");
+    assert_eq!(deleted, 2);
+    store
+        .record_search_index_resweep_failure(&first.lease, "refresh timed out", Duration::ZERO)
+        .await
+        .expect("record failure");
+    let request = store
+        .get(fixture.token.request_id)
+        .await
+        .expect("reload request");
+    assert_eq!(request.blocked_reason, None);
+    assert_eq!(request.last_error, None);
+    let failed = fixture
+        .checkpoint("retention_pending", SEARCH_INDEX_RESWEEP_UNIT)
+        .await;
+    assert_eq!(failed.status, "failed");
+
+    let (logs, _logs, recorder) = capture();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let retry = fixture
+        .claim_resweep()
+        .await
+        .expect("failed re-sweep is retried");
+    let output = resweep_search_index(
+        &fixture.services,
+        LoopMode::Drain,
+        retry,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("re-sweep");
+    assert_eq!(output.error, None);
+    assert_eq!(output.deleted_search_documents, 2);
+    assert_eq!(
+        fixture
+            .checkpoint("retention_pending", SEARCH_INDEX_RESWEEP_UNIT)
+            .await
+            .detail,
+        serde_json::json!({"search_index": true, "deleted_search_documents": 2})
+    );
+    assert_eq!(counter(&recorder, RESWEEP_DELETED_METRIC), 2);
+    let warnings = logs.records();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["fields"]["deleted"], 2);
     fixture.index.delete().await.expect("delete test index");
 }
 
