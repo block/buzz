@@ -71,7 +71,7 @@ generation's index by name, checking the table at most every 5 seconds.
 Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
 
-The first relay with migration `0112` to hold the indexer lease records the
+The first relay with migration `0113` to hold the indexer lease records the
 index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
 before generations) as generation 1 and keeps its backfill progress. An
 adopted index of an older mapping version than the relay writes is never
@@ -105,7 +105,7 @@ retiring generation 1 deletes the recreated index.
 
 #### Upgrade order
 
-1. Deploy the release with migration `0112` to every relay and to
+1. Deploy the release with migration `0113` to every relay and to
    `buzz-admin deletions`. Mixed old and new relays are safe while generation
    1 is active.
 2. Before an index is replaced, make sure no relay or deletion
