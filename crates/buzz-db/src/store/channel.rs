@@ -488,6 +488,11 @@ async fn insert_channel_rows(
 /// that name to finish, then fails if it committed.
 const LISTED_NAME_INDEX: &str = "idx_channels_listed_name";
 
+/// The unique index on a group's name, ignoring case (migration 0116). A
+/// group may share a listed channel's name, since a group is mentioned with
+/// `@` and a channel with `#`.
+const GROUP_NAME_INDEX: &str = "idx_channels_group_name";
+
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
 pub(crate) const LISTED_CHANNEL_SQL: &str =
@@ -559,13 +564,17 @@ fn admin_adds_strands_starter(
 }
 
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
-/// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
-/// had.
+/// [`DbError::ChannelNameTaken`], and one that [`GROUP_NAME_INDEX`] refused
+/// as [`DbError::GroupNameTaken`], for `name`, the name the channel would
+/// have had.
 fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
-    match (&error, name) {
-        (sqlx::Error::Database(db), Some(name)) if db.constraint() == Some(LISTED_NAME_INDEX) => {
-            DbError::ChannelNameTaken(name.to_owned())
-        }
+    let constraint = match &error {
+        sqlx::Error::Database(db) => db.constraint(),
+        _ => None,
+    };
+    match (constraint, name) {
+        (Some(LISTED_NAME_INDEX), Some(name)) => DbError::ChannelNameTaken(name.to_owned()),
+        (Some(GROUP_NAME_INDEX), Some(name)) => DbError::GroupNameTaken(name.to_owned()),
         _ => error.into(),
     }
 }
