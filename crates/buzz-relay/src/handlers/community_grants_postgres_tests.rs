@@ -137,11 +137,15 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
 
     let roster = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32]),
-            limit: Some(1),
-            ..EventQuery::for_community(a.community())
-        })
+        .query_events(
+            buzz_db::Scope::Home(a.community()),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32]),
+                limit: Some(1),
+                global_only: true,
+                ..EventQuery::for_community(a.community())
+            },
+        )
         .await
         .expect("roster");
     let tags: Vec<Vec<String>> = roster[0]
