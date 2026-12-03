@@ -14,7 +14,7 @@ use std::str::FromStr;
 pub enum CommunityGrant {
     /// Curates the community's channels.
     Maintainer,
-    /// May moderate the community's members and messages.
+    /// Reserved for community moderation.
     Moderator,
 }
 
