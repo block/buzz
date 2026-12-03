@@ -13,7 +13,7 @@ with an optional stable source branch:
 The lanes version independently. Desktop reads its manifests, relay reads its
 crate manifest, and mobile derives both source and marketing version from the
 exact candidate tag. Mobile candidate tags are pushed by a human release
-manager, not by CI or a GitHub App. The handoff to the private `buzz-releases`
+manager, not by CI or a GitHub App. The handoff to the private release
 pipeline remains manual because OSS CI cannot trigger private CI.
 
 ## Quick Start
