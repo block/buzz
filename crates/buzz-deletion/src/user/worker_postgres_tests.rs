@@ -437,7 +437,7 @@ async fn an_unapproved_preview_waits_on_a_quiescing_community() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn no_provider_records_both_skips_and_completes_local_deletion() {
-    let f = media_fixture::fixture().await;
+    let f = media_fixture::approved_fixture(&["member", "member"]).await;
     // Model a former member with retained media. Live membership writes need a relay signer.
     sqlx::query("DELETE FROM relay_members WHERE pubkey = $1")
         .bind(f.store.get(f.id).await.unwrap().target)

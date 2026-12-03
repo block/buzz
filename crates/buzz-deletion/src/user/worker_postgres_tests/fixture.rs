@@ -57,6 +57,22 @@ pub(super) async fn fixture() -> Fixture {
 }
 
 pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
+    let fixture = approved_fixture(roles).await;
+    let mut gate = fixture.options();
+    gate.next_step = true;
+    run(
+        &fixture.store,
+        fixture.id,
+        "fixture",
+        &gate,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    fixture
+}
+
+pub(super) async fn approved_fixture(roles: &[&str]) -> Fixture {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap();
@@ -192,7 +208,7 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
             }).await.unwrap();
         }
     });
-    let fixture = Fixture {
+    Fixture {
         store,
         id: request.id,
         pool,
@@ -202,17 +218,5 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
         identity_base: format!("{endpoint}/v1/identity"),
         storage,
         server,
-    };
-    let mut gate = fixture.options();
-    gate.next_step = true;
-    run(
-        &fixture.store,
-        fixture.id,
-        "fixture",
-        &gate,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    fixture
+    }
 }
