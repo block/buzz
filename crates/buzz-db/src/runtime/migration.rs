@@ -1201,7 +1201,18 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 115);
+        assert_eq!(migrations.len(), 116);
+        assert_eq!(migrations[115].version, 116);
+        // Group names (0116): an additive unique index built inline under
+        // the lock and statement budgets, never concurrently.
+        let group_names = strip_sql_comments(migrations[115].sql.as_str());
+        assert!(group_names.contains("SET LOCAL lock_timeout = '1s';"));
+        assert!(group_names.contains("SET LOCAL statement_timeout = '5s';"));
+        assert!(group_names.contains("CREATE UNIQUE INDEX idx_channels_group_name"));
+        assert!(!group_names.contains("CONCURRENTLY"));
+        assert!(crate::test_support::desired_state_schema_sql().contains(
+            "CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))"
+        ));
         assert_eq!(migrations[114].version, 115);
         assert!(strip_sql_comments(migrations[114].sql.as_str())
             .contains("ADD VALUE IF NOT EXISTS 'group'"));
@@ -4048,21 +4059,27 @@ mod postgres_tests {
             "column parity mismatch for channels: schema.sql desired state has drifted \
              from the migrations; update schema/tables/public/channels.sql to match"
         );
-        // The listed-name index (0083) is compared on its own for that reason.
-        let listed_name = |shapes: Vec<(String, String, String)>| {
-            shapes
-                .into_iter()
-                .filter(|(name, _, _)| name == "idx_channels_listed_name")
-                .collect::<Vec<_>>()
-        };
-        let desired_listed_name = listed_name(index_shapes(&desired, "channels").await);
-        assert_eq!(desired_listed_name.len(), 1, "desired state has the index");
-        assert_eq!(
-            desired_listed_name,
-            listed_name(index_shapes(&migrated, "channels").await),
-            "idx_channels_listed_name parity mismatch: update \
-             schema/tables/public/channels.sql to match migration 0083"
-        );
+        // The name indexes (0083, 0116) are compared on their own for that
+        // reason.
+        for (index, migration) in [
+            ("idx_channels_listed_name", "0083"),
+            ("idx_channels_group_name", "0116"),
+        ] {
+            let named = |shapes: Vec<(String, String, String)>| {
+                shapes
+                    .into_iter()
+                    .filter(|(name, _, _)| name == index)
+                    .collect::<Vec<_>>()
+            };
+            let desired_index = named(index_shapes(&desired, "channels").await);
+            assert_eq!(desired_index.len(), 1, "desired state has {index}");
+            assert_eq!(
+                desired_index,
+                named(index_shapes(&migrated, "channels").await),
+                "{index} parity mismatch: update \
+                 schema/tables/public/channels.sql to match migration {migration}"
+            );
+        }
         assert_eq!(
             events_key_defs(&desired).await,
             events_key_defs(&migrated).await,

@@ -1,6 +1,6 @@
 //! Rules for groups: channels of type `group` (see NOSTR.md, "Groups").
 //!
-//! A group is a named list of people. The relay keeps three rules for it on
+//! A group is a named list of people. The relay keeps these rules for it on
 //! every write that could break them:
 //!
 //! - it is always **open** and **listed**, and never expires, so anyone in
@@ -13,6 +13,9 @@
 //!   one that names an agent, and a kind:9000 that adds an agent or asks for
 //!   the `bot` role, are refused.
 //!
+//! A group is a list, not a chat: it takes only the kinds that manage it
+//! ([`takes_kind`]), so nobody can post into it.
+//!
 //! An agent is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
 //! which the relay writes when an agent authenticates with its NIP-OA owner
 //! attestation or a NIP-FI agent token. The check runs when someone is
@@ -23,6 +26,11 @@
 use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, MemberRole};
+use buzz_core::kind::{
+    KIND_DELETION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
+    KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
+    KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+};
 use buzz_core::CommunityId;
 use nostr::Event;
 
@@ -43,6 +51,29 @@ pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, no
 /// Whether `channel_type` (a stored channel type) is a group.
 pub(crate) fn is_group(channel_type: &str) -> bool {
     channel_type == ChannelType::Group.as_str()
+}
+
+/// Refusal for a post, reaction, huddle or any other kind a group does not
+/// take.
+pub(crate) const GROUP_TAKES_NO_POSTS: &str = "a group is a list of people and takes no posts";
+
+/// Whether a group takes events of `kind`: only the kinds that create,
+/// edit, delete or change the members of a group, plus deletions (kind:5
+/// and kind:9005), so an admin can still remove anything that got in. A
+/// kind:9021 is taken so that its refusal names `admin_adds`.
+pub(crate) fn takes_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_DELETION
+            | KIND_NIP29_PUT_USER
+            | KIND_NIP29_REMOVE_USER
+            | KIND_NIP29_EDIT_METADATA
+            | KIND_NIP29_DELETE_EVENT
+            | KIND_NIP29_CREATE_GROUP
+            | KIND_NIP29_DELETE_GROUP
+            | KIND_NIP29_JOIN_REQUEST
+            | KIND_NIP29_LEAVE_REQUEST
+    )
 }
 
 /// The `admin_adds` a new channel gets, or why its kind:9007 is refused.
