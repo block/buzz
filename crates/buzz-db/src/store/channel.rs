@@ -337,6 +337,9 @@ pub(crate) async fn create_channel_with_event(
         }
         _ => None,
     };
+    let signed_dm_members = (channel.creation_policy_relay.is_some()
+        && channel.channel_type == ChannelType::Dm)
+        .then_some(channel.members);
     if !insert_channel_rows(&mut tx, channel_id, channel).await? {
         let seconds = i64::try_from(event.created_at.as_secs())
             .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
@@ -355,6 +358,19 @@ pub(crate) async fn create_channel_with_event(
         .await?
         .is_some();
         return Ok(ChannelCreate::Exists { resent });
+    }
+
+    if let Some(members) = signed_dm_members {
+        let people: Vec<&[u8]> = std::iter::once(creator)
+            .chain(
+                members
+                    .iter()
+                    .map(Vec::as_slice)
+                    .filter(|key| *key != creator),
+            )
+            .collect();
+        let agents = crate::dm::agents_among(tx.conn(), community_id, &people).await?;
+        crate::dm::validate_people_limit(&people, &agents)?;
     }
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -389,25 +405,34 @@ async fn all_agents_of(
     pubkeys: &[Vec<u8>],
     owner: &[u8],
 ) -> Result<bool> {
-    let others: Vec<&[u8]> = pubkeys
+    let others: Vec<_> = pubkeys
         .iter()
         .map(Vec::as_slice)
-        .filter(|pubkey| *pubkey != owner)
+        .filter(|key| *key != owner)
         .collect();
-    if others.is_empty() {
-        return Ok(true);
+    Ok(agents_owned_by(tx, &others, owner).await?.len() == others.len())
+}
+
+pub(crate) async fn agents_owned_by(
+    tx: &mut crate::AdmittedTx,
+    pubkeys: &[&[u8]],
+    owner: &[u8],
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    if pubkeys.is_empty() {
+        return Ok(Default::default());
     }
+    let keys: Vec<Vec<u8>> = pubkeys.iter().map(|key| key.to_vec()).collect();
     let community_id = tx.community();
-    let agents: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT pubkey) FROM users \
+    let agents: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT pubkey FROM users \
          WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey = $3",
     )
     .bind(community_id.as_uuid())
-    .bind(&others)
+    .bind(&keys)
     .bind(owner)
-    .fetch_one(tx.conn())
+    .fetch_all(tx.conn())
     .await?;
-    Ok(agents == others.len() as i64)
+    Ok(agents.into_iter().collect())
 }
 
 /// Inserts the channel row, its owner and its initial members on `tx`.

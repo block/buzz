@@ -739,7 +739,7 @@ pub async fn put_members(
     // sequence against concurrent membership writes and archives of this
     // channel.
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    let results = put_members_on(&mut tx, channel_id, targets, invited_by).await?;
+    let results = put_members_on(&mut tx, channel_id, targets, invited_by, None).await?;
     tx.commit().await?;
     Ok(results)
 }
@@ -819,7 +819,7 @@ async fn put_first_member_with_pending(
         pubkey,
         requested: None,
     };
-    let put = put_members_on(&mut tx, channel_id, &[target], None)
+    let put = put_members_on(&mut tx, channel_id, &[target], None, None)
         .await?
         .pop()
         .ok_or_else(|| DbError::InvalidData("membership put returned no result".to_string()))?;
@@ -920,30 +920,67 @@ pub(crate) async fn put_members_with_event(
     crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
 
     let actor = event.pubkey.to_bytes();
-    let results = put_members_on(&mut tx, channel_id, targets, Some(&actor)).await?;
+    let results = match (creation_policy_relay, personal_creator) {
+        (Some(relay), Some(creator)) => {
+            put_personal_channel_members(&mut tx, channel_id, targets, &actor, relay, &creator)
+                .await?
+        }
+        _ => put_members_on(&mut tx, channel_id, targets, Some(&actor), None).await?,
+    };
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
         return Ok(MemberPutEventWrite::Refused(
             results.into_iter().filter_map(Result::err).collect(),
         ));
     }
-    // Last, so the membership-list lock is the final lock this write takes.
-    if let (Some(relay), Some(creator)) = (creation_policy_relay, personal_creator) {
-        if crate::channel::has_member_besides_person_and_agents(&mut tx, channel_id, &creator)
-            .await?
-        {
-            let policy = crate::relay_members::channel_creation_policy_on(&mut tx).await?;
-            crate::relay_members::require_shared_creation_at_commit(
-                &mut tx,
-                policy,
-                relay.as_bytes(),
-                &actor,
-            )
-            .await?;
-        }
-    }
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
+}
+
+async fn put_personal_channel_members(
+    tx: &mut AdmittedTx,
+    channel_id: Uuid,
+    targets: &[MemberPut<'_>],
+    actor: &[u8],
+    relay: nostr::PublicKey,
+    creator: &[u8],
+) -> Result<Vec<Result<PutMemberResult>>> {
+    sqlx::query("SAVEPOINT personal_member_put")
+        .execute(tx.conn())
+        .await?;
+    let results = put_members_on(tx, channel_id, targets, Some(actor), None).await?;
+    if !crate::channel::has_member_besides_person_and_agents(tx, channel_id, creator).await? {
+        return Ok(results);
+    }
+    let policy = crate::relay_members::channel_creation_policy_on(tx).await?;
+    match crate::relay_members::require_shared_creation_at_commit(
+        tx,
+        policy,
+        relay.as_bytes(),
+        actor,
+    )
+    .await
+    {
+        Ok(()) => Ok(results),
+        Err(DbError::SharedChannelCreationRestricted) => {
+            // The rollback releases the membership-list lock and tentative row
+            // writes. The channel locks still serialize the personal-only retry.
+            sqlx::query("ROLLBACK TO SAVEPOINT personal_member_put")
+                .execute(tx.conn())
+                .await?;
+            let keys: Vec<_> = targets.iter().map(|target| target.pubkey).collect();
+            let agents = crate::channel::agents_owned_by(tx, &keys, creator).await?;
+            put_members_on(
+                tx,
+                channel_id,
+                targets,
+                Some(actor),
+                Some((creator, &agents)),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The creator of a private non-DM that has only held the creator and their agents.
@@ -1002,6 +1039,7 @@ async fn put_members_on(
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
     invited_by: Option<&[u8]>,
+    personal_only: Option<(&[u8], &std::collections::HashSet<Vec<u8>>)>,
 ) -> Result<Vec<Result<PutMemberResult>>> {
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
@@ -1074,6 +1112,13 @@ async fn put_members_on(
                     continue;
                 }
             };
+
+        if personal_only.is_some_and(|(creator, agents)| {
+            target.pubkey != creator && !agents.contains(target.pubkey)
+        }) {
+            decided.push(Err(DbError::SharedChannelCreationRestricted));
+            continue;
+        }
 
         let was_owner = current_role.as_deref() == Some("owner");
         let is_owner = effective_role == MemberRole::Owner;
@@ -5046,7 +5091,7 @@ mod postgres_tests {
             pubkey: &joiner,
             requested: None,
         }];
-        let admitted = put_members_on(&mut admission, channel.id, &targets, None)
+        let admitted = put_members_on(&mut admission, channel.id, &targets, None, None)
             .await
             .expect("admission");
         assert!(admitted[0].is_ok(), "{admitted:?}");

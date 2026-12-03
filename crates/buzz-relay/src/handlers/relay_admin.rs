@@ -169,10 +169,10 @@ pub(super) enum RelayAdminError {
     /// Sender is under a durable community ban — `blocked:` / HTTP 403. The
     /// source says whether its own row or its owner's decided it.
     Banned(crate::handlers::auth::BanSource),
-    /// Legacy command rejection — `invalid:` / HTTP 400. Includes validation,
-    /// authorization and legacy database errors.
+    /// Validation or authorization refusal, or a legacy command failure.
+    /// Encoded as `invalid:` / HTTP 400.
     Rejected(String),
-    /// Admission could not be decided because the restriction lookup failed —
+    /// A database lookup or write failed —
     /// `error:` / HTTP 500.
     Internal(String),
     /// Grant persistence failed — `error:` / HTTP 500.
@@ -286,13 +286,61 @@ async fn execute_relay_admin_command(
         .db
         .get_relay_member(Scope::Home(tenant.community()), &sender_hex)
         .await
-        .map_err(|e| format!("database error: {e}"))?;
+        .map_err(|error| {
+            if kind == RELAY_ADMIN_SET_COMMUNITY_SETTINGS {
+                RelayAdminError::Internal(format!("failed to read community role: {error}"))
+            } else {
+                RelayAdminError::Rejected(format!("database error: {error}"))
+            }
+        })?;
 
     let sender_role = sender_member
         .as_ref()
         .map(|m| m.role.as_str())
         .unwrap_or("");
 
+    // kind:9037 — Set community settings. Like 9033 it targets the community,
+    // not a member, but it needs a roster steward on every relay: there is
+    // no rosterless exception for a setting that restricts other members.
+    if kind == RELAY_ADMIN_SET_COMMUNITY_SETTINGS {
+        if sender_role != "admin" && sender_role != "owner" {
+            return Err(RelayAdminError::Rejected(
+                "actor not authorized: must be admin or owner".to_string(),
+            ));
+        }
+        let policy = extract_tag_value(event, "channel_creation")
+            .ok_or_else(|| {
+                RelayAdminError::Rejected("kind:9037 requires a channel_creation tag".to_string())
+            })?
+            .parse::<ChannelCreationPolicy>()
+            .map_err(RelayAdminError::Rejected)?;
+        state
+            .db
+            .set_channel_creation_policy(tenant.community(), policy, &event.pubkey.to_bytes())
+            .await
+            .map_err(|error| match error {
+                buzz_db::DbError::AccessDenied(reason) => RelayAdminError::Rejected(reason),
+                error => RelayAdminError::Internal(format!(
+                    "failed to store community settings: {error}"
+                )),
+            })?;
+        info!(sender = %sender_hex, channel_creation = policy.as_str(), "community settings updated");
+        return Ok(());
+    }
+
+    execute_legacy_relay_admin_command(tenant, state, event, &sender_hex, sender_role)
+        .await
+        .map_err(RelayAdminError::Rejected)
+}
+
+async fn execute_legacy_relay_admin_command(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    sender_hex: &str,
+    sender_role: &str,
+) -> Result<(), String> {
+    let kind = event.kind.as_u16() as u32;
     // kind:9033 — Set workspace profile (icon). Handled before p-tag
     // extraction: it targets the relay itself, not a member pubkey.
     if kind == RELAY_ADMIN_SET_WORKSPACE_PROFILE {
@@ -343,25 +391,6 @@ async fn execute_relay_admin_command(
         return Ok(());
     }
 
-    // kind:9037 — Set community settings. Like 9033 it targets the community,
-    // not a member, but it needs a roster steward on every relay: there is
-    // no rosterless exception for a setting that restricts other members.
-    if kind == RELAY_ADMIN_SET_COMMUNITY_SETTINGS {
-        if sender_role != "admin" && sender_role != "owner" {
-            return Err("actor not authorized: must be admin or owner".to_string());
-        }
-        let policy = extract_tag_value(event, "channel_creation")
-            .ok_or_else(|| "kind:9037 requires a channel_creation tag".to_string())?
-            .parse::<ChannelCreationPolicy>()?;
-        state
-            .db
-            .set_channel_creation_policy(tenant.community(), policy, &event.pubkey.to_bytes())
-            .await
-            .map_err(|e| format!("failed to store community settings: {e}"))?;
-        info!(sender = %sender_hex, channel_creation = policy.as_str(), "community settings updated");
-        return Ok(());
-    }
-
     let target_hex = extract_p_tag_hex(event)
         .ok_or_else(|| "missing or invalid p tag".to_string())?
         .to_ascii_lowercase();
@@ -403,7 +432,7 @@ async fn execute_relay_admin_command(
                     Scope::Home(tenant.community()),
                     &target_hex,
                     &role,
-                    &sender_hex,
+                    sender_hex,
                     &state.relay_keypair,
                 )
                 .await
@@ -589,7 +618,7 @@ async fn execute_relay_admin_command(
                 .db
                 .set_relay_member_grant(
                     tenant.community(),
-                    &sender_hex,
+                    sender_hex,
                     &target_hex,
                     grant,
                     enabled,

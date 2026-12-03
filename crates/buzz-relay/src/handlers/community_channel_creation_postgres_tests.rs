@@ -308,58 +308,65 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
     set_creation(&state, &tenant, &owner, "maintainers")
         .await
         .expect("restrict");
-    let channel = create(
-        &state,
-        &tenant,
-        &member,
-        &[
-            &["visibility", "private"],
-            &["p", &agent.public_key().to_hex()],
-        ],
-    )
-    .await
-    .expect("create personal channel");
-    let event = sign(
-        &member,
-        9000,
-        vec![
-            strs(&["h", &channel.to_string()]),
-            strs(&["p", &agent.public_key().to_hex(), "guest"]),
-            strs(&["p", &outsider.public_key().to_hex(), "member"]),
-        ],
-    );
-    let validated = validate_put_user(&tenant, &event, &state)
-        .await
-        .expect("validate before archiving");
-    state
-        .db
-        .archive_channel(tenant.community(), channel)
-        .await
-        .expect("archive before the write");
-    let (_, inserted, report) = persist_put_user(&tenant, &event, &state, validated, None)
-        .await
-        .expect("apply the valid role change");
-    assert!(inserted);
-    assert!(report.contains("archived"), "{report}");
-    assert_eq!(
-        state
-            .db
-            .get_member_role(tenant.community(), channel, agent.public_key().as_bytes())
-            .await
-            .expect("agent role")
-            .as_deref(),
-        Some("guest")
-    );
-    assert!(state
-        .db
-        .get_member_role(
-            tenant.community(),
-            channel,
-            outsider.public_key().as_bytes()
+    for (archive_before_write, expected_refusal) in [
+        (true, "archived"),
+        (false, "only community owners, admins and maintainers"),
+    ] {
+        let channel = create(
+            &state,
+            &tenant,
+            &member,
+            &[
+                &["visibility", "private"],
+                &["p", &agent.public_key().to_hex()],
+            ],
         )
         .await
-        .expect("outsider role")
-        .is_none());
+        .expect("create personal channel");
+        let event = sign(
+            &member,
+            9000,
+            vec![
+                strs(&["h", &channel.to_string()]),
+                strs(&["p", &agent.public_key().to_hex(), "guest"]),
+                strs(&["p", &outsider.public_key().to_hex(), "member"]),
+            ],
+        );
+        let validated = validate_put_user(&tenant, &event, &state)
+            .await
+            .expect("validate membership targets");
+        if archive_before_write {
+            state
+                .db
+                .archive_channel(tenant.community(), channel)
+                .await
+                .expect("archive before the write");
+        }
+        let (_, inserted, report) = persist_put_user(&tenant, &event, &state, validated, None)
+            .await
+            .expect("apply the valid role change");
+        assert!(inserted);
+        assert!(report.contains(expected_refusal), "{report}");
+        assert_eq!(
+            state
+                .db
+                .get_member_role(tenant.community(), channel, agent.public_key().as_bytes())
+                .await
+                .expect("agent role")
+                .as_deref(),
+            Some("guest")
+        );
+        assert!(state
+            .db
+            .get_member_role(
+                tenant.community(),
+                channel,
+                outsider.public_key().as_bytes()
+            )
+            .await
+            .expect("outsider role")
+            .is_none());
+    }
 }
 
 #[tokio::test]

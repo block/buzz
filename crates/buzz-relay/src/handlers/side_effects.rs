@@ -2202,6 +2202,14 @@ pub(crate) async fn persist_put_user(
             return Ok((stored, false, String::new()));
         }
         buzz_db::channel_members::MemberPutEventWrite::Refused(errors) => {
+            if !batch
+                && matches!(
+                    errors.as_slice(),
+                    [buzz_db::DbError::SharedChannelCreationRestricted]
+                )
+            {
+                return Err(buzz_db::DbError::SharedChannelCreationRestricted.into());
+            }
             for (target, error) in allowed.iter().zip(errors) {
                 report.reject(&target.pubkey, put_refusal_reason(error));
             }
@@ -2793,7 +2801,7 @@ async fn handle_create_group(
         state.invalidate_all_accessible_channels(tenant);
     }
 
-    let actor_hex = hex::encode(&actor_bytes);
+    let actor_hex = hex::encode(actor_bytes);
     emit_system_message(
         tenant,
         state,
