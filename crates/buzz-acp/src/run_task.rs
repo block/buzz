@@ -213,12 +213,17 @@ pub(crate) async fn run() -> i32 {
         }
     };
     let config = runtime.config();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "existing default client; move to Client::builder() with timeouts"
-    )]
+    let http = match buzz_core::http::client_builder().build() {
+        Ok(http) => http,
+        Err(e) => {
+            tracing::warn!("failed to build HTTP client for run_task prompt context: {e}");
+            terminal.error = Some("runtime_setup_failed");
+            signal_task.abort();
+            return emit(terminal, 1);
+        }
+    };
     let rest = crate::relay::RestClient {
-        http: reqwest::Client::new(),
+        http,
         base_url: crate::relay::relay_ws_to_http(&config.relay_url),
         keys: config.keys.clone(),
         auth_tag_json: std::env::var("BUZZ_AUTH_TAG")

@@ -39,9 +39,8 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// a non-success status that the handlers map to a generic `502`, and the
 /// `Location` target is never read or forwarded.
 pub fn build_gif_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    buzz_core::http::client_builder()
         .timeout(UPSTREAM_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("static GIF HTTP client configuration")
 }
