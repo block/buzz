@@ -42,6 +42,8 @@ class _IOSAttachmentPopoverCoordinator {
   Future<bool> present({
     required Object owner,
     required BuildContext sourceContext,
+    required GlobalKey composerKey,
+    required double expandedWidth,
     required Future<void> Function(XFile image) onCapture,
     required Future<void> Function(List<XFile> photos) onChoosePhotos,
     required VoidCallback onAllPhotos,
@@ -92,9 +94,20 @@ class _IOSAttachmentPopoverCoordinator {
       }
       final origin = renderObject.localToGlobal(Offset.zero);
 
+      final composer = composerKey.currentContext?.findRenderObject();
+      if (composer is! RenderBox || !composer.hasSize) {
+        _clearOwner(owner);
+        return false;
+      }
+      final composerOrigin = composer.localToGlobal(Offset.zero);
       _didPresent = true;
       final didPresent =
           await _channel.invokeMethod<bool>('present', {
+            'composerX': composerOrigin.dx,
+            'composerY': composerOrigin.dy,
+            'composerWidth': composer.size.width,
+            'expandedWidth': expandedWidth,
+            'composerHeight': composer.size.height,
             'x': origin.dx,
             'y': origin.dy,
             'width': renderObject.size.width,
@@ -189,6 +202,8 @@ class _IOSAttachmentPopoverController {
 
   Future<bool> present({
     required BuildContext sourceContext,
+    required GlobalKey composerKey,
+    required double expandedWidth,
     required Future<void> Function(XFile image) onCapture,
     required Future<void> Function(List<XFile> photos) onChoosePhotos,
     required VoidCallback onAllPhotos,
@@ -198,6 +213,8 @@ class _IOSAttachmentPopoverController {
   }) => _iosAttachmentPopoverCoordinator.present(
     owner: this,
     sourceContext: sourceContext,
+    composerKey: composerKey,
+    expandedWidth: expandedWidth,
     onCapture: onCapture,
     onChoosePhotos: onChoosePhotos,
     onAllPhotos: onAllPhotos,

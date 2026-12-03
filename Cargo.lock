@@ -1364,6 +1364,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -1534,11 +1535,13 @@ dependencies = [
  "nostr 0.44.7",
  "percent-encoding",
  "rand 0.10.1",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "subtle",
  "thiserror 2.0.18",
+ "tokio",
  "url",
  "uuid",
  "zeroize",
@@ -1548,13 +1551,16 @@ dependencies = [
 name = "buzz-datastore-tracing"
 version = "0.1.0"
 dependencies = [
+ "buzz-db",
  "metrics",
  "metrics-util",
  "opentelemetry",
  "opentelemetry_sdk",
  "proc-macro2",
  "quote",
+ "sqlx",
  "syn 2.0.117",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
@@ -1582,6 +1588,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -1780,6 +1787,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "buzz-core",
  "chrono",
  "ciborium",
  "getrandom 0.4.3",
@@ -1933,7 +1941,6 @@ dependencies = [
  "aws-credential-types",
  "axum",
  "buzz-core",
- "buzz-datastore-tracing",
  "buzz-db",
  "buzz-feature-flags",
  "chrono",

@@ -18,6 +18,9 @@
 //! cargo test --test e2e_human_edit_agent_content -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use buzz_sdk::nip_oa;
 use buzz_test_client::BuzzTestClient;
 use nostr::{EventBuilder, Keys, Kind, Tag};

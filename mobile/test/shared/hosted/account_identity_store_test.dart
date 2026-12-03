@@ -160,6 +160,49 @@ void main() {
     },
   );
 
+  test('releasing a listed backup keeps the key on this device', () async {
+    final store = AccountIdentityStore().forSubject('a');
+    await store.create(
+      key.nsec,
+      recoveredBackup: BackupReceipt(
+        backend: 'https://app.builderlab.xyz',
+        subject: 'a',
+        pubkey: key.public,
+        backupId: 'b',
+      ),
+    );
+    expect(
+      await store.releaseUnconfirmed(
+        key.public,
+        retainedInCloud: true,
+        heldElsewhere: (_) async => false,
+        checkCurrent: () {},
+      ),
+      isTrue,
+    );
+    expect(await store.read(), isNull);
+    // A listed backup may not decrypt, so the key survives without its
+    // receipt in its pairing slot.
+    final kept = (await AccountIdentityStore().forPairing(key.public).read())!;
+    expect(kept.pubkey, key.public);
+    expect(kept.backup, isNull);
+  });
+
+  test('an unreadable refusal list fails the append, keeping it', () async {
+    final store = AccountIdentityStore().forSubject('a');
+    await store.recordRefused(key.public);
+    final entries = await const FlutterSecureStorage().readAll();
+    final refusedKey = entries.keys.singleWhere(
+      (name) => name.startsWith(AccountIdentityStore.refusedStorageKey),
+    );
+    await const FlutterSecureStorage().write(key: refusedKey, value: 'garbled');
+    await expectLater(
+      store.recordRefused('b' * 64),
+      throwsA(AccountIdentityFailure.unreadable),
+    );
+    expect(await const FlutterSecureStorage().read(key: refusedKey), 'garbled');
+  });
+
   test('invalid candidate and wrong-key receipt never write', () async {
     final store = AccountIdentityStore();
     await expectLater(

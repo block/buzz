@@ -108,7 +108,10 @@ reports their objects with the `null` version id.
 5. Start one staffed manual run with
    `kubectl create job --from=cronjob/<cronjob-name> <job-name>`.
 6. Follow pod logs and re-run `buzz-admin deletions inspect <request-id>` to
-   verify lease, checkpoint, retry, blocked, and terminal state.
+   verify lease, checkpoint, retry, blocked, and terminal state. The logs are
+   JSON on stderr; by default each committed purge batch logs
+   `community deletion purge batch committed` with its `table`, `rows`, and
+   `elapsed_ms`. Setting `RUST_LOG` replaces the default filter.
 7. If a run fails or times out, fix the recorded dependency or permission
    failure. Do not add Kubernetes retries: the next scheduled drain consults the
    durable retry/checkpoint state and resumes only when the store allows it.
@@ -124,12 +127,13 @@ not learn why a pod went away. Two consequences matter when reading state:
 
 - A `DeadlineExceeded` Job is not recorded as a deletion retry. Shutdown
   releases the claim without recording one, so `retry_count` and `blocked_at`
-  do not advance. Only the object-store drain checkpoints per manifest chunk
-  and resumes mid-stage; every other stage restarts from its beginning on the
-  next run. A deadline that keeps landing inside one of those non-resumable
-  stages therefore repeats indefinitely: each run increments `attempts` and
-  burns the window again while the retry budget never moves and the request is
-  never blocked.
+  do not advance. The object-store drain checkpoints per manifest chunk, and
+  the PostgreSQL purge commits in batches of at most `PURGE_BATCH_ROWS` rows,
+  so both keep their progress and resume mid-stage. Every other stage restarts
+  from its beginning on the next run. A deadline that keeps landing inside one
+  of those non-resumable stages therefore repeats indefinitely: each run
+  increments `attempts` and burns the window again while the retry budget never
+  moves and the request is never blocked.
 - Diagnose this from both sides. `buzz-admin deletions inspect <request-id>`
   shows a rising `attempts` with a flat `retry_count` and no `last_error`;
   Kubernetes holds the reason. The chart labels the CronJob and the drain pods,
