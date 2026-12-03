@@ -8,12 +8,17 @@ pub(crate) fn managed_agent_access_policy_changed(
     enforced_owner_only: bool,
 ) -> bool {
     // Stored policy remains portable across OSS and owner-only builds, but a
-    // marked build always projects both states to the same owner-only runtime
+    // marked build projects a stored `anyone` to the same owner-only runtime
     // gate. Do not restart a fleet merely because relay state differs in bytes
     // that this build cannot execute.
-    if enforced_owner_only {
-        return false;
-    }
+    let effective = |mode| {
+        if enforced_owner_only && mode == crate::managed_agents::RespondTo::Anyone {
+            crate::managed_agents::RespondTo::OwnerOnly
+        } else {
+            mode
+        }
+    };
+    let (current_mode, prospective_mode) = (effective(current_mode), effective(prospective_mode));
     prospective_mode != current_mode
         || (prospective_mode == crate::managed_agents::RespondTo::Allowlist
             && prospective_allowlist != current_allowlist)

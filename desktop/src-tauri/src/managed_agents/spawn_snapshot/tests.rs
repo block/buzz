@@ -259,42 +259,36 @@ fn stored_record_relay_does_not_affect_snapshot() {
 }
 
 #[test]
-fn owner_only_mode_and_allowlist_edits_do_not_change_effective_snapshot() {
-    let mut before = record();
-    before.respond_to = RespondTo::Allowlist;
-    before.respond_to_allowlist = vec!["a".repeat(64)];
+fn owner_only_build_snapshot_ignores_clamped_anyone_but_tracks_allowlist() {
+    let snap = |record: &ManagedAgentRecord| {
+        snapshot_with_policy(
+            record,
+            &[],
+            &[],
+            "wss://ws.example",
+            &Default::default(),
+            true,
+        )
+    };
+    let mut owner_only = record();
+    owner_only.respond_to = RespondTo::OwnerOnly;
+    owner_only.respond_to_allowlist = vec!["a".repeat(64)];
 
-    let mut mode_edited = before.clone();
-    mode_edited.respond_to = RespondTo::Anyone;
-
-    let mut allowlist_edited = before.clone();
-    allowlist_edited.respond_to_allowlist = vec!["b".repeat(64)];
-
-    let effective_before = snapshot_with_policy(
-        &before,
-        &[],
-        &[],
-        "wss://ws.example",
-        &Default::default(),
-        true,
+    let mut anyone = owner_only.clone();
+    anyone.respond_to = RespondTo::Anyone;
+    assert_eq!(
+        snap(&owner_only),
+        snap(&anyone),
+        "a stored anyone that this build clamps must not create restart drift",
     );
-    for (label, edited) in [
-        ("respond-to mode", mode_edited),
-        ("respond-to allowlist", allowlist_edited),
-    ] {
-        assert_eq!(
-            effective_before,
-            snapshot_with_policy(
-                &edited,
-                &[],
-                &[],
-                "wss://ws.example",
-                &Default::default(),
-                true,
-            ),
-            "portable {label} edit must not create restart drift when both spawns enforce owner-only",
-        );
-    }
+
+    let mut allowlist = owner_only.clone();
+    allowlist.respond_to = RespondTo::Allowlist;
+    assert_ne!(snap(&owner_only), snap(&allowlist));
+
+    let mut allowlist_edited = allowlist.clone();
+    allowlist_edited.respond_to_allowlist = vec!["b".repeat(64)];
+    assert_ne!(snap(&allowlist), snap(&allowlist_edited));
 }
 
 #[test]

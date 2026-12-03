@@ -79,8 +79,16 @@ const RESPOND_TO_OPTIONS: PersonaDropdownOption[] = [
   { label: "Selected people", value: "allowlist" },
 ];
 
-export const OWNER_ONLY_ACCESS_DISABLED_REASON =
-  "This build disallows changing this setting.";
+export const ANYONE_ACCESS_DISABLED_REASON =
+  "This build does not allow Anyone. Choose Only me or Selected people.";
+
+/** Map a stored mode to the mode this build actually runs. */
+export function effectiveRespondToMode(
+  mode: RespondToMode,
+  anyoneLocked: boolean,
+): RespondToMode {
+  return anyoneLocked && mode === "anyone" ? "owner-only" : mode;
+}
 
 export function CreateAgentRespondToField({
   mode,
@@ -89,7 +97,7 @@ export function CreateAgentRespondToField({
   onAllowlistChange,
   ownerPubkey,
   disabled,
-  disabledReason,
+  anyoneLocked = false,
   variant,
   runLocation,
 }: {
@@ -104,8 +112,8 @@ export function CreateAgentRespondToField({
    */
   ownerPubkey?: string | null;
   disabled?: boolean;
-  /** Explanation shown when this access control is unavailable. */
-  disabledReason?: string;
+  /** Builds that never run agents open to anyone lock that option. */
+  anyoneLocked?: boolean;
   /** When "persona", uses PersonaDropdownField styling to match the persona dialog. */
   variant?: "default" | "persona";
   /**
@@ -167,6 +175,11 @@ export function CreateAgentRespondToField({
   }
 
   const isPersonaVariant = variant === "persona";
+  const respondToOptions = anyoneLocked
+    ? RESPOND_TO_OPTIONS.map((option) =>
+        option.value === "anyone" ? { ...option, disabled: true } : option,
+      )
+    : RESPOND_TO_OPTIONS;
 
   // An explicit prop wins; otherwise inherit from the dialog subtree. Surfaces
   // inside AgentDialog get it from context (see AgentRunLocationContext for
@@ -212,7 +225,7 @@ export function CreateAgentRespondToField({
           disabled={disabled}
           id="agent-respond-to"
           onValueChange={(value) => onModeChange(value as RespondToMode)}
-          options={RESPOND_TO_OPTIONS}
+          options={respondToOptions}
           placeholder="Only me (default)"
           value={mode}
         />
@@ -225,19 +238,23 @@ export function CreateAgentRespondToField({
           onChange={(e) => onModeChange(e.target.value as RespondToMode)}
           value={mode}
         >
-          {RESPOND_TO_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
+          {respondToOptions.map((option) => (
+            <option
+              disabled={option.disabled}
+              key={option.value}
+              value={option.value}
+            >
               {option.label}
             </option>
           ))}
         </select>
       )}
-      {disabledReason ? (
+      {anyoneLocked ? (
         <p
           className="text-xs text-muted-foreground"
           data-testid="agent-respond-to-disabled-reason"
         >
-          {disabledReason}
+          {ANYONE_ACCESS_DISABLED_REASON}
         </p>
       ) : null}
       {mode === "anyone" ? accessWarning : null}

@@ -139,7 +139,7 @@ fn build_env_owner_only_sets_mode_and_removes_others() {
             set_map
                 .get("BUZZ_ACP_ALLOWED_RESPOND_TO")
                 .map(String::as_str),
-            Some("owner-only")
+            Some("owner-only,allowlist")
         );
         assert!(!remove.contains(&"BUZZ_ACP_ALLOWED_RESPOND_TO"));
     } else {
@@ -165,19 +165,14 @@ fn build_env_allowlist_sets_both_envs_and_joins() {
     let set_map: std::collections::HashMap<_, _> = set.into_iter().collect();
     assert_eq!(
         set_map.get("BUZZ_ACP_RESPOND_TO").map(String::as_str),
-        Some(expected_mode("allowlist")),
-        "runtime wrapper did not apply the declared build policy",
+        Some("allowlist"),
     );
-    if expected_owner_only() {
-        assert!(!set_map.contains_key("BUZZ_ACP_RESPOND_TO_ALLOWLIST"));
-    } else {
-        assert_eq!(
-            set_map
-                .get("BUZZ_ACP_RESPOND_TO_ALLOWLIST")
-                .map(String::as_str),
-            Some(format!("{a},{b}").as_str()),
-        );
-    }
+    assert_eq!(
+        set_map
+            .get("BUZZ_ACP_RESPOND_TO_ALLOWLIST")
+            .map(String::as_str),
+        Some(format!("{a},{b}").as_str()),
+    );
 }
 
 #[test]
@@ -209,7 +204,7 @@ fn owner_only_access_policy_overrides_stale_anyone_record_at_runtime() {
         set_map
             .get("BUZZ_ACP_ALLOWED_RESPOND_TO")
             .map(String::as_str),
-        Some("owner-only"),
+        Some("owner-only,allowlist"),
         "owner-only-access runtime env omitted the owner-only guard",
     );
     assert!(!set_map.contains_key("BUZZ_ACP_RESPOND_TO_ALLOWLIST"));
@@ -250,17 +245,8 @@ fn build_env_rejects_corrupted_allowlist() {
 #[test]
 fn build_env_rejects_empty_allowlist_in_allowlist_mode() {
     let rec = fixture(RespondTo::Allowlist, vec![], Some("tag".into()));
-    if expected_owner_only() {
-        let (set, _) = build_respond_to_env(&rec, Some("owner")).unwrap();
-        let set_map: std::collections::HashMap<_, _> = set.into_iter().collect();
-        assert_eq!(
-            set_map.get("BUZZ_ACP_RESPOND_TO").map(String::as_str),
-            Some("owner-only")
-        );
-    } else {
-        let err = build_respond_to_env(&rec, Some("owner")).unwrap_err();
-        assert!(err.contains("at least one pubkey"));
-    }
+    let err = build_respond_to_env(&rec, Some("owner")).unwrap_err();
+    assert!(err.contains("at least one pubkey"));
 }
 
 // ── persona fixture helpers ─────────────────────────────────────────

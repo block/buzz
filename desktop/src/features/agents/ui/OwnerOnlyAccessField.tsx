@@ -1,7 +1,7 @@
 import type { RespondToMode } from "@/shared/api/types";
 import {
   CreateAgentRespondToField,
-  OWNER_ONLY_ACCESS_DISABLED_REASON,
+  effectiveRespondToMode,
 } from "./RespondToField";
 
 export function OwnerOnlyAccessField({
@@ -21,12 +21,10 @@ export function OwnerOnlyAccessField({
 }) {
   return (
     <CreateAgentRespondToField
-      allowlist={accessLocked ? [] : allowlist}
-      disabled={disabled || accessLocked}
-      disabledReason={
-        accessLocked ? OWNER_ONLY_ACCESS_DISABLED_REASON : undefined
-      }
-      mode={accessLocked ? "owner-only" : mode}
+      allowlist={allowlist}
+      anyoneLocked={accessLocked}
+      disabled={disabled}
+      mode={effectiveRespondToMode(mode, accessLocked)}
       onAllowlistChange={onAllowlistChange}
       onModeChange={onModeChange}
       variant="persona"

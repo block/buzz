@@ -6,7 +6,7 @@ import { runLocationForBackend } from "@/features/agents/lib/agentAccessWarning"
 import { showAgentProfileSyncWarning } from "@/features/agents/ui/agentProfileSyncWarning";
 import {
   CreateAgentRespondToField,
-  OWNER_ONLY_ACCESS_DISABLED_REASON,
+  effectiveRespondToMode,
 } from "@/features/agents/ui/RespondToField";
 import type { ManagedAgent, RespondToMode } from "@/shared/api/types";
 import { Button } from "@/shared/ui/button";
@@ -41,10 +41,10 @@ export function EditRespondToDialog({
 
   React.useEffect(() => {
     if (agent) {
-      setRespondTo(agent.respondTo);
+      setRespondTo(effectiveRespondToMode(agent.respondTo, accessLocked));
       setRespondToAllowlist([...agent.respondToAllowlist]);
     }
-  }, [agent]);
+  }, [agent, accessLocked]);
 
   const respondToValid =
     respondTo !== "allowlist" || respondToAllowlist.length > 0;
@@ -71,12 +71,10 @@ export function EditRespondToDialog({
           </DialogDescription>
         </DialogHeader>
         <CreateAgentRespondToField
-          allowlist={accessLocked ? [] : respondToAllowlist}
-          disabled={updateMutation.isPending || accessLocked}
-          disabledReason={
-            accessLocked ? OWNER_ONLY_ACCESS_DISABLED_REASON : undefined
-          }
-          mode={accessLocked ? "owner-only" : respondTo}
+          allowlist={respondToAllowlist}
+          anyoneLocked={accessLocked}
+          disabled={updateMutation.isPending}
+          mode={respondTo}
           onAllowlistChange={setRespondToAllowlist}
           onModeChange={setRespondTo}
           ownerPubkey={currentPubkey}
@@ -97,9 +95,7 @@ export function EditRespondToDialog({
             Cancel
           </Button>
           <Button
-            disabled={
-              !respondToValid || updateMutation.isPending || accessLocked
-            }
+            disabled={!respondToValid || updateMutation.isPending}
             onClick={() => void handleSave()}
             size="sm"
             type="button"
