@@ -17,7 +17,6 @@ pub use outbox::{
     NewMessage, OutboxStore,
 };
 
-use crate::config::RelayScheme;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -102,9 +101,9 @@ pub struct Registration {
 /// and the integration revision it produces; the store applies it at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
-    /// Create or replace. The config's expressions are checked by the
-    /// caller before this.
+    /// Create at a gateway-assigned ID or update an existing integration.
     PutIntegration {
+        create: bool,
         registration: Option<Registration>,
         community_host: String,
         provider: Provider,
@@ -129,6 +128,21 @@ pub struct Operation {
 }
 
 impl Operation {
+    pub(crate) fn creates_integration(&self) -> bool {
+        matches!(
+            &self.mutation,
+            Mutation::PutIntegration { create: true, .. }
+        )
+    }
+
+    pub(crate) fn check_target(&self, exists: bool) -> Result<(), ApplyOutcome> {
+        match (self.creates_integration(), exists) {
+            (true, true) => Err(ApplyOutcome::Conflict),
+            (false, false) => Err(ApplyOutcome::NotFound),
+            _ => Ok(()),
+        }
+    }
+
     /// Hex SHA-256 of everything that identifies this request except secret
     /// material. A replayed `operation_id` must carry the same fingerprint to
     /// receive the stored response. The sealed secret is excluded because
@@ -136,7 +150,11 @@ impl Operation {
     /// table never holds anything derived from a provider secret.
     pub fn fingerprint(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.integration_id.as_bytes());
+        if self.creates_integration() {
+            hasher.update(b"create_integration\0");
+        } else {
+            hasher.update(self.integration_id.as_bytes());
+        }
         hasher.update(self.revision.to_be_bytes());
         match &self.mutation {
             Mutation::PutIntegration {
@@ -144,6 +162,7 @@ impl Operation {
                 provider,
                 config,
                 registration,
+                ..
             } => {
                 if let Some(r) = registration {
                     hasher.update(b"user_registration\0");
@@ -184,7 +203,7 @@ impl AppliedOperation {
     /// Whether `operation` is a retry of this applied operation rather than a
     /// different request reusing its `operation_id`.
     pub fn matches(&self, operation: &Operation) -> bool {
-        self.integration_id == operation.integration_id
+        (operation.creates_integration() || self.integration_id == operation.integration_id)
             && self.fingerprint == operation.fingerprint()
     }
 }
@@ -262,6 +281,7 @@ pub struct NewDelivery {
 pub enum InsertOutcome {
     Inserted,
     Duplicate,
+    MissingIntegration,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -365,16 +385,6 @@ pub struct IntegrationView {
 }
 
 impl IntegrationView {
-    /// URL the provider must deliver webhooks to for this integration.
-    pub fn delivery_url(&self, scheme: RelayScheme) -> String {
-        format!(
-            "{}://{}/webhooks/{}",
-            scheme.as_str(),
-            self.community_host,
-            self.id
-        )
-    }
-
     /// Project an integration and its currently verifying secrets at `now`.
     pub fn new(
         integration: &Integration,
@@ -401,6 +411,13 @@ impl IntegrationView {
     }
 }
 
+#[derive(Debug)]
+pub struct OwnedIntegration {
+    pub id: Uuid,
+    pub source_agent: nostr::PublicKey,
+    pub provider: Provider,
+}
+
 /// Integrations, secrets, idempotent operations and stored deliveries. The
 /// message outbox half lives in [`OutboxStore`].
 #[async_trait]
@@ -415,6 +432,22 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
+    async fn owned_integrations(
+        &self,
+        community: &str,
+        owner: nostr::PublicKey,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<OwnedIntegration>, StoreError>;
+    /// Remove an individually owned configuration and its secrets. A matching
+    /// previous deletion also succeeds so the caller can retry safely.
+    async fn delete_owned_integration(
+        &self,
+        id: Uuid,
+        community: &str,
+        owner: nostr::PublicKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// An integration and its verifying secrets read from one snapshot, so a
     /// concurrent write cannot pair one revision with another's secrets.
     async fn integration_with_secrets(
