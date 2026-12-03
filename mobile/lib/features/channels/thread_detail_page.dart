@@ -761,6 +761,8 @@ class ThreadDetailPage extends HookConsumerWidget {
     final readStateReady = ref.watch(
       readStateProvider.select((state) => state.isReady),
     );
+    // A sheet over the page, such as the message actions, leaves its rows
+    // shown, so a mark unread made from it holds.
     final pageShown =
         threadViewportVisible &&
         !accessDenied &&
