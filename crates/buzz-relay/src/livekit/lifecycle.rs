@@ -1,5 +1,7 @@
 //! Advisory lifecycle from verified notifications and fresh presence.
 //! Stored join events prove prior publication, never authority to join again.
+//! `room_finished` publishes nothing: an absence read cannot fence a room's
+//! recreation, so the terminal `48103` stays with an explicit Buzz end.
 use super::{sweep::main_seat, Control, ControlError};
 use crate::state::AppState;
 use buzz_core::TenantContext;
@@ -17,7 +19,7 @@ impl Control {
     ) -> Result<(), ControlError> {
         if !matches!(
             event.event.as_str(),
-            "participant_joined" | "participant_left" | "room_finished"
+            "participant_joined" | "participant_left"
         ) {
             return Ok(());
         }
@@ -80,26 +82,17 @@ impl Control {
                     Some(Uuid::from_u128(seat.party.admission).to_string()),
                 )
             }
-            "participant_left" | "room_finished" => {
-                let identity = if event.event == "participant_left" {
-                    let Some(info) = &event.participant else {
-                        return Ok(());
-                    };
-                    if participants.iter().any(|p| p.identity == info.identity) {
-                        return Ok(());
-                    }
-                    Some(info.identity.clone())
-                } else {
-                    // Even an empty recreated/existing room is not ours to end.
-                    if current.is_some() {
-                        return Ok(());
-                    }
-                    None
+            "participant_left" => {
+                let Some(info) = &event.participant else {
+                    return Ok(());
                 };
-                let mut tags = vec![("livekit_room".into(), vec![room.sid.clone()])];
-                if let Some(identity) = &identity {
-                    tags.push(("livekit_identity".into(), vec![identity.clone()]));
+                if participants.iter().any(|p| p.identity == info.identity) {
+                    return Ok(());
                 }
+                let tags = vec![
+                    ("livekit_room".into(), vec![room.sid.clone()]),
+                    ("livekit_identity".into(), vec![info.identity.clone()]),
+                ];
                 let previous = state
                     .db
                     .query_events(&buzz_db::EventQuery {
@@ -125,22 +118,15 @@ impl Control {
                 if content["ephemeral_channel_id"] != huddle.to_string() {
                     return Ok(());
                 }
-                let parsed = identity
-                    .as_deref()
-                    .and_then(buzz_huddle_gate::parse_identity);
-                let (participant, admission) = match parsed {
-                    Some((key, id)) => (
-                        Some(hex::encode(key.to_bytes())),
-                        Some(Uuid::from_u128(id).to_string()),
-                    ),
-                    None => (None, None),
-                };
-                (
-                    if identity.is_some() { 48102 } else { 48103 },
-                    parent,
-                    participant,
-                    admission,
-                )
+                let (participant, admission) =
+                    match buzz_huddle_gate::parse_identity(&info.identity) {
+                        Some((key, id)) => (
+                            Some(hex::encode(key.to_bytes())),
+                            Some(Uuid::from_u128(id).to_string()),
+                        ),
+                        None => (None, None),
+                    };
+                (48102, parent, participant, admission)
             }
             _ => return Ok(()),
         };

@@ -109,17 +109,30 @@ pub(super) async fn journey(
         2,
         "existing room cannot end"
     );
+    // room_finished is advisory and ends nothing. Seeing the room absent cannot
+    // fence its recreation before a publish, so a delayed room_finished whose
+    // read lands before the recreation would end the new room: publish nothing.
     mock.rooms.lock().unwrap().remove(room);
     deliver(state.clone(), host, &end).await;
-    deliver(state.clone(), host, &end).await;
-    let all = rows(&state, community, &sid).await;
-    assert_eq!(all.len(), 3);
-    assert!(all.iter().any(|e| e.event.kind.as_u16() == 48103));
-    // An old generation is ignored even when the name has been reused.
+    assert_eq!(
+        rows(&state, community, &sid).await.len(),
+        2,
+        "advisory room_finished must not publish 48103"
+    );
     mock.rooms
         .lock()
         .unwrap()
         .insert(room.into(), live.to_vec());
+    let ended = state
+        .db
+        .query_events(&buzz_db::EventQuery {
+            kinds: Some(vec![48103]),
+            ..buzz_db::EventQuery::for_community(community)
+        })
+        .await
+        .unwrap();
+    assert!(ended.is_empty(), "no webhook may publish 48103");
+    // An old generation is ignored even when the name has been reused.
     end.room.as_mut().unwrap().sid = "RM_old".into();
     deliver(state.clone(), host, &end).await;
     assert!(rows(&state, community, "RM_old").await.is_empty());
