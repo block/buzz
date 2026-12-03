@@ -1593,7 +1593,10 @@ async fn handle_approval_deny(
     let db = state.db.clone();
 
     tokio::spawn(async move {
-        let run = match db.get_workflow_run(Scope::Community(community_id), run_id).await {
+        let run = match db
+            .get_workflow_run(Scope::Community(community_id), run_id)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("approval_deny: failed to fetch run {run_id}: {e}");
@@ -1651,7 +1654,10 @@ pub(crate) async fn resume_workflow_after_approval(
     workflow_id: Uuid,
     resume_index: usize,
 ) {
-    let run = match db.get_workflow_run(Scope::Community(community_id), run_id).await {
+    let run = match db
+        .get_workflow_run(Scope::Community(community_id), run_id)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch run {run_id}: {e}");
