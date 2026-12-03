@@ -687,7 +687,7 @@ async fn fetch_jwks_inner_with_transport(
     // - denies redirects (a 3xx to an internal host bypasses the URI check);
     // - has no system proxy (proxy would resolve the original hostname itself);
     // - pins this request to the validated IP.
-    let pinned_client = reqwest::Client::builder()
+    let pinned_client = buzz_core::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .resolve(&host, std::net::SocketAddr::new(safe_ip, port))

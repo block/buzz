@@ -9,13 +9,53 @@ pub enum DbError {
     #[error("media authorization capacity exceeded")]
     MediaAuthorizationCapacity,
 
-    /// A SQLx driver-level error.
+    /// A unique or exclusion constraint rejected the write (SQLSTATE 23505,
+    /// 23P01).
     #[error("database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Conflict(#[source] DriverError),
 
-    /// A SQLx migration error.
+    /// A lock wait hit `lock_timeout` (SQLSTATE 55P03). Postgres rolls back
+    /// the statement, and the whole transaction if it was in one.
+    #[error("database error: {0}")]
+    LockTimeout(#[source] DriverError),
+
+    /// The server cancelled the statement (SQLSTATE 57014:
+    /// `statement_timeout` or an explicit cancel).
+    ///
+    /// Replica-routed reads surface a cancel instead of re-running on the
+    /// writer. Usually the cancel means expensive work that the writer would
+    /// only repeat at the primary's cost. It can also mean the replica waited
+    /// on a lock that only it holds (a replayed `ACCESS EXCLUSIVE` from
+    /// primary DDL), when the writer would have answered quickly. That miss is
+    /// the accepted price of keeping runaway reads off the primary. Per-call
+    /// routed reads record it as the `statement_cancelled` route reason;
+    /// `ReadSession` reads return it to the relay, which logs the failed read.
+    #[error("database error: {0}")]
+    Cancelled(#[source] DriverError),
+
+    /// The server broke a deadlock by failing this statement (SQLSTATE
+    /// 40P01).
+    #[error("database error: {0}")]
+    Deadlock(#[source] DriverError),
+
+    /// The database could not be reached at all: a pool acquire timeout, a
+    /// closed pool, or socket I/O. This is not about the statement or its
+    /// tenant, so every later query on the pool is expected to fail the
+    /// same way.
+    #[error("database error: {0}")]
+    Unavailable(#[source] DriverError),
+
+    /// A write reached a read-only server or transaction (SQLSTATE 25006).
+    #[error("database error: {0}")]
+    ReadOnly(#[source] DriverError),
+
+    /// Any other driver failure.
+    #[error("database error: {0}")]
+    Database(#[source] DriverError),
+
+    /// Applying the schema migrations failed.
     #[error("migration error: {0}")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    Migrate(#[source] MigrationError),
 
     /// Attempted to store an AUTH event (kind 22242), which is forbidden.
     #[error("AUTH events (kind 22242) must not be stored")]
@@ -134,33 +174,117 @@ pub enum DbError {
 }
 
 impl DbError {
-    /// Whether Postgres cancelled the statement (SQLSTATE 57014:
-    /// `statement_timeout` or an explicit cancel).
-    ///
-    /// Replica-routed reads surface a cancel instead of re-running on the
-    /// writer. Usually the cancel means expensive work that the writer would
-    /// only repeat at the primary's cost. It can also mean the replica waited
-    /// on a lock that only it holds (a replayed `ACCESS EXCLUSIVE` from
-    /// primary DDL), when the writer would have answered quickly. That miss is
-    /// the accepted price of keeping runaway reads off the primary. Per-call
-    /// routed reads record it as the `statement_cancelled` route reason;
-    /// `ReadSession` reads return it to the relay, which logs the failed read.
+    /// Whether the server cancelled the statement. See [`DbError::Cancelled`].
     pub fn is_statement_cancelled(&self) -> bool {
-        matches!(
-            self,
-            DbError::Sqlx(sqlx::Error::Database(db)) if db.code().as_deref() == Some("57014")
-        )
+        matches!(self, DbError::Cancelled(_))
     }
 
-    /// Whether the failure is about reaching the database at all (pool
-    /// acquire timeout, closed pool, or socket I/O) rather than about the
-    /// statement or its tenant. Every later query on the pool is expected to
-    /// fail the same way.
+    /// Whether a lock wait hit `lock_timeout`. See [`DbError::LockTimeout`].
+    pub fn is_lock_timeout(&self) -> bool {
+        matches!(self, DbError::LockTimeout(_))
+    }
+
+    /// Whether the database could not be reached. See
+    /// [`DbError::Unavailable`].
     pub fn is_connection_unavailable(&self) -> bool {
-        matches!(
-            self,
-            DbError::Sqlx(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_))
-        )
+        matches!(self, DbError::Unavailable(_))
+    }
+
+    /// The driver error inside any driver variant.
+    pub(crate) fn driver(&self) -> Option<&sqlx::Error> {
+        use DbError as E;
+        match self {
+            E::Conflict(e)
+            | E::LockTimeout(e)
+            | E::Cancelled(e)
+            | E::Deadlock(e)
+            | E::Unavailable(e)
+            | E::ReadOnly(e)
+            | E::Database(e) => Some(&e.0),
+            _ => None,
+        }
+    }
+
+    /// The driver error inside any driver variant, by value; any other
+    /// error comes back unchanged. Tests use it to match exact driver errors.
+    #[cfg(test)]
+    pub(crate) fn into_driver(self) -> std::result::Result<sqlx::Error, Self> {
+        use DbError as E;
+        match self {
+            E::Conflict(e)
+            | E::LockTimeout(e)
+            | E::Cancelled(e)
+            | E::Deadlock(e)
+            | E::Unavailable(e)
+            | E::ReadOnly(e)
+            | E::Database(e) => Ok(e.0),
+            other => Err(other),
+        }
+    }
+}
+
+/// A database driver failure. Only `buzz-db` sees the driver error inside;
+/// callers match on the [`DbError`] variant that holds it.
+///
+/// ```
+/// fn conflict(error: &buzz_db::DbError) -> bool {
+///     matches!(error, buzz_db::DbError::Conflict(_))
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     match error {
+///         buzz_db::DbError::Conflict(driver) => Some(&driver.0),
+///         _ => None,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     error.driver()
+/// }
+/// ```
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct DriverError(pub(crate) sqlx::Error);
+
+/// A schema migration failure. Only `buzz-db` sees the driver error inside.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct MigrationError(pub(crate) sqlx::migrate::MigrateError);
+
+impl From<sqlx::Error> for DbError {
+    /// Map a driver error to the variant that names what went wrong. This
+    /// is the only place that reads SQLSTATE codes to classify an error.
+    fn from(error: sqlx::Error) -> Self {
+        let variant = match &error {
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+                DbError::Unavailable
+            }
+            sqlx::Error::Database(db) => match db.code().as_deref() {
+                // unique_violation, exclusion_violation
+                Some("23505" | "23P01") => DbError::Conflict,
+                // lock_not_available
+                Some("55P03") => DbError::LockTimeout,
+                // query_canceled
+                Some("57014") => DbError::Cancelled,
+                // deadlock_detected
+                Some("40P01") => DbError::Deadlock,
+                // read_only_sql_transaction
+                Some("25006") => DbError::ReadOnly,
+                _ => DbError::Database,
+            },
+            _ => DbError::Database,
+        };
+        variant(DriverError(error))
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for DbError {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        DbError::Migrate(MigrationError(error))
     }
 }
 
@@ -170,7 +294,7 @@ pub type Result<T> = std::result::Result<T, DbError>;
 /// A fixed description of a driver error for log lines. Postgres primary
 /// messages can repeat a bound value (`invalid input syntax for type uuid:
 /// "<value>"`), so only the SQLSTATE code is kept.
-pub fn sqlx_error_kind(e: &sqlx::Error) -> String {
+pub(crate) fn sqlx_error_kind(e: &sqlx::Error) -> String {
     match e {
         sqlx::Error::Database(db) => {
             format!("database:{}", db.code().as_deref().unwrap_or("unknown"))
@@ -230,10 +354,49 @@ pub trait DatastoreSpanError {
     /// never be derived from the error's payload or message.
     fn span_error_type(&self) -> &'static str;
 
-    /// The driver error underneath, if any, whose SQLSTATE and constraint
-    /// name the span records.
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    /// The database error underneath, if any. The span records its SQLSTATE
+    /// and constraint name.
+    fn span_db_error(&self) -> Option<&DbError> {
         None
+    }
+
+    /// The driver error underneath, as an opaque handle. Only `buzz-db`
+    /// overrides this, for its own spans over raw driver calls; everyone
+    /// else implements [`DatastoreSpanError::span_db_error`].
+    #[doc(hidden)]
+    fn span_driver_error(&self) -> Option<SpanDriverError<'_>> {
+        self.span_db_error()
+            .and_then(DbError::driver)
+            .map(SpanDriverError)
+    }
+}
+
+/// A driver error that a datastore span reads its SQLSTATE and constraint
+/// name from. Only `buzz-db` can build one or see inside it.
+///
+/// Code outside the crate can get the handle but not the driver error:
+///
+/// ```
+/// use buzz_db::error::DatastoreSpanError;
+///
+/// fn handle(error: &buzz_db::DbError) -> bool {
+///     error.span_driver_error().is_some()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use buzz_db::error::DatastoreSpanError;
+///
+/// fn peek(error: &buzz_db::DbError) -> Option<&sqlx::Error> {
+///     error.span_driver_error().map(|driver| driver.0)
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct SpanDriverError<'a>(pub(crate) &'a sqlx::Error);
+
+impl std::fmt::Debug for SpanDriverError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpanDriverError")
     }
 }
 
@@ -242,8 +405,8 @@ impl DatastoreSpanError for sqlx::Error {
         sqlx_error_type(self)
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        Some(self)
+    fn span_driver_error(&self) -> Option<SpanDriverError<'_>> {
+        Some(SpanDriverError(self))
     }
 }
 
@@ -253,7 +416,13 @@ impl DatastoreSpanError for DbError {
         // Exhaustive on purpose: a new variant must choose its own name.
         match self {
             E::MediaAuthorizationCapacity => "media_authorization_capacity",
-            E::Sqlx(e) => sqlx_error_type(e),
+            E::Conflict(e)
+            | E::LockTimeout(e)
+            | E::Cancelled(e)
+            | E::Deadlock(e)
+            | E::Unavailable(e)
+            | E::ReadOnly(e)
+            | E::Database(e) => sqlx_error_type(&e.0),
             E::Migrate(_) => "migrate",
             E::AuthEventRejected => "auth_event_rejected",
             E::EphemeralEventRejected(_) => "ephemeral_event_rejected",
@@ -282,11 +451,8 @@ impl DatastoreSpanError for DbError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
-        match self {
-            DbError::Sqlx(e) => Some(e),
-            _ => None,
-        }
+    fn span_db_error(&self) -> Option<&DbError> {
+        Some(self)
     }
 }
 
@@ -295,8 +461,10 @@ impl DbError {
     /// message, which can repeat bound values.
     pub fn kind(&self) -> String {
         use DbError as E;
+        if let Some(e) = self.driver() {
+            return sqlx_error_kind(e);
+        }
         let kind = match self {
-            E::Sqlx(e) => return sqlx_error_kind(e),
             E::Serde(_) => "serde",
             E::InvalidData(_) => "invalid_data",
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
@@ -310,24 +478,102 @@ impl DbError {
 
 #[cfg(test)]
 mod tests {
-    use super::DbError;
+    use std::borrow::Cow;
+
+    use super::{DatastoreSpanError, DbError};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("server error {code}")]
+    struct ServerError {
+        code: &'static str,
+    }
+
+    impl sqlx::error::DatabaseError for ServerError {
+        fn message(&self) -> &str {
+            "server error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn server(code: &'static str) -> DbError {
+        DbError::from(sqlx::Error::database(ServerError { code }))
+    }
 
     #[test]
-    fn connection_unavailable_covers_only_pool_and_io_failures() {
+    fn sqlstate_codes_map_to_their_variants() {
+        assert!(matches!(server("23505"), DbError::Conflict(_)));
+        assert!(matches!(server("23P01"), DbError::Conflict(_)));
+        assert!(matches!(server("55P03"), DbError::LockTimeout(_)));
+        assert!(matches!(server("57014"), DbError::Cancelled(_)));
+        assert!(matches!(server("40P01"), DbError::Deadlock(_)));
+        assert!(matches!(server("25006"), DbError::ReadOnly(_)));
+        // Other codes, including other integrity violations, stay generic.
+        for code in ["23503", "23514", "40001", "42P01", "28P01"] {
+            assert!(matches!(server(code), DbError::Database(_)), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_pool_and_io_failures_are_unavailable() {
         for error in [
             sqlx::Error::PoolTimedOut,
             sqlx::Error::PoolClosed,
             sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         ] {
-            assert!(DbError::Sqlx(error).is_connection_unavailable());
+            let error = DbError::from(error);
+            assert!(matches!(error, DbError::Unavailable(_)), "{error:?}");
+            assert!(error.is_connection_unavailable());
         }
         for error in [
-            DbError::Sqlx(sqlx::Error::RowNotFound),
-            DbError::Sqlx(sqlx::Error::Protocol("bad frame".into())),
+            DbError::from(sqlx::Error::RowNotFound),
+            DbError::from(sqlx::Error::Protocol("bad frame".into())),
             DbError::AccessDenied("write-fenced".into()),
             DbError::InvalidData("bad row".into()),
         ] {
             assert!(!error.is_connection_unavailable(), "{error:?}");
         }
+    }
+
+    #[test]
+    fn driver_variants_keep_the_driver_error_for_spans_and_logs() {
+        let error = server("55P03");
+        assert!(error.is_lock_timeout());
+        assert_eq!(
+            error.to_string(),
+            "database error: error returned from database: server error 55P03"
+        );
+        assert_eq!(error.kind(), "database:55P03");
+        assert!(matches!(
+            error.span_driver_error().map(|driver| driver.0),
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03")
+        ));
+        assert!(matches!(error.into_driver(), Ok(sqlx::Error::Database(_))));
+
+        let cancelled = server("57014");
+        assert!(cancelled.is_statement_cancelled());
+        assert_eq!(cancelled.span_error_type(), "database");
+
+        let domain = DbError::LastOperator;
+        assert!(domain.span_driver_error().is_none());
+        assert!(matches!(domain.into_driver(), Err(DbError::LastOperator)));
     }
 }
