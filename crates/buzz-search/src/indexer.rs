@@ -393,18 +393,33 @@ impl Indexer {
         if report.batches > 0 {
             let elapsed = started.elapsed();
             let indexed = report.written + report.removed;
-            info!(
-                workers = self.workers,
-                batches = report.batches,
-                written = report.written,
-                removed = report.removed,
-                failed = report.failed,
-                parked = report.parked,
-                elapsed_ms = elapsed.as_millis() as u64,
-                documents_per_second =
-                    (indexed as f64 / elapsed.as_secs_f64().max(1e-3)).round() as u64,
-                "search indexer drained the outbox"
-            );
+            let documents_per_second =
+                (indexed as f64 / elapsed.as_secs_f64().max(1e-3)).round() as u64;
+            // A single clean batch is the steady state; only bursts,
+            // backfills and failures are worth an info line.
+            if report.batches > 1 || report.failed > 0 || report.parked > 0 {
+                info!(
+                    workers = self.workers,
+                    batches = report.batches,
+                    written = report.written,
+                    removed = report.removed,
+                    failed = report.failed,
+                    parked = report.parked,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    documents_per_second,
+                    "search indexer drained the outbox"
+                );
+            } else {
+                debug!(
+                    workers = self.workers,
+                    batches = report.batches,
+                    written = report.written,
+                    removed = report.removed,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    documents_per_second,
+                    "search indexer drained the outbox"
+                );
+            }
             self.publish_parked_counts().await;
         }
         result.map(|()| (report, cut_short.load(Ordering::Relaxed)))
