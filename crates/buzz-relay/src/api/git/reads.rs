@@ -10,11 +10,12 @@
 //! read whose record cannot be written is not served.
 //!
 //! The decision is one step ([`decide_in`]), in one transaction under the
-//! locks a land holds (`git_land::hold`): what the door picked is still
-//! committed, the reader may still read it, and the read is recorded with
-//! the manifest a Git door shows. A land that moved the repository since
-//! the pick sends the door back to pick again; a revocation that commits
-//! first refuses the read; either one committing later waits for it. A
+//! locks a land holds (`git_land::hold`) and a share of the repository row
+//! (`git_land::hold_manifest`): what the door picked is still committed,
+//! the reader may still read it, and the read is recorded with the manifest
+//! a Git door shows. A land that moved the repository since the pick sends
+//! the door back to pick again; a revocation that commits first refuses the
+//! read; either one committing later waits for it. A
 //! state door selects what it shows in the decision's transaction.
 use buzz_audit::{AuditAction, AuditError, AuditService, NewAuditEntry};
 use buzz_core::{governance::RepoCoordinate, CommunityId};
@@ -62,6 +63,8 @@ pub(crate) async fn decide(
         tx.rollback().await?;
         return Ok(decision);
     }
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::after_git_read_held(community).await;
     record_in(&mut tx, repo, reader, door, manifest).await?;
     tx.commit().await?;
     #[cfg(test)]
@@ -84,10 +87,6 @@ pub(crate) async fn decide_in(
     let Some(held) = git_land::hold(tx, repo).await? else {
         return Ok(Decision::Refused);
     };
-    // A row without a manifest has never landed: the door shows the cache.
-    if manifest.is_some() && held.manifest.is_some() && held.manifest.as_deref() != manifest {
-        return Ok(Decision::Moved);
-    }
     let channel = match held.channel {
         Some(channel) => channel,
         // Unpinned: the announcement seeds the pin, as at every door; hold
@@ -101,6 +100,11 @@ pub(crate) async fn decide_in(
             Err(e) => return Err(e),
         },
     };
+    // A row without a manifest has never landed: the door shows the cache.
+    let held = git_land::hold_manifest(tx, repo).await?;
+    if manifest.is_some() && held.is_some() && held.as_deref() != manifest {
+        return Ok(Decision::Moved);
+    }
     let facts = git_land::key_facts(tx, channel, reader).await?;
     let credited = super::authority::credited(tx, &facts, repo, reader, open).await?;
     Ok(match credited {

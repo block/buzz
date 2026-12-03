@@ -369,6 +369,127 @@ async fn an_expired_authority_does_not_swap() {
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m1"));
 }
 
+/// A swap that waits on a lock-only holder of the row past the authority's
+/// expiry is refused once the holder lets go, even though the row never
+/// changed: the deadline is checked after the row lock, not before the wait.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_swap_that_outwaits_its_deadline_does_not_swap() {
+    let f = fixture().await;
+    let mut reader = f.pool.begin().await.expect("begin reader");
+    sqlx::query(
+        "SELECT 1 FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR SHARE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&f.repo.name)
+    .bind(&f.repo.owner)
+    .execute(&mut *reader)
+    .await
+    .expect("reader holds the row");
+    let mut land = f.tx().await;
+    hold(&mut land, &f.repo).await.expect("hold");
+    let deadline = Utc::now() + chrono::Duration::milliseconds(300);
+    let repo = f.repo.clone();
+    let racer = tokio::spawn(async move {
+        let swapped = swap(&mut land, &repo, Some("m0"), "m1", Some(deadline)).await;
+        land.commit().await.expect("commit");
+        swapped
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!racer.is_finished(), "the swap waits on the reader");
+    reader.rollback().await.expect("reader lets go");
+    assert_eq!(racer.await.expect("join").expect("swap"), None);
+    assert_eq!(f.pool_manifest().await.as_deref(), Some("m0"));
+}
+
+/// Two first-touch reads of an unpinned row both pin it and then share it
+/// without deadlocking: the second waits on the first's pin, then sees it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn first_touch_reads_pin_then_share_the_row() {
+    let f = fixture().await;
+    sqlx::query(
+        "UPDATE git_repo_names SET channel_id = NULL WHERE community_id = $1 AND repo_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&f.repo.name)
+    .execute(&f.pool)
+    .await
+    .expect("unpin");
+    let mut first = f.tx().await;
+    let mut second = f.tx().await;
+    assert_eq!(
+        hold(&mut first, &f.repo)
+            .await
+            .expect("hold")
+            .expect("row")
+            .channel,
+        None
+    );
+    assert_eq!(
+        hold(&mut second, &f.repo)
+            .await
+            .expect("hold")
+            .expect("row")
+            .channel,
+        None
+    );
+    assert_eq!(
+        bind_channel(&mut first, &f.repo, Some(f.channel))
+            .await
+            .expect("pin"),
+        Some(f.channel)
+    );
+    let repo = f.repo.clone();
+    let racer = tokio::spawn(async move {
+        let pinned = bind_channel(&mut second, &repo, Some(Uuid::new_v4())).await;
+        let manifest = hold_manifest(&mut second, &repo).await;
+        second.commit().await.expect("commit second");
+        (pinned, manifest)
+    });
+    assert_eq!(
+        hold_manifest(&mut first, &f.repo)
+            .await
+            .expect("share")
+            .as_deref(),
+        Some("m0")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!racer.is_finished(), "the second pin waits on the first");
+    first.commit().await.expect("commit first");
+    let (pinned, manifest) = racer.await.expect("join");
+    assert_eq!(
+        pinned.expect("second pin"),
+        Some(f.channel),
+        "the first pin wins"
+    );
+    assert_eq!(manifest.expect("second share").as_deref(), Some("m0"));
+}
+
+/// A read's share of the row holds a land's swap until the read ends.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_held_manifest_holds_the_swap() {
+    let f = fixture().await;
+    let mut read = f.tx().await;
+    hold(&mut read, &f.repo).await.expect("hold");
+    assert_eq!(
+        hold_manifest(&mut read, &f.repo)
+            .await
+            .expect("share")
+            .as_deref(),
+        Some("m0")
+    );
+    let mut land = f.impatient_tx().await;
+    hold(&mut land, &f.repo).await.expect("land hold");
+    assert!(is_lock_timeout(
+        swap(&mut land, &f.repo, Some("m0"), "m1", None).await
+    ));
+    land.rollback().await.expect("rollback");
+    read.commit().await.expect("commit");
+}
+
 /// Seeding fills only an empty row; pinning keeps the first channel.
 #[tokio::test]
 #[ignore = "requires Postgres"]

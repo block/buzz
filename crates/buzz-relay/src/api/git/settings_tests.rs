@@ -3271,6 +3271,76 @@ mod external_infra {
         }
     }
 
+    /// A Git read holds the manifest it decided on until it is recorded: a
+    /// land waits for it, and the read's record comes before the land's.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_land_waits_for_a_read_that_decided_on_its_manifest() {
+        for door in ["advertisement", "upload-pack"] {
+            let f = Fixture::new().await;
+            f.floor().await;
+            let community = f.tenant.community();
+            let picked = f.snapshot().await;
+            let main = picked.manifest.refs["refs/heads/main"].clone();
+            let owner = f.owner.public_key().to_hex();
+            let url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+            let (method, path, body) = if door == "advertisement" {
+                ("GET", "info/refs?service=git-upload-pack", String::new())
+            } else {
+                let want = format!("want {main}\n");
+                let body = format!("{:04x}{want}00000009done\n", want.len() + 4);
+                ("POST", "git-upload-pack", body)
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/git/{owner}/{}/{path}", f.repo))
+                .header("host", f.tenant.host())
+                .header("authorization", token(&f.member, "GET", &url, None))
+                .body(Body::from(body))
+                .unwrap();
+            let (arrived, release) = crate::nip_fi_test_hooks::git_read_held_hook::arm(community);
+            let router = super::super::super::transport::git_router(f.state.clone());
+            let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+            tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+                .await
+                .expect("the read reached its decision in time")
+                .unwrap();
+            let land = land_branch(&f, "after-read");
+            tokio::pin!(land);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), &mut land)
+                    .await
+                    .is_err(),
+                "{door}: the land waits for the read"
+            );
+            release.notify_one();
+            let response = read.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{door}");
+            land.await;
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT action, detail->>'manifest' FROM audit_log \
+                 WHERE community_id=$1 AND action IN ('git_read','git_landed') ORDER BY seq",
+            )
+            .bind(community.as_uuid())
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+            let read_at = rows
+                .iter()
+                .position(|(a, _)| a == "git_read")
+                .expect("read");
+            assert_eq!(
+                rows[read_at].1.as_deref(),
+                Some(picked.digest.as_str()),
+                "{door}"
+            );
+            assert!(
+                rows[read_at + 1..].iter().any(|(a, _)| a == "git_landed"),
+                "{door}: the land is recorded after the read: {rows:?}"
+            );
+        }
+    }
+
     /// Land a new branch at `main`, as the owner.
     async fn land_branch(f: &Fixture, branch: &str) {
         let scratch = f.scratch.path().join(branch);

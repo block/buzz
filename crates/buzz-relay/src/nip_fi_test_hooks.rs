@@ -209,6 +209,9 @@ make_hook!(git_membership_hook, before_git_membership);
 // a Git door before its decision, a state door under its decision's locks,
 // before it commits.
 make_hook!(git_read_picked_hook, after_git_read_picked);
+// `after_git_read_held`: fires when a Git door's read is decided, under its
+// decision's locks, before it is recorded and commits.
+make_hook!(git_read_held_hook, after_git_read_held);
 // `after_git_read_decided`: fires when a read is decided and committed,
 // before the door serves what it picked.
 make_hook!(git_read_decided_hook, after_git_read_decided);

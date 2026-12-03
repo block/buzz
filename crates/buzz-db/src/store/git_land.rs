@@ -140,6 +140,26 @@ pub async fn hold(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Option<H
     Ok(Some(held))
 }
 
+/// For a read, after [`hold`] and any first pin: share the repository row,
+/// which a land's swap must lock to move it, and read its manifest. A land
+/// that commits first is seen; one that commits later waits for the read.
+/// Shared, not taken in [`hold`], so first-touch readers pinning the same
+/// row never hold it against each other. `None` when the row has no
+/// manifest yet.
+pub async fn hold_manifest(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Option<String>> {
+    let community = tx.community();
+    let manifest: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT manifest FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(&repo.name)
+    .bind(&repo.owner)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(manifest.flatten())
+}
+
 /// Hold the announcement's replacement key, which every replacement of it
 /// takes exclusively, so its rules cannot change before commit. Deleting the
 /// announcement takes no such key, but it only removes rules: a land judged
@@ -391,8 +411,11 @@ pub async fn announcement_tags(
 /// database clock is before `valid_until`. `None` when the condition fails:
 /// a concurrent land won, or the authority expired.
 ///
-/// A second swap of the same row waits for the first to commit, then
-/// re-evaluates its condition against the committed value and misses.
+/// The row is locked before the clock is read. A single conditional UPDATE
+/// would read the clock, then wait on any holder of the row, and re-check
+/// only if the holder changed it, so it could write past `valid_until`.
+/// A second swap of the same row waits here for the first to commit, then
+/// sees the committed value and misses.
 pub async fn swap(
     tx: &mut AdmittedTx,
     repo: &RepoCoordinate,
@@ -401,6 +424,16 @@ pub async fn swap(
     valid_until: Option<DateTime<Utc>>,
 ) -> Result<Option<Swapped>> {
     let community = tx.community();
+    sqlx::query(
+        "SELECT 1 FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(&repo.name)
+    .bind(&repo.owner)
+    .execute(tx.conn())
+    .await?;
     let row = sqlx::query(
         "UPDATE git_repo_names SET manifest = $5 \
          WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 \
