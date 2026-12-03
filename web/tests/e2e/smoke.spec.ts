@@ -613,33 +613,33 @@ const phones = [
     platform: "iPhone",
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15",
+    userAgentData: undefined,
   },
   {
     name: "iPadOS desktop mode",
     platform: "MacIntel",
     userAgent:
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15",
+    userAgentData: undefined,
   },
   {
     name: "Android",
     platform: "Linux armv8l",
     userAgent:
       "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 Mobile",
+    userAgentData: { platform: "Android", mobile: true },
   },
 ];
 
 async function openOnPhone(browser: Browser, phone: (typeof phones)[number]) {
   const context = await browser.newContext({ userAgent: phone.userAgent });
-  await context.addInitScript((platform) => {
+  await context.addInitScript(({ platform, userAgentData }) => {
     Object.defineProperties(navigator, {
       platform: { configurable: true, value: platform },
       maxTouchPoints: { configurable: true, value: 5 },
-      userAgentData: {
-        configurable: true,
-        value: { platform, mobile: true },
-      },
+      userAgentData: { configurable: true, value: userAgentData },
     });
-  }, phone.platform);
+  }, phone);
   const page = await context.newPage();
   await page.route("https://api.github.com/**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
