@@ -536,6 +536,7 @@ pub async fn set_relay_member_grant(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, grants FROM relay_members \
          WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR UPDATE",
@@ -2136,6 +2137,61 @@ mod postgres_tests {
             RemoveResult::Removed
         );
         assert_eq!(acceptances(&pool, community, &admin).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn grant_writer_waits_for_invite_admission_before_locking_roster_rows() {
+        let pool = setup_pool().await;
+        let (community, owner) = owned_community(&pool).await;
+        let target = test_pubkey();
+        let keys = nostr::Keys::generate();
+        claim_relay_membership(&pool, community, &target, "member", None, &keys)
+            .await
+            .map(|write| write.outcome)
+            .expect("claim membership");
+
+        let mut admission = pool.begin().await.expect("begin admission");
+        crate::relay_invite::lock_admission(&mut admission, community)
+            .await
+            .expect("hold invite-admission lock");
+
+        let name = format!("grant-admission-{}", Uuid::new_v4().simple());
+        let writer_pool = crate::test_support::named_pool(&name).await;
+        let members = vec![owner.clone(), target.clone()];
+        let writer = tokio::spawn(async move {
+            set_relay_member_grant(
+                &writer_pool,
+                community,
+                &owner,
+                &target,
+                buzz_core::community::CommunityGrant::Maintainer,
+                true,
+                &keys,
+            )
+            .await
+            .map(|write| write.outcome)
+        });
+        crate::test_support::wait_for_lock_wait(&pool, &name).await;
+        let locked: Vec<String> = sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2) \
+             FOR UPDATE NOWAIT",
+        )
+        .bind(community.as_uuid())
+        .bind(&members)
+        .fetch_all(&mut *admission)
+        .await
+        .expect("grant writer has not locked either roster row");
+        assert_eq!(locked.len(), members.len());
+        admission.commit().await.expect("release admission");
+
+        assert_eq!(
+            writer
+                .await
+                .expect("join grant writer")
+                .expect("write grant"),
+            GrantResult::Changed
+        );
     }
 
     /// An acceptance inserted concurrently with the removal holds the member
