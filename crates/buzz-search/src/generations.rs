@@ -90,7 +90,9 @@ pub async fn retire(
     index.check_prefix(&recorded.index_name)?;
     let old = index.at(&recorded);
     old.delete().await?;
-    if !old.missing().await? {
+    // The index itself, not its write alias: an alias moved to another
+    // index must not keep a deleted generation from being retired.
+    if old.index_exists().await? {
         return Err(GenerationError::Refused(format!(
             "index {} still answers after its delete; run the command again",
             recorded.index_name

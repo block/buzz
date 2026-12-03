@@ -2750,7 +2750,28 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         vec![(1, "retiring".into()), (2, "active".into())]
     );
 
-    // Retiring the old one deletes its index, then marks it.
+    // Retiring the old one deletes its index, then marks it, even with its
+    // write alias moved to another index. Community deletion then checks
+    // only the indexes that remain, and every check passes.
+    let decoy = format!("{prefix}decoy-{}", Uuid::new_v4().simple());
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&decoy))
+        .send()
+        .await
+        .expect("create decoy");
+    assert!(response.status_code().is_success());
+    let response = raw_client()
+        .indices()
+        .update_aliases()
+        .body(serde_json::json!({ "actions": [
+            { "remove": { "index": older, "alias": format!("{older}-write") } },
+            { "add": { "index": decoy, "alias": format!("{older}-write") } }
+        ] }))
+        .send()
+        .await
+        .expect("move alias");
+    assert!(response.status_code().is_success());
     assert_eq!(
         generations::retire(&db, &index, 1).await.expect("retire"),
         Retired::Now
@@ -2760,6 +2781,20 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         generation_states(&db).await,
         vec![(1, "retired".into()), (2, "active".into())]
     );
+    let live = buzz_db::search_index::live(db.pool())
+        .await
+        .expect("live generations");
+    assert_eq!(live.len(), 1);
+    for generation in &live {
+        index.at(generation).preflight().await.expect("preflight");
+    }
+    let response = raw_client()
+        .indices()
+        .delete(opensearch::indices::IndicesDeleteParts::Index(&[&decoy]))
+        .send()
+        .await
+        .expect("delete decoy");
+    assert!(response.status_code().is_success());
     assert_eq!(
         generations::retire(&db, &index, 1)
             .await

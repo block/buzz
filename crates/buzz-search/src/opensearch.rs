@@ -626,6 +626,11 @@ impl SearchIndex {
         checked(response).await.map(|_| true)
     }
 
+    /// Whether this physical index exists, wherever its write alias points.
+    pub(crate) async fn index_exists(&self) -> Result<bool, SearchError> {
+        self.exists(&self.index).await
+    }
+
     /// Whether `name`, an index or alias, exists: true on 200, false on 404,
     /// an error on any other status.
     async fn exists(&self, name: &str) -> Result<bool, SearchError> {
