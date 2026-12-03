@@ -1903,6 +1903,35 @@ pub(crate) async fn get_event_by_id_with_operation(
     }
 }
 
+/// Partition-pruned event lookup by `(community_id, created_at, id)` on the
+/// writer pool. Avoids scanning every monthly `events` partition when the
+/// caller already knows the row's `created_at` timestamp (e.g., NIP-SL release).
+pub(crate) async fn get_event_by_id_and_created_at_with_operation(
+    pool: &PgPool,
+    community_id: CommunityId,
+    id_bytes: &[u8],
+    created_at_secs: i64,
+    operation: crate::observability::WriterOperation,
+) -> Result<Option<StoredEvent>> {
+    let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+    let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    let row = sqlx::query(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
+         FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND deleted_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(created_at)
+    .bind(id_bytes)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    match row {
+        Some(r) => row_to_stored_event(r),
+        None => Ok(None),
+    }
+}
+
 /// Fetches the latest global (non-channel, `channel_id IS NULL`) replaceable event
 /// for a (kind, pubkey) pair.
 ///
@@ -2954,6 +2983,28 @@ impl Db {
             &self.pool,
             community_id,
             id_bytes,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+    }
+
+    /// Partition-pruned fetch of a single event by `(community_id, created_at, id)`
+    /// as a prerequisite of an event write or scheduled-send release.
+    #[datastore_span(
+        name = "get_event_by_id_and_created_at_for_event_write",
+        system = "postgresql"
+    )]
+    pub async fn get_event_by_id_and_created_at_for_event_write(
+        &self,
+        community_id: CommunityId,
+        id_bytes: &[u8],
+        created_at_secs: i64,
+    ) -> Result<Option<StoredEvent>> {
+        crate::event::get_event_by_id_and_created_at_with_operation(
+            &self.pool,
+            community_id,
+            id_bytes,
+            created_at_secs,
             crate::observability::WriterOperation::EventWrite,
         )
         .await

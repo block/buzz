@@ -673,6 +673,9 @@ async fn drive_enforcement(
         if matches!(action, "ban" | "timeout") {
             state.invalidate_restrictions(tenant);
         }
+        if action == "ban" {
+            state.notify_scheduled_send_wake();
+        }
         // A ban closes the target's open sessions clusterwide, matching the
         // in-community kind-9040 ban. It runs before finalize so a crash in
         // between leaves the action non-terminal and recovery re-runs it here;
@@ -775,7 +778,7 @@ async fn run_atomic_mutation(
             let target = ctx
                 .target_pubkey
                 .ok_or_else(|| anyhow::anyhow!("ban requires target_pubkey"))?;
-            state
+            let committed = state
                 .db
                 .execute_ban_with_marker(
                     Scope::Home(ctx.community_id),
@@ -786,7 +789,8 @@ async fn run_atomic_mutation(
                     ctx.reason,
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!("ban failed: {e}"))
+                .map_err(|e| anyhow::anyhow!("ban failed: {e}"))?;
+            Ok(committed)
         }
         "timeout" => {
             let target = ctx

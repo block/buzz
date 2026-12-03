@@ -5,10 +5,47 @@ use buzz_core::TenantContext;
 use buzz_db::Scope;
 use nostr::Event;
 
+/// Extract the community media hashes referenced by `event` when media read
+/// enforcement or shadow recording is active, or an empty vector in `Off` mode.
+pub(crate) fn publication_hashes_for_release(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Vec<String> {
+    if state.config.media_read_mode == MediaReadMode::Off {
+        return Vec::new();
+    }
+    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
+    buzz_core::media::publication_hashes(event, &base)
+        .into_iter()
+        .collect()
+}
+
 pub(crate) async fn validate_media_references(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
+) -> Result<(), IngestError> {
+    validate_media_references_inner(tenant, state, event, true).await
+}
+
+/// Read-only media reference validation for check-only scheduled-message
+/// acceptance and release refusal diagnostics: checks accessibility without
+/// recording `media_publications` so acceptance never consumes uploader
+/// preview access before release.
+pub(crate) async fn check_media_references_readonly(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Result<(), IngestError> {
+    validate_media_references_inner(tenant, state, event, false).await
+}
+
+async fn validate_media_references_inner(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+    record_publications: bool,
 ) -> Result<(), IngestError> {
     let mode = state.config.media_read_mode;
     if mode == MediaReadMode::Off {
@@ -35,14 +72,15 @@ pub(crate) async fn validate_media_references(
         } else {
             // Skip per-reference fan-out, but retain a single best-effort
             // publication boundary batch for accepted shadow events.
-            if state
-                .db
-                .record_media_publications(
-                    Scope::Home(tenant.community()),
-                    hashes.into_iter().collect(),
-                )
-                .await
-                .is_err()
+            if record_publications
+                && state
+                    .db
+                    .record_media_publications(
+                        Scope::Home(tenant.community()),
+                        hashes.into_iter().collect(),
+                    )
+                    .await
+                    .is_err()
             {
                 metrics::counter!("buzz_media_publication_access_total", "mode" => mode.label(), "reason" => "record_error").increment(1);
             }
@@ -119,7 +157,8 @@ pub(crate) async fn validate_media_references(
     }
     // A marker consumes previews but never grants download access. Shadow
     // recording is best effort and cannot change event acceptance on failure.
-    if !hashes.is_empty()
+    if record_publications
+        && !hashes.is_empty()
         && state
             .db
             .record_media_publications(

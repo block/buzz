@@ -61,6 +61,10 @@ pub struct RelayInfo {
     /// NIP-PL executor descriptor. Present only when push delivery is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push: Option<serde_json::Value>,
+    /// NIP-SL send later descriptor. Present only for a community in which
+    /// send later is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_later: Option<serde_json::Value>,
     /// URL of the relay software repository.
     pub software: String,
     /// Relay software version string.
@@ -347,6 +351,7 @@ impl RelayInfo {
             supported_nips,
             supported_extensions: Some(supported_extensions),
             push: None,
+            send_later: None,
             software: "https://github.com/block/buzz".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             source_sha: advertised_source_sha(crate::build_info::source_sha()),
@@ -558,6 +563,13 @@ pub(crate) async fn nip11_document(
             "max_events": buzz_db::read_state::MAX_SNAPSHOT_EVENTS,
             "max_event_array_bytes": buzz_db::read_state::MAX_SNAPSHOT_BYTES,
         }));
+        use crate::handlers::scheduled_send;
+        if let Some(send_later) = scheduled_send::descriptor(state, tenant.community()) {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push(scheduled_send::EXTENSION.to_string());
+            info.send_later = Some(send_later);
+        }
     }
     let tenant_host = if state.config.push_enabled {
         tenant.as_ref().map(|tenant| tenant.host().to_owned())
@@ -722,6 +734,120 @@ mod tests {
             )
             .unwrap();
             assert_eq!(document["workflow_agent_mentions"], wire);
+        }
+    }
+
+    /// The flags that are on.
+    struct On(&'static [buzz_feature_flags::BooleanFlag]);
+
+    impl buzz_feature_flags::FlagEvaluator for On {
+        fn evaluate_bool(
+            &self,
+            flag: buzz_feature_flags::BooleanFlag,
+            _: &buzz_feature_flags::EvaluationContext,
+        ) -> bool {
+            self.0.iter().any(|on| on.key() == flag.key())
+        }
+
+        fn evaluate_int(
+            &self,
+            flag: buzz_feature_flags::IntegerFlag,
+            _: &buzz_feature_flags::EvaluationContext,
+        ) -> i64 {
+            flag.default()
+        }
+    }
+
+    // A client publishes instructions only under a valid descriptor, and a
+    // relay serves one only where send later is enabled.
+    #[tokio::test]
+    async fn send_later_is_advertised_only_where_a_switch_is_on() {
+        use crate::handlers::scheduled_send::{ACCEPTING_FLAG, ENABLED_FLAG};
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        // Without a stable relay key (NIP-11 `self`), send_later MUST NOT be served.
+        {
+            let mut no_self = (*base).clone();
+            let mut config = (*no_self.config).clone();
+            config.relay_private_key = None;
+            no_self.config = std::sync::Arc::new(config);
+            no_self.feature_flags =
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                    "test",
+                    std::sync::Arc::new(On(&[ACCEPTING_FLAG, ENABLED_FLAG])),
+                ));
+            let document = serde_json::to_value(
+                super::nip11_document(&no_self, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(document.get("self").is_none());
+            assert!(document.get("send_later").is_none());
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert!(!extensions.contains(&serde_json::json!("buzz-send-later")));
+        }
+
+        const CASES: [(&[buzz_feature_flags::BooleanFlag], Option<bool>); 4] = [
+            (&[], None),
+            (&[ENABLED_FLAG], Some(false)),
+            (&[ACCEPTING_FLAG], Some(true)),
+            (&[ACCEPTING_FLAG, ENABLED_FLAG], Some(true)),
+        ];
+        for (on, accepting) in CASES {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
+            state.config = std::sync::Arc::new(config);
+            state.feature_flags =
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                    "test",
+                    std::sync::Arc::new(On(on)),
+                ));
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert_eq!(
+                extensions.contains(&serde_json::json!("buzz-send-later")),
+                accepting.is_some(),
+                "{} flags on",
+                on.len()
+            );
+            let Some(accepting) = accepting else {
+                assert!(document.get("send_later").is_none());
+                continue;
+            };
+            assert_eq!(
+                document["send_later"],
+                serde_json::json!({
+                    "v": 1,
+                    "accepting": accepting,
+                    "kinds": [9],
+                    "limitation": {
+                        "max_not_before_delta": 10_368_000,
+                        "max_pending": 100,
+                        "release_window": 900,
+                        "text_retention": 604_800,
+                        "status_retention": 2_592_000,
+                        "max_content_len": 393_216,
+                    },
+                })
+            );
+            // A complete read is one page of up to twice the pending quota.
+            assert!(document["limitation"]["max_limit"].as_i64().unwrap() >= 200);
         }
     }
 

@@ -273,6 +273,32 @@ pub fn verify_auth_tag(
     verify_parsed_auth_tag(&parsed, agent_pubkey)
 }
 
+/// Evaluate a `created_at<N` or `created_at>N` clause strictly.
+/// Returns `Ok(true)` if the clause was a `created_at` bound and satisfied,
+/// `Ok(false)` if it is not a `created_at` clause, or `Err` if malformed or violated.
+fn check_created_at_clause(clause: &str, created_at: u64, subject: &str) -> Result<bool, SdkError> {
+    let satisfied = if let Some(value) = clause.strip_prefix("created_at<") {
+        let bound = value
+            .parse::<u64>()
+            .map_err(|e| SdkError::InvalidInput(format!("invalid created_at< bound: {e}")))?;
+        created_at < bound
+    } else if let Some(value) = clause.strip_prefix("created_at>") {
+        let bound = value
+            .parse::<u64>()
+            .map_err(|e| SdkError::InvalidInput(format!("invalid created_at> bound: {e}")))?;
+        created_at > bound
+    } else {
+        return Ok(false);
+    };
+
+    if !satisfied {
+        return Err(SdkError::InvalidInput(format!(
+            "{subject} created_at {created_at} does not satisfy {clause}"
+        )));
+    }
+    Ok(true)
+}
+
 /// Verify a NIP-OA credential for relay admission at a signed auth event.
 ///
 /// This performs the normal signature and syntax checks, then evaluates every
@@ -295,24 +321,51 @@ pub fn verify_auth_tag_for_auth_event(
     let owner_pubkey = verify_parsed_auth_tag(&parsed, agent_pubkey)?;
 
     for clause in parsed.conditions.split('&') {
-        let satisfied = if let Some(value) = clause.strip_prefix("created_at<") {
-            let bound = value
-                .parse::<u64>()
-                .map_err(|e| SdkError::InvalidInput(format!("invalid created_at< bound: {e}")))?;
-            auth_event_created_at < bound
-        } else if let Some(value) = clause.strip_prefix("created_at>") {
-            let bound = value
-                .parse::<u64>()
-                .map_err(|e| SdkError::InvalidInput(format!("invalid created_at> bound: {e}")))?;
-            auth_event_created_at > bound
-        } else {
-            continue;
-        };
+        check_created_at_clause(clause, auth_event_created_at, "auth event")?;
+    }
 
-        if !satisfied {
-            return Err(SdkError::InvalidInput(format!(
-                "auth event created_at {auth_event_created_at} does not satisfy {clause}"
-            )));
+    Ok(owner_pubkey)
+}
+
+/// Verify a NIP-OA credential against a specific event's `kind` and
+/// `created_at`.
+///
+/// Enforces every condition clause in the credential:
+/// - `kind=<u32>`: exact match against `event_kind`
+/// - `created_at<N` / `created_at>N`: strict inequality against `event_created_at`
+///
+/// Unknown or malformed clauses fail closed. Empty conditions permit any kind
+/// and timestamp.
+///
+/// # Errors
+///
+/// Returns [`SdkError::InvalidInput`] when the credential signature/syntax is
+/// invalid or any condition clause is violated or unrecognized.
+pub fn verify_auth_tag_for_event(
+    auth_tag_json: &str,
+    agent_pubkey: &PublicKey,
+    event_kind: u32,
+    event_created_at: u64,
+) -> Result<PublicKey, SdkError> {
+    let parsed = parse_auth_tag_fields(auth_tag_json)?;
+    let owner_pubkey = verify_parsed_auth_tag(&parsed, agent_pubkey)?;
+
+    if !parsed.conditions.is_empty() {
+        for clause in parsed.conditions.split('&') {
+            if let Some(value) = clause.strip_prefix("kind=") {
+                let allowed = value
+                    .parse::<u32>()
+                    .map_err(|e| SdkError::InvalidInput(format!("invalid kind= bound: {e}")))?;
+                if event_kind != allowed {
+                    return Err(SdkError::InvalidInput(format!(
+                        "event kind {event_kind} does not satisfy {clause}"
+                    )));
+                }
+            } else if !check_created_at_clause(clause, event_created_at, "event")? {
+                return Err(SdkError::InvalidInput(format!(
+                    "unsupported auth tag condition clause: {clause}"
+                )));
+            }
         }
     }
 
