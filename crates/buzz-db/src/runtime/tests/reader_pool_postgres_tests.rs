@@ -3,7 +3,6 @@
 //! reader).
 
 use super::*;
-use crate::Scope;
 
 /// A `Db` whose writer and lazy reader both point at one scratch database,
 /// with the fence open so routed reads attempt the reader.

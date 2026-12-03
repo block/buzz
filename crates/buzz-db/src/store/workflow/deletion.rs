@@ -7,7 +7,7 @@ use nostr::Event;
 use uuid::Uuid;
 
 use crate::CommunityTx;
-use crate::{Db, DbError, Result, Scope};
+use crate::{Db, DbError, Result};
 
 /// Committed changes made by a workflow-coordinate deletion.
 #[derive(Debug, Default)]
