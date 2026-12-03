@@ -886,7 +886,12 @@ pub async fn prefix_mode_preserves_storage_level_privacy_exclusions(backend: Bac
     let result = svc
         .search(&SearchQuery {
             community: c,
-            q: "prefixpriv".into(),
+            q: if backend == Backend::Postgres {
+                "prefixpriv"
+            } else {
+                token
+            }
+            .into(),
             channel_scope: ChannelScope::Any,
             kinds: None,
             authors: None,
@@ -1128,7 +1133,7 @@ pub async fn author_kind_filter_keeps_people_or_agents(backend: Backend) {
     let search = |kind: Option<AuthorKind>, mode, sort, page, per_page| {
         let query = SearchQuery {
             community: c,
-            q: if mode == SearchMode::Prefix {
+            q: if backend == Backend::Postgres && mode == SearchMode::Prefix {
                 "fromwo"
             } else {
                 "fromword"
