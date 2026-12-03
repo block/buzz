@@ -231,6 +231,10 @@ HISTORY='s/History = FALSE/History = TRUE/'
 LEAVES='s/Leaves = FALSE/Leaves = TRUE/'
 ONE_HUMAN='s/Humans = {h1, h2}/Humans = {h1}/'
 SAFETY_ONLY='/^PROPERTY /d'
+SNAPSHOTS='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotSpec/'
+MISSING_MAIN='s/SnapshotStartsMissing = FALSE/SnapshotStartsMissing = TRUE/'
+SNAPSHOT_RECOVERY='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotRecoverySpec/; s/^PROPERTY .*$/PROPERTY RecoversAfterCutoff/'
+SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT SnapshotSafety/'
 
 echo
 echo "LiveKit huddles as specified (must satisfy every property)"
@@ -238,6 +242,9 @@ livekit livekit                pass "$SAFETY_ONLY"
 livekit livekit-restart        pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$RESTART"
 livekit livekit-restart-safety pass "$ONE_COMMUNITY" "$RESTART" "$SAFETY_ONLY"
 livekit livekit-leave          pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-sweep-renew    pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY"
+livekit livekit-sweep-join     pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY" "$MISSING_MAIN"
+livekit livekit-sweep-recovery pass "$SNAPSHOT_RECOVERY" "$SNAPSHOT_SAFETY"
 
 echo
 echo "LiveKit seeded design errors (each must violate the property named)"
@@ -257,9 +264,16 @@ livekit livekit-side-agent-unbound Retirement           "$(fault side-agent-unbo
 livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
-echo "LiveKit coverage (the join/remove race must be reachable)"
+livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)"
+livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
+livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
+livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
+
+echo
+echo "LiveKit coverage (the races must be reachable)"
 livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
 livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-sweep-unfenced    NoRemovalAfterMainRegisters "$SNAPSHOTS"
 
 echo
 if [ "$failures" -ne 0 ]; then

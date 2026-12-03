@@ -113,6 +113,7 @@ CONSTANTS
     MaxRestarts,        \* bound on LiveKit restarts
     Leaves,             \* model leaves, deadlines and renewals
     History,            \* record removals, for the coverage check
+    SnapshotStartsMissing, \* focused sweep model starts before the owner registers
     Faults              \* seeded design errors; {} for the design as specified
 
 Keys == Humans \cup Agents
@@ -120,11 +121,13 @@ FaultNames ==
     {"client-community", "room-no-community", "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
-     "side-agent-unbound", "renew-unchecked"}
+     "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
+     "sweep-no-side-reread", "sweep-parallel-rereads"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
 ASSUME Leaves \in BOOLEAN /\ History \in BOOLEAN /\ Faults \subseteq FaultNames
+ASSUME SnapshotStartsMissing \in BOOLEAN
 Fault(f) == f \in Faults
 
 VARIABLES
@@ -142,7 +145,8 @@ VARIABLES
     gone,      \* admissions whose deadline has passed
     renewing,  \* admissions with a renew decided but not yet applied
     removed,   \* history: seats the relay has removed
-    unauth     \* history: the relay minted without authority
+    unauth,    \* history: the relay minted without authority
+    snapshot   \* focused sweep spec only; constant in the authority spec
 vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 Adm == Keys \X Communities
@@ -387,7 +391,10 @@ Minted == {s \in Seats : s.room.c = s.adm[2] /\ (s.room.side # Main => s.room.si
 \* p \in present itself: fairness reads ENABLED of the action alone, and
 \* a sweep of an absent seat, a step Next never takes, would rule out real
 \* behaviours (it hid the single-remove counterexample).
-Spec == Init /\ [][Next]_vars /\ \A p \in Minted : SF_vars(Sweep(p, TRUE))
+Spec ==
+    /\ Init /\ snapshot = None
+    /\ [][Next /\ UNCHANGED snapshot]_<<vars, snapshot>>
+    /\ \A p \in Minted : SF_vars(Sweep(p, TRUE))
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -439,4 +446,175 @@ NeverRejoinAfterRemove == \A p \in present : p \notin removed
 \* Coverage: must be violated.  A renew decided in time is still in flight
 \* after the deadline it extends has passed.
 RenewBeforeDeadline == renewing \cap gone = {}
+
+-----------------------------------------------------------------------------
+\* Focused side sweep: one holder and its exact main dependency. The other
+\* dependency stays valid; either one can exhibit this race. Values 1 and 2
+\* stand for ordered deadlines. Zero means no participant. The authority
+\* spec above checks the other policy rules. This spec isolates listing
+\* order, renewal effects, and the gap between a decision and its RPC.
+
+Unread == 3
+
+SnapshotInit ==
+    /\ Init
+    /\ snapshot = [mainPresent |-> ~SnapshotStartsMissing,
+                    mainLease |-> 1,
+                    sideLease |-> IF SnapshotStartsMissing THEN 0 ELSE 1,
+                    mainRead |-> Unread,
+                    sideRead |-> Unread,
+                    freshMain |-> Unread,
+                    freshSide |-> Unread,
+                    sideAtRecheck |-> 0,
+                    now |-> 0,
+                    decision |-> "pending",
+                    staleMainDenial |-> FALSE,
+                    staleExpiryDenial |-> FALSE,
+                    removedValid |-> FALSE,
+                    cutoffElapsed |-> FALSE,
+                    rejoined |-> FALSE]
+
+MainView == IF snapshot.mainPresent THEN snapshot.mainLease ELSE 0
+ConsistentSeat(main, side) == side > snapshot.now /\ main >= side
+
+ReadMain ==
+    /\ snapshot.mainRead = Unread
+    /\ snapshot' = [snapshot EXCEPT !.mainRead = MainView]
+
+ReadSide ==
+    /\ snapshot.sideRead = Unread
+    /\ snapshot' = [snapshot EXCEPT !.sideRead = snapshot.sideLease]
+
+\* Registration can follow the main listing. A holder that disconnects
+\* from the main room can also register again before a removal takes effect.
+RegisterMain ==
+    /\ ~snapshot.mainPresent
+    /\ snapshot' = [snapshot EXCEPT !.mainPresent = TRUE]
+
+DisconnectMain ==
+    /\ snapshot.mainPresent
+    /\ snapshot' = [snapshot EXCEPT !.mainPresent = FALSE]
+
+RegisterSide ==
+    /\ MainView > snapshot.now /\ snapshot.sideLease = 0
+    /\ snapshot.decision # "applied"
+    /\ snapshot' = [snapshot EXCEPT !.sideLease = snapshot.mainLease]
+
+DisconnectSide ==
+    /\ snapshot.sideLease # 0
+    /\ snapshot' = [snapshot EXCEPT !.sideLease = 0]
+
+\* renew.rs writes main first. A side listing can see the dependent write
+\* even though the pass already listed the old main participant.
+RenewMain ==
+    /\ MainView = 1 /\ snapshot.now = 0
+    /\ snapshot' = [snapshot EXCEPT !.mainLease = 2]
+
+RenewSide ==
+    /\ snapshot.mainLease = 2 /\ snapshot.sideLease = 1
+    /\ snapshot' = [snapshot EXCEPT !.sideLease = 2]
+
+PassOldDeadline ==
+    /\ snapshot.now = 0
+    /\ snapshot' = [snapshot EXCEPT !.now = 1]
+
+StartSideJudgment ==
+    /\ snapshot.decision = "pending"
+    /\ snapshot.mainRead # Unread
+    /\ snapshot.sideRead \in {1, 2}
+    /\ LET expired == snapshot.sideRead <= snapshot.now
+           deny == ~ConsistentSeat(snapshot.mainRead, snapshot.sideRead)
+           legacy == Fault("sweep-no-main-reread")
+       IN snapshot' = [snapshot EXCEPT
+                           !.decision = CASE ~deny -> "keep"
+                                           [] legacy -> "remove"
+                                           [] OTHER -> "recheck",
+                           !.sideAtRecheck = snapshot.sideLease,
+                           !.staleMainDenial =
+                               legacy /\ ~expired /\ deny
+                               /\ ConsistentSeat(MainView, snapshot.sideLease)]
+
+ReadFreshSide ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshSide = Unread
+    /\ snapshot' = [snapshot EXCEPT
+                        !.freshSide = IF Fault("sweep-no-side-reread")
+                                      THEN snapshot.sideRead ELSE snapshot.sideLease]
+
+ReadFreshMain ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshMain = Unread
+    /\ snapshot.freshSide # Unread \/ Fault("sweep-parallel-rereads")
+    /\ snapshot' = [snapshot EXCEPT !.freshMain = MainView]
+
+DecideSideRemoval ==
+    /\ snapshot.decision = "recheck"
+    /\ snapshot.freshMain # Unread
+    /\ snapshot.freshSide # Unread
+    /\ LET side == snapshot.freshSide
+           expired == side <= snapshot.now
+           deny == ~ConsistentSeat(snapshot.freshMain, side)
+       IN snapshot' = [snapshot EXCEPT
+                           !.decision = CASE side = 0 -> "gone"
+                                           [] deny -> "remove"
+                                           [] OTHER -> "keep",
+                           !.staleExpiryDenial =
+                               side # 0 /\ expired /\ snapshot.sideAtRecheck > snapshot.now]
+
+ApplySideRemoval ==
+    /\ snapshot.decision = "remove"
+    /\ snapshot' = [snapshot EXCEPT
+                        !.decision = "applied",
+                        !.removedValid = ConsistentSeat(MainView, snapshot.sideLease),
+                        !.sideLease = 0]
+
+\* A cutoff bars a new token issued too early. Once the cutoff passes, the
+\* client can mint a fresh token and rejoin if its main still has authority.
+PassCutoff ==
+    /\ snapshot.removedValid /\ ~snapshot.cutoffElapsed
+    /\ snapshot' = [snapshot EXCEPT !.cutoffElapsed = TRUE]
+
+RetrySide ==
+    /\ snapshot.cutoffElapsed /\ ~snapshot.rejoined
+    /\ MainView > snapshot.now
+    /\ snapshot' = [snapshot EXCEPT
+                        !.sideLease = snapshot.mainLease,
+                        !.rejoined = TRUE]
+
+SnapshotNext ==
+    \/ ReadMain \/ ReadSide \/ RegisterMain \/ DisconnectMain \/ RegisterSide
+    \/ DisconnectSide \/ RenewMain \/ RenewSide \/ PassOldDeadline
+    \/ StartSideJudgment \/ ReadFreshSide \/ ReadFreshMain
+    \/ DecideSideRemoval \/ ApplySideRemoval
+    \/ PassCutoff \/ RetrySide
+
+snapshotVars == <<vars, snapshot>>
+SnapshotSpec == SnapshotInit /\ [][SnapshotNext /\ UNCHANGED vars]_snapshotVars
+
+\* A confirmed denial never relies on an already stale main row from the
+\* first pass, an inverted pair of re-read leases, or a side lease superseded
+\* before revalidation started. A participant may still change after a read.
+NoStaleMainDenial == ~snapshot.staleMainDenial
+NoFreshRenewalInversion == ~(snapshot.freshMain = 1 /\ snapshot.freshSide = 2)
+NoStaleSideExpiryDenial == ~snapshot.staleExpiryDenial
+SnapshotSafety == NoStaleMainDenial /\ NoFreshRenewalInversion /\ NoStaleSideExpiryDenial
+
+NoStaleMainRemoval == snapshot.decision = "applied" => NoStaleMainDenial
+NoRenewalSkewRemoval == snapshot.mainRead = 1 /\ snapshot.sideRead = 2 => NoStaleMainRemoval
+NoMissingMainRemoval == snapshot.mainRead = 0 => NoStaleMainRemoval
+
+\* Coverage: an exact main dependency can register after the fresh read
+\* and before the removal. RoomService has no conditional remove.
+NoValidSeatRemoved == ~snapshot.removedValid
+NoFreshRenewalSkewRemoval == NoFreshRenewalInversion \/ NoValidSeatRemoved
+NoRemovalAfterMainRegisters == snapshot.freshMain = 0 => NoValidSeatRemoved
+
+\* Conditional recovery: time passes, the client retries, and the main
+\* dependency stays valid. RetrySide abstracts a new mint and registration.
+SnapshotRecoverySpec ==
+    /\ SnapshotSpec
+    /\ WF_snapshotVars(PassCutoff /\ UNCHANGED vars)
+    /\ WF_snapshotVars(RetrySide /\ UNCHANGED vars)
+RecoversAfterCutoff ==
+    (<>[](snapshot.removedValid /\ MainView > snapshot.now)) => <>snapshot.rejoined
 =============================================================================
