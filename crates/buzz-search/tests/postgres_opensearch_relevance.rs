@@ -159,10 +159,10 @@ async fn a_rare_word_outranks_repeated_common_words() {
     for n in 0..30 {
         post(&pool, c, &format!("deploy today item {n}"), DAY).await;
     }
-    let rare = post(&pool, c, "zephyrine deploy", DAY).await;
+    let rare = post(&pool, c, "deploy zephyrine", DAY).await;
     let repeated = post(&pool, c, "deploy today deploy today deploy today", DAY).await;
 
-    let hits = words(&fx, c, "zephyrine deploy today").await;
+    let hits = words(&fx, c, "deploy zephyrine").await;
     ranks_above(&hits, &rare, &repeated, "rare word above repeats");
     assert_eq!(hits.first(), Some(&rare));
     fx.teardown(pool).await;
@@ -274,30 +274,43 @@ async fn a_short_exact_phrase_outranks_long_messages_repeating_the_words() {
     fx.teardown(pool).await;
 }
 
-/// Words are OR-ed with a minimum: most of the words is enough, one is not.
-/// Sorted by time, with no score to rank a partial match lower, every word
-/// is needed.
+/// In a multi-word relevance query every completed word is required and only
+/// the last word is optional (handling mid-word typing pauses without losing
+/// precision). Sorted by time, every word including the last is required.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn most_query_words_are_enough() {
+async fn completed_words_are_required_and_last_word_is_optional() {
     let (pool, fx, c) = setup().await;
-    let most = post(&pool, c, "quarterly budget review notes", DAY).await;
-    let one = post(&pool, c, "budget only", DAY).await;
+    let all = post(&pool, c, "quarterly budget review meeting", DAY).await;
+    let missing_last = post(&pool, c, "quarterly budget review notes", DAY).await;
+    let missing_completed = post(&pool, c, "quarterly review meeting", DAY).await;
 
     let hits = words(&fx, c, "quarterly budget review meeting").await;
-    assert!(hits.contains(&most), "three of four words match");
-    assert!(!hits.contains(&one), "one of four words is not enough");
+    ranks_above(&hits, &all, &missing_last, "full match above optional last");
+    assert!(
+        !hits.contains(&missing_completed),
+        "a missing completed word is not matched"
+    );
+    let paused = ranked(&fx, c, "quarterly budget rev", SearchMode::Prefix).await;
+    assert!(
+        paused.contains(&missing_last),
+        "mid-word pause on the last word still matches via completed words"
+    );
     let newest = fx
         .service()
         .search(&query(
             c,
-            "quarterly budget review meeting",
+            "quarterly budget review notes",
             SearchMode::FullText,
             SearchSort::Newest,
         ))
         .await
         .expect("search");
-    assert!(newest.hits.is_empty(), "newest order needs every word");
+    assert_eq!(
+        newest.hits.iter().map(|h| h.event_id).collect::<Vec<_>>(),
+        vec![missing_last],
+        "newest order needs every word including the last"
+    );
     fx.teardown(pool).await;
 }
 
@@ -398,6 +411,7 @@ async fn prefix_mode_matches_whole_words_without_prefix_expansion() {
     let hex = "a3f9b2c4".repeat(8);
     let machine = post(&pool, c, &format!("about event {hex} and the roadmap"), DAY).await;
     let failure = post(&pool, c, "authentication_failure retry_budget", DAY).await;
+    post(&pool, c, "authentication works", DAY).await;
 
     let prefix = |q: &'static str| ranked(&fx, c, q, SearchMode::Prefix);
     assert!(
@@ -481,7 +495,7 @@ async fn recency_breaks_close_calls_only() {
             post(
                 &pool,
                 c,
-                &format!("incident {filler} checklist {filler} {n}"),
+                &format!("incident {filler} rollback {filler} {n}"),
                 n * 60,
             )
             .await,

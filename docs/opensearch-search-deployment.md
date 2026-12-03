@@ -176,10 +176,10 @@ words (`unsupported_syntax`), which OpenSearch does not read yet.
 
 The backends differ on edited messages: Postgres matches the text a message
 was stored with, and the index holds its latest edit. OpenSearch
-also matches words one or two typos away, and a query of three or more
-words needs only three quarters of them, when sorted by relevance. So
-shadow overlap drops for searches that touch edited messages, misspell a
-word or name more words than a message holds, and moving to `2` changes
+also matches words one or two typos away, and in a multi-word relevance
+search requires every completed word while treating the last word as
+optional. So shadow overlap drops for searches that touch edited messages,
+misspell a word or leave the last word unmatched, and moving to `2` changes
 their results. Prefix searches overlap less too: Postgres completes a
 trailing word from 3 characters, whereas OpenSearch matches whole words,
 stems and typos without prefix expansion.

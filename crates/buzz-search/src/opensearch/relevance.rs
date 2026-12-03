@@ -12,10 +12,11 @@
 //!   `content` the split parts are a phrase, so `foo_bar` ranks itself, then
 //!   `foo bar`. The stem field keeps no positions, so there the parts match
 //!   anywhere: a message holding `foo` and `bar` apart is still found, last.
-//! - **Typos and missing words only rank.** A word matched only with a typo
-//!   scores a third of an exact match, and a message missing one of several
-//!   words scores less than one holding them all, so relevance order keeps
-//!   both below. Newest order has no such defence: for a short word most
+//! - **Typos and optional last word only rank.** A word matched only with a
+//!   typo scores a third of an exact match, and in a multi-word relevance
+//!   query every completed word is required while the last word is optional
+//!   (boosting hits that match it without dropping results during a mid-word
+//!   typing pause). Newest order has no such defence: for a short word most
 //!   matches are other words one letter away (`log` and `lag`), so it
 //!   matches no typos and needs every word.
 //! - **No prefix index.** `SearchMode::Prefix` runs the same whole-word,
@@ -43,11 +44,6 @@
 
 use serde_json::{json, Value};
 
-/// How many of the query words a message must match when ranked by
-/// relevance: all of one or two, three quarters (rounded down) of more.
-/// Sorted by time, with no score to put a partial match below a full one, a
-/// message must match every word.
-const MIN_WORDS_MATCHED: &str = "2<75%";
 /// Query words past this many are ignored.
 const MAX_WORDS: usize = 32;
 /// The analyzers split a word into parts (`foo_bar`, `fooBar`, `a.b.c`), and
@@ -150,17 +146,25 @@ pub(super) struct TextQuery {
 
 /// The text query for `text`, or `None` if it has no words.
 /// `ranked` says whether hits are ordered by score: only then may a word
-/// match with a typo, or be missing.
+/// match with a typo, and in a multi-word query every completed word is
+/// required while the last word is optional.
 pub(super) fn text_query(text: &str, ranked: bool) -> Option<TextQuery> {
     let (words, parts) = query_words(text);
-    if words.is_empty() {
-        return None;
-    }
+    let (last, completed) = words.split_last()?;
     let typos = ranked && parts <= MAX_TYPO_PARTS;
-    let clauses: Vec<Value> = words.iter().map(|word| word_clause(word, typos)).collect();
+    let mut must: Vec<Value> = completed
+        .iter()
+        .map(|word| word_clause(word, typos))
+        .collect();
+    let mut should = Vec::new();
+    if ranked && !completed.is_empty() {
+        should.push(word_clause(last, typos));
+    } else {
+        must.push(word_clause(last, typos));
+    }
     let matched = json!({ "bool": {
-        "should": clauses,
-        "minimum_should_match": if ranked { MIN_WORDS_MATCHED } else { "100%" }
+        "must": must,
+        "should": should
     } });
     if words.len() < 2 {
         return Some(TextQuery {
