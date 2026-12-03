@@ -35,23 +35,33 @@ useMeWorkspace(
   final sync = enabled ? ref.watch(meSyncProvider) : null;
   final groupState = enabled ? ref.watch(meGroupsProvider) : null;
   final groups = groupState?.value;
-  // Desktop's unified workspaces own filing once they exist; show that
-  // placement read-only rather than the legacy Solo record's.
   final unified = enabled
       ? ref.watch(channelSectionsProvider.select((s) => !s.editable))
       : false;
+  final pending =
+      unified &&
+      channelId != null &&
+      ref.watch(
+        channelSectionsProvider.select(
+          (s) => s.pendingFilings.contains(channelId),
+        ),
+      );
+  final error = unified
+      ? ref.watch(
+          channelSectionsProvider.select((s) => s.filingErrors[channelId]),
+        )
+      : null;
   final layout = unified ? ref.watch(sidebarLayoutProvider) : null;
-  final current = layout != null
-      ? (channelId == null ? null : layout.assignments[channelId])
-      : channelId == null
+  final current = channelId == null
       ? selected
-      : groups?.assignments[channelId];
-  final name = layout != null
-      ? layout.section(current ?? '')?.name
-      : groups?.groups
-                .where((group) => group['id'] == current)
-                .firstOrNull?['name']
-            as String?;
+      : (layout?.assignments ?? groups?.assignments)?[channelId];
+  final choices = layout == null
+      ? [
+          for (final g in groups?.groups ?? <Map<String, dynamic>>[])
+            (id: g['id'] as String, name: g['name'] as String),
+        ]
+      : [for (final s in layout.sections) (id: s.id, name: s.name)];
+  final name = choices.where((s) => s.id == current).firstOrNull?.name;
   final label = current == null
       ? 'Choose workspace'
       : 'Workspace: ${name ?? "Unavailable workspace"}';
@@ -59,10 +69,10 @@ useMeWorkspace(
     // Read now: a menu opened before the unified record arrived is stale.
     if (sync == null ||
         busy.value ||
-        !ref.read(channelSectionsProvider).editable) {
+        unified == ref.read(channelSectionsProvider).editable) {
       return;
     }
-    if (picked == '+reload') {
+    if (!unified && picked == '+reload') {
       ref.invalidate(meGroupsProvider);
       return;
     }
@@ -70,8 +80,13 @@ useMeWorkspace(
     try {
       sync.check();
       final project = picked.isEmpty ? null : picked;
+      if (unified && project == current && !pending) return;
       if (channelId == null) {
         onSelected?.call(project);
+      } else if (unified) {
+        await ref
+            .read(channelSectionsProvider.notifier)
+            .fileSoloChat(channelId, project, current);
       } else {
         await sync.update(
           mayFile: () => ref.read(channelSectionsProvider).editable,
@@ -100,13 +115,18 @@ useMeWorkspace(
 
   final available =
       enabled &&
-      !unified &&
       !locked &&
       !busy.value &&
-      (groups != null || groupState?.hasError == true);
+      (unified || groups != null || groupState?.hasError == true);
   return (
     busy: busy.value,
-    name: current == null ? 'No workspace' : name ?? 'Unavailable workspace',
+    name:
+        error ??
+        (pending
+            ? 'Workspace change pending'
+            : current == null
+            ? 'No workspace'
+            : name ?? 'Unavailable workspace'),
     openPicker: !available
         ? null
         : ({MeSettingsPresenter? present}) async {
@@ -123,16 +143,15 @@ useMeWorkspace(
                             : null,
                         onTap: () => onSelected(''),
                       ),
-                      for (final group
-                          in groups?.groups ?? <Map<String, dynamic>>[])
+                      for (final group in choices)
                         AppListRow(
-                          title: group['name'] as String,
-                          trailing: current == group['id']
+                          title: group.name,
+                          trailing: current == group.id
                               ? const Icon(BuzzIcons.check)
                               : null,
-                          onTap: () => onSelected(group['id'] as String),
+                          onTap: () => onSelected(group.id),
                         ),
-                      if (groupState?.hasError == true)
+                      if (!unified && groupState?.hasError == true)
                         AppListRow(
                           title: 'Reload workspaces',
                           onTap: () => onSelected('+reload'),
@@ -165,13 +184,13 @@ useMeWorkspace(
           checked: current == null,
           child: const Text('No Workspace'),
         ),
-        for (final group in groups?.groups ?? <Map<String, dynamic>>[])
+        for (final group in choices)
           CheckedPopupMenuItem(
-            value: group['id'] as String,
-            checked: current == group['id'],
-            child: Text(group['name'] as String),
+            value: group.id,
+            checked: current == group.id,
+            child: Text(group.name),
           ),
-        if (groupState?.hasError == true)
+        if (!unified && groupState?.hasError == true)
           const PopupMenuItem(
             value: '+reload',
             child: Text('Reload workspaces'),
@@ -190,13 +209,13 @@ useMeWorkspace(
                 selected: current == null,
                 onPressed: () => choose(''),
               ),
-              for (final group in groups?.groups ?? <Map<String, dynamic>>[])
+              for (final group in choices)
                 IosNavigationAction(
-                  label: group['name'] as String,
-                  selected: current == group['id'],
-                  onPressed: () => choose(group['id'] as String),
+                  label: group.name,
+                  selected: current == group.id,
+                  onPressed: () => choose(group.id),
                 ),
-              if (groupState?.hasError == true)
+              if (!unified && groupState?.hasError == true)
                 IosNavigationAction(
                   label: 'Reload workspaces',
                   onPressed: () => choose('+reload'),
