@@ -5474,7 +5474,7 @@ mod postgres_tests {
                 .expect("lock snapshot");
         assert_eq!(
             snapshot.tx.scope(),
-            &crate::Scope::Channel(community, channel.id),
+            crate::WriteScope::Channel(community, channel.id),
             "the snapshot transaction records the locked channel"
         );
         let error = snapshot
