@@ -59,7 +59,7 @@ pub enum Room {
 
 /// Track sources a seat may publish.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Structural)]
-pub enum Sources { None, Mic, MicCameraScreen }
+pub enum Sources { None, Mic }
 
 /// The grants that vary by seat. Every token also sets `roomJoin = true` and
 /// `canPublishData = canUpdateOwnMetadata = false`, and names exactly the
@@ -90,7 +90,7 @@ pub open spec fn table(p: Party, r: Room) -> Option<Grant> {
             Room::Main { .. } => Some(if is_agent(p) {
                 Grant { publish: Sources::Mic, subscribe: false }
             } else {
-                Grant { publish: Sources::MicCameraScreen, subscribe: true }
+                Grant { publish: Sources::Mic, subscribe: true }
             }),
             Room::Side { agent: a, .. } =>
                 if !a.authorized || !is_agent(a) || a.community != community_of(r) {
@@ -168,7 +168,7 @@ pub fn decide(p: &Party, r: &Room) -> (out: Option<Grant>)
             Some(if agent {
                 Grant { publish: Sources::Mic, subscribe: false }
             } else {
-                Grant { publish: Sources::MicCameraScreen, subscribe: true }
+                Grant { publish: Sources::Mic, subscribe: true }
             })
         }
         Room::Side { community, agent: a, .. } => {

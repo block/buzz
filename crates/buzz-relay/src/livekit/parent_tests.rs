@@ -105,11 +105,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         permission: Some(ParticipantPermission {
             can_publish: true,
             can_subscribe: true,
-            can_publish_sources: vec![
-                TrackSource::Microphone as i32,
-                TrackSource::Camera as i32,
-                TrackSource::ScreenShare as i32,
-            ],
+            can_publish_sources: vec![TrackSource::Microphone as i32],
             ..Default::default()
         }),
         ..Default::default()

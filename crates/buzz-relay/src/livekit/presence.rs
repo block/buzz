@@ -66,11 +66,6 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
     let expected = match grant.publish {
         Sources::None => vec![],
         Sources::Mic => vec![TrackSource::Microphone as i32],
-        Sources::MicCameraScreen => vec![
-            TrackSource::Microphone as i32,
-            TrackSource::Camera as i32,
-            TrackSource::ScreenShare as i32,
-        ],
     };
     (!p.can_publish || (!p.can_publish_sources.is_empty() && grant.publish != Sources::None))
         && (!p.can_subscribe || grant.subscribe)
@@ -277,7 +272,7 @@ mod tests {
             grant
         ));
         assert!(!permissions_match(None, grant));
-        // SCREEN_SHARE_AUDIO is a separate wire source, not screen_share.
+        // SCREEN_SHARE_AUDIO is a separate wire source, not the microphone.
         assert!(!permissions_match(
             Some(&ParticipantPermission {
                 can_publish: true,
@@ -285,7 +280,7 @@ mod tests {
                 ..Default::default()
             }),
             Grant {
-                publish: Sources::MicCameraScreen,
+                publish: Sources::Mic,
                 subscribe: true
             }
         ));

@@ -189,11 +189,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         permission: Some(ParticipantPermission {
             can_publish: true,
             can_subscribe: true,
-            can_publish_sources: vec![
-                TrackSource::Microphone as i32,
-                TrackSource::Camera as i32,
-                TrackSource::ScreenShare as i32,
-            ],
+            can_publish_sources: vec![TrackSource::Microphone as i32],
             ..Default::default()
         }),
         ..Default::default()

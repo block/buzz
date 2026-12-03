@@ -107,14 +107,7 @@ fn other() -> Party {
 /// main authority, and denies the owner's side seat. Then the agent leaves.
 fn good() -> Vec<HuddleStep> {
     vec![
-        mint(
-            1,
-            main_room(C),
-            owner(),
-            None,
-            Sources::MicCameraScreen,
-            true,
-        ),
+        mint(1, main_room(C), owner(), None, Sources::Mic, true),
         mint(2, main_room(C), agent(), None, Sources::Mic, false),
         mint(3, side_room(), agent(), Some(agent()), Sources::None, true),
         mint(4, side_room(), owner(), Some(agent()), Sources::Mic, false),
@@ -272,7 +265,7 @@ fn renew() -> HuddleAction {
         room: main_room(C),
         identity: id(&owner()),
         seats: vec![
-            seat(main_room(C), None, wire(&[CAMERA, MIC, 3], true)),
+            seat(main_room(C), None, wire(&[MIC], true)),
             seat(side_room(), Some(agent()), wire(&[MIC], false)),
         ],
     }
@@ -949,10 +942,10 @@ fn a_failed_removal_is_owed_again_by_the_next_pass() {
 #[test]
 fn every_privilege_outside_the_table_is_uncovered() {
     let grant = Grant {
-        publish: Sources::MicCameraScreen,
+        publish: Sources::Mic,
         subscribe: true,
     };
-    let base = wire(&[MIC, CAMERA, 3], true);
+    let base = wire(&[MIC], true);
     assert!(covers(grant, &base));
     let flags: [fn(&mut Wire); 7] = [
         |w| w.can_publish_data = true,
@@ -968,8 +961,8 @@ fn every_privilege_outside_the_table_is_uncovered() {
         set(&mut w);
         assert!(!covers(grant, &w), "flag {i}");
     }
-    // Unknown and screen-share-audio sources are never in the table.
-    for source in [0, 4, 99] {
+    // Camera, screen share, unknown and screen-share-audio are never in the table.
+    for source in [0, CAMERA, 3, 4, 99] {
         let mut w = base.clone();
         w.can_publish_sources.push(source);
         assert!(!covers(grant, &w), "source {source}");

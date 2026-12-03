@@ -256,9 +256,6 @@ fn mint(
     let sources = match grant.publish {
         Sources::None => vec![],
         Sources::Mic => vec!["microphone".into()],
-        Sources::MicCameraScreen => {
-            vec!["microphone".into(), "camera".into(), "screen_share".into()]
-        }
     };
     let claims = Claims {
         iss: &config.api_key,
@@ -419,13 +416,7 @@ mod tests {
         };
         let now = chrono::Utc::now().timestamp() as u64;
         for (party, room, publish, subscribe, sources) in [
-            (
-                &human,
-                &main,
-                true,
-                true,
-                vec!["microphone", "camera", "screen_share"],
-            ),
+            (&human, &main, true, true, vec!["microphone"]),
             (&agent, &main, true, false, vec!["microphone"]),
             (&human, &side, true, false, vec!["microphone"]),
             (&agent, &side, false, true, vec![]),

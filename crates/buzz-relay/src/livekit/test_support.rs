@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+type Rooms = (String, HashMap<String, Vec<ParticipantInfo>>);
 pub(super) struct Mock {
     pub rooms: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
     pub removed: Arc<Mutex<Vec<(String, String)>>>,
@@ -17,6 +18,11 @@ pub(super) struct Mock {
     pub fail_rooms: Arc<std::sync::atomic::AtomicBool>,
     pub fail_probes: Arc<std::sync::atomic::AtomicBool>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
+    /// One-shot listings, served before `rooms`: a room read before a change.
+    pub stale_lists: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
+    /// One-shot: after a current (not stale) listing of this room, replace
+    /// every room with these, as a renewal landing right after that read.
+    pub change_after_list: Arc<Mutex<Option<Rooms>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
     pub server: tokio::task::JoinHandle<()>,
@@ -50,6 +56,10 @@ impl Mock {
         let fail_updates = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let fail_lists = Arc::new(Mutex::new(HashSet::<String>::new()));
         let list_failures = fail_lists.clone();
+        let stale_lists = Arc::new(Mutex::new(HashMap::<String, Vec<ParticipantInfo>>::new()));
+        let stale = stale_lists.clone();
+        let change_after_list = Arc::new(Mutex::new(None::<Rooms>));
+        let change = change_after_list.clone();
         let fail_rooms = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let room_failure = fail_rooms.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
@@ -63,6 +73,8 @@ impl Mock {
         let updated_rooms = rooms.clone();
         let listed = rooms.clone();
         let participants = rooms.clone();
+        let got = rooms.clone();
+        let got_failures = fail_lists.clone();
         let removals = removed.clone();
         let server = tokio::spawn(async move {
             axum::serve(
@@ -98,13 +110,18 @@ impl Mock {
                         post(move |body: axum::body::Bytes| {
                             let req =
                                 livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
-                            let fail = list_failures.lock().unwrap().contains(&req.room);
-                            let participants = participants
-                                .lock()
-                                .unwrap()
-                                .get(&req.room)
-                                .cloned()
-                                .unwrap_or_default();
+                            let old = stale.lock().unwrap().remove(&req.room);
+                            let fail =
+                                old.is_none() && list_failures.lock().unwrap().contains(&req.room);
+                            let participants = old.unwrap_or_else(|| {
+                                let mut rooms = participants.lock().unwrap();
+                                let listed = rooms.get(&req.room).cloned().unwrap_or_default();
+                                let mut change = change.lock().unwrap();
+                                if change.as_ref().is_some_and(|(room, _)| *room == req.room) {
+                                    *rooms = change.take().unwrap().1;
+                                }
+                                listed
+                            });
                             async move {
                                 if fail {
                                     (
@@ -116,6 +133,35 @@ impl Mock {
                                     livekit_protocol::ListParticipantsResponse { participants }
                                         .encode_to_vec()
                                         .into_response()
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/GetParticipant",
+                        post(move |body: axum::body::Bytes| {
+                            let req =
+                                livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
+                            let fail = got_failures.lock().unwrap().contains(&req.room);
+                            let found = got
+                                .lock()
+                                .unwrap()
+                                .get(&req.room)
+                                .and_then(|p| p.iter().find(|p| p.identity == req.identity))
+                                .cloned();
+                            async move {
+                                match (fail, found) {
+                                    (false, Some(info)) => info.encode_to_vec().into_response(),
+                                    (true, _) => (
+                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        r#"{"code":"unavailable","msg":"injected"}"#,
+                                    )
+                                        .into_response(),
+                                    (false, None) => (
+                                        axum::http::StatusCode::NOT_FOUND,
+                                        r#"{"code":"not_found","msg":"participant does not exist"}"#,
+                                    )
+                                        .into_response(),
                                 }
                             }
                         }),
@@ -223,6 +269,8 @@ impl Mock {
             fail_updates,
             fail_removals,
             fail_lists,
+            stale_lists,
+            change_after_list,
             fail_rooms,
             fail_probes,
             server,

@@ -82,8 +82,6 @@ pub enum Sources {
     None,
     /// Microphone only.
     Mic,
-    /// Microphone, camera and screen share.
-    MicCameraScreen,
 }
 
 /// The grants a token carries beyond the fixed ones.
@@ -348,7 +346,7 @@ pub fn table(d: &Decision, room_community: Uuid, side: bool) -> Option<Grant> {
                 subscribe: false,
             },
             None => Grant {
-                publish: Sources::MicCameraScreen,
+                publish: Sources::Mic,
                 subscribe: true,
             },
         });
@@ -376,13 +374,11 @@ fn ours(prefix: &str, room: &str) -> bool {
         .is_some_and(|r| r.starts_with(':'))
 }
 
-/// `TrackSource` values (livekit_models.proto): camera 1, microphone 2,
-/// screen share 3.
+/// `TrackSource` values (livekit_models.proto): microphone 2.
 fn sources(publish: Sources) -> &'static [i32] {
     match publish {
         Sources::None => &[],
         Sources::Mic => &[2],
-        Sources::MicCameraScreen => &[1, 2, 3],
     }
 }
 

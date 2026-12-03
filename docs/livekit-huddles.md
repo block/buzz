@@ -57,7 +57,7 @@ Every token sets every grant explicitly. Anything not listed is false.
 
 | Seat | roomJoin | canPublish (sources) | canSubscribe | canPublishData | canUpdateOwnMetadata |
 |---|---|---|---|---|---|
-| Human, main room | true | microphone, camera, screen_share | true | false | false |
+| Human, main room | true | microphone | true | false | false |
 | Agent, main room | true | microphone | **false** | false | false |
 | Agent, its side room | true | none | true | false | false |
 | Agent's owner, side room | true | microphone | **false** | false | false |
@@ -204,7 +204,7 @@ admission of the same key cannot stand in for either.
 
 ```
 decide(p, Main{c})          = p.authorized ∧ p.community = c
-                              → { publish: mic (+camera, screen if human), subscribe: ¬agent }
+                              → { publish: mic, subscribe: ¬agent }
 decide(p, Side{c, agent a}) = p.authorized ∧ a.authorized ∧ a.agent ∧ p.community = a.community = c
                               ∧ ( p = a             → { publish: none, subscribe: true }
                                 | p.key = a.owner ∧ ¬p.agent → { publish: mic, subscribe: false } )
@@ -299,14 +299,14 @@ pod holds the periodic sweep lease.
 
 Webhooks are verified with the LiveKit API secret, and a forged, duplicated,
 late or reordered webhook changes nothing: it only makes the relay look. Huddle
-lifecycle events (`48101` joined, `48102` left, `48103` ended) are signed by
+lifecycle events (`48101` joined, `48102` left) are signed by
 the relay from verified webhooks of *valid* participants. A joined event needs
-current exact participant and room SIDs. Left/end events reference a previously
-persisted relay-signed valid join and check that the participant/room is absent.
+current exact participant and room SIDs. A left event references a previously
+persisted relay-signed valid join and checks that the participant is absent.
 The webhook ID and timestamp make retries persist the same event ID; delivery
-may repeat that ID after a publish failure. Room-finished notifications emit an
-advisory ended event but do not archive the channel: a presence read cannot
-fence a concurrent room recreation. Liveness (`48104`)
+may repeat that ID after a publish failure. Room-finished notifications publish
+nothing: a presence read cannot fence a concurrent room recreation, and clients
+treat `48103` as a terminal end, so it comes only from an explicit Buzz end. Liveness (`48104`)
 comes from `ListParticipants` after the existing authorized parent/session lookup.
 It reports only a currently valid main participant, uses the LiveKit room SID
 as `generation`, and returns unavailable on RoomService errors rather than

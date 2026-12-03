@@ -448,10 +448,7 @@ async fn relay_mints_only_the_contract_grant_to_members() {
         deadline.min(c["nbf"].as_i64().unwrap() + 600)
     );
     assert_eq!(c["attributes"]["buzz.deadline"], deadline.to_string());
-    assert_eq!(
-        c["video"]["canPublishSources"],
-        json!(["microphone", "camera", "screen_share"])
-    );
+    assert_eq!(c["video"]["canPublishSources"], json!(["microphone"]));
     assert_eq!(c["video"]["canSubscribe"], true);
 }
 
