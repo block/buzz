@@ -289,3 +289,27 @@ NIP-FI defines no public identity projection. Adapter responses are private logi
 
 - Discovery of which relays require enterprise identity and which adapter serves them.
 - The upstream identity protocol between the adapter and its identity provider.
+
+## Optional operator account deletion
+
+A relay operator can configure two adapter endpoints for an approved account deletion.
+Both accept authenticated POST requests from the authorized operator workload.
+Adapters MUST restrict these routes to that workload and validate the target in
+the configured identity domain. Clients and ordinary user sessions have no authority
+to invoke them. The operator configures authenticated transport separately.
+
+Both requests contain a `request_id` (the deletion UUID) and `pubkey` (the
+human's lowercase hex public key). On success, return HTTP 200 and echo both
+fields. The request ID correlates the operation with an approved deletion.
+It does not by itself guarantee deduplication.
+
+| Route | When called | Additional success fields |
+| --- | --- | --- |
+| `/v1/identity/block-access` | Before local cleanup. Block new access and revoke existing sessions and agent authorizations for the target. | `identity_blocked: true`, `identity_revoked: true`, and an RFC 3339 `revoked_at` |
+| `/v1/identity/delete-account` | After local cleanup is verified. Remove the target's upstream login and adapter account. | `account_deleted: true` once both are gone |
+
+A block receipt confirms the adapter's actions. Communities that admit users
+without federated identity can still accept the key during cleanup or afterward.
+A timeout, partial deletion, or response that fails to confirm the requested
+operation requires inspection before another attempt. A deployment without
+an identity provider can skip both operations and complete local cleanup.

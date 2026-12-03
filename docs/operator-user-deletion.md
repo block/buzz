@@ -204,7 +204,7 @@ jq '{status, execution, stages: [.stage_history[] | {stage, target_community_id,
 echo "Deletion exit code: $delete_rc"
 ```
 
-When `delete_builderlab` reports `awaiting_verified_buzz_cleanup`, check the saved Buzz cleanup results for this request. Once verified, run `run_approved_deletion --cleanup-verified` and inspect again. This deletes the external login first and then the BuilderLab account.
+When `delete_account` reports `awaiting_verified_buzz_cleanup`, check the saved Buzz cleanup results for this request. Once verified, run `run_approved_deletion --cleanup-verified` and inspect again. The configured provider confirms deletion of the login and account in one response. With no provider configured, the worker records a skip and continues local deletion.
 
 Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `wait_for_completion` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat `run_approved_deletion` and the **inspect** command for the same `DELETE_ID` and report path. For a stage limit or failure, inspect the current stage and retry time as in step 2. Keep the same deletion request and report when resuming. If its row file is incomplete or lost, keep any evidence you have, set `DELETE_REPORT` to a fresh filename and record the gap in the case. The new file covers subsequent work only.
 

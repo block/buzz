@@ -27,9 +27,8 @@ impl Fixture {
             db: Db::from_pool(self.pool.clone()),
             identity: Some(
                 crate::user::gate::IdentityGateConfig::new(
-                    &format!("{}/block-user-auth-login", self.identity_base),
-                    &format!("{}/delete-user-auth-login", self.identity_base),
-                    &format!("{}/delete-builderlab-account", self.identity_base),
+                    &format!("{}/block-access", self.identity_base),
+                    &format!("{}/delete-account", self.identity_base),
                     Duration::from_secs(5),
                 )
                 .unwrap(),
@@ -156,13 +155,12 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
                     let body: serde_json::Value = serde_json::from_str(&request[headers_end..]).unwrap();
                     let mut reply = serde_json::json!({"request_id":body["request_id"], "pubkey":body["pubkey"]});
                     match request.split_whitespace().nth(1).unwrap() {
-                        "/v1/identity/block-user-auth-login" => {
+                        "/v1/identity/block-access" => {
                             reply["identity_blocked"] = true.into();
                             reply["identity_revoked"] = true.into();
                             reply["revoked_at"] = "2026-11-18T23:00:00Z".into();
                         }
-                        "/v1/identity/delete-user-auth-login" => reply["auth0_deleted"] = true.into(),
-                        "/v1/identity/delete-builderlab-account" => reply["account_deleted"] = true.into(),
+                        "/v1/identity/delete-account" => reply["account_deleted"] = true.into(),
                         path => panic!("unexpected identity route {path}"),
                     }
                     let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.to_string().len());

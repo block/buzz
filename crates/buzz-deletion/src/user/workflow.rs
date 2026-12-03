@@ -80,7 +80,7 @@ const RULES: &[Rule] = &[
         decide: |_| Ok(Decision::CommunityComplete),
     },
     Rule {
-        name: "delete_builderlab",
+        name: "delete_account",
         community_scope: false,
         allowed: &[Decision::Stage("wait_for_completion")],
         decide: |_| Ok(Decision::Stage("wait_for_completion")),
@@ -110,10 +110,17 @@ fn after_purge_content(result: &Value) -> Result<Decision> {
     Err(invalid("missing content cleanup completion record"))
 }
 
+// Keep histories written by the earlier worker replayable.
+pub(super) fn is_final_account_stage(name: &str) -> bool {
+    matches!(name, "delete_account" | "delete_builderlab")
+}
+
 pub(super) fn rule(name: &str) -> Result<&'static Rule> {
     RULES
         .iter()
-        .find(|rule| rule.name == name)
+        .find(|rule| {
+            rule.name == name || (rule.name == "delete_account" && is_final_account_stage(name))
+        })
         .ok_or_else(|| invalid("unknown workflow stage"))
 }
 
@@ -133,14 +140,14 @@ pub(super) fn decision(stage: &EntityStage) -> Result<Decision> {
             }
         }
     }
-    if stage.stage == "delete_builderlab" {
+    if is_final_account_stage(&stage.stage) {
         let target = stage.metadata_json["inputs"]["target"]
             .as_str()
             .ok_or_else(|| invalid("missing finalization target"))?;
         let confirmed = if target.starts_with("read-only:") {
             result["execution_mode"] == "read-only" && result["skipped"] == true
         } else {
-            super::delete_builderlab::confirmed(result, stage.request_id, target)
+            super::delete_account::confirmed(result, stage.request_id, target)
         };
         if !confirmed {
             return Err(invalid("invalid saved finalization result"));
@@ -187,6 +194,7 @@ impl Progress {
                 row.stage == INITIAL_STAGE
                     && row.metadata_json.get("result").is_some_and(|result| {
                         result.get("identity_receipt").is_none()
+                            && *result != super::gate::skipped()
                             && !(request.is_user_preview() && result["skipped"] == true)
                     })
             }),
@@ -219,7 +227,7 @@ impl Progress {
             let step = expected
                 .take()
                 .ok_or_else(|| invalid("stage exists after terminal outcome"))?;
-            if row.stage != step.name
+            if rule(&row.stage)?.name != step.name
                 || row.target_community_id != step.community
                 || rule(&row.stage)?.community_scope != row.target_community_id.is_some()
                 || row.metadata_json["inputs"]
@@ -309,7 +317,7 @@ impl Progress {
                         name: if self.legacy_cleanup {
                             "global_cleanup"
                         } else {
-                            "delete_builderlab"
+                            "delete_account"
                         },
                         community: None,
                     })),

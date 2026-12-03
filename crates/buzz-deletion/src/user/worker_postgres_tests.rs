@@ -253,7 +253,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
         done.stage_history.last().unwrap().stage,
         "wait_for_completion"
     );
-    for name in ["gate_user", "delete_builderlab"] {
+    for name in ["gate_user", "delete_account"] {
         let skipped = done
             .stage_history
             .iter()
@@ -432,4 +432,44 @@ async fn an_unapproved_preview_waits_on_a_quiescing_community() {
         current.metadata_json["waiting"]["community_state"],
         "quiescing"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn no_provider_records_both_skips_and_completes_local_deletion() {
+    let f = media_fixture::fixture().await;
+    // Model a former member with retained media. Live membership writes need a relay signer.
+    sqlx::query("DELETE FROM relay_members WHERE pubkey = $1")
+        .bind(f.store.get(f.id).await.unwrap().target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut options = f.options();
+    options.identity = None;
+    options.cleanup_verified = false;
+    assert_eq!(
+        run(&f.store, f.id, "local", &options, &cancel)
+            .await
+            .unwrap(),
+        3
+    );
+    options.cleanup_verified = true;
+    assert_eq!(
+        run(&f.store, f.id, "finish", &options, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    let saved = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(saved.request.status, "completed");
+    for name in ["gate_user", "delete_account"] {
+        let stage = saved
+            .stage_history
+            .iter()
+            .find(|row| row.stage == name)
+            .unwrap();
+        assert_eq!(stage.metadata_json["result"], crate::user::gate::skipped());
+    }
+    assert_eq!(f.uploader_count().await, 0);
 }

@@ -211,10 +211,9 @@ New requests run `gate_user`, `wait_for_draining`, then `purge_media` across com
 For each participant the order is `purge_content`, `purge_account`, then
 `purge_profile`. For an owner it is `delete_owned_community`. The worker picks
 the next uncovered community from the frozen inventory. After the last one it
-reaches `delete_builderlab`. After independently verifying the Buzz cleanup for
-this request, rerun with `--delete --cleanup-verified`. The worker first deletes
-the login, saves the matching receipt, and then deletes the account. Both
-receipts advance the request to `wait_for_completion`. Read-only mode records a
+reaches `delete_account`. After independently verifying the Buzz cleanup for
+this request, rerun with `--delete --cleanup-verified`. The worker asks the provider to finish account deletion. A matching
+receipt advances the request to `wait_for_completion`. Read-only mode records a
 successful skip at both identity stages and advances without contacting the provider. In read-only mode the profile stage
 records outstanding prerequisites it observes while previous stages leave rows in place.
 
@@ -293,28 +292,27 @@ INVENTORY_DIGEST=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.inventory_digest')
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete
 ```
 
-Configure the three POST endpoints on the same origin and route prefix.
+Configure both POST endpoints on the same origin and route prefix. Omit both for local-only deletion.
 
 | Setting | Required path suffix |
 | --- | --- |
-| `BUZZ_USER_DELETION_IDENTITY_BLOCK_URL` | `/v1/identity/block-user-auth-login` |
-| `BUZZ_USER_DELETION_IDENTITY_DELETE_LOGIN_URL` | `/v1/identity/delete-user-auth-login` |
-| `BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL` | `/v1/identity/delete-builderlab-account` |
+| `BUZZ_USER_DELETION_IDENTITY_BLOCK_URL` | `/v1/identity/block-access` |
+| `BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL` | `/v1/identity/delete-account` |
 
 The HTTP deadline defaults to 30 seconds. Set `BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS`
 to a value from 1 to 120 to override it. The worker uses its workload identity. In a
 relay pod it uses the relay service account. Configure mutual TLS and permit that
-identity to POST to the three routes. The client accepts HTTPS, mesh HTTP to a
+identity to POST to both routes. The client accepts HTTPS, mesh HTTP to a
 cluster Service, and HTTP to numeric loopback. It disables redirects, proxies
 and automatic retries.
 
 Each call sends the request ID and the saved target key. The block response
 must match both and confirm that the login was blocked and access revoked.
-Each deletion also sends `cleanup_verified: true` and requires its own matching
-HTTP 200 confirmation. If the provider acted but its response was lost, the
-worker preserves an inspection marker and stops. Check the provider's record
-for the saved request before recovery. A saved login-deletion receipt lets
-the worker resume at account deletion.
+The final response must match the request ID and key and confirm account deletion.
+The operator's cleanup verification stays local to Buzz. If a call has an uncertain
+outcome, the worker saves an inspection marker and stops. Check the original
+account before taking further action. A partially completed deletion started
+by the older three-call worker also requires inspection.
 
 Approval creates no stages. The first delete step saves the verified block receipt
 for `gate_user` and advances to `wait_for_draining`. The second step checks
@@ -326,8 +324,9 @@ worker advances to `purge_media`. Requests that already committed the older
 transition to media resume from their saved position.
 
 The routing requires saved gate success before media, and saved media success
-before community cleanup. When a stage fails, fix its reported error and rerun
-the same request after its retry deadline. Reuse the same report path to append the next attempt.
+before community cleanup. For a stage with a scheduled retry, fix its reported error and rerun
+the same request after its retry deadline. An uncertain identity-provider outcome
+requires inspection of the original account and stays paused. Reuse the same report path to append the next attempt.
 
 ```bash
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids rows.ndjson

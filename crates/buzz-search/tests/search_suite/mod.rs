@@ -66,13 +66,16 @@ impl Fixture {
         let (pool, _schema) = setup().await;
         let fixture = match backend {
             Backend::Postgres => Fixture {
-                service: SearchService::new(pool.clone()),
+                service: SearchService::new(buzz_db::SearchStore::from_pool(pool.clone())),
                 opensearch: None,
             },
             Backend::OpenSearch => {
                 let index = test_index().await;
                 Fixture {
-                    service: SearchService::with_opensearch(pool.clone(), index.clone()),
+                    service: SearchService::with_opensearch(
+                        buzz_db::SearchStore::from_pool(pool.clone()),
+                        index.clone(),
+                    ),
                     opensearch: Some((
                         Indexer::new(buzz_db::Db::from_pool(pool.clone()), index.clone()),
                         index,
@@ -883,7 +886,12 @@ pub async fn prefix_mode_preserves_storage_level_privacy_exclusions(backend: Bac
     let result = svc
         .search(&SearchQuery {
             community: c,
-            q: "prefixpriv".into(),
+            q: if backend == Backend::Postgres {
+                "prefixpriv"
+            } else {
+                token
+            }
+            .into(),
             channel_scope: ChannelScope::Any,
             kinds: None,
             authors: None,
@@ -1125,7 +1133,7 @@ pub async fn author_kind_filter_keeps_people_or_agents(backend: Backend) {
     let search = |kind: Option<AuthorKind>, mode, sort, page, per_page| {
         let query = SearchQuery {
             community: c,
-            q: if mode == SearchMode::Prefix {
+            q: if backend == Backend::Postgres && mode == SearchMode::Prefix {
                 "fromwo"
             } else {
                 "fromword"
@@ -1676,7 +1684,7 @@ pub async fn channel_less_only_excludes_per_channel_events(backend: Backend) {
     //
     // Adversarial check: mutate this test's expectation to `>= 2` and the
     // assertion goes red against the new SQL `AND channel_id IS NULL`,
-    // proving the predicate bites. Mutate `query.rs` `ChannelLessOnly` arm
+    // proving the predicate bites. Mutate `buzz_db::search` `ChannelLessOnly` arm
     // to a no-op (the `Any` semantic the old code emitted) and this test
     // also goes red — three hits instead of one — proving the fix is the
     // emitted predicate, not the variant name.

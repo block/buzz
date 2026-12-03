@@ -235,9 +235,9 @@ pub async fn run(command: Command) -> Result<i32> {
                     saved
                         .stage_history
                         .iter()
-                        .any(|row| row.stage == "delete_builderlab"
+                        .any(|row| workflow::is_final_account_stage(&row.stage)
                             && (row.is_current || row.status == "completed")),
-                    "verify cleanup after the request reaches delete_builderlab"
+                    "verify cleanup after the request reaches delete_account"
                 );
             }
             let result = async {
@@ -246,7 +246,7 @@ pub async fn run(command: Command) -> Result<i32> {
                     id,
                     &executor_id.unwrap_or_else(crate::default_executor_id),
                     &worker::RunOptions {
-                        db: buzz_db::Db::from_pool(db.pool().clone()),
+                        db: db.clone(),
                         identity: if delete {
                             gate::IdentityGateConfig::from_env()?
                         } else {
@@ -284,7 +284,7 @@ pub async fn run(command: Command) -> Result<i32> {
 
 mod account_batches;
 mod content_batches;
-mod delete_builderlab;
+mod delete_account;
 mod gate;
 mod handlers;
 /// Direct upload-only media cleanup and its workflow handler.

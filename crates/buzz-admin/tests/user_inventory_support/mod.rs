@@ -11,9 +11,8 @@ async fn workflow_output(url: &str, args: &[&str]) -> Output {
 async fn workflow_output_with_identity(url: &str, args: &[&str], base: Option<&str>) -> Output {
     let mut command = Command::new(super::admin_binary());
     for (name, route) in [
-        ("BLOCK", "block-user-auth-login"),
-        ("DELETE_LOGIN", "delete-user-auth-login"),
-        ("DELETE_ACCOUNT", "delete-builderlab-account"),
+        ("BLOCK", "block-access"),
+        ("DELETE_ACCOUNT", "delete-account"),
     ] {
         let key = format!("BUZZ_USER_DELETION_IDENTITY_{name}_URL");
         command.env_remove(&key);
@@ -153,12 +152,28 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
     let signer = nostr::Keys::generate().public_key().to_hex();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1/identity", listener.local_addr().unwrap());
-    let route = axum::Router::new().route("/v1/identity/block-user-auth-login",
+    let route = axum::Router::new().route("/v1/identity/block-access",
         axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
             axum::Json(serde_json::json!({"request_id":body["request_id"], "pubkey":body["pubkey"],
                 "identity_blocked":true, "identity_revoked":true,"revoked_at":"2026-11-18T23:00:00Z"}))
         }));
     let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let early = workflow_output_with_identity(
+        url,
+        &[
+            "run",
+            id,
+            "--delete",
+            "--cleanup-verified",
+            "--relay-pubkey",
+            &signer,
+        ],
+        Some(&base),
+    )
+    .await;
+    assert!(!early.status.success());
+    assert!(String::from_utf8_lossy(&early.stderr).contains("verify cleanup after"));
+    assert_eq!(workflow_cli(url, &["inspect", id], true).await, approved);
     let output = workflow_output_with_identity(
         url,
         &[

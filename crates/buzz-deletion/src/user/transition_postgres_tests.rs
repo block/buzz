@@ -408,10 +408,9 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
                     if row.stage == "gate_user" {
                         serde_json::json!({"identity_receipt":{"request_id":request.id,"pubkey":request.target,
                             "identity_revoked":true,"identity_blocked":true,"revoked_at":"2026-11-18T23:00:00Z"}})
-                    } else if row.stage == "delete_builderlab" {
+                    } else if row.stage == "delete_account" {
                         serde_json::json!({
-                            "login_receipt":{"request_id":request.id,"pubkey":request.target,"auth0_deleted":true},
-                            "account_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}
+                            "deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}
                         })
                     } else if row.stage == "wait_for_draining" {
                         serde_json::json!({"drained":true})
@@ -573,15 +572,6 @@ async fn legacy_skipped_gate_resumes_community_cleanup_without_deleting_identity
         options: &options,
         report: None,
     };
-    assert!(
-        super::super::handlers::dispatch(&store, &lease, &gate, &options)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        store.inspect(request.id).await.unwrap().stage_history[0].status,
-        "pending"
-    );
     // Replay a successful placeholder gate journaled by the previous release.
     store.start_stage(&lease, gate.id).await.unwrap();
     store

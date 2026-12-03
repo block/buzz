@@ -10,7 +10,7 @@ description = "Durable whole-community deletion engine for Buzz"
 [dependencies]
 anyhow = { workspace = true }
 thiserror = { workspace = true }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-db = { workspace = true }
 buzz-media = { workspace = true }
 buzz-pubsub = { workspace = true }
@@ -23,7 +23,6 @@ redis = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -35,4 +34,8 @@ fs2 = "0.4"
 libc = "0.2"
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+sqlx = { workspace = true }
 url = { workspace = true }

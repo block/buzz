@@ -220,7 +220,12 @@ class _MessageImageStack extends HookConsumerWidget {
           }
 
           final radius = BorderRadius.circular(Radii.container + Grid.xxs);
-          Widget card(int i, Matrix4 transform, double shadow) {
+          Widget card(
+            int i,
+            Matrix4 transform,
+            double shadow, {
+            Offset? offset,
+          }) {
             final item = items[i];
             Widget photo = item.isVideo && item.posterUrl == null
                 ? ColoredBox(color: context.colors.surfaceContainerHigh)
@@ -265,14 +270,25 @@ class _MessageImageStack extends HookConsumerWidget {
                 ],
               );
             }
+            final darkSingle =
+                items.length == 1 &&
+                context.colors.brightness == Brightness.dark;
             return _StackPhotoCard(
               key: ValueKey('stack-card:$i'),
               transform: transform,
-              mirrored: mirrored,
+              offset:
+                  offset ??
+                  Offset(
+                    mirrored ? -(Grid.xs + Grid.twelve) : Grid.xs + Grid.twelve,
+                    -Grid.half,
+                  ),
               width: cardWidth,
               height: cardHeight,
               radius: radius,
-              shadow: shadow,
+              frameColor: darkSingle
+                  ? context.colors.surfaceContainer
+                  : context.colors.surface,
+              shadow: darkSingle ? 0 : shadow,
               child: RepaintBoundary(
                 key: sourceKeys[i],
                 child: item.isVideo
@@ -283,8 +299,10 @@ class _MessageImageStack extends HookConsumerWidget {
           }
 
           if (items.length == 1) {
-            // Mirror the second sent card's resting angle for received photos.
-            final angle = .08 + math.pi / 180;
+            const tilts = [1.0, 3.0, 5.58];
+            final degrees = tilts[items.single.url.hashCode % tilts.length];
+            final angle = degrees * math.pi / 180;
+            final extent = cardWidth * (math.cos(angle) + math.sin(angle));
             final alignment = mirrored
                 ? Alignment.centerRight
                 : Alignment.centerLeft;
@@ -310,18 +328,22 @@ class _MessageImageStack extends HookConsumerWidget {
                       onMore: onMore,
                     ),
                     child: SizedBox(
-                      width: math.min(
-                        width,
-                        cardWidth + 2 * (Grid.xs + Grid.twelve),
-                      ),
-                      height: cardHeight + 2 * Grid.xs + Grid.half,
-                      child: Align(
+                      width: extent,
+                      height: extent + Grid.xxs,
+                      child: Stack(
+                        clipBehavior: Clip.none,
                         alignment: alignment,
-                        child: card(
-                          0,
-                          Matrix4.rotationZ(mirrored ? angle : -angle),
-                          1,
-                        ),
+                        children: [
+                          card(
+                            0,
+                            Matrix4.rotationZ(mirrored ? angle : -angle),
+                            1,
+                            offset: Offset(
+                              (mirrored ? -1 : 1) * (extent - cardWidth) / 2,
+                              Grid.quarter,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -623,26 +645,25 @@ class _StackPhotoCard extends StatelessWidget {
   const _StackPhotoCard({
     super.key,
     required this.transform,
-    required this.mirrored,
+    required this.offset,
     required this.width,
     required this.height,
     required this.radius,
     required this.shadow,
+    required this.frameColor,
     required this.child,
   });
   final Matrix4 transform;
-  final bool mirrored;
+  final Offset offset;
   final double shadow;
+  final Color frameColor;
   final double width, height;
   final BorderRadius radius;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Transform.translate(
-    offset: Offset(
-      mirrored ? -(Grid.xs + Grid.twelve) : Grid.xs + Grid.twelve,
-      -Grid.half,
-    ),
+    offset: offset,
     child: Transform(
       alignment: Alignment.center,
       transform: transform,
@@ -651,7 +672,7 @@ class _StackPhotoCard extends StatelessWidget {
         height: height,
         child: DecoratedBox(
           decoration: ShapeDecoration(
-            color: context.colors.surface,
+            color: frameColor,
             shape: RoundedSuperellipseBorder(borderRadius: radius),
             shadows: shadow > 0
                 ? [

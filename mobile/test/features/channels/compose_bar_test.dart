@@ -78,6 +78,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 part 'compose_bar_test/exact_mention_tests.dart';
 part 'compose_bar_test/ios_controls_tests.dart';
+part 'compose_bar_test/voice_note_preview_tests.dart';
 part 'compose_bar_test/mixed_gallery_tests.dart';
 part 'compose_bar_test/solo_draft_tests.dart';
 part 'compose_bar_test/durable_mention_tests.dart';
@@ -545,53 +546,6 @@ class _DelayedVoiceNoteRecorder extends _FakeVoiceNoteRecorder {
   }
 }
 
-class _FakeVoiceNotePlayer extends VoiceNotePlayerController {
-  VoiceNotePlaybackState _state = const VoiceNotePlaybackState(
-    duration: Duration(seconds: 3),
-  );
-
-  @override
-  VoiceNotePlaybackState get state => _state;
-  double speed = 1;
-
-  @override
-  Future<void> loadLocal(
-    String path, {
-    required Duration fallbackDuration,
-  }) async {
-    _state = VoiceNotePlaybackState(duration: fallbackDuration);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> loadRemote(
-    String url, {
-    required FutureOr<Map<String, String>> Function() headers,
-    required Duration fallbackDuration,
-  }) => loadLocal(url, fallbackDuration: fallbackDuration);
-
-  @override
-  Future<void> pause() async {
-    _state = _state.copyWith(isPlaying: false);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> seek(Duration position) async {
-    _state = _state.copyWith(position: position);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> setSpeed(double value) async => speed = value;
-
-  @override
-  Future<void> toggle() async {
-    _state = _state.copyWith(isPlaying: !_state.isPlaying);
-    notifyListeners();
-  }
-}
-
 class _FakePhotoLibrary implements PhotoLibrary {
   final List<RecentPhoto> photos;
 
@@ -849,6 +803,7 @@ void main() {
   }
 
   iosControlsTests();
+  voiceNotePreviewTests();
   _mixedGalleryTests();
   soloDraftTests();
   exactMentionTests();
@@ -1021,12 +976,9 @@ void main() {
                       BorderRadius.circular(24),
             ),
           );
-          final surface = find
-              .descendant(
-                of: find.byKey(const ValueKey('ios-composer-controls')),
-                matching: find.byType(IosGlassNavigationButton),
-              )
-              .last;
+          final surface = find.byKey(
+            const ValueKey('composer-ios-concentric-surface'),
+          );
           expect(
             tester.getTopRight(pill).dx,
             closeTo(tester.getTopRight(surface).dx, .01),
@@ -3318,6 +3270,54 @@ void main() {
         }
       }
 
+      testWidgets('desktop formatting chords wrap the selection', (
+        tester,
+      ) async {
+        final controller = await pumpComposer(tester);
+        for (final (keys, expected) in [
+          ([LogicalKeyboardKey.keyB], '**hi**'),
+          ([LogicalKeyboardKey.keyI], '_hi_'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyX], '~~hi~~'),
+          ([LogicalKeyboardKey.keyE], '`hi`'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyC], '`hi`'),
+          (
+            [LogicalKeyboardKey.altLeft, LogicalKeyboardKey.keyC],
+            '```\nhi\n```',
+          ),
+        ]) {
+          await tester.enterText(find.byType(TextField), 'hi');
+          controller.selection = const TextSelection(
+            baseOffset: 0,
+            extentOffset: 2,
+          );
+          await tester.pump();
+          // The test platform is Android, so Mod is Control.
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+          for (final key in keys.take(keys.length - 1)) {
+            await tester.sendKeyDownEvent(key);
+          }
+          await tester.sendKeyEvent(keys.last);
+          for (final key in keys.take(keys.length - 1).toList().reversed) {
+            await tester.sendKeyUpEvent(key);
+          }
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+          await tester.pump();
+          expect(controller.text, expected, reason: '$keys');
+        }
+        // Command is not Mod off Apple platforms; it leaves the draft alone.
+        await tester.enterText(find.byType(TextField), 'hi');
+        controller.selection = const TextSelection(
+          baseOffset: 0,
+          extentOffset: 2,
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+        expect(controller.text, 'hi');
+        expect(sent, isEmpty);
+      });
+
       testWidgets('Tab and Enter accept the top mention suggestion', (
         tester,
       ) async {
@@ -3634,7 +3634,7 @@ void main() {
           final controller = await pumpComposer(tester);
           await tester.enterText(find.byType(TextField), 'hello');
           await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(BuzzIcons.smilePlus));
+          await tester.tap(find.byTooltip('Emoji'));
           await tester.pumpAndSettle();
           expect(presented, isTrue);
           for (final key in [
@@ -8930,7 +8930,7 @@ Future<void> _tapComposerControl(
   if (native.evaluate().isNotEmpty) {
     tester.widget<IosGlassNavigationButton>(native.at(index)).onPressed?.call();
   } else {
-    await tester.tap(find.byTooltip(semanticLabel));
+    await tester.tap(find.byTooltip(semanticLabel).at(index));
   }
 }
 

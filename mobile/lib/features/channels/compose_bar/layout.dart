@@ -4,6 +4,7 @@ class _ComposeBarLayout extends HookWidget {
   final GlobalKey surfaceKey;
   final VoidCallback? removeEmptyEdit;
   final Widget? voiceNoteRecorder;
+  final Animation<double> dictationTurns;
   final bool keyboardToolbar;
   final VoidCallback? onTextTap;
   final List<_PendingAttachment> attachments;
@@ -38,6 +39,7 @@ class _ComposeBarLayout extends HookWidget {
   final TextStyle textStyle;
 
   const _ComposeBarLayout({
+    required this.dictationTurns,
     required this.surfaceKey,
     this.removeEmptyEdit,
     required this.textStyle,
@@ -75,31 +77,46 @@ class _ComposeBarLayout extends HookWidget {
     this.readOnly = false,
   });
 
+  bool get inlineDictation =>
+      defaultTargetPlatform == TargetPlatform.iOS &&
+      voiceNoteRecorder is VoiceNoteComposerRecorder &&
+      (voiceNoteRecorder! as VoiceNoteComposerRecorder).isDictation;
+
   @override
   Widget build(BuildContext context) {
+    final stripKey = useMemoized(() => GlobalKey(), [
+      attachments.firstOrNull?.id,
+    ]);
+    final compactRecording =
+        inlineDictation ||
+        (defaultTargetPlatform == TargetPlatform.iOS &&
+            voiceNoteRecorder is ComposerTranscribingLabel);
     final recordingTransition = useAnimationController(
       duration: motionDuration,
-      reverseDuration: MediaQuery.disableAnimationsOf(context)
+      reverseDuration: resizeDuration == Duration.zero
           ? Duration.zero
           : const Duration(milliseconds: 140),
-      initialValue: voiceNoteRecorder == null ? 0 : 1,
+      initialValue: voiceNoteRecorder == null || compactRecording ? 0 : 1,
     );
     useEffect(() {
-      if (voiceNoteRecorder == null) {
+      if (voiceNoteRecorder == null || compactRecording) {
         recordingTransition.reverse();
       } else {
         recordingTransition.forward();
       }
       return null;
-    }, [voiceNoteRecorder != null, motionDuration]);
+    }, [voiceNoteRecorder != null, compactRecording, motionDuration]);
     return _DragDownToDismissKeyboard(
-      child: _buildBar(context, recordingTransition),
+      child: defaultTargetPlatform == TargetPlatform.android
+          ? _buildAndroidBar(context, recordingTransition)
+          : _buildBar(context, recordingTransition, stripKey),
     );
   }
 
   Widget _buildBar(
     BuildContext context,
     Animation<double> recordingTransition,
+    GlobalKey stripKey,
   ) {
     final hasDraft = controller.text.isNotEmpty;
     final inactiveText = Text(
@@ -115,52 +132,61 @@ class _ComposeBarLayout extends HookWidget {
     final hasVoiceNoteAttachment = attachments.any(
       (attachment) => attachment.kind == _PendingAttachmentKind.voiceNote,
     );
-    final composerContent = Column(
-      key: ValueKey(
-        hasVoiceNoteAttachment
-            ? 'composer-voice-note-preview-content'
-            : 'composer-standard-content',
-      ),
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (attachments.isNotEmpty) ...[
-          _AttachmentStrip(
+    final contentKey = ValueKey(
+      hasVoiceNoteAttachment
+          ? 'composer-voice-note-preview-content'
+          : 'composer-standard-content',
+    );
+    final attachmentStrip = attachments.isEmpty
+        ? null
+        : _AttachmentStrip(
+            key: stripKey,
             attachments: attachments,
             onRemove: onRemoveAttachment,
-          ),
-          const SizedBox(height: Grid.xxs),
-        ],
-        if (uploadError case final error?) ...[
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              error,
-              style: messageCaptionTextStyle.copyWith(
-                color: context.colors.error,
-              ),
+          );
+    final errorLabel = uploadError == null
+        ? null
+        : Text(
+            uploadError!,
+            style: messageCaptionTextStyle.copyWith(
+              color: context.colors.error,
             ),
-          ),
-          const SizedBox(height: Grid.xxs),
+          );
+    final composerContent = Column(
+      key: contentKey,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!(isExpanded && keyboardToolbar)) ...[
+          if (attachmentStrip != null) ...[
+            attachmentStrip,
+            const SizedBox(height: Grid.xxs),
+          ],
+          if (errorLabel != null) ...[
+            Align(alignment: Alignment.centerLeft, child: errorLabel),
+            const SizedBox(height: Grid.xxs),
+          ],
         ],
-        // Keep the default state out of the focus system entirely so
-        // restored native focus cannot expand a newly opened channel.
+        // Keep the inactive state outside the focus system.
         if (isExpanded && keyboardToolbar)
-          ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 28),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Expanded(
-                  child: defaultTargetPlatform == TargetPlatform.android
-                      ? _withHeightMotion(_buildTextField(context))
-                      : _buildTextField(context),
-                ),
-                _IosEmptyComposerActions(onEmoji: onEmoji, enabled: !readOnly),
-              ],
-            ),
+          _IosEditingContent(
+            textStyle: textStyle,
+            attachmentStrip: attachmentStrip,
+            errorLabel: errorLabel,
+            editor: _buildTextField(context),
           )
         else if (isExpanded)
-          _withHeightMotion(_buildTextField(context))
+          resizeDuration == Duration.zero
+              ? KeyedSubtree(
+                  key: const ValueKey('composer-text-height-motion'),
+                  child: _buildTextField(context),
+                )
+              : AnimatedSize(
+                  key: const ValueKey('composer-text-height-motion'),
+                  alignment: Alignment.topCenter,
+                  duration: resizeDuration,
+                  curve: Curves.easeOutCubic,
+                  child: _buildTextField(context),
+                )
         else
           ConstrainedBox(
             constraints: BoxConstraints(minHeight: keyboardToolbar ? 28 : 0),
@@ -220,12 +246,7 @@ class _ComposeBarLayout extends HookWidget {
                     ),
                   ),
                 ),
-                if (keyboardToolbar) ...[
-                  _IosEmptyComposerActions(
-                    onEmoji: onEmoji,
-                    enabled: !readOnly,
-                  ),
-                ] else ...[
+                if (!keyboardToolbar) ...[
                   const SizedBox(width: Grid.xxs),
                   _SendButton(
                     isDisabled: !canSend || hasPendingUploads,
@@ -305,23 +326,7 @@ class _ComposeBarLayout extends HookWidget {
           ),
       ],
     );
-    Widget withControls(Widget body) => _IosComposerControls(
-      showSend:
-          controller.text.isNotEmpty ||
-          attachments.isNotEmpty ||
-          hasPendingUploads ||
-          isSending,
-      isSending: isSending,
-      canSend: canSend && !hasPendingUploads && !readOnly,
-      enabled: !readOnly,
-      onAttachments: onAttachmentTap,
-      attachmentSurface: attachmentSurface,
-      onSend: onSend,
-      onVoiceNote: onVoiceNote,
-      child: body,
-    );
-    final android = defaultTargetPlatform == TargetPlatform.android;
-    final contentMotionDuration = MediaQuery.disableAnimationsOf(context)
+    final contentMotionDuration = resizeDuration == Duration.zero
         ? Duration.zero
         : const Duration(milliseconds: 140);
     final content = ClipRect(
@@ -343,7 +348,7 @@ class _ComposeBarLayout extends HookWidget {
           ),
         ),
         child: voiceNoteRecorder == null
-            ? (android ? withControls(composerContent) : composerContent)
+            ? composerContent
             : KeyedSubtree(
                 key: const ValueKey('composer-voice-note-content'),
                 child: voiceNoteRecorder!,
@@ -352,12 +357,24 @@ class _ComposeBarLayout extends HookWidget {
     );
     return AnimatedBuilder(
       animation: Listenable.merge([expansionAnimation, recordingTransition]),
-      child: content,
+      child: inlineDictation
+          ? ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 32),
+              child: Center(child: voiceNoteRecorder!),
+            )
+          : content,
       builder: (context, child) {
         final progress = expansionAnimation.value.clamp(0.0, 1.0).toDouble();
         final usesCapsule =
             !hasDraft && attachments.isEmpty && uploadError == null;
-        final composerRadius = _usesMobileComposer && usesCapsule
+        final fixedTextCorners =
+            keyboardToolbar &&
+            attachments.isEmpty &&
+            uploadError == null &&
+            (voiceNoteRecorder == null || inlineDictation);
+        final composerRadius = fixedTextCorners
+            ? 22.0
+            : defaultTargetPlatform == TargetPlatform.iOS && usesCapsule
             ? Radii.full
             : Radii.dialog + Grid.quarter * (1 - progress);
         final radius = BorderRadius.lerp(
@@ -365,22 +382,32 @@ class _ComposeBarLayout extends HookWidget {
           BorderRadius.circular(Radii.full),
           Curves.easeInOutCubic.transform(recordingTransition.value),
         )!;
-        final usesIosConcentricSurface = _usesMobileComposer;
+        final usesIosConcentricSurface =
+            defaultTargetPlatform == TargetPlatform.iOS;
         final voiceNoteInsetProgress = hasVoiceNoteAttachment
             ? 1.0
             : recordingTransition.value;
         // Both draft presentations include four points around the text.
+        final size = MediaQuery.sizeOf(context);
+        final landscapeVoiceNote =
+            usesIosConcentricSurface &&
+            hasVoiceNoteAttachment &&
+            size.width > size.height;
         final messageInsets =
-            defaultTargetPlatform != TargetPlatform.android &&
+            !usesIosConcentricSurface &&
             (hasDraft || (!keyboardToolbar && isExpanded)) &&
             voiceNoteRecorder == null &&
             voiceNoteInsetProgress == 0;
+        final showIosControls =
+            usesIosConcentricSurface &&
+            voiceNoteRecorder == null &&
+            recordingTransition.value <= 0.001;
         final composer = KeyedSubtree(
           key: surfaceKey,
           child: Container(
             key: const ValueKey('composer-surface'),
             decoration: BoxDecoration(
-              color: defaultTargetPlatform == TargetPlatform.iOS
+              color: usesIosConcentricSurface
                   ? Colors.transparent
                   : context.colors.surfaceContainerHighest,
               borderRadius: radius,
@@ -401,49 +428,134 @@ class _ComposeBarLayout extends HookWidget {
                       : usesIosConcentricSurface
                       ? 5
                       : Grid.xxs) +
-                  Grid.half * voiceNoteInsetProgress,
+                  (landscapeVoiceNote ? 0 : Grid.half * voiceNoteInsetProgress),
             ),
-            child: child,
+            child: showIosControls
+                ? _IosComposerControls(
+                    isExpanded: isExpanded,
+                    expansion: progress,
+                    showSend:
+                        hasDraft ||
+                        attachments.isNotEmpty ||
+                        hasPendingUploads ||
+                        isSending,
+                    isSending: isSending,
+                    onSend:
+                        canSend && !isSending && !readOnly && !hasPendingUploads
+                        ? onSend
+                        : null,
+                    hasAttachments: attachments.isNotEmpty,
+                    textStyle: textStyle,
+                    dictationTurns: dictationTurns,
+                    reducedMotion: resizeDuration == Duration.zero,
+                    draft: controller.text,
+                    onEmoji: onEmoji,
+                    enabled: !readOnly,
+                    onAttachments: onAttachmentTap,
+                    attachmentSurface: attachmentSurface,
+                    onVoiceNote: onVoiceNote,
+                    child: child!,
+                  )
+                : child,
           ),
         );
         if (!usesIosConcentricSurface) {
           return _withRemoveAction(context, composer);
         }
-        final iosComposer = ConcentricSheetSurface(
-          key: const ValueKey('composer-ios-concentric-surface'),
-          animateGeometry: true,
-          enabled: true,
-          usesGlass: true,
-          capsule: usesCapsule,
-          color: context.colors.surfaceContainerHighest,
-          padding: EdgeInsets.zero,
-          providesSheetSurface: false,
-          minimumRadius: radius.topLeft.x,
-          contentClipRadius: radius.topLeft.x,
-          child: composer,
+        final transcribing = voiceNoteRecorder is ComposerTranscribingLabel;
+        final surface = LayoutBuilder(
+          builder: (context, constraints) {
+            return TweenAnimationBuilder<double>(
+              tween: Tween(end: transcribing ? 1.0 : 0.0),
+              duration: resizeDuration == Duration.zero
+                  ? Duration.zero
+                  : const Duration(milliseconds: 260),
+              curve: Curves.easeInOutCubic,
+              child: transcribing ? null : composer,
+              builder: (context, progress, editor) {
+                var labelHeight = 0.0;
+                if (progress > 0 || transcribing) {
+                  final label = TextPainter(
+                    text: const TextSpan(
+                      text: ComposerTranscribingLabel.label,
+                      style: messageBodyTextStyle,
+                    ),
+                    textScaler: MediaQuery.textScalerOf(context),
+                    textDirection: Directionality.of(context),
+                  )..layout();
+                  labelHeight = label.height + 2 * messageBubbleVerticalInset;
+                  label.dispose();
+                }
+                return Align(
+                  heightFactor: 1,
+                  child: SizedBox(
+                    width: constraints.maxWidth,
+                    child: ConcentricSheetSurface(
+                      key: const ValueKey('composer-ios-concentric-surface'),
+                      animateGeometry: true,
+                      enabled: true,
+                      usesGlass: true,
+                      capsule:
+                          transcribing || (usesCapsule && !fixedTextCorners),
+                      fixedRadius: fixedTextCorners,
+                      color: context.colors.surfaceContainerHighest,
+                      padding: EdgeInsets.zero,
+                      providesSheetSurface: false,
+                      minimumRadius: radius.topLeft.x,
+                      contentClipRadius: radius.topLeft.x,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          if (editor != null)
+                            ClipRect(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(height: labelHeight * progress),
+                                  Align(
+                                    heightFactor: 1 - progress,
+                                    alignment: Alignment.bottomCenter,
+                                    child: OverflowBox(
+                                      fit: OverflowBoxFit.deferToChild,
+                                      minWidth: constraints.maxWidth,
+                                      maxWidth: constraints.maxWidth,
+                                      child: Opacity(
+                                        opacity: 1 - progress,
+                                        child: editor,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (transcribing)
+                            voiceNoteRecorder!
+                          else if (progress > 0)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: ExcludeSemantics(
+                                  child: Center(
+                                    child: Opacity(
+                                      opacity: progress,
+                                      child: const ComposerTranscribingLabel(),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
         );
-        if (android ||
-            voiceNoteRecorder != null ||
-            recordingTransition.value > 0.001) {
-          return _withRemoveAction(context, iosComposer);
-        }
-        return withControls(_withRemoveAction(context, iosComposer));
+        return _withRemoveAction(context, surface);
       },
     );
   }
-
-  Widget _withHeightMotion(Widget field) => resizeDuration == Duration.zero
-      ? KeyedSubtree(
-          key: const ValueKey('composer-text-height-motion'),
-          child: field,
-        )
-      : AnimatedSize(
-          key: const ValueKey('composer-text-height-motion'),
-          alignment: Alignment.topCenter,
-          duration: resizeDuration,
-          curve: Curves.easeOutCubic,
-          child: field,
-        );
 
   Widget _withRemoveAction(BuildContext context, Widget composer) => Column(
     mainAxisSize: MainAxisSize.min,
@@ -490,6 +602,9 @@ class _ComposeBarLayout extends HookWidget {
 
   Widget _buildEditableField(BuildContext context) {
     return TextField(
+      textAlignVertical: defaultTargetPlatform == TargetPlatform.iOS
+          ? TextAlignVertical.center
+          : null,
       onTap: onTextTap,
       controller: controller,
       focusNode: focusNode,
@@ -511,7 +626,7 @@ class _ComposeBarLayout extends HookWidget {
         onContentInserted: onContentInserted,
       ),
       minLines: 1,
-      maxLines: 5,
+      maxLines: defaultTargetPlatform == TargetPlatform.iOS ? 10 : 5,
       style: textStyle,
       decoration: InputDecoration(
         hintText: resolvedHint,
@@ -525,6 +640,132 @@ class _ComposeBarLayout extends HookWidget {
           vertical: keyboardToolbar && controller.text.isEmpty ? 0 : Grid.half,
         ),
         isDense: true,
+      ),
+    );
+  }
+}
+
+/// Size to the draft, allowing scrolling earlier when a landscape keyboard
+/// leaves too little room for the editor and its controls.
+class _IosEditingContent extends HookWidget {
+  const _IosEditingContent({
+    required this.textStyle,
+    required this.attachmentStrip,
+    required this.errorLabel,
+    required this.editor,
+  });
+
+  final _AttachmentStrip? attachmentStrip;
+  final Widget? errorLabel;
+  final TextStyle textStyle;
+  final Widget editor;
+
+  @override
+  Widget build(BuildContext context) {
+    final view = View.of(context);
+    final keyboardInset = useState(
+      view.viewInsets.bottom / view.devicePixelRatio,
+    );
+    useEffect(() {
+      // Scaffold consumes the inherited IME inset before laying out its body.
+      final observer = _ComposerKeyboardMetricsObserver(
+        view: view,
+        onKeyboardShown: () {},
+        onKeyboardHidden: () {},
+        onKeyboardInsetChanged: (pixels) =>
+            keyboardInset.value = pixels / view.devicePixelRatio,
+      );
+      WidgetsBinding.instance.addObserver(observer);
+      return () {
+        WidgetsBinding.instance.removeObserver(observer);
+        observer.dispose();
+      };
+    }, [view]);
+    final size = MediaQuery.sizeOf(context);
+    final landscape = size.width > size.height;
+    final safeTop = view.viewPadding.top / view.devicePixelRatio;
+    final gutter = MediaQuery.viewPaddingOf(context).bottom + Grid.xxs;
+    final top = landscape
+        ? math.max(safeTop, FrostedScaffold.visibleHeaderHeightOf(context))
+        : safeTop;
+    final available = size.height - keyboardInset.value - top - gutter;
+    const stackedInsets = 44 + _iosComposerRowGap;
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final minEditor = useMemoized(() {
+      final line = TextPainter(
+        text: TextSpan(text: 'M', style: textStyle),
+        textScaler: scaler,
+        textDirection: direction,
+      )..layout();
+      final height = line.height.ceilToDouble() + 2 * Grid.half + 2;
+      line.dispose();
+      return height;
+    }, [scaler, direction, textStyle]);
+    final keyboardOpen = keyboardInset.value > 0;
+    final maxHeight = !keyboardOpen && !landscape
+        ? double.infinity
+        : landscape
+        ? math.max(minEditor, available - stackedInsets)
+        : math.max(minEditor, available / 2 - stackedInsets);
+    final inlineAttachment =
+        keyboardOpen &&
+        attachmentStrip != null &&
+        (landscape || maxHeight < minEditor * 2 + 80);
+    final errorBudget = math.max(
+      0.0,
+      maxHeight -
+          minEditor -
+          (attachmentStrip != null && !inlineAttachment ? 80 : 0),
+    );
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!inlineAttachment && attachmentStrip != null) ...[
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: math.max(
+                0,
+                maxHeight -
+                    minEditor -
+                    Grid.xxs -
+                    (errorLabel == null ? 0 : minEditor),
+              ),
+            ),
+            child: attachmentStrip,
+          ),
+          const SizedBox(height: Grid.xxs),
+        ],
+        if (errorLabel != null)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: errorBudget),
+            child: SingleChildScrollView(primary: false, child: errorLabel),
+          ),
+        Flexible(child: Center(heightFactor: 1, child: editor)),
+      ],
+    );
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Row(
+        children: [
+          if (inlineAttachment)
+            SizedBox(
+              width:
+                  attachmentStrip!.attachments.first.kind ==
+                      _PendingAttachmentKind.voiceNote
+                  ? 96
+                  : attachmentStrip!.attachments.length > 1
+                  ? 104
+                  : 72,
+              child: attachmentStrip,
+            ),
+          if (inlineAttachment) const SizedBox(width: Grid.xxs),
+          Expanded(
+            key: const ValueKey('composer-editor-column'),
+            child: content,
+          ),
+        ],
       ),
     );
   }

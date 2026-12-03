@@ -10,40 +10,33 @@ const MAX_BYTES: usize = 64 * 1024;
 
 pub(in crate::user) struct IdentityGateConfig {
     block_url: Url,
-    login_url: Url,
     account_url: Url,
-
     client: Client,
 }
 
 impl IdentityGateConfig {
     pub(in crate::user) fn new(
         block_url: &str,
-        login_url: &str,
         account_url: &str,
-
         timeout: Duration,
     ) -> Result<Self> {
         ensure!(
             timeout >= Duration::from_secs(1) && timeout <= Duration::from_secs(120),
             "identity HTTP timeout must be between 1 and 120 seconds"
         );
-        let block_url = endpoint(block_url, "/v1/identity/block-user-auth-login")?;
-        let login_url = endpoint(login_url, "/v1/identity/delete-user-auth-login")?;
-        let account_url = endpoint(account_url, "/v1/identity/delete-builderlab-account")?;
+        let block_url = endpoint(block_url, "/v1/identity/block-access")?;
+        let account_url = endpoint(account_url, "/v1/identity/delete-account")?;
         let directory = block_url.join(".")?;
         ensure!(
-            login_url.join(".")? == directory && account_url.join(".")? == directory,
+            account_url.join(".")? == directory,
             "identity endpoints must use the same origin and route prefix"
         );
-        let builder = Client::builder()
+        let builder = buzz_core::http::client_builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(timeout);
         Ok(Self {
             block_url,
-            login_url,
             account_url,
             client: builder
                 .build()
@@ -60,14 +53,17 @@ impl IdentityGateConfig {
             }
         };
         let block = read("BUZZ_USER_DELETION_IDENTITY_BLOCK_URL")?;
-        let login = read("BUZZ_USER_DELETION_IDENTITY_DELETE_LOGIN_URL")?;
+        ensure!(
+            read("BUZZ_USER_DELETION_IDENTITY_DELETE_LOGIN_URL")?.is_none(),
+            "replace the separate login deletion URL with the combined account endpoint"
+        );
         let account = read("BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL")?;
         ensure!(
             std::env::var_os("BUZZ_USER_DELETION_IDENTITY_TOKEN_FILE").is_none(),
             "remove the legacy identity token file setting after configuring workload authentication"
         );
         let timeout = read("BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS")?;
-        if block.is_none() && login.is_none() && account.is_none() && timeout.is_none() {
+        if block.is_none() && account.is_none() && timeout.is_none() {
             return Ok(None);
         }
         let timeout = timeout
@@ -77,18 +73,17 @@ impl IdentityGateConfig {
             .map_err(|_| anyhow::anyhow!("invalid identity HTTP timeout"))?;
         Ok(Some(Self::new(
             &block.context("missing identity block URL")?,
-            &login.context("missing identity delete login URL")?,
             &account.context("missing identity delete account URL")?,
             Duration::from_secs(timeout),
         )?))
     }
 
-    pub(super) fn prepare_block(&self, body: &Value) -> Result<reqwest::Request> {
-        self.prepare(&self.block_url, body)
+    pub(in crate::user) fn provider_endpoint(&self) -> &str {
+        self.block_url.as_str()
     }
 
-    pub(in crate::user) fn prepare_delete_login(&self, body: &Value) -> Result<reqwest::Request> {
-        self.prepare(&self.login_url, body)
+    pub(super) fn prepare_block(&self, body: &Value) -> Result<reqwest::Request> {
+        self.prepare(&self.block_url, body)
     }
 
     pub(in crate::user) fn prepare_delete_account(&self, body: &Value) -> Result<reqwest::Request> {

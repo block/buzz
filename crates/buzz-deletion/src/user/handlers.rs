@@ -29,8 +29,8 @@ pub(super) async fn dispatch(
                 super::gate::handle(store, lease, row, &request, options).await?;
                 return Ok(HandlerProgress::Advance);
             }
-            "delete_builderlab" => {
-                return super::delete_builderlab::handle(store, lease, row, options).await
+            "delete_account" | "delete_builderlab" => {
+                return super::delete_account::handle(store, lease, row, options).await
             }
             _ => {}
         }
@@ -177,6 +177,7 @@ async fn execute(
         row.stage.as_str(),
         "delete_owned_community"
             | "gate_user"
+            | "delete_account"
             | "delete_builderlab"
             | "wait_for_completion"
             | "global_cleanup"
@@ -262,7 +263,7 @@ async fn handle_remaining_stage(
     subject: &str,
 ) -> Result<serde_json::Value> {
     match row.stage.as_str() {
-        "gate_user" | "delete_builderlab" if !options.delete => {
+        "gate_user" | "delete_account" | "delete_builderlab" if !options.delete => {
             Ok(serde_json::json!({"execution_mode":"read-only", "skipped":true}))
         }
         "wait_for_completion" => Ok(serde_json::json!({})),

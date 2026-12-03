@@ -174,7 +174,7 @@ pub fn record_error<E: DatastoreSpanError + ?Sized>(
     error: &E,
     route: Option<Route>,
 ) {
-    let driver = error.span_sqlx_error();
+    let driver = error.span_driver_error().map(|driver| driver.0);
     let error_type = match (route, driver) {
         (Some(route), Some(sqlx::Error::PoolTimedOut)) if route.admission_expired => {
             ADMISSION_TIMED_OUT

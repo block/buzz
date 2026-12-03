@@ -40,6 +40,10 @@ pub(super) fn confirmed(value: &Value, request_id: Uuid, pubkey: &str) -> bool {
     receipt(value, request_id, pubkey).is_ok()
 }
 
+pub(super) fn skipped() -> Value {
+    json!({"skipped":true,"reason":"no_identity_provider"})
+}
+
 pub(super) async fn handle(
     store: &EntityDeletionStore,
     lease: &EntityLease,
@@ -57,6 +61,13 @@ pub(super) async fn handle(
         "identity gate differs from approved request-wide inventory"
     );
     if let Some(saved) = row.metadata_json.get("waiting") {
+        if *saved == skipped() {
+            ensure!(
+                options.identity.is_none(),
+                "identity provider configuration changed during the block stage"
+            );
+            return Ok(store.save_stage_success(lease, row.id, skipped()).await?);
+        }
         ensure!(
             saved["reason"] != "inspect_block_outcome",
             "inspect the previous block outcome before proceeding"
@@ -74,19 +85,29 @@ pub(super) async fn handle(
         row.status == "pending",
         "inspect the previous block outcome before proceeding"
     );
-    let config = options
-        .identity
-        .as_ref()
-        .context("identity gate requires configured identity URLs")?;
+    let Some(config) = &options.identity else {
+        store
+            .start_stage_with_waiting(lease, row.id, Some(skipped()))
+            .await?;
+        store.save_stage_success(lease, row.id, skipped()).await?;
+        return Ok(());
+    };
     let outbound =
         config.prepare_block(&json!({"request_id":request.id,"pubkey":request.target}))?;
-    store.start_stage(lease, row.id).await?;
     store
-        .save_stage_waiting(lease, row.id, json!({"reason":"inspect_block_outcome"}))
+        .start_stage_with_waiting(
+            lease,
+            row.id,
+            Some(json!({"reason":"inspect_block_outcome"})),
+        )
         .await?;
     let revoked = receipt(&config.send(outbound).await?, request.id, &request.target)?;
     store
-        .save_stage_success(lease, row.id, json!({"identity_receipt":revoked}))
+        .save_stage_success(
+            lease,
+            row.id,
+            json!({"identity_receipt":revoked,"provider_endpoint":config.provider_endpoint()}),
+        )
         .await?;
     Ok(())
 }

@@ -60,9 +60,8 @@ impl Fixture {
     fn options(&self) -> RunOptions {
         let origin = format!("http://{}", self.listener.local_addr().unwrap());
         let identity = IdentityGateConfig::new(
-            &format!("{origin}/api/goose/v1/identity/block-user-auth-login"),
-            &format!("{origin}/api/goose/v1/identity/delete-user-auth-login"),
-            &format!("{origin}/api/goose/v1/identity/delete-builderlab-account"),
+            &format!("{origin}/api/goose/v1/identity/block-access"),
+            &format!("{origin}/api/goose/v1/identity/delete-account"),
             HTTP_TIMEOUT,
         )
         .unwrap();
@@ -211,7 +210,7 @@ async fn confirmed_revocation_advances_to_drain_without_repeating_http() {
     let receipt = receipt(&f.subject());
     let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
         let revoke = f
-            .accept_post("/api/goose/v1/identity/block-user-auth-login", &f.subject())
+            .accept_post("/api/goose/v1/identity/block-access", &f.subject())
             .await;
         let saved = f.inspect().await;
         assert_eq!(
@@ -257,7 +256,7 @@ async fn lost_revocation_response_requires_inspection_after_restart() {
     let options = f.options();
     let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
         let stream = f
-            .accept_post("/api/goose/v1/identity/block-user-auth-login", &f.subject())
+            .accept_post("/api/goose/v1/identity/block-access", &f.subject())
             .await;
         // The server can have acted even though its response is lost.
         drop(stream);
@@ -322,7 +321,7 @@ async fn unconfirmed_revocation_stays_on_the_gate_without_saving_a_receipt() {
         }
         let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
             let revoke = f
-                .accept_post("/api/goose/v1/identity/block-user-auth-login", &f.subject())
+                .accept_post("/api/goose/v1/identity/block-access", &f.subject())
                 .await;
             respond_with_status(revoke, status, &invalid).await;
         });
@@ -365,7 +364,7 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
                 &lease,
                 row.id,
                 if name == "gate_user" {
-                    json!({"identity_receipt":receipt(&f.subject())})
+                    json!({"identity_receipt":receipt(&f.subject()), "provider_endpoint":f.options().identity.unwrap().provider_endpoint()})
                 } else {
                     json!({"drained":true})
                 },
@@ -377,9 +376,16 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
     let NextStage::Stage(row) = transitions.get_next_stage(&lease, previous).await.unwrap() else {
         panic!("missing final stage")
     };
-    assert_eq!(row.stage, "delete_builderlab");
+    assert_eq!(row.stage, "delete_account");
     assert_eq!(row.target_community_id, None);
     if login_deleted {
+        sqlx::query(
+            "UPDATE entity_deletion_stage_history SET stage = 'delete_builderlab' WHERE id = $1",
+        )
+        .bind(row.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
         let mut login = f.subject();
         login["auth0_deleted"] = json!(true);
         f.store.start_stage(&lease, row.id).await.unwrap();
@@ -398,60 +404,47 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn independent_deletions_require_ordered_matching_confirmations() {
+async fn final_deletion_requires_one_matching_confirmation() {
     for case in [
-        "login_failed",
-        "login_wrong_target",
-        "account_lost",
-        "account_conflict",
+        "lost",
+        "conflict",
+        "wrong_target",
+        "wrong_request",
+        "unconfirmed",
         "success",
     ] {
         let f = at_final_stage(false).await;
         let mut options = f.options();
-        if case != "success" {
-            assert_eq!(f.run("waiting", &options).await.unwrap(), 3);
-            f.assert_no_more_http().await;
-        }
+        assert_eq!(f.run("waiting", &options).await.unwrap(), 3);
+        f.assert_no_more_http().await;
         options.cleanup_verified = true;
-        if case == "success" {
-            options.identity = None;
-            assert!(f.run("missing-config", &options).await.is_err());
-            f.assert_no_more_http().await;
-            options.identity = f.options().identity;
-        }
-        let mut body = f.subject();
-        body["cleanup_verified"] = json!(true);
+        options.identity = None;
+        assert!(f.run("missing-config", &options).await.is_err());
+        let other_provider = Fixture::new().await;
+        options.identity = other_provider.options().identity;
+        assert!(f
+            .run("changed-provider", &options)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("endpoint changed"));
+        other_provider.assert_no_more_http().await;
+        options.identity = f.options().identity;
         let (result, ()) = tokio::join!(f.run("delete", &options), async {
             let stream = f
-                .accept_post("/api/goose/v1/identity/delete-user-auth-login", &body)
+                .accept_post("/api/goose/v1/identity/delete-account", &f.subject())
                 .await;
-            if case == "login_failed" {
-                drop(stream);
-                return;
+            let mut reply = f.subject();
+            reply["account_deleted"] = json!(true);
+            match case {
+                "lost" => return drop(stream),
+                "conflict" => return respond_with_status(stream, "409 Conflict", &json!({})).await,
+                "wrong_target" => reply["pubkey"] = json!("wrong"),
+                "wrong_request" => reply["request_id"] = json!(Uuid::new_v4()),
+                "unconfirmed" => reply["account_deleted"] = json!(false),
+                _ => {}
             }
-            let mut login = f.subject();
-            login["auth0_deleted"] = json!(true);
-            if case == "login_wrong_target" {
-                login["pubkey"] = json!("another-user");
-            }
-            respond(stream, &login).await;
-            if case == "login_wrong_target" {
-                return;
-            }
-            let stream = f
-                .accept_post("/api/goose/v1/identity/delete-builderlab-account", &body)
-                .await;
-            if case == "account_lost" {
-                drop(stream);
-                return;
-            }
-            if case == "account_conflict" {
-                respond_with_status(stream, "409 Conflict", &json!({})).await;
-                return;
-            }
-            let mut account = f.subject();
-            account["account_deleted"] = json!(true);
-            respond(stream, &account).await;
+            respond(stream, &reply).await;
         });
         if case == "success" {
             assert_eq!(result.unwrap(), 0);
@@ -474,16 +467,14 @@ async fn swapped_deletion_routes_are_rejected_before_http() {
         listener.local_addr().unwrap()
     );
     assert!(IdentityGateConfig::new(
-        &format!("{base}/block-user-auth-login"),
-        &format!("{base}/delete-user-auth-login"),
-        &format!("{base}/delete-builderlab-account"),
+        &format!("{base}/block-access"),
+        &format!("{base}/delete-account"),
         HTTP_TIMEOUT,
     )
     .is_ok());
     assert!(IdentityGateConfig::new(
-        &format!("{base}/block-user-auth-login"),
-        &format!("{base}/delete-builderlab-account"),
-        &format!("{base}/delete-user-auth-login"),
+        &format!("{base}/delete-account"),
+        &format!("{base}/block-access"),
         HTTP_TIMEOUT,
     )
     .is_err());
@@ -496,21 +487,38 @@ async fn swapped_deletion_routes_are_rejected_before_http() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn restart_after_confirmed_login_deletion_only_sends_account_request() {
+async fn legacy_partial_deletion_stays_paused_and_completed_deletion_never_repeats() {
     let f = at_final_stage(true).await;
     let mut options = f.options();
     options.cleanup_verified = true;
-    let mut body = f.subject();
-    body["cleanup_verified"] = json!(true);
-    let (result, ()) = tokio::join!(f.run("restart", &options), async {
-        let stream = f
-            .accept_post("/api/goose/v1/identity/delete-builderlab-account", &body)
-            .await;
-        let mut account = f.subject();
-        account["account_deleted"] = json!(true);
-        respond(stream, &account).await;
-    });
-    assert_eq!(result.unwrap(), 0);
+    assert!(f.run("restart", &options).await.is_err());
+    options.identity = None;
+    assert!(f.run("unconfigured", &options).await.is_err());
+    // Reproduce the old worker's journal after *both* calls succeeded.
+    let current = f
+        .inspect()
+        .await
+        .stage_history
+        .into_iter()
+        .find(|row| row.is_current)
+        .unwrap();
+    assert_eq!(current.stage, "delete_builderlab");
+    let lease = f
+        .store
+        .claim(f.id, "old-worker", crate::DEFAULT_LEASE_DURATION)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut account = f.subject();
+    account["account_deleted"] = json!(true);
+    let old_result = json!({"login_receipt":current.metadata_json["waiting"]["login_receipt"],"account_receipt":account});
+    f.store
+        .save_stage_success(&lease, current.id, old_result)
+        .await
+        .unwrap();
+    assert!(f.store.release(&lease).await.unwrap());
+    assert_eq!(f.run("resume-completed", &options).await.unwrap(), 0);
+    assert_eq!(f.inspect().await.request.status, "completed");
     f.assert_no_more_http().await;
 }
 
@@ -524,9 +532,8 @@ fn cleartext_remote_endpoints_require_a_cluster_service_address() {
     ] {
         let base = format!("http://{host}/v1/identity");
         let config = IdentityGateConfig::new(
-            &format!("{base}/block-user-auth-login"),
-            &format!("{base}/delete-user-auth-login"),
-            &format!("{base}/delete-builderlab-account"),
+            &format!("{base}/block-access"),
+            &format!("{base}/delete-account"),
             HTTP_TIMEOUT,
         );
         assert_eq!(config.is_ok(), valid, "{host}");

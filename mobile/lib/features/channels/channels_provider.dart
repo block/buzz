@@ -856,10 +856,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       description: data.description,
       topic: data.topic,
       createdBy: data.creator ?? event.pubkey,
-      createdAt: DateTime.fromMillisecondsSinceEpoch(
-        event.createdAt * 1000,
-        isUtc: true,
-      ),
+      createdAt: data.createdAt,
       memberCount: 0,
       lastMessageAt: null,
       // `archivedAt` doubles as both the archived-state flag and the timestamp.
