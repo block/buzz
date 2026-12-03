@@ -49,17 +49,22 @@ in place and nothing reads it.
 
 ## Steps
 
-The grant commits are every commit on block/buzz#9873 after `f47c34b49`
-except the merges of `main`. A squash merge does not put them on `main`, so
-revert each one's patch rather than the squash commit, which also carries
-the rest of #9873. They remain reachable from `refs/pull/9873/head`, and
-`git rev-list` lists them newest first, the order to revert them in.
+The grant commits are the 15 commits on block/buzz#9873 from `f47c34b49`
+(exclusive) to `2d8893be8` (inclusive), skipping merges of `main`. Both
+ends are pinned: later commits on the PR, such as the land's deadline and
+read-order fixes, are not grant commits and must stay. A squash merge does
+not put them on `main`, so revert each one's patch rather than the squash
+commit, which also carries the rest of #9873. They remain reachable from
+`refs/pull/9873/head`, and `git rev-list` lists them newest first, the order
+to revert them in.
 
 ```sh
 base=$(git rev-parse HEAD)
 git fetch origin refs/pull/9873/head
+git merge-base --is-ancestor 2d8893be8 FETCH_HEAD
+test "$(git rev-list --first-parent --no-merges --count f47c34b49..2d8893be8)" = 15
 git revert --no-commit \
-  $(git rev-list --first-parent --no-merges f47c34b49..FETCH_HEAD)
+  $(git rev-list --first-parent --no-merges f47c34b49..2d8893be8)
 ```
 
 If a later change on `main` touched the same lines, `git revert` stops

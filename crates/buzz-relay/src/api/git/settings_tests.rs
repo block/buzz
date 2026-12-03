@@ -3305,16 +3305,30 @@ mod external_infra {
                 .await
                 .expect("the read reached its decision in time")
                 .unwrap();
+            // The parked read: the one open transaction holding a share of
+            // the repository table, idle at the hook.
+            let readers: Vec<i32> = sqlx::query_scalar(
+                "SELECT DISTINCT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE l.locktype = 'relation' AND l.relation = 'git_repo_names'::regclass \
+                   AND l.mode = 'RowShareLock' AND l.granted \
+                   AND a.state = 'idle in transaction' AND a.datname = current_database()",
+            )
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+            let [reader] = readers[..] else {
+                panic!("{door}: expected exactly one parked read, found {readers:?}")
+            };
             let land = land_branch(&f, "after-read");
             tokio::pin!(land);
-            // A backend waits on a row lock held by another: the parked read.
+            // A backend waits on a lock the parked read holds.
             let blocked = async {
                 loop {
                     let n: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                         AND wait_event_type = 'Lock' AND wait_event IN ('transactionid', 'tuple') \
-                         AND cardinality(pg_blocking_pids(pid)) > 0",
+                        "SELECT count(*) FROM pg_locks \
+                         WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
                     )
+                    .bind(reader)
                     .fetch_one(&f.pool)
                     .await
                     .unwrap();
