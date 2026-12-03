@@ -45,6 +45,7 @@ NostrEvent _sign(
   TextOutboxDraft draft, {
   String? content,
   Duration age = Duration.zero,
+  List<List<String>> identity = const [],
 }) => NostrEvent.fromJson(
   signNostrEvent(
     kind: EventKind.streamMessage,
@@ -54,6 +55,7 @@ NostrEvent _sign(
       ['e', draft.rootId!, '', 'root'],
       ['e', draft.parentId!, '', 'reply'],
       ['mention', _reference],
+      ...identity,
     ],
     secretKey: _keys.secret,
     createdAt: DateTime.now().subtract(age).millisecondsSinceEpoch ~/ 1000,
@@ -539,9 +541,17 @@ void main() {
   );
 
   for (final version in [1, 2]) {
-    test('version $version rows keep their saved bytes as pending', () async {
+    test('version $version rows keep their saved bytes as pending and '
+        'republish them unchanged', () async {
       await store.enqueue(_scope, 'one', _draft('saved before upgrading'));
-      final original = _sign(_draft('saved before upgrading'));
+      // Earlier builds signed the row id and milliseconds after the tags.
+      final original = _sign(
+        _draft('saved before upgrading'),
+        identity: [
+          ['client-id', 'one'],
+          ['ms', '417'],
+        ],
+      );
       await store.saveSignature(_scope, 'one', original);
       final path = p.join(directory.path, 'outbox.sqlite');
       final database = sqlite3.open(path);
@@ -570,6 +580,17 @@ void main() {
         signedBytes,
       );
       reopened.close();
+
+      final relay = _Relay();
+      final accepted = <NostrEvent>[];
+      expect(
+        await delivery(relay, accepted: accepted).drain(_scope, () => true),
+        isFalse,
+      );
+      expect(relay.published.single.toJson(), original.toJson());
+      expect(relay.queries, isEmpty);
+      expect(accepted.single.id, original.id);
+      expect(await store.list(_scope), isEmpty);
     });
   }
 
