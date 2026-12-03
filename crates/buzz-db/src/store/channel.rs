@@ -499,15 +499,18 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
 /// The channel types that may turn `admin_adds` on. Other types admit people
-/// on paths that never read it: a DM grows by kind:41011, for one.
-const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 2] = [ChannelType::Stream, ChannelType::Forum];
+/// on paths that never read it: a DM grows by kind:41011, for one. A group
+/// always has it on.
+const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
+    [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
 
 /// The refusal for [`admin_adds_strands_starter`].
 const ADMIN_ADDS_STARTER_REFUSAL: &str =
     "admin_adds is not available on the general and welcome-everyone channels";
 
 /// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
-const ADMIN_ADDS_TYPE_REFUSAL: &str = "admin_adds is only available on stream and forum channels";
+const ADMIN_ADDS_TYPE_REFUSAL: &str =
+    "admin_adds is only available on stream, forum and group channels";
 
 /// Whether a channel of `channel_type` may carry an `admin_adds` setting.
 fn admin_adds_type_allowed(channel_type: &str) -> bool {

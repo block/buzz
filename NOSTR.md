@@ -236,9 +236,10 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
-- Only stream and forum channels take it. On any other type, a kind:9007
-  that turns it on, or a kind:9002 with an `admin_adds` tag of either value,
-  is refused: `admin_adds is only available on stream and forum channels`.
+- Only stream, forum and group channels take it, and a group always has it
+  on. On any other type, a kind:9007 that turns it on, or a kind:9002 with an
+  `admin_adds` tag of either value, is refused: `admin_adds is only available
+  on stream, forum and group channels`.
 - It is refused on a starter channel: an open, unarchived stream named
   `general` or `welcome-everyone` (trimmed, ignoring case). A kind:9007 or
   kind:9002 that would leave such a channel with `admin_adds` on, including
