@@ -603,3 +603,44 @@ async fn introducers_read_only_this_repositorys_receipts() {
     );
     tx.rollback().await.expect("rollback");
 }
+
+/// A revoke's replay lookup runs while the revoke holds the fences, so it
+/// reads its index, not every grant the community ever revoked.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_revoke_replay_reads_its_index() {
+    let f = fixture().await;
+    sqlx::query(
+        "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
+                                 level, created_at, revoked_at, revoke_event_id) \
+         SELECT $1, 'grant-' || n, $2, $2, 'push', now(), now(), 'revoke-' || n \
+         FROM generate_series(1, 20000) n",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.member.as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("grants");
+    sqlx::raw_sql("ANALYZE git_grants")
+        .execute(&f.pool)
+        .await
+        .expect("analyze");
+    let mut tx = f.tx().await;
+    // Only a fixed EXPLAIN prefix and the production SQL are concatenated.
+    let explain = format!(
+        "EXPLAIN (FORMAT JSON) {}",
+        crate::git_grants::REVOKE_REPLAY_SQL
+    );
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+        .bind(f.community.as_uuid())
+        .bind("revoke-7")
+        .fetch_one(tx.conn())
+        .await
+        .expect("explain");
+    let plan = plan[0]["Plan"].to_string();
+    assert!(
+        plan.contains("idx_git_grants_revoke_event") && !plan.contains("Seq Scan"),
+        "{plan}"
+    );
+    tx.rollback().await.expect("rollback");
+}

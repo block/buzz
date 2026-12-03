@@ -39,6 +39,10 @@ pub struct Prepared {
 //              takes FOR UPDATE, so it waits for every land in flight, and
 //              bumps `authority_version`.
 //
+// A community-wide write (the floor, a community grant or its revocation)
+// takes the community fence alone and bumps no repository's
+// `authority_version`; the audit chain's order records it.
+//
 // Lock order: community authority, repo row, announcement, admission,
 // channel membership and rows in UUID order, then the community roster rows.
 

@@ -1,4 +1,5 @@
--- Git grants (migration 0114): see migrations/0114_git_grants.sql.
+-- Git grants (migrations 0114 and 0115): see migrations/0114_git_grants.sql
+-- and migrations/0115_git_grants_revoke_event.sql.
 CREATE TABLE git_grants (
     community_id     UUID NOT NULL,
     grant_event_id   TEXT NOT NULL,
@@ -17,3 +18,4 @@ CREATE TABLE git_grants (
 );
 CREATE INDEX idx_git_grants_agent ON git_grants (community_id, agent_pubkey) WHERE revoked_at IS NULL;
 CREATE INDEX idx_git_grants_repo ON git_grants (community_id, repo_owner, repo_id) WHERE revoked_at IS NULL;
+CREATE UNIQUE INDEX idx_git_grants_revoke_event ON git_grants (community_id, revoke_event_id) WHERE revoke_event_id IS NOT NULL;

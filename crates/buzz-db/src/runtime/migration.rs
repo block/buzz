@@ -1200,7 +1200,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 114);
+        assert_eq!(migrations.len(), 115);
+        assert_eq!(migrations[114].version, 115);
+        assert!(strip_sql_comments(migrations[114].sql.as_str())
+            .contains("CREATE UNIQUE INDEX idx_git_grants_revoke_event"));
         assert_eq!(migrations[113].version, 114);
         assert!(
             strip_sql_comments(migrations[113].sql.as_str()).contains("CREATE TABLE git_grants")

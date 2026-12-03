@@ -227,6 +227,11 @@ async fn fence(tx: &mut AdmittedTx, scope: &GrantScope) -> Result<Option<Uuid>> 
     }
 }
 
+/// The grant an accepted revoke event revoked. It runs under the fences, so it
+/// reads `idx_git_grants_revoke_event` rather than scanning the table.
+pub(crate) const REVOKE_REPLAY_SQL: &str =
+    "SELECT grant_event_id FROM git_grants WHERE community_id = $1 AND revoke_event_id = $2";
+
 /// Validate and apply a signed grant command in an admitted transaction.
 /// The caller appends the audit entry for a non-replay outcome, then commits.
 pub async fn prepare_command(
@@ -340,14 +345,11 @@ pub async fn prepare_command(
             })
         }
         GrantOp::Revoke { grant } => {
-            let replay: Option<String> = sqlx::query_scalar(
-                "SELECT grant_event_id FROM git_grants \
-                 WHERE community_id = $1 AND revoke_event_id = $2",
-            )
-            .bind(community.as_uuid())
-            .bind(&id)
-            .fetch_optional(tx.conn())
-            .await?;
+            let replay: Option<String> = sqlx::query_scalar(REVOKE_REPLAY_SQL)
+                .bind(community.as_uuid())
+                .bind(&id)
+                .fetch_optional(tx.conn())
+                .await?;
             if let Some(id) = replay {
                 return Ok(GrantOutcome::Revoked {
                     id,
