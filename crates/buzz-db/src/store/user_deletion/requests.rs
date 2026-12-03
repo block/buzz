@@ -125,8 +125,7 @@ impl UserDeletionStore {
         approved_by: &str,
         digest: &str,
     ) -> Result<EntityRequest> {
-        crate::Db::from_pool(self.pool.clone())
-            .entity_deletion_store()
+        crate::store::entity_deletion::EntityDeletionStore::new(self.pool.clone())
             .approve_validated(id, approved_by, digest, |request| {
                 super::UserDeletionInventory::read(request).map(|_| ())
             })

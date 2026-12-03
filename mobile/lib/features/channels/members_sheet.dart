@@ -69,6 +69,13 @@ class MembersSheet extends HookConsumerWidget {
     final canManage =
         currentMember != null &&
         currentMember.isElevated &&
+        !channel.isDm &&
+        !channel.isArchived;
+    // A DM has no admins, but any person in it may remove any agent.
+    final canRemoveDmAgents =
+        currentMember != null &&
+        !currentMember.isBot &&
+        channel.isDm &&
         !channel.isArchived;
 
     void openActivity(ChannelMember bot) {
@@ -114,6 +121,7 @@ class MembersSheet extends HookConsumerWidget {
         currentPubkey: currentPubkey,
         profile: userCache[key],
         canManage: canManage,
+        canRemoveDmAgent: canRemoveDmAgents,
         isArchived: isArchived(member),
         isSelf: !member.isBot && key == currentPubkey?.toLowerCase(),
         channelId: channel.id,
@@ -201,6 +209,9 @@ class _MemberTile extends ConsumerWidget {
   final UserProfile? profile;
   final bool canManage;
 
+  /// The viewer is a person in this DM, so may remove it if it is an agent.
+  final bool canRemoveDmAgent;
+
   /// Known-archived: the row says so, in text a screen reader reads too.
   final bool isArchived;
   final bool isSelf;
@@ -215,6 +226,7 @@ class _MemberTile extends ConsumerWidget {
     required this.currentPubkey,
     required this.profile,
     required this.canManage,
+    this.canRemoveDmAgent = false,
     this.isArchived = false,
     required this.isSelf,
     required this.channelId,
@@ -238,14 +250,16 @@ class _MemberTile extends ConsumerWidget {
     final initial = isSelf || hasName
         ? name[0].toUpperCase()
         : (member.pubkey.isNotEmpty ? member.pubkey[0].toUpperCase() : '?');
+    final isAgent = member.isBot || profile?.isAgent == true;
     final showManagementActions = canManage && !isSelf && !member.isOwner;
-    final showMenu = showManagementActions || onViewActivity != null;
+    final showRemove = showManagementActions || (canRemoveDmAgent && isAgent);
+    final showMenu = showRemove || onViewActivity != null;
 
     return ListTile(
       leading: _MemberAvatar(
         avatarUrl: profile?.avatarUrl,
         initial: initial,
-        isAgent: member.isBot || profile?.isAgent == true,
+        isAgent: isAgent,
       ),
       title: Text(label),
       subtitle: isWorking && !isArchived
@@ -291,6 +305,7 @@ class _MemberTile extends ConsumerWidget {
                 context,
                 ref,
                 showManagementActions: showManagementActions,
+                showRemove: showRemove,
               ),
               visualDensity: VisualDensity.compact,
             )
@@ -307,6 +322,7 @@ class _MemberTile extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref, {
     required bool showManagementActions,
+    required bool showRemove,
   }) {
     final label = isSelf
         ? 'You'
@@ -353,6 +369,8 @@ class _MemberTile extends ConsumerWidget {
                       );
                 },
               ),
+            ],
+            if (showRemove) ...[
               const SizedBox(height: Grid.xs),
               SheetActionSection(
                 horizontalPadding: Grid.gutter,

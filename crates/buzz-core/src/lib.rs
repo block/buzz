@@ -23,6 +23,9 @@ pub mod event;
 pub mod filter;
 /// Git permission types — ref patterns, protection rules, policy evaluation.
 pub mod git_perms;
+/// Shared outbound HTTP client builder with safe defaults (`http-client` feature).
+#[cfg(feature = "http-client")]
+pub mod http;
 /// Shared invite-link contract constants.
 pub mod invite;
 /// Buzz kind number registry — custom event type constants.

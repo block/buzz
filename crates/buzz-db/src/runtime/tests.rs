@@ -123,8 +123,8 @@ async fn event_write_transaction_preserves_legacy_acquisition_metrics() {
         .begin_event_write_transaction(CommunityId::from_uuid(Uuid::new_v4()))
         .await;
     assert!(matches!(
-        result,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        result.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
 
     let counters = snapshotter
@@ -206,8 +206,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
     )
     .await;
     assert!(matches!(
-        direct,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        direct.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -217,8 +217,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
 
     let legacy = db.begin_event_write_transaction(community).await;
     assert!(matches!(
-        legacy,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        legacy.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -1386,7 +1386,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     .err()
     .expect("a full gate must reject the history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -1440,7 +1440,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
         .err()
         .expect("a lowered cap must reject the next history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "a lowered cap sheds as retryable; got {rejected:?}"
     );
     assert_eq!(db.history_read_gate().set_limit(cap), cap);
@@ -2025,7 +2025,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let elapsed = start.elapsed();
 
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -3325,7 +3325,7 @@ async fn e_tag_fixture(prefix: &str) -> EtagFixture {
             .sign_with_keys(&author)
             .expect("sign reply");
         insert_top_level(pool, community, channel, &reply).await;
-        crate::insert_mentions(
+        insert_mentions(
             pool,
             CommunityId::from_uuid(community),
             &reply,
@@ -3959,3 +3959,69 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
 #[path = "tests/pool_release_postgres_tests.rs"]
 mod pool_release_postgres_tests;
+
+/// `Db::session_identity` reports the session's real read-only state, so
+/// `buzz-admin partition-audit` can refuse a session that could write.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn session_identity_reports_database_and_read_only_state() {
+    let database_url = crate::test_support::database_url();
+    let config = |read_only: bool| DbConfig {
+        database_url: database_url.clone(),
+        max_connections: 1,
+        min_connections: 0,
+        default_transaction_read_only: read_only,
+        ..DbConfig::default()
+    };
+
+    let read_only = Db::new(&config(true)).await.expect("connect read-only Db");
+    let identity = read_only
+        .session_identity()
+        .await
+        .expect("read-only session identity");
+    let database = database_url
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.split('?').next())
+        .expect("test url names its database");
+    assert_eq!(identity.database, database);
+    assert_eq!(identity.schema, "public");
+    assert!(!identity.user.is_empty());
+    assert!(identity.default_transaction_read_only);
+    assert!(identity.transaction_read_only);
+    assert!(identity.is_read_only());
+    read_only.pool.close().await;
+
+    let writer = Db::new(&config(false)).await.expect("connect writer Db");
+    let identity = writer
+        .session_identity()
+        .await
+        .expect("writer session identity");
+    assert!(!identity.default_transaction_read_only);
+    assert!(!identity.transaction_read_only);
+    assert!(!identity.is_read_only());
+    writer.pool.close().await;
+}
+
+#[test]
+fn session_identity_is_read_only_only_when_both_settings_are_on() {
+    for (default_transaction_read_only, transaction_read_only, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let identity = SessionIdentity {
+            database: "buzz".to_owned(),
+            user: "buzz".to_owned(),
+            schema: "public".to_owned(),
+            default_transaction_read_only,
+            transaction_read_only,
+        };
+        assert_eq!(
+            identity.is_read_only(),
+            expected,
+            "default={default_transaction_read_only} current={transaction_read_only}"
+        );
+    }
+}
