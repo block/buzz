@@ -11,20 +11,15 @@
 //! 2. Exclusive per-`(mode, issuer, target)` advisory lock
 //!    ([`lock_nip_fi_target_exclusive`]).
 //!
-//! Deferred-action release transactions acquire only shared per-`(mode, issuer, target)`
-//! advisory locks ([`lock_nip_fi_targets_shared`]) in deterministic sorted
-//! `(mode, target)` order and never take the issuer lock, keeping the lock
-//! graph acyclic.
-//!
 //! ## Active vs. historical rows
 //!
 //! At most one row with `is_active = true` exists per `(mode, issuer, target_pubkey)`,
 //! enforced by `idx_nip_fi_disconnects_active_target`.  Active commands merge
 //! into that row in place (`max(until)`, whole-key wins over cutoff, larger
-//! cutoff wins, `max(recorded_at)`, `max(retain_until)`).  Expired rows are
-//! demoted to `is_active = false` and never overwritten, and past-`until`
-//! commands insert immutable `is_active = false` historical rows without
-//! touching the active row or active cap.
+//! cutoff wins, `max(recorded_at)`, `max(retain_until)`).  Expired active rows
+//! are demoted to `is_active = false` without overwriting them; past-`until`
+//! commands record only their replay claim without touching active rows or
+//! capacity.
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Duration, Utc};
@@ -34,9 +29,17 @@ use crate::error::{DbError, Result};
 use crate::observability::WriterOperation;
 use crate::Db;
 
-/// Default maximum retained (`is_active = false`) disconnect records per
-/// `(mode, issuer)`.
-pub const DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER: i64 = 50_000;
+/// Maximum issuer length matching `community_nip_fi_issuers` and the
+/// `nip_fi_disconnects` / `nip_fi_command_replays` `CHECK` constraints.
+pub const MAX_NIP_FI_ISSUER_LEN: usize = 2_048;
+
+/// Minimum `chrono::DateTime<Utc>` Unix timestamp seconds (`MIN_UTC`), matching
+/// the `nip_fi_disconnects.revoke_through` `CHECK` constraint.
+pub const MIN_NIP_FI_TIMESTAMP_SECS: i64 = -8_334_601_228_800;
+
+/// Maximum `chrono::DateTime<Utc>` Unix timestamp seconds (`MAX_UTC`), matching
+/// the `nip_fi_disconnects` timestamp `CHECK` constraints.
+pub const MAX_NIP_FI_TIMESTAMP_SECS: i64 = 8_210_266_876_799;
 
 /// Minimum connection lifetime floor applied when sizing `retain_until_secs`,
 /// matching `ceil(max(recorded_at, until)) + max(L, 60s) + drift`.
@@ -76,7 +79,7 @@ pub struct NipFiCommandClaim<'a> {
     pub issuer: &'a str,
     /// The command's `jti`.
     pub jti: &'a str,
-    /// Replay retention TTL in seconds (caller clamps to protocol bounds).
+    /// Replay retention TTL in seconds (must be positive and representable).
     pub ttl_secs: u64,
     /// 32-byte target Nostr public key.
     pub target_pubkey: [u8; 32],
@@ -88,8 +91,6 @@ pub struct NipFiCommandClaim<'a> {
     pub until_nanos: i32,
     /// Per-issuer cap on active (`is_active = true`) rows.
     pub active_capacity: i64,
-    /// Per-issuer cap on retained historical (`is_active = false`) rows.
-    pub retained_capacity: i64,
     /// Configured `max_connection_lifetime_secs` used to size `retain_until_secs`.
     pub max_connection_lifetime_secs: i64,
 }
@@ -97,11 +98,11 @@ pub struct NipFiCommandClaim<'a> {
 /// Outcome of [`Db::claim_nip_fi_disconnect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NipFiClaimOutcome {
-    /// `(mode, issuer, jti)` was newly claimed and the disconnect record persisted.
+    /// `(mode, issuer, jti)` was newly claimed and any active disconnect persisted.
     Claimed,
     /// `(mode, issuer, jti)` was already claimed and unexpired. Nothing was written.
     Replay,
-    /// Active or retained per-issuer capacity was exhausted. Nothing was written.
+    /// Active per-issuer capacity was exhausted. Nothing was written.
     Full,
 }
 
@@ -118,7 +119,8 @@ pub struct StoredNipFiDeny {
     pub revoke_through: Option<i64>,
 }
 
-/// Compute `retain_until_secs = ceil(max(recorded_at, until)) + max(L, 60s) + drift`.
+/// Compute `retain_until_secs = ceil(max(recorded_at, until)) + max(L, 60s) + drift`,
+/// clamped to [`MAX_NIP_FI_TIMESTAMP_SECS`].
 pub fn compute_retain_until_secs(
     recorded_at_secs: i64,
     recorded_at_nanos: i32,
@@ -139,7 +141,10 @@ pub fn compute_retain_until_secs(
     let lifetime = max_connection_lifetime_secs.max(MIN_DISCONNECT_LIFETIME_SECS);
     let drift =
         ((lifetime as u64).div_ceil(2_000) as i64).saturating_add(DRIFT_RETENTION_CUSHION_SECS);
-    ceil_max_secs.saturating_add(lifetime).saturating_add(drift)
+    ceil_max_secs
+        .saturating_add(lifetime)
+        .saturating_add(drift)
+        .clamp(0, MAX_NIP_FI_TIMESTAMP_SECS)
 }
 
 /// Read the durable storage clock (`clock_timestamp()`) on an open connection,
@@ -196,42 +201,49 @@ pub async fn lock_nip_fi_target_exclusive(
     Ok(())
 }
 
-/// Acquire shared per-`(mode, issuer, target)` advisory locks in deterministic
-/// sorted `(mode, target)` order.
-///
-/// Used by deferred-action release transactions so concurrent releases never
-/// block each other while any concurrent disconnect waits for an in-flight
-/// release past its fence check before committing and answering `200`.
-pub async fn lock_nip_fi_targets_shared(
-    conn: &mut PgConnection,
-    modes: &[NipFiDisconnectMode],
-    issuer: &str,
-    author: &[u8; 32],
-    owner: Option<[u8; 32]>,
-) -> Result<()> {
-    let mut keys: Vec<(NipFiDisconnectMode, &[u8; 32])> = Vec::with_capacity(modes.len() * 2);
-    for &mode in modes {
-        keys.push((mode, author));
-        if let Some(ref owner) = owner {
-            if owner != author {
-                keys.push((mode, owner));
-            }
+fn validate_command_claim(claim: &NipFiCommandClaim<'_>) -> Result<Duration> {
+    let issuer_chars = claim.issuer.chars().count();
+    if issuer_chars == 0 || issuer_chars > MAX_NIP_FI_ISSUER_LEN {
+        return Err(DbError::InvalidData(format!(
+            "invalid issuer length: {issuer_chars}"
+        )));
+    }
+    if claim.jti.is_empty() {
+        return Err(DbError::InvalidData("jti must not be empty".to_string()));
+    }
+    if !(0..=MAX_NIP_FI_TIMESTAMP_SECS).contains(&claim.until_secs) {
+        return Err(DbError::InvalidData(format!(
+            "out-of-range until_secs: {}",
+            claim.until_secs
+        )));
+    }
+    if !(0..1_000_000_000).contains(&claim.until_nanos) {
+        return Err(DbError::InvalidData(format!(
+            "invalid until_nanos: {}",
+            claim.until_nanos
+        )));
+    }
+    if let Some(c) = claim.revoke_through {
+        if DateTime::from_timestamp(c, 0).is_none() {
+            return Err(DbError::InvalidData(format!(
+                "out-of-range revoke_through: {c}"
+            )));
         }
     }
-    keys.sort_unstable();
-    keys.dedup();
-    for (mode, target) in keys {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(\
-                 hashtextextended('buzz_nip_fi_target:' || $1 || ':' || $2 || ':' || encode($3, 'hex'), 0))",
-        )
-        .bind(mode.as_str())
-        .bind(issuer)
-        .bind(target.as_slice())
-        .execute(&mut *conn)
-        .await?;
+    if claim.active_capacity <= 0 {
+        return Err(DbError::InvalidData(
+            "active_capacity must be positive".to_string(),
+        ));
     }
-    Ok(())
+    if claim.ttl_secs == 0 {
+        return Err(DbError::InvalidData(
+            "ttl_secs must be positive".to_string(),
+        ));
+    }
+    let ttl_i64 = i64::try_from(claim.ttl_secs)
+        .map_err(|_| DbError::InvalidData(format!("out-of-range ttl_secs: {}", claim.ttl_secs)))?;
+    Duration::try_seconds(ttl_i64)
+        .ok_or_else(|| DbError::InvalidData(format!("out-of-range ttl_secs: {}", claim.ttl_secs)))
 }
 
 impl Db {
@@ -247,36 +259,20 @@ impl Db {
     }
 
     /// Atomically check command replay, demote expired active entries, enforce
-    /// active/retained per-issuer capacities, merge or insert the disconnect
-    /// row, and claim `(mode, issuer, jti)` in one transaction.
+    /// active per-issuer capacity, merge or insert an active disconnect row,
+    /// and claim `(mode, issuer, jti)` in one transaction.
     ///
     /// Samples `clock_timestamp()` after acquiring the per-`(mode, issuer)` and
     /// per-`(mode, issuer, target)` advisory locks so lock waits never skew
-    /// `recorded_at` or expiry checks backward.
+    /// `recorded_at` or expiry checks backward.  Past-`until` commands record
+    /// only the replay claim and never touch active rows or capacity.
     #[datastore_span(name = "claim_nip_fi_disconnect", system = "postgresql")]
     pub async fn claim_nip_fi_disconnect(
         &self,
         mode: NipFiDisconnectMode,
         claim: &NipFiCommandClaim<'_>,
     ) -> Result<NipFiClaimOutcome> {
-        if !(0..1_000_000_000).contains(&claim.until_nanos) {
-            return Err(DbError::InvalidData(format!(
-                "invalid until_nanos: {}",
-                claim.until_nanos
-            )));
-        }
-        if let Some(c) = claim.revoke_through {
-            if DateTime::from_timestamp(c, 0).is_none() {
-                return Err(DbError::InvalidData(format!(
-                    "out-of-range revoke_through: {c}"
-                )));
-            }
-        }
-        if claim.active_capacity <= 0 || claim.retained_capacity <= 0 {
-            return Err(DbError::InvalidData(
-                "disconnect capacities must be positive".to_string(),
-            ));
-        }
+        let ttl_delta = validate_command_claim(claim)?;
 
         let mode_str = mode.as_str();
         let connection =
@@ -289,6 +285,9 @@ impl Db {
 
         // Sample clock_timestamp() after acquiring locks.
         let (now_ts, now_secs, now_nanos) = storage_clock_now_on(&mut tx).await?;
+        let expires_at = now_ts.checked_add_signed(ttl_delta).ok_or_else(|| {
+            DbError::InvalidData(format!("ttl_secs overflows expires_at: {}", claim.ttl_secs))
+        })?;
 
         // 1. Replay check before any mutation.
         let already_claimed: bool = sqlx::query_scalar(
@@ -309,8 +308,7 @@ impl Db {
         }
 
         // 2. Demote expired active rows for (mode, issuer) to historical without
-        // overwriting or deleting them so expired whole-key fences survive for
-        // deferred-action consumers.
+        // overwriting or deleting them.
         sqlx::query(
             "UPDATE nip_fi_disconnects \
              SET is_active = false \
@@ -335,9 +333,10 @@ impl Db {
         let incoming_active = (claim.until_secs, claim.until_nanos) > (now_secs, now_nanos);
 
         if incoming_active {
-            // 3a. Active command: merge into the single active row for
+            // 3. Active command: merge into the single active row for
             // (mode, issuer, target) if one exists, otherwise enforce active cap
-            // and insert a new active row.
+            // and insert a new active row.  Past-until commands skip this step
+            // and record only the replay claim.
             let existing = sqlx::query(
                 "SELECT id, revoke_through, recorded_at_secs, recorded_at_nanos, \
                         until_secs, until_nanos, retain_until_secs \
@@ -442,71 +441,10 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             }
-        } else {
-            // 3b. Past-until command: never touches the active row or active cap.
-            // Insert an immutable historical row (is_active = false) unless an
-            // existing row for (mode, issuer, target) already fences every
-            // admission this command fences and stays retained at least as long.
-            let already_dominated: bool = sqlx::query_scalar(
-                "SELECT EXISTS( \
-                     SELECT 1 FROM nip_fi_disconnects \
-                     WHERE mode = $1 AND issuer = $2 AND target_pubkey = $3 \
-                       AND (revoke_through IS NULL \
-                            OR ($4::bigint IS NOT NULL AND revoke_through >= $4)) \
-                       AND (($5, $6) <= (recorded_at_secs, recorded_at_nanos) \
-                            OR ($5, $6) < (until_secs, until_nanos)) \
-                       AND retain_until_secs >= $7 \
-                 )",
-            )
-            .bind(mode_str)
-            .bind(claim.issuer)
-            .bind(claim.target_pubkey.as_slice())
-            .bind(claim.revoke_through)
-            .bind(now_secs)
-            .bind(now_nanos)
-            .bind(retain_until_secs)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            if !already_dominated {
-                let retained_count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM nip_fi_disconnects \
-                     WHERE mode = $1 AND issuer = $2 AND NOT is_active",
-                )
-                .bind(mode_str)
-                .bind(claim.issuer)
-                .fetch_one(&mut *tx)
-                .await?;
-
-                if retained_count >= claim.retained_capacity {
-                    return Ok(NipFiClaimOutcome::Full);
-                }
-
-                sqlx::query(
-                    "INSERT INTO nip_fi_disconnects ( \
-                         mode, issuer, target_pubkey, is_active, revoke_through, \
-                         recorded_at_secs, recorded_at_nanos, \
-                         until_secs, until_nanos, retain_until_secs \
-                     ) VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9)",
-                )
-                .bind(mode_str)
-                .bind(claim.issuer)
-                .bind(claim.target_pubkey.as_slice())
-                .bind(claim.revoke_through)
-                .bind(now_secs)
-                .bind(now_nanos)
-                .bind(claim.until_secs)
-                .bind(claim.until_nanos)
-                .bind(retain_until_secs)
-                .execute(&mut *tx)
-                .await?;
-            }
         }
 
         // 4. Record the replay claim and prune a small batch of expired replay
         // rows for this (mode, issuer).
-        let ttl = i64::try_from(claim.ttl_secs).unwrap_or(i64::MAX);
-        let expires_at = now_ts + Duration::seconds(ttl);
         sqlx::query(
             "INSERT INTO nip_fi_command_replays (mode, issuer, jti, expires_at) \
              VALUES ($1, $2, $3, $4) \
@@ -641,6 +579,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timestamp_check_bounds_match_chrono_utc_range() {
+        assert_eq!(
+            MIN_NIP_FI_TIMESTAMP_SECS,
+            DateTime::<Utc>::MIN_UTC.timestamp()
+        );
+        assert_eq!(
+            MAX_NIP_FI_TIMESTAMP_SECS,
+            DateTime::<Utc>::MAX_UTC.timestamp()
+        );
+        assert!(DateTime::from_timestamp(MIN_NIP_FI_TIMESTAMP_SECS, 0).is_some());
+        assert!(DateTime::from_timestamp(MAX_NIP_FI_TIMESTAMP_SECS, 999_999_999).is_some());
+        assert!(DateTime::from_timestamp(MIN_NIP_FI_TIMESTAMP_SECS - 1, 0).is_none());
+        assert!(DateTime::from_timestamp(MAX_NIP_FI_TIMESTAMP_SECS + 1, 0).is_none());
+    }
+
+    #[test]
     fn compute_retain_until_ceils_fractional_max_and_floors_lifetime() {
         // Sub-second max(recorded_at, until) rounds up by 1 second; lifetime
         // below 60s floors at 60s; 500 ppm drift on 60s = 1s + 60s cushion.
@@ -653,6 +607,54 @@ mod tests {
             compute_retain_until_secs(1_000, 0, 2_000, 0, 3_600),
             2_000 + 3_600 + 2 + DRIFT_RETENTION_CUSHION_SECS
         );
+        // Huge values clamp to MAX_NIP_FI_TIMESTAMP_SECS instead of overflowing CHECK.
+        assert_eq!(
+            compute_retain_until_secs(
+                MAX_NIP_FI_TIMESTAMP_SECS,
+                0,
+                MAX_NIP_FI_TIMESTAMP_SECS,
+                0,
+                3_600
+            ),
+            MAX_NIP_FI_TIMESTAMP_SECS
+        );
+    }
+
+    #[test]
+    fn validate_command_claim_rejects_out_of_range_ttl_and_fields_without_panicking() {
+        let base = NipFiCommandClaim {
+            issuer: "https://idp.example",
+            jti: "jti-1",
+            ttl_secs: 60,
+            target_pubkey: [0x11; 32],
+            revoke_through: None,
+            until_secs: 1_800_000_000,
+            until_nanos: 0,
+            active_capacity: 10,
+            max_connection_lifetime_secs: 3_600,
+        };
+        assert!(validate_command_claim(&base).is_ok());
+
+        for bad_ttl in [0, u64::MAX, i64::MAX as u64] {
+            let mut c = base;
+            c.ttl_secs = bad_ttl;
+            assert!(
+                validate_command_claim(&c).is_err(),
+                "ttl_secs={bad_ttl} must fail validation without panicking"
+            );
+        }
+
+        let mut bad_issuer = base;
+        bad_issuer.issuer = "";
+        assert!(validate_command_claim(&bad_issuer).is_err());
+
+        let mut bad_jti = base;
+        bad_jti.jti = "";
+        assert!(validate_command_claim(&bad_jti).is_err());
+
+        let mut bad_until = base;
+        bad_until.until_secs = -1;
+        assert!(validate_command_claim(&bad_until).is_err());
     }
 }
 
@@ -678,14 +680,13 @@ mod postgres_tests {
             until_secs,
             until_nanos,
             active_capacity: 10,
-            retained_capacity: 10,
             max_connection_lifetime_secs: 3_600,
         }
     }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn claim_replay_merge_demote_past_until_and_caps() {
+    async fn claim_replay_merge_demote_past_until_clock_and_checks() {
         let admin_url = crate::test_support::database_url();
         let (pool, _scratch) = ScratchDb::migrated(&admin_url, "nip_fi_disconnect_store").await;
         let db = Db::from_pool(pool.clone());
@@ -695,6 +696,7 @@ mod postgres_tests {
         let issuer_b = "https://idp-b.example";
         let target = [0x11; 32];
         let other = [0x22; 32];
+        let third = [0x33; 32];
 
         // 1. Active cutoff command inserts one active row and claims jti.
         let c1 = claim(
@@ -726,7 +728,7 @@ mod postgres_tests {
             NipFiClaimOutcome::Claimed
         );
 
-        // 2. Active merge: later cutoff + shorter until keeps max(until) and max(cutoff).
+        // 2a. Active merge: later cutoff + shorter until keeps max(until) and max(cutoff).
         let c2 = claim(issuer, "jti-2", target, now_secs + 60, 0, Some(now_secs));
         assert_eq!(
             db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2)
@@ -743,8 +745,34 @@ mod postgres_tests {
         assert_eq!(denies[0].until_nanos, 456_789_000);
         assert_eq!(denies[0].revoke_through, Some(now_secs));
 
-        // 3. Past-until whole-key command does NOT widen active cutoff row and
-        // does NOT consume active capacity, instead inserting a historical row.
+        // 2b. Longer-earlier-cutoff merge: incoming earlier cutoff with longer
+        // until extends `until` without narrowing the stored later cutoff.
+        let c2b = claim(
+            issuer,
+            "jti-2b",
+            target,
+            now_secs + 180,
+            123_000_000,
+            Some(now_secs - 30),
+        );
+        assert_eq!(
+            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2b)
+                .await
+                .unwrap(),
+            NipFiClaimOutcome::Claimed
+        );
+        let denies = db
+            .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
+            .await
+            .unwrap();
+        assert_eq!(denies.len(), 1);
+        assert_eq!(denies[0].until_secs, now_secs + 180);
+        assert_eq!(denies[0].until_nanos, 123_000_000);
+        assert_eq!(denies[0].revoke_through, Some(now_secs));
+
+        // 3. Past-until command records ONLY the replay claim: does not widen
+        // the active cutoff row, does not insert a historical row, and never
+        // hits active capacity.
         let mut past = claim(issuer, "jti-past", target, now_secs - 5, 0, None);
         past.active_capacity = 1; // already at active cap (1)
         assert_eq!(
@@ -752,6 +780,12 @@ mod postgres_tests {
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
+        );
+        assert_eq!(
+            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past)
+                .await
+                .unwrap(),
+            NipFiClaimOutcome::Replay
         );
         let denies = db
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
@@ -765,19 +799,36 @@ mod postgres_tests {
         );
         let historical_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM nip_fi_disconnects \
-             WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND NOT is_active",
+             WHERE mode = 'enforce' AND issuer = $1 AND NOT is_active",
         )
         .bind(issuer)
-        .bind(target.as_slice())
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(historical_count, 1);
+        assert_eq!(
+            historical_count, 0,
+            "past-until command records only the replay claim"
+        );
 
-        // 4. Active whole-key merge widens active row to whole key.
+        // 4a. Active whole-key merge widens active row to whole key.
         let c3 = claim(issuer, "jti-3", target, now_secs + 90, 0, None);
         assert_eq!(
             db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c3)
+                .await
+                .unwrap(),
+            NipFiClaimOutcome::Claimed
+        );
+        // 4b. Later cutoff never narrows an existing whole-key entry.
+        let c4 = claim(
+            issuer,
+            "jti-4",
+            target,
+            now_secs + 240,
+            0,
+            Some(now_secs + 50),
+        );
+        assert_eq!(
+            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c4)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -787,8 +838,11 @@ mod postgres_tests {
             .await
             .unwrap();
         assert_eq!(denies.len(), 1);
-        assert_eq!(denies[0].until_secs, now_secs + 120);
-        assert_eq!(denies[0].revoke_through, None);
+        assert_eq!(denies[0].until_secs, now_secs + 240);
+        assert_eq!(
+            denies[0].revoke_through, None,
+            "later cutoff must never narrow an existing whole-key entry"
+        );
 
         // 5. Active capacity refusal writes nothing (jti remains retryable) and
         // does not affect another issuer.
@@ -800,7 +854,6 @@ mod postgres_tests {
                 .unwrap(),
             NipFiClaimOutcome::Full
         );
-        // Same jti succeeds once capacity allows.
         capped.active_capacity = 2;
         assert_eq!(
             db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &capped)
@@ -808,7 +861,6 @@ mod postgres_tests {
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
-        // Other issuer has independent capacity.
         let mut other_iss = claim(issuer_b, "jti-b", other, now_secs + 120, 0, None);
         other_iss.active_capacity = 1;
         assert_eq!(
@@ -866,28 +918,90 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(
-            preserved_whole_keys, 2,
-            "both the earlier past-until row and the demoted expired whole-key row stay intact"
+            preserved_whole_keys, 1,
+            "the demoted expired whole-key row stays intact"
         );
 
-        // 7. Retained-row cap blocks unbounded past-until inserts without consuming jti.
-        let mut past_cap = claim(issuer, "jti-past-cap", [0x33; 32], now_secs - 5, 0, None);
-        past_cap.retained_capacity = 2; // already 2 historical rows for issuer
-        assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
+        // 7. Expiry is judged by `clock_timestamp()` AFTER acquiring advisory
+        // locks rather than by caller time: hold the target lock while `until`
+        // elapses, then release and verify no active row is inserted.
+        let mut holder = pool.begin().await.unwrap();
+        lock_nip_fi_target_exclusive(&mut holder, NipFiDisconnectMode::Enforce, issuer, &third)
+            .await
+            .unwrap();
+        let (before_wait_secs, _) = db.storage_clock_now().await.unwrap();
+        let db_wait = db.clone();
+        let wait_task = tokio::spawn(async move {
+            let short_lived = claim(
+                issuer,
+                "jti-lock-expiry",
+                third,
+                before_wait_secs + 1,
+                0,
+                None,
+            );
+            db_wait
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &short_lived)
                 .await
-                .unwrap(),
-            NipFiClaimOutcome::Full
-        );
-        past_cap.retained_capacity = 3;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+        holder.commit().await.unwrap();
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
-                .await
-                .unwrap(),
+            wait_task.await.unwrap().unwrap(),
             NipFiClaimOutcome::Claimed
         );
+        let third_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM nip_fi_disconnects \
+             WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+        )
+        .bind(issuer)
+        .bind(third.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            third_rows, 0,
+            "expiry must be judged by post-lock clock_timestamp(), not caller submission time"
+        );
 
-        // 8. Pruners delete expired replays and expired historical disconnects.
+        // 8. Schema CHECK constraints reject manual out-of-range writes.
+        let bad_inserts = [
+            sqlx::query(
+                "INSERT INTO nip_fi_disconnects (mode, issuer, target_pubkey, is_active, \
+                 revoke_through, recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, \
+                 retain_until_secs) VALUES ('enforce', $1, $2, true, $3, $4, 0, $4, 0, $4)",
+            )
+            .bind(issuer)
+            .bind([0x44u8; 32].as_slice())
+            .bind(i64::MAX)
+            .bind(now_secs)
+            .execute(&pool)
+            .await,
+            sqlx::query(
+                "INSERT INTO nip_fi_disconnects (mode, issuer, target_pubkey, is_active, \
+                 revoke_through, recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, \
+                 retain_until_secs) VALUES ('enforce', '', $1, true, NULL, $2, 0, $2, 0, $2)",
+            )
+            .bind([0x44u8; 32].as_slice())
+            .bind(now_secs)
+            .execute(&pool)
+            .await,
+            sqlx::query(
+                "INSERT INTO nip_fi_disconnects (mode, issuer, target_pubkey, is_active, \
+                 revoke_through, recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, \
+                 retain_until_secs) VALUES ('enforce', $1, $2, true, NULL, $3, 0, -1, 0, $3)",
+            )
+            .bind(issuer)
+            .bind([0x44u8; 32].as_slice())
+            .bind(now_secs)
+            .execute(&pool)
+            .await,
+        ];
+        for res in bad_inserts {
+            assert!(res.is_err(), "schema CHECK must reject out-of-range row");
+        }
+
+        // 9. Pruners delete expired replays and expired historical disconnects.
         sqlx::query("UPDATE nip_fi_command_replays SET expires_at = now() - interval '1 minute'")
             .execute(&pool)
             .await
@@ -901,6 +1015,6 @@ mod postgres_tests {
             .await
             .unwrap();
         let pruned_disconnects = db.prune_expired_nip_fi_disconnects(100).await.unwrap();
-        assert_eq!(pruned_disconnects, 3);
+        assert_eq!(pruned_disconnects, 1);
     }
 }

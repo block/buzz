@@ -365,8 +365,6 @@ What this covers, and what it does not:
 - `403` is a replay: this command's `jti` was already used (stored in
   `nip_fi_command_replays`).
 - `503 deny set full` means the issuer's active deny set (`deny_set_capacity`)
-  or retained historical disconnect ceiling
-  (`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`, default `50000`)
   is full. Nothing was recorded, so the same command can be retried.
 - `503 authorization unavailable` after a PostgreSQL error means the outcome
   is unknown. If PostgreSQL committed before the reply was lost, the deny is
@@ -376,12 +374,11 @@ What this covers, and what it does not:
 ### Capacity
 
 `deny_set_capacity` applies to each issuer's active rows across all pods, not
-per pod. `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` (default
-`50000`) independently caps retained historical (`is_active = false`) rows per
-`(mode, issuer)`; expired active rows are demoted in place and past-`until`
-disconnects insert historical rows without touching active rows or
-`deny_set_capacity`. A single-leader background pruner removes expired replays
-and expired historical rows once `retain_until_secs` elapses.
+per pod. Expired active rows are demoted to historical (`is_active = false`) in
+place without overwriting them, and past-`until` disconnects record only their
+replay claim without touching active rows or `deny_set_capacity`. A
+single-leader background pruner removes expired replays and expired historical
+rows once `retain_until_secs` elapses.
 
 If a restore doesn't fit a pod's map, the pod stays closed and
 `buzz_nip_fi_deny_restore_failures_total{reason="capacity"}` increases. This
@@ -399,7 +396,7 @@ Count live active entries per `(mode, issuer)` in PostgreSQL with:
 SELECT mode, issuer, COUNT(*)
 FROM nip_fi_disconnects
 WHERE is_active
-  AND (until_secs, until_nanos) > (EXTRACT(EPOCH FROM clock_timestamp())::bigint, 0)
+  AND (until_secs, until_nanos) > (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint, 0)
 GROUP BY mode, issuer;
 ```
 

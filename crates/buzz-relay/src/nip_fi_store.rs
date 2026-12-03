@@ -15,7 +15,6 @@ use buzz_auth::{
 };
 use buzz_db::{
     Db, NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, SessionLeader, StoredNipFiDeny,
-    DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 use chrono::{DateTime, Utc};
 use nostr::PublicKey;
@@ -44,38 +43,27 @@ pub struct PostgresCommandReplayGuard {
     db: Db,
     mode: NipFiDisconnectMode,
     max_connection_lifetime_secs: i64,
-    max_retained_records_per_issuer: i64,
 }
 
 impl PostgresCommandReplayGuard {
     /// Enforce-mode command replay seen-set and disconnect store.
-    pub fn new(
-        db: Db,
-        max_connection_lifetime_secs: u64,
-        max_retained_records_per_issuer: i64,
-    ) -> Self {
+    pub fn new(db: Db, max_connection_lifetime_secs: u64) -> Self {
         Self {
             db,
             mode: NipFiDisconnectMode::Enforce,
             max_connection_lifetime_secs: i64::try_from(max_connection_lifetime_secs)
                 .unwrap_or(i64::MAX),
-            max_retained_records_per_issuer: max_retained_records_per_issuer.max(1),
         }
     }
 
     /// Shadow-mode command replay seen-set and disconnect store, disjoint from
     /// enforce.
-    pub fn shadow(
-        db: Db,
-        max_connection_lifetime_secs: u64,
-        max_retained_records_per_issuer: i64,
-    ) -> Self {
+    pub fn shadow(db: Db, max_connection_lifetime_secs: u64) -> Self {
         Self {
             db,
             mode: NipFiDisconnectMode::Shadow,
             max_connection_lifetime_secs: i64::try_from(max_connection_lifetime_secs)
                 .unwrap_or(i64::MAX),
-            max_retained_records_per_issuer: max_retained_records_per_issuer.max(1),
         }
     }
 
@@ -86,7 +74,6 @@ impl PostgresCommandReplayGuard {
             db,
             mode,
             max_connection_lifetime_secs: 0,
-            max_retained_records_per_issuer: DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         }
     }
 }
@@ -175,7 +162,6 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
                 until_secs: claim.until.timestamp(),
                 until_nanos: claim.until.timestamp_subsec_nanos() as i32,
                 active_capacity,
-                retained_capacity: self.max_retained_records_per_issuer,
                 max_connection_lifetime_secs: self.max_connection_lifetime_secs,
             };
             let outcome = self
@@ -294,5 +280,125 @@ pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
             }
             () = tokio::time::sleep(PRUNE_INTERVAL) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn pruner_acquires_leader_prunes_expired_rows_and_exits_on_cancel() {
+        let admin_url = crate::test_support::database_url();
+        let db_name = format!("buzz_test_nip_fi_pruner_{}", uuid::Uuid::new_v4().simple());
+        let admin_pool = sqlx::PgPool::connect(&admin_url).await.expect("admin pool");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+            .execute(&admin_pool)
+            .await
+            .expect("create scratch db");
+
+        let mut parsed = url::Url::parse(&admin_url).expect("db url");
+        parsed.set_path(&format!("/{db_name}"));
+        let db_url = parsed.to_string();
+        let pool = sqlx::PgPool::connect(&db_url)
+            .await
+            .expect("connect scratch db");
+        let db = Db::from_pool(pool);
+        db.migrate().await.expect("migrate scratch db");
+
+        let (now_secs, _) = db.storage_clock_now().await.expect("clock");
+        let issuer = "https://pruner.example";
+        let live_key = [0x11u8; 32];
+        let expired_key = [0x22u8; 32];
+
+        // Seed one expired replay, one live replay, one expired historical
+        // disconnect, and one live active disconnect.
+        sqlx::query(
+            "INSERT INTO nip_fi_command_replays (mode, issuer, jti, expires_at) VALUES \
+             ('enforce', $1, 'expired-jti', now() - interval '1 minute'), \
+             ('enforce', $1, 'live-jti', now() + interval '10 minutes')",
+        )
+        .bind(issuer)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO nip_fi_disconnects ( \
+                 mode, issuer, target_pubkey, is_active, revoke_through, \
+                 recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, retain_until_secs \
+             ) VALUES \
+             ('enforce', $1, $2, false, NULL, $4, 0, $4, 0, $4), \
+             ('enforce', $1, $3, true, NULL, $5, 0, $6, 0, $6)",
+        )
+        .bind(issuer)
+        .bind(expired_key.as_slice())
+        .bind(live_key.as_slice())
+        .bind(now_secs - 10)
+        .bind(now_secs)
+        .bind(now_secs + 600)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_nip_fi_store_pruner(db.clone(), cancel.clone()));
+
+        // Wait until the leader pruner finishes its initial pass.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining_replays: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_command_replays WHERE issuer = $1")
+                    .bind(issuer)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            let remaining_disconnects: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
+                    .bind(issuer)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            if remaining_replays == 1 && remaining_disconnects == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pruner did not delete expired rows in time: replays={remaining_replays}, disconnects={remaining_disconnects}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // While the pruner holds leadership, another contender cannot acquire it.
+        assert!(
+            db.try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "active pruner must hold the session leader lock"
+        );
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("pruner exits promptly on cancel")
+            .expect("pruner task join");
+
+        // After exit, leadership is released cleanly.
+        let reacquired = db
+            .try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
+            .await
+            .unwrap();
+        assert!(reacquired.is_some(), "leader lock released after cancel");
+        drop(reacquired);
+
+        db.pool().close().await;
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
     }
 }
