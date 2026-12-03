@@ -454,7 +454,7 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
     assert_eq!(
         created["delivery_url"],
         format!(
-            "https://{}/webhooks/{id}",
+            "https://{}/v1/webhooks/{id}",
             h.store
                 .integration(id)
                 .await

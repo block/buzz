@@ -368,7 +368,7 @@ impl IntegrationView {
     /// URL the provider must deliver webhooks to for this integration.
     pub fn delivery_url(&self, scheme: RelayScheme) -> String {
         format!(
-            "{}://{}/webhooks/{}",
+            "{}://{}/v1/webhooks/{}",
             scheme.as_str(),
             self.community_host,
             self.id
