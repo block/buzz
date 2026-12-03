@@ -269,12 +269,13 @@ async fn owners_and_admins_turn_admin_adds_on_with_an_edit() {
 /// streams named `general` and `welcome-everyone`, by kind:9021 and retry a
 /// refusal forever. So `admin_adds` is refused on one, at create and by any
 /// edit that would leave one with it on, and allowed once it is not a starter.
-/// Mutation: drop the starter check from `insert_channel_rows` or from
-/// `apply_channel_metadata_event`, or decide it on the stored state instead
-/// of the state the edit leaves → RED.
+/// It is refused the same way on any channel type but stream and forum.
+/// Mutation: drop the starter or type check from `admin_adds_refusal`, drop
+/// its call from `insert_channel_rows` or from `apply_channel_metadata_event`,
+/// or decide it on the stored state instead of the state the edit leaves → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn admin_adds_is_refused_on_starter_channels() {
+async fn admin_adds_is_refused_on_starters_and_non_stream_channels() {
     let state = state().await;
     let tenant = community(&state, "admin-adds-starter").await;
     let owner = Keys::generate();
@@ -363,6 +364,64 @@ async fn admin_adds_is_refused_on_starter_channels() {
     )
     .await
     .expect("a private channel named general may use admin_adds");
+
+    // Only streams and forums take it: a DM grows by kind:41011, which never
+    // reads admin_adds.
+    let type_refusal = |result: Result<(), String>, what: &str| {
+        let refused = result.expect_err(what);
+        assert!(
+            refused.contains("only available on stream and forum"),
+            "{what}: {refused}"
+        );
+    };
+    let member = Keys::generate().public_key().to_hex();
+    type_refusal(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            9007,
+            Uuid::new_v4(),
+            &[
+                &["name", "a-dm"],
+                &["channel_type", "dm"],
+                &["p", &member],
+                &["admin_adds", "true"],
+            ],
+        )
+        .await,
+        "create a DM with admin_adds",
+    );
+    let dm = Uuid::new_v4();
+    send(
+        &state,
+        &tenant,
+        &owner,
+        9007,
+        dm,
+        &[&["name", "a-dm"], &["channel_type", "dm"], &["p", &member]],
+    )
+    .await
+    .expect("create a DM");
+    type_refusal(
+        edit_channel(&state, &tenant, &owner, dm, &[&["admin_adds", "true"]]).await,
+        "turn admin_adds on in a DM",
+    );
+    let forum = Uuid::new_v4();
+    send(
+        &state,
+        &tenant,
+        &owner,
+        9007,
+        forum,
+        &[
+            &["name", "ideas"],
+            &["channel_type", "forum"],
+            &["admin_adds", "true"],
+        ],
+    )
+    .await
+    .expect("a forum may use admin_adds");
 }
 
 /// A non-member may write (post, join a huddle) only where joining would give

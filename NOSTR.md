@@ -233,6 +233,10 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
+- Only stream and forum channels take it. Other types, such as DMs, admit
+  people in ways that never read it, so a kind:9007 or kind:9002 that would
+  leave one with `admin_adds` on is refused: `admin_adds is only available
+  on stream and forum channels`.
 - It is refused on a starter channel: an open, unarchived stream named
   `general` or `welcome-everyone` (trimmed, ignoring case). Released apps
   join every invitee to those by kind:9021 and retry a refusal, so the

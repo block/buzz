@@ -393,14 +393,14 @@ async fn insert_channel_rows(
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
     }
-    if admin_adds_strands_starter(
+    if let Some(refusal) = admin_adds_refusal(
         admin_adds,
         name,
         channel_type.as_str(),
         visibility.as_str(),
         false,
     ) {
-        return Err(DbError::AccessDenied(ADMIN_ADDS_STARTER_REFUSAL.into()));
+        return Err(DbError::AccessDenied(refusal.into()));
     }
 
     let rows_affected = sqlx::query(
@@ -498,9 +498,40 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 /// every invitee into by kind:9021, matching by name.
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
+/// The channel types that may turn `admin_adds` on. Other types admit people
+/// on paths that never read it: a DM grows by kind:41011, for one.
+const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 2] = [ChannelType::Stream, ChannelType::Forum];
+
 /// The refusal for [`admin_adds_strands_starter`].
 const ADMIN_ADDS_STARTER_REFUSAL: &str =
     "admin_adds is not available on the general and welcome-everyone channels";
+
+/// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
+const ADMIN_ADDS_TYPE_REFUSAL: &str = "admin_adds is only available on stream and forum channels";
+
+/// Why a channel left in this state may not have `admin_adds` on, if it may
+/// not: its type is not in [`ADMIN_ADDS_CHANNEL_TYPES`], or it is a starter
+/// (see [`admin_adds_strands_starter`]).
+fn admin_adds_refusal(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> Option<&'static str> {
+    if !admin_adds {
+        None
+    } else if !ADMIN_ADDS_CHANNEL_TYPES
+        .iter()
+        .any(|allowed| allowed.as_str() == channel_type)
+    {
+        Some(ADMIN_ADDS_TYPE_REFUSAL)
+    } else if admin_adds_strands_starter(admin_adds, name, channel_type, visibility, archived) {
+        Some(ADMIN_ADDS_STARTER_REFUSAL)
+    } else {
+        None
+    }
+}
 
 /// Whether `admin_adds` would leave a channel that released apps treat as a
 /// starter (an open, unarchived stream named `general` or
@@ -1964,7 +1995,7 @@ pub(crate) async fn apply_channel_metadata_event(
     // Decided on the state this event leaves behind, so renaming, opening or
     // unarchiving a starter with `admin_adds` on is refused too.
     let (locked_name, channel_type) = locked.name_and_type();
-    if admin_adds_strands_starter(
+    if let Some(refusal) = admin_adds_refusal(
         edit.columns.admin_adds.unwrap_or(locked.admin_adds()),
         edit.columns.name.as_deref().unwrap_or(locked_name),
         channel_type,
@@ -1974,7 +2005,7 @@ pub(crate) async fn apply_channel_metadata_event(
             .unwrap_or(locked.previous_visibility()),
         edit.archived.unwrap_or(locked.archived()),
     ) {
-        return Err(DbError::AccessDenied(ADMIN_ADDS_STARTER_REFUSAL.into()));
+        return Err(DbError::AccessDenied(refusal.into()));
     }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
