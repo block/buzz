@@ -1193,6 +1193,13 @@ async fn remove_member_on(
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
     let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
+    if is_self_remove
+        && crate::dm::is_note_to_self(tx.conn(), community_id, channel_id, pubkey).await?
+    {
+        return Err(DbError::AccessDenied(
+            crate::dm::NOTE_TO_SELF_DEPARTURE_REFUSAL.to_string(),
+        ));
+    }
     if !is_self_remove {
         let actor_role_str = get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey)
             .await?

@@ -1896,3 +1896,113 @@ async fn adding_yourself_never_starts_a_note_to_self() {
     );
     assert_eq!(members(&state, &tenant, with_x).await, set_of(&[&a, &x]));
 }
+
+/// Post a message into `channel` as `actor`.
+async fn post(state: &Arc<AppState>, tenant: &TenantContext, actor: &Keys, channel: Uuid) {
+    let message = EventBuilder::new(Kind::Custom(9), "a saved note")
+        .tags([Tag::parse(["h", &channel.to_string()]).expect("tag")])
+        .sign_with_keys(actor)
+        .expect("sign");
+    let result = ingest_event(state, tenant, message, http_auth(actor))
+        .await
+        .expect("post");
+    assert!(result.accepted, "{}", result.message);
+}
+
+/// Leaving your note to self is refused: it would leave the note's history
+/// with no reader, and the next open would start an empty note. The refusal
+/// also holds under the membership lock, for a leave that got past validation.
+/// Mutations: drop the validation refusal → the leave is accepted → RED; drop
+/// the `remove_member_on` refusal → the direct removal succeeds → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_cannot_be_left() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-leave").await;
+    let a = Keys::generate();
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    post(&state, &tenant, &a, me).await;
+
+    rejected(
+        submit(
+            &state,
+            &tenant,
+            &a,
+            9022,
+            vec![vec!["h".into(), me.to_string()]],
+        )
+        .await
+        .map(|r| (r.accepted, r.message)),
+        "note to self",
+    );
+    let a_bytes = a.public_key().to_bytes();
+    match state
+        .db
+        .remove_member(tenant.community(), me, &a_bytes, &a_bytes)
+        .await
+    {
+        Err(buzz_db::DbError::AccessDenied(m)) => assert!(m.contains("note to self"), "{m}"),
+        other => panic!("leaving a note to self must be refused, got {other:?}"),
+    }
+
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+}
+
+/// Removing yourself from your note to self is refused the same way.
+/// Mutation: drop the refusals → the self-removal is accepted → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_cannot_be_self_removed() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-remove").await;
+    let a = Keys::generate();
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    post(&state, &tenant, &a, me).await;
+
+    rejected(
+        submit(
+            &state,
+            &tenant,
+            &a,
+            9001,
+            vec![vec!["h".into(), me.to_string()], vec!["p".into(), hex(&a)]],
+        )
+        .await
+        .map(|r| (r.accepted, r.message)),
+        "note to self",
+    );
+
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+}
+
+/// A DM everyone else left also has one member but no identity, so its last
+/// member can still leave, as on main.
+/// Mutation: key the refusal on size instead of identity → A's leave is
+/// refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_last_member_of_a_dm_others_left_can_leave() {
+    let state = state().await;
+    let tenant = community(&state, "dm-last-member-leave").await;
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let dm = open(&state, &tenant, &a, &[&b]).await.expect("open");
+    let leave = vec![vec!["h".to_string(), dm.to_string()]];
+
+    let left = submit(&state, &tenant, &b, 9022, leave.clone())
+        .await
+        .expect("b leaves");
+    assert!(left.accepted, "{}", left.message);
+    assert_eq!(members(&state, &tenant, dm).await, set_of(&[&a]));
+
+    let left = submit(&state, &tenant, &a, 9022, leave)
+        .await
+        .expect("a leaves");
+    assert!(left.accepted, "{}", left.message);
+    assert!(members(&state, &tenant, dm).await.is_empty());
+}

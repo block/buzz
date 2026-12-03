@@ -217,13 +217,19 @@ class _DmAvatar extends HookConsumerWidget {
     final otherPubkey = visiblePubkeys.length == 1
         ? visiblePubkeys.first
         : null;
+    // A note to self shows the viewer's own avatar, but following the
+    // viewer's own presence would only cost relay reads for a dot that
+    // describes the phone in their hand.
+    final presencePubkey = otherPubkey == normalizedCurrent
+        ? null
+        : otherPubkey;
 
     // Presence is followed while this row is built; a list releases it when
     // the row scrolls away.
     useEffect(() {
-      if (otherPubkey == null) return null;
-      return ref.read(presenceCacheProvider.notifier).track([otherPubkey]);
-    }, [otherPubkey]);
+      if (presencePubkey == null) return null;
+      return ref.read(presenceCacheProvider.notifier).track([presencePubkey]);
+    }, [presencePubkey]);
 
     if (visiblePubkeys.length > 1) {
       return Container(
@@ -254,7 +260,8 @@ class _DmAvatar extends HookConsumerWidget {
     );
     final presence = ref.watch(
       presentedPresenceProvider.select(
-        (presenceMap) => otherPubkey == null ? null : presenceMap[otherPubkey],
+        (presenceMap) =>
+            presencePubkey == null ? null : presenceMap[presencePubkey],
       ),
     );
 
