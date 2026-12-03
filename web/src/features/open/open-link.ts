@@ -1,12 +1,17 @@
 const OPEN_PREFIX = "/open/";
 
 type NavigationForm = {
-  /** `none`: nothing after the host; `ids`: one or two id segments. */
+  /**
+   * `none`: nothing after the host; `ids`: a channel and an optional
+   * 64-character hex message id.
+   */
   path: "none" | "ids";
   /** Query keys that must appear exactly once. */
   required: readonly string[];
   /** Query keys that may appear at most once. */
   optional: readonly string[];
+  /** Query keys whose value must be 64-character hex. */
+  hex: readonly string[];
 };
 
 export type OpenLink = { href: string; opensInMobileApp: boolean };
@@ -25,15 +30,17 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["channel", "id"],
       optional: ["thread"],
+      hex: ["id", "thread"],
     },
   ],
-  ["channel", { path: "ids", required: [], optional: [] }],
+  ["channel", { path: "ids", required: [], optional: [], hex: [] }],
   [
     "repo",
     {
       path: "none",
       required: ["owner", "d"],
       optional: ["tab", "commit"],
+      hex: ["owner"],
     },
   ],
   [
@@ -42,6 +49,7 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["owner", "d", "id"],
       optional: [],
+      hex: ["owner", "id"],
     },
   ],
   [
@@ -50,23 +58,35 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       path: "none",
       required: ["owner", "d", "id"],
       optional: [],
+      hex: ["owner", "id"],
     },
   ],
 ]);
 
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const HEX_64 = /^[0-9a-f]{64}$/i;
+
+function decodedHex64(segment: string) {
+  try {
+    return HEX_64.test(decodeURIComponent(segment));
+  } catch {
+    return false;
+  }
+}
+
 function pathFits(form: NavigationForm, segments: string[]) {
   if (form.path === "none")
     return segments.length === 0 || (segments.length === 1 && !segments[0]);
+  const [channel, message] = segments;
   return (
     segments.length >= 1 &&
     segments.length <= 2 &&
-    segments.every((segment) => segment !== "")
+    channel !== "" &&
+    (message === undefined || decodedHex64(message))
   );
 }
 
-const UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const EVENT_ID = /^[0-9a-f]{64}$/i;
 const MOBILE_MESSAGE_KEYS = new Set(["channel", "id", "thread"]);
 
 function opensInMobileApp(host: string, segments: string[], search: string) {
@@ -80,19 +100,24 @@ function opensInMobileApp(host: string, segments: string[], search: string) {
     keys.every((key) => MOBILE_MESSAGE_KEYS.has(key)) &&
     new Set(keys).size === keys.length &&
     UUID.test(params.get("channel") ?? "") &&
-    EVENT_ID.test(params.get("id") ?? "") &&
-    (thread === null || EVENT_ID.test(thread))
+    HEX_64.test(params.get("id") ?? "") &&
+    (thread === null || HEX_64.test(thread))
   );
 }
 
 function queryFits(form: NavigationForm, search: string) {
   const params = new URLSearchParams(search);
-  const present = (key: string) => params.getAll(key).every((value) => value);
+  const valid = (key: string) =>
+    params
+      .getAll(key)
+      .every(
+        (value) => value && (!form.hex.includes(key) || HEX_64.test(value)),
+      );
   return (
     form.required.every(
-      (key) => params.getAll(key).length === 1 && present(key),
+      (key) => params.getAll(key).length === 1 && valid(key),
     ) &&
-    form.optional.every((key) => params.getAll(key).length <= 1 && present(key))
+    form.optional.every((key) => params.getAll(key).length <= 1 && valid(key))
   );
 }
 

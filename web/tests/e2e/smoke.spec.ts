@@ -760,6 +760,11 @@ test("open link forwards every navigation form", async ({ page }) => {
     `repo?owner=${owner}&d=demo-repo`,
     `pr?owner=${owner}&d=demo-repo&id=${"ef".repeat(32)}`,
     `issue?owner=${owner}&d=demo-repo&id=${"ef".repeat(32)}`,
+    `channel/general/${event.toUpperCase()}`,
+    `message?channel=general&id=${event.toUpperCase()}&thread=${event.toUpperCase()}`,
+    `repo?owner=${owner.toUpperCase()}&d=demo-repo`,
+    `pr?owner=${owner.toUpperCase()}&d=demo-repo&id=${event.toUpperCase()}`,
+    `issue?owner=${owner.toUpperCase()}&d=demo-repo&id=${event.toUpperCase()}`,
   ]) {
     await page.goto(`/open/${rest}`);
     await expect(
@@ -767,6 +772,56 @@ test("open link forwards every navigation form", async ({ page }) => {
     ).toHaveAttribute("href", `buzz://${rest}`);
   }
 });
+
+const malformedHexLinks = (() => {
+  const channel = "4f1c2a9e-0000-4000-8000-000000000001";
+  const owner = "cd".repeat(32);
+  const event = "ef".repeat(32);
+  const malformed = ["not-hex", "ef".repeat(31), `${event}0`, "zz".repeat(32)];
+  return malformed.flatMap((bad) => [
+    `message?channel=${channel}&id=${bad}`,
+    `message?channel=general&id=${event}&thread=${bad}`,
+    `channel/general/${bad}`,
+    `channel/${channel}/${bad}`,
+    `repo?owner=${bad}&d=demo-repo`,
+    `pr?owner=${bad}&d=demo-repo&id=${event}`,
+    `pr?owner=${owner}&d=demo-repo&id=${bad}`,
+    `issue?owner=${bad}&d=demo-repo&id=${event}`,
+    `issue?owner=${owner}&d=demo-repo&id=${bad}`,
+  ]);
+})();
+
+async function expectMalformedHexRefused(page: Page, launches: string[]) {
+  for (const rest of malformedHexLinks) {
+    await page.goto(`/open/${rest}`);
+    await expect(
+      page.getByRole("heading", { name: "This link doesn't work" }),
+      rest,
+    ).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open in Buzz" })).toHaveCount(
+      0,
+    );
+  }
+  await page.waitForLoadState("networkidle");
+  expect(launches).toEqual([]);
+}
+
+test("open link refuses ids that are not 64-character hex", async ({
+  page,
+}) => {
+  await stubGitHubReleases(page);
+  await expectMalformedHexRefused(page, await trackLaunches(page));
+});
+
+for (const phone of phones) {
+  test(`open link on ${phone.name} refuses ids that are not 64-character hex`, async ({
+    browser,
+  }) => {
+    const { context, page, launches } = await openOnPhone(browser, phone);
+    await expectMalformedHexRefused(page, launches);
+    await context.close();
+  });
+}
 
 test("open link refuses links that are not navigation", async ({ page }) => {
   const launches = await trackLaunches(page);
