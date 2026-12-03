@@ -334,6 +334,76 @@ impl Fixture {
             .await
             .expect("delete event"));
     }
+
+    async fn received(&self, event: &Event) -> DateTime<chrono::Utc> {
+        sqlx::query_scalar("SELECT received_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(self.community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(&self.pool)
+            .await
+            .expect("arrival")
+    }
+
+    async fn head_text(&self) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT head_text FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.channel)
+        .fetch_one(&self.pool)
+        .await
+        .expect("head text")
+    }
+
+    /// Erase messages as a user deletion does: forget the previews that show
+    /// them, scrub `scrubbed` and delete `deleted` with its thread entry.
+    async fn erase(&self, scrubbed: &[&Event], deleted: &[&Event]) {
+        let ids = |events: &[&Event]| -> Vec<Vec<u8>> {
+            events
+                .iter()
+                .map(|event| event.id.as_bytes().to_vec())
+                .collect()
+        };
+        let every = [ids(scrubbed), ids(deleted)].concat();
+        for (sql, ids) in [
+            (
+                "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL, \
+                    head_received_at = NULL, head_pubkey = NULL, head_text = NULL, \
+                    head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL \
+                 WHERE community_id = $1 AND head_id = ANY($2)",
+                every.clone(),
+            ),
+            (
+                "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL, \
+                    activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
+                    seen_at = NULL \
+                 WHERE community_id = $1 AND activity_id = ANY($2)",
+                every,
+            ),
+            (
+                "UPDATE events SET pubkey = ''::bytea, content = '', \
+                    deleted_at = clock_timestamp() \
+                 WHERE community_id = $1 AND id = ANY($2)",
+                ids(scrubbed),
+            ),
+            (
+                "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
+                ids(deleted),
+            ),
+            (
+                "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
+                ids(deleted),
+            ),
+        ] {
+            let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(self.community.as_uuid())
+                .bind(ids)
+                .execute(&self.pool)
+                .await
+                .expect("erase");
+            assert!(done.rows_affected() > 0, "{sql}");
+        }
+    }
 }
 
 fn preview_text(row: &Row) -> Option<&str> {
@@ -1060,23 +1130,12 @@ async fn activity_read_rebuilds_missing_and_stale_rows() {
     .execute(&f.pool)
     .await
     .expect("forget the head");
-    let received: DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT received_at FROM events WHERE community_id = $1 AND id = $2")
-            .bind(f.community.as_uuid())
-            .bind(typo.id.as_bytes().as_slice())
-            .fetch_one(&f.pool)
-            .await
-            .expect("typo arrival");
-    super::writer::install_head_for_test(&f.pool, f.community, f.channel, &typo, received).await;
-    let text: Option<String> = sqlx::query_scalar(
-        "SELECT head_text FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.channel)
-    .fetch_one(&f.pool)
-    .await
-    .expect("head text");
-    assert_eq!(text.as_deref(), Some("fixed"));
+    let late = super::writer::LateWrite {
+        head: Some((&typo, f.received(&typo).await)),
+        ..Default::default()
+    };
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+    assert_eq!(f.head_text().await.as_deref(), Some("fixed"));
 
     // A deleted message is never shown; the row falls back.
     f.delete(&typo).await;
@@ -1747,4 +1806,71 @@ async fn activity_since_skips_threads_of_left_and_deleted_channels() {
         assert!(page.rows.is_empty() && page.removed.is_empty(), "{page:?}");
         assert!(page.totals.is_none(), "a deletion in a channel I'm not in");
     }
+}
+
+/// A write that reaches the writer after its message was erased brings no
+/// preview back. User deletion clears the previews of the messages it
+/// erases, so a late write from another relay, still queued or retrying,
+/// must not restore their text or author, or leave a row that the
+/// deletion's own check finds.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_late_write_restores_no_erased_preview() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let reply = f.reply(&f.other, &root, "their secret answer", 20).await;
+    let head = f.post(&f.other, "their secret post", 30).await;
+    let edit = f.event(
+        &f.other,
+        40003,
+        "their secret edit",
+        40,
+        vec![Tag::parse(["e", &head.id.to_hex()]).expect("tag")],
+    );
+    f.store(&edit, f.channel, None).await;
+    let late = super::writer::LateWrite {
+        head: Some((&head, f.received(&head).await)),
+        edit: Some((&edit, *head.id.as_bytes())),
+        reply: Some((*root.id.as_bytes(), &reply, f.received(&reply).await)),
+    };
+
+    f.erase(&[&head, &edit], &[&reply]).await;
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+    let remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_heads WHERE community_id = $1 \
+                AND (head_pubkey = $2 OR head_text LIKE '%secret%')) \
+            OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id = $1 \
+                AND (activity_pubkey = $2 OR activity_text LIKE '%secret%'))",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("look for their previews");
+    assert!(!remains, "a late write brought an erased preview back");
+    assert_eq!(preview_text(&f.conversation().await), Some("my question"));
+}
+
+/// A deleted edit is never shown, and a late write of it changes nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_late_write_applies_no_deleted_edit() {
+    let f = fixture().await;
+    let kept = f.post(&f.other, "kept", 50).await;
+    let fix = f.event(
+        &f.other,
+        40003,
+        "deleted fix",
+        60,
+        vec![Tag::parse(["e", &kept.id.to_hex()]).expect("tag")],
+    );
+    f.store(&fix, f.channel, None).await;
+    f.delete(&fix).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
+    let late = super::writer::LateWrite {
+        edit: Some((&fix, *kept.id.as_bytes())),
+        ..Default::default()
+    };
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+    assert_eq!(f.head_text().await.as_deref(), Some("kept"));
 }
