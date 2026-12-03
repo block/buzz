@@ -125,6 +125,8 @@ Future<NostrEvent> submitSignedEventOnce({
   int? createdAt,
   Duration timeout = const Duration(seconds: 12),
   DateTime? deadline,
+  bool Function()? mayPublish,
+  RelaySocketFactory socketFactory = RelaySocket.new,
   Map<String, String> headers = const {},
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
 }) async {
@@ -156,7 +158,7 @@ Future<NostrEvent> submitSignedEventOnce({
   }
 
   late final RelaySocket socket;
-  socket = RelaySocket(
+  socket = socketFactory(
     wsUrl: wsUrl,
     nsec: nsec,
     onMessage: (message) {
@@ -193,6 +195,10 @@ Future<NostrEvent> submitSignedEventOnce({
     },
     onConnected: () {
       if (expired || result.isCompleted) return;
+      if (mayPublish?.call() == false) {
+        fail(StateError('Workspace change expired.'));
+        return;
+      }
       sent = true;
       socket.send(['EVENT', event.toJson()]);
     },

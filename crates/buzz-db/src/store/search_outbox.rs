@@ -80,14 +80,16 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND table_name = 'search_outbox' \
                       AND column_name = 'parked_at' \
                 ) \
-                AND to_regclass('public.search_index_version') IS NOT NULL",
+                AND to_regclass('public.search_index_version') IS NOT NULL \
+                AND to_regclass('public.search_index_generations') IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
-            "the search_outbox table (with parked_at) or search_index_version sequence is \
-             missing; run migrations before enabling search indexing"
+            "the search_outbox table (with parked_at), search_index_version sequence or \
+             search_index_generations table is missing; run migrations before enabling \
+             search indexing"
                 .into(),
         ));
     }
@@ -833,13 +835,14 @@ impl SearchOutboxStore {
         &self,
         limit: i64,
         skip: &[CommunityId],
+        generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip).await
+        crate::search_backfill::step(&self.pool, limit, skip, generation).await
     }
 
     /// See [`crate::search_backfill::remaining`].
-    pub async fn backfill_remaining(&self) -> Result<u64> {
-        crate::search_backfill::remaining(&self.pool).await
+    pub async fn backfill_remaining(&self, generation: i64) -> Result<u64> {
+        crate::search_backfill::remaining(&self.pool, generation).await
     }
 
     /// See [`crate::search_backfill::reset`].
