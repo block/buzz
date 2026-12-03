@@ -38,6 +38,13 @@ impl UserDeletionStore {
             .ok_or_else(|| invalid("membership cleanup requires a community"))?;
         let mut raw = self.pool.begin().await?;
         timeouts(&mut raw).await?;
+        // Serialize changes to the owner set before removing any membership.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(crate::deletion::community_deletion_lock_key(
+                CommunityId::from_uuid(community),
+            ))
+            .execute(&mut *raw)
+            .await?;
         if let Some((lease, id)) = stage {
             validate_stage(&mut raw, lease, id, options).await?;
         }
@@ -77,10 +84,14 @@ impl UserDeletionStore {
         // The selected row is locked: a concurrent ownership grant cannot turn
         // this target into an owner between this predicate and the delete.
         let removed = sqlx::query(
-            "DELETE FROM relay_members WHERE community_id=$1 AND pubkey=$2 AND role<>'owner'",
+            "DELETE FROM relay_members WHERE community_id=$1 AND pubkey=$2 AND (role<>'owner' OR EXISTS (
+                SELECT 1 FROM relay_members m WHERE m.community_id=$1 AND m.role='owner'
+                AND m.pubkey<>$3 AND NOT(m.pubkey=ANY($4))))",
         )
         .bind(community)
         .bind(&options.pubkey)
+        .bind(&options.target)
+        .bind(&options.agents)
         .execute(tx.conn())
         .await?
         .rows_affected();

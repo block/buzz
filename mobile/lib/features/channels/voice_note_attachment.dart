@@ -25,6 +25,7 @@ class VoiceNoteAttachment extends HookConsumerWidget {
     required this.duration,
     required this.waveform,
     this.onRemove,
+    this.compact = false,
   }) : source = path,
        isRemote = false;
 
@@ -35,8 +36,10 @@ class VoiceNoteAttachment extends HookConsumerWidget {
     this.waveform = const [],
   }) : source = url,
        isRemote = true,
-       onRemove = null;
+       onRemove = null,
+       compact = false;
 
+  final bool compact;
   final String source;
   final bool isRemote;
   final Duration duration;
@@ -161,11 +164,11 @@ class VoiceNoteAttachment extends HookConsumerWidget {
     return Container(
       key: ValueKey('voice-note-attachment:$source'),
       constraints: BoxConstraints(
-        minWidth: 220,
+        minWidth: compact ? 0 : 220,
         maxWidth: isComposer ? double.infinity : 320,
         minHeight: 64,
       ),
-      padding: const EdgeInsets.all(Grid.twelve),
+      padding: EdgeInsets.all(compact ? 0 : Grid.twelve),
       decoration: BoxDecoration(
         color: context.colors.surface,
         borderRadius:
@@ -175,99 +178,114 @@ class VoiceNoteAttachment extends HookConsumerWidget {
       ),
       child: Row(
         children: [
-          SizedBox.square(
-            dimension: 40,
-            child: Semantics(
-              container: true,
-              button: true,
-              label: playbackControlLabel,
-              onTap: onPlaybackPressed,
-              excludeSemantics: true,
-              child: ExcludeSemantics(
-                child: IconButton.filledTonal(
-                  key: const ValueKey('voice-note-play-pause'),
-                  tooltip: playbackControlLabel,
-                  onPressed: onPlaybackPressed,
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size.square(40),
-                    maximumSize: const Size.square(40),
-                    padding: EdgeInsets.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: state.isLoading
-                      ? ExcludeSemantics(
-                          child: BuzzLoadingIndicator(
+          if (compact && state.hasError && !isRemote)
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  'Voice note\nunavailable',
+                  semanticsLabel: 'Voice note unavailable',
+                  textAlign: TextAlign.center,
+                  style: context.textTheme.labelSmall,
+                ),
+              ),
+            )
+          else
+            SizedBox.square(
+              dimension: 40,
+              child: Semantics(
+                container: true,
+                button: true,
+                label: playbackControlLabel,
+                onTap: onPlaybackPressed,
+                excludeSemantics: true,
+                child: ExcludeSemantics(
+                  child: IconButton.filledTonal(
+                    key: const ValueKey('voice-note-play-pause'),
+                    tooltip: playbackControlLabel,
+                    onPressed: onPlaybackPressed,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size.square(40),
+                      maximumSize: const Size.square(40),
+                      padding: EdgeInsets.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: state.isLoading
+                        ? ExcludeSemantics(
+                            child: BuzzLoadingIndicator(
+                              size: 18,
+                              color: context.colors.onSecondaryContainer,
+                            ),
+                          )
+                        : state.hasError && isRemote
+                        ? Icon(
+                            BuzzIcons.refreshCcw,
+                            key: const ValueKey('voice-note-retry-icon'),
                             size: 18,
                             color: context.colors.onSecondaryContainer,
+                          )
+                        : VoiceNotePlayPauseIcon(
+                            isPlaying: state.isPlaying,
+                            color: context.colors.onSecondaryContainer,
                           ),
-                        )
-                      : state.hasError && isRemote
-                      ? Icon(
-                          BuzzIcons.refreshCcw,
-                          key: const ValueKey('voice-note-retry-icon'),
-                          size: 18,
-                          color: context.colors.onSecondaryContainer,
-                        )
-                      : VoiceNotePlayPauseIcon(
-                          isPlaying: state.isPlaying,
-                          color: context.colors.onSecondaryContainer,
-                        ),
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(width: Grid.xxs),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                AnimatedBuilder(
-                  animation: progressAnimation,
-                  builder: (context, _) {
-                    final waveformWidget = VoiceNoteWaveform(
-                      samples: samples,
-                      progress: progressAnimation.value,
-                      height: 24,
-                      onSeek: state.isLoading
-                          ? null
-                          : (fraction) {
-                              animateProgressFrom(fraction);
-                              unawaited(
-                                player.seek(
-                                  Duration(
-                                    milliseconds:
-                                        (resolvedDuration.inMilliseconds *
-                                                fraction)
-                                            .round(),
+          if (!compact) ...[
+            const SizedBox(width: Grid.xxs),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AnimatedBuilder(
+                    animation: progressAnimation,
+                    builder: (context, _) {
+                      final waveformWidget = VoiceNoteWaveform(
+                        samples: samples,
+                        progress: progressAnimation.value,
+                        height: 24,
+                        onSeek: state.isLoading
+                            ? null
+                            : (fraction) {
+                                animateProgressFrom(fraction);
+                                unawaited(
+                                  player.seek(
+                                    Duration(
+                                      milliseconds:
+                                          (resolvedDuration.inMilliseconds *
+                                                  fraction)
+                                              .round(),
+                                    ),
                                   ),
-                                ),
-                              );
-                            },
-                    );
-                    return state.isLoading
-                        ? ExcludeSemantics(
-                            child: SkeletonShimmer(child: waveformWidget),
-                          )
-                        : waveformWidget;
-                  },
-                ),
-                Text(
-                  key: const ValueKey('voice-note-duration'),
-                  state.hasError
-                      ? 'Voice note unavailable'
-                      : formatVoiceNoteDuration(
-                          state.position > Duration.zero
-                              ? state.position
-                              : resolvedDuration,
-                        ),
-                  style: context.textTheme.labelSmall?.copyWith(
-                    color: context.colors.onSurfaceVariant,
+                                );
+                              },
+                      );
+                      return state.isLoading
+                          ? ExcludeSemantics(
+                              child: SkeletonShimmer(child: waveformWidget),
+                            )
+                          : waveformWidget;
+                    },
                   ),
-                ),
-              ],
+                  Text(
+                    key: const ValueKey('voice-note-duration'),
+                    state.hasError
+                        ? 'Voice note unavailable'
+                        : formatVoiceNoteDuration(
+                            state.position > Duration.zero
+                                ? state.position
+                                : resolvedDuration,
+                          ),
+                    style: context.textTheme.labelSmall?.copyWith(
+                      color: context.colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
+          ],
           if (isRemote) ...[
             const SizedBox(width: Grid.xxs),
             _VoiceNotePlaybackRateButton(

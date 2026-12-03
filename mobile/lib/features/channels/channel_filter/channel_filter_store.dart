@@ -1,14 +1,17 @@
 import 'dart:convert';
 import 'dart:math';
 
+const maxActiveWindowDays = 365;
 const defaultActiveWindowSeconds = 30 * 86400;
+
+const sectionCounts = [5, 10, 15, 20, 0]; // Zero means all matching chats.
 
 enum ChannelFilterMode { all, unreads, active }
 
 bool validActiveWindow(Object? value) =>
     value is int &&
     value >= 86400 &&
-    value <= 365 * 86400 &&
+    value <= maxActiveWindowDays * 86400 &&
     value % 86400 == 0;
 
 /// Retains the entire encrypted record. Metadata is authoritative, including
@@ -45,6 +48,12 @@ class ChannelFilterStore {
     }
 
     copy['groups'] = salvage(copy['groups'], _mode);
+    if (copy.containsKey('previewCounts')) {
+      copy['previewCounts'] = salvage(
+        copy['previewCounts'],
+        (value) => value is int && sectionCounts.contains(value),
+      );
+    }
     if (copy.containsKey('activeWindowSeconds')) {
       copy['activeWindowSeconds'] = salvage(
         copy['activeWindowSeconds'],
@@ -87,8 +96,13 @@ class ChannelFilterStore {
   static bool _key(Object? k) =>
       k is String && k.trim().isNotEmpty && k.length <= 264 && k != '__proto__';
   static bool _mode(Object? v) => v == 'all' || v == 'unreads' || v == 'active';
-  ChannelFilterMode modeFor(String group) {
+  ChannelFilterMode modeFor(
+    String group, {
+    ChannelFilterMode fallback = ChannelFilterMode.all,
+  }) {
     final meta = _record['meta'];
+    final choices = (meta == null ? _record['groups'] : meta['g']) as Map;
+    if (!choices.containsKey(group)) return fallback;
     final value = meta == null
         ? (_record['groups'] as Map)[group]
         : ((meta['g'] as Map)[group] as List?)?[2];
@@ -99,20 +113,31 @@ class ChannelFilterStore {
     };
   }
 
-  int windowFor(String group) =>
-      (_record['activeWindowSeconds'] as Map?)?[group] as int? ??
-      defaultActiveWindowSeconds;
+  int countFor(String group) =>
+      (_record['previewCounts'] as Map?)?[group] as int? ?? sectionCounts.first;
+
+  int? limitFor(String group) {
+    final count = countFor(group);
+    return modeFor(group) == ChannelFilterMode.active || count == 0
+        ? null
+        : count;
+  }
+
+  int windowFor(String group, {int fallback = defaultActiveWindowSeconds}) =>
+      (_record['activeWindowSeconds'] as Map?)?[group] as int? ?? fallback;
   Map<String, dynamic> toJson() =>
       jsonDecode(jsonEncode(_record)) as Map<String, dynamic>;
 
   ChannelFilterStore edit(
     String group,
     ChannelFilterMode mode, {
+    int? previewCount,
     int? windowSeconds,
     bool removeWindow = false,
     int remoteCreatedAt = 0,
   }) {
     if (!_key(group) ||
+        (previewCount != null && !sectionCounts.contains(previewCount)) ||
         (windowSeconds != null &&
             (!validActiveWindow(windowSeconds) ||
                 mode != ChannelFilterMode.active))) {
@@ -125,12 +150,11 @@ class ChannelFilterStore {
           'v': 1,
           'g': <String, dynamic>{
             for (final entry in (data['groups'] as Map).entries)
-              if (entry.value != 'all')
-                entry.key as String: [
-                  remoteCreatedAt * 1000,
-                  '0000000000000000',
-                  entry.value,
-                ],
+              entry.key as String: [
+                remoteCreatedAt * 1000,
+                '0000000000000000',
+                entry.value == 'all' ? null : entry.value,
+              ],
           },
         };
     final registers = (meta['g'] as Map).cast<String, dynamic>();
@@ -153,6 +177,19 @@ class ChannelFilterStore {
       for (final e in registers.entries)
         if ((e.value as List)[2] != null) e.key: e.value[2],
     };
+    if (previewCount != null || removeWindow) {
+      final counts = (data['previewCounts'] as Map?) ?? {};
+      if (removeWindow || previewCount == sectionCounts.first) {
+        counts.remove(group);
+      } else {
+        counts[group] = previewCount;
+      }
+      if (counts.isEmpty) {
+        data.remove('previewCounts');
+      } else {
+        data['previewCounts'] = counts;
+      }
+    }
     final windows =
         (data['activeWindowSeconds'] as Map?)?.cast<String, dynamic>() ??
         <String, dynamic>{};

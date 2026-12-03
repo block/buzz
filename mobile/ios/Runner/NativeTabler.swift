@@ -77,6 +77,7 @@ enum NativeTabler {
     "person.crop.circle": 0xeb4d, // user
     "arrow.left.arrow.right": 0xf1f4, // arrows-left-right
     "person.badge.plus": 0xeb4b, // user-plus
+    "adjustments-horizontal": 0xec38,
     "gearshape": 0xeb20, // settings
     "person.2": 0xebf2, // users
     "rectangle.stack": 0xeb0a, // photo
@@ -94,8 +95,8 @@ enum NativeTabler {
     "sparkles": 0xf6d7, // sparkles
     "clock": 0xea70, // clock
     "leaf": 0xed4f, // leaf
-    "fork.knife": 0xeeff, // tools-kitchen-2
-    "figure.run": 0xec82, // run
+    "cup.and.saucer": 0xef0e, // coffee
+    "volleyball": 0xec2b, // ball-volleyball
     "airplane": 0xeb6f, // plane
     "lightbulb": 0xea51, // bulb
     "heart": 0xeabe, // heart
@@ -105,6 +106,13 @@ enum NativeTabler {
     "doc": 0xeaa4, // file
     "plus": 0xeb0b, // plus
     "building.2.crop.circle": 0xebf6, // building-community
+    "message.circle": 0xeaed, // message-circle
+    "person.circle": 0xef68, // user-circle
+    "archive": 0xea0b,
+    "mail": 0xeae5,
+    "tabler-pencil": 0xeb04,
+    "folder-input": 0xf91b,
+    "folder": 0xeaad, // folder
     "workspace": 0xecd7, // cube-3d-sphere
     "folder.badge.plus": 0xeaab, // folder-plus
     "headphones": 0xeabd, // headphones
@@ -114,6 +122,7 @@ enum NativeTabler {
     "doc.on.doc": 0xea7a, // copy
     "trash": 0xeb41, // trash
     "pin": 0xec9c, // pin
+    "pinned": 0xed60, // pinned
     "pin.slash": 0xed5f, // pinned-off
     "square.and.arrow.up": 0xeb21, // share
     "link": 0xeade, // link

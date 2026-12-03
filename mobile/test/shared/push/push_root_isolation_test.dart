@@ -22,6 +22,7 @@ import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:buzz/shared/push/push_lease_revocation_outbox.dart';
 import 'package:buzz/shared/push/push_relay_capability_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
@@ -374,6 +375,9 @@ void main() {
           : null;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final originalPaths = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = _TestAppPaths();
+    addTearDown(() => PathProviderPlatform.instance = originalPaths);
     await runBuzzApp(const MaterialApp(home: Text('Core app')));
     await tester.pump();
     await tester.pump();
@@ -506,4 +510,10 @@ Community _removableCommunity(int index) {
     pushSubscriptionState: const BuzzPushLeaseSubscriptionState.desired()
         .withReservedGeneration(4),
   );
+}
+
+class _TestAppPaths extends PathProviderPlatform {
+  @override
+  Future<String?> getApplicationSupportPath() async =>
+      Directory.systemTemp.path;
 }

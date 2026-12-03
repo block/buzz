@@ -71,7 +71,7 @@ void main() {
         relaySessionProvider.overrideWith(() => session),
         verifiedProfileDiscoveryFetchProvider.overrideWith(
           (ref) =>
-              () async => VerifiedProfilesEnabled(authority),
+              () async => discoveryDocument(authority),
         ),
         verifiedProfileProofCheckerProvider.overrideWithValue((events) async {
           proofCalls++;

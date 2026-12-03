@@ -13,7 +13,6 @@ import '../../../shared/widgets/frosted_app_bar.dart';
 import '../../../shared/widgets/modal_presentation.dart';
 import '../../../shared/widgets/app_list.dart';
 import '../../../shared/widgets/app_list_card.dart';
-import '../../../shared/theme/theme.dart';
 
 /// The workspace control shared by draft and existing Solo conversations.
 ({
@@ -107,7 +106,7 @@ useMeWorkspace(
       (groups != null || groupState?.hasError == true);
   return (
     busy: busy.value,
-    name: current == null ? 'No Workspace' : name ?? 'Unavailable workspace',
+    name: current == null ? 'No workspace' : name ?? 'Unavailable workspace',
     openPicker: !available
         ? null
         : ({MeSettingsPresenter? present}) async {
@@ -115,8 +114,7 @@ useMeWorkspace(
               color: Colors.transparent,
               child: SafeArea(
                 child: SingleChildScrollView(
-                  child: AppListCard(
-                    verticalPadding: Grid.twelve,
+                  child: AppListCard.sheet(
                     children: [
                       AppListRow(
                         title: 'No Workspace',
@@ -159,7 +157,7 @@ useMeWorkspace(
       key: const ValueKey('me-workspace-button'),
       tooltip: label,
       enabled: available,
-      icon: const Icon(BuzzIcons.workspace),
+      icon: const Icon(BuzzIcons.folder),
       onSelected: choose,
       itemBuilder: (_) => [
         CheckedPopupMenuItem(
@@ -182,7 +180,7 @@ useMeWorkspace(
     ),
     nativeAction: IosNavigationAction(
       label: label,
-      icon: BuzzIcons.workspace,
+      icon: BuzzIcons.folder,
       sharesBackground: false,
       children: !available
           ? const []

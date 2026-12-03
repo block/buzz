@@ -19,6 +19,7 @@ import '../../shared/widgets/modal_presentation.dart';
 import '../channels/compose_bar.dart';
 import '../channels/channel_identity_names_provider.dart';
 import '../channels/message_content.dart';
+import '../channels/message_mention_pill.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import '../profile/user_profile_sheet.dart';
@@ -82,6 +83,7 @@ class ForumThreadPage extends HookConsumerWidget {
         false;
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       appBar: FrostedAppBar(
         title: const Text('Thread'),
         actions: [
@@ -147,7 +149,7 @@ class ForumThreadPage extends HookConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -155,7 +157,7 @@ class ForumThreadPage extends HookConsumerWidget {
                   },
                 ),
                 ListTile(
-                  leading: Icon(
+                  leading: AppListRowIcon(
                     BuzzIcons.trash2,
                     color: sheetContext.colors.error,
                   ),
@@ -319,6 +321,7 @@ class _ThreadContent extends HookConsumerWidget {
           ComposeBar(
             channelId: channelId,
             hintText: 'Reply to this post\u2026',
+            textStyle: messageBodyTextStyle,
             onSend:
                 (
                   content,
@@ -428,19 +431,22 @@ class _OriginalPost extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: Grid.xxs),
-          MessageContent(
-            content: post.content,
-            mentionNames: mentionNames,
-            mentionLabels: mentionLabels,
-            agentMentionPubkeys: agentMentionPubkeys,
-            tags: post.tags,
-            baseStyle: messageBodyTextStyle.copyWith(
-              color: context.colors.onSurface,
-            ),
-            onMentionTap: (pubkey) => showUserProfileSheet(
-              context,
-              pubkey,
-              names: channelIdentityNamesProvider(post.channelId),
+          IdentityLinkChannel(
+            channelId: post.channelId,
+            child: MessageContent(
+              content: post.content,
+              mentionNames: mentionNames,
+              mentionLabels: mentionLabels,
+              agentMentionPubkeys: agentMentionPubkeys,
+              tags: post.tags,
+              baseStyle: messageBodyTextStyle.copyWith(
+                color: context.colors.onSurface,
+              ),
+              onMentionTap: (pubkey) => showUserProfileSheet(
+                context,
+                pubkey,
+                names: channelIdentityNamesProvider(post.channelId),
+              ),
             ),
           ),
         ],
@@ -566,19 +572,22 @@ class _ReplyRow extends ConsumerWidget {
           ),
           Padding(
             padding: const EdgeInsets.only(left: 32, top: Grid.half),
-            child: MessageContent(
-              content: reply.content,
-              mentionNames: mentionNames,
-              mentionLabels: mentionLabels,
-              agentMentionPubkeys: agentMentionPubkeys,
-              tags: reply.tags,
-              baseStyle: messageBodyTextStyle.copyWith(
-                color: context.colors.onSurface,
-              ),
-              onMentionTap: (pubkey) => showUserProfileSheet(
-                context,
-                pubkey,
-                names: channelIdentityNamesProvider(channelId),
+            child: IdentityLinkChannel(
+              channelId: channelId,
+              child: MessageContent(
+                content: reply.content,
+                mentionNames: mentionNames,
+                mentionLabels: mentionLabels,
+                agentMentionPubkeys: agentMentionPubkeys,
+                tags: reply.tags,
+                baseStyle: messageBodyTextStyle.copyWith(
+                  color: context.colors.onSurface,
+                ),
+                onMentionTap: (pubkey) => showUserProfileSheet(
+                  context,
+                  pubkey,
+                  names: channelIdentityNamesProvider(channelId),
+                ),
               ),
             ),
           ),
@@ -608,7 +617,7 @@ class _ReplyRow extends ConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -617,7 +626,7 @@ class _ReplyRow extends ConsumerWidget {
                 ),
                 if (isOwn)
                   ListTile(
-                    leading: Icon(
+                    leading: AppListRowIcon(
                       BuzzIcons.trash2,
                       color: sheetContext.colors.error,
                     ),

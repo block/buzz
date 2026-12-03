@@ -3,9 +3,9 @@ part of '../compose_bar.dart';
 Future<void> _sendTextOnlyDraft({
   required BuildContext context,
   required _MarkdownEditingController controller,
-  required ObjectRef<Map<String, MentionCandidate>> mentionMap,
   required ObjectRef<int> draftRevision,
   required int submittedDraftRevision,
+  required VoidCallback cleanupStoredDraft,
   required FocusNode focusNode,
   required VoidCallback clearComposer,
   required Future<void> Function() addMentionedNonMembers,
@@ -15,21 +15,25 @@ Future<void> _sendTextOnlyDraft({
   required ScaffoldMessengerState? messenger,
 }) async {
   TextEditingValue? clearedDraftText;
-  Map<String, MentionCandidate>? clearedDraftMentions;
+  List<_ComposerMention>? clearedDraftMentions;
+  var clearedDraftMentionsInvalid = false;
   int? clearedDraftRevision;
 
   void restoreClearedDraft() {
+    final text = clearedDraftText;
+    final mentions = clearedDraftMentions;
     if (!context.mounted ||
-        clearedDraftText == null ||
-        clearedDraftMentions == null ||
+        text == null ||
+        mentions == null ||
         clearedDraftRevision == null ||
         draftRevision.value != clearedDraftRevision) {
       return;
     }
-    mentionMap.value
-      ..clear()
-      ..addAll(clearedDraftMentions);
-    controller.value = clearedDraftText;
+    controller.replaceDraft(
+      text,
+      mentions: mentions,
+      mentionsInvalid: clearedDraftMentionsInvalid,
+    );
     focusNode.requestFocus();
   }
 
@@ -44,19 +48,30 @@ Future<void> _sendTextOnlyDraft({
       );
       return;
     }
-    // Clear before optimistic insertion so the outgoing row and draft never
-    // appear simultaneously during the send transition.
-    if (context.mounted) {
+    void clearSubmittedDraft() {
+      if (!context.mounted || draftRevision.value != submittedDraftRevision) {
+        return;
+      }
       clearedDraftText = controller.value;
-      clearedDraftMentions = Map<String, MentionCandidate>.of(mentionMap.value);
+      clearedDraftMentions = controller.bindings;
+      clearedDraftMentionsInvalid = controller.mentionsInvalid;
       clearComposer();
       clearedDraftRevision = draftRevision.value;
     }
-    await onSend(
-      payload.content,
-      outgoing.pubkeys,
-      mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
+
+    await ComposerSendOrigin.uponLocalInsertion(
+      clearSubmittedDraft,
+      () => onSend(
+        payload.content,
+        outgoing.pubkeys,
+        mediaTags: [...payload.mediaTags, ...outgoing.referenceTags],
+      ),
     );
+    // A send destination without an optimistic timeline clears on success.
+    if (clearedDraftRevision == null) {
+      clearSubmittedDraft();
+      if (clearedDraftRevision == null) cleanupStoredDraft();
+    }
   } on ActiveCommunityChangedError {
     restoreClearedDraft();
     _reportSendCancelledByCommunitySwitch(messenger);
@@ -72,9 +87,13 @@ Future<void> _sendTextOnlyDraft({
 }
 
 void _useComposeDraftLifecycle({
+  required String? queuedEditText,
+  required List<dynamic> queuedBindings,
+  required ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
+  required ValueChanged<String>? onQueuedEditChanged,
+  required FocusNode focusNode,
   required BuildContext context,
   required ObjectRef<_ComposerVoiceNote> voiceNote,
-  required ObjectRef<Map<String, MentionCandidate>> mentionMap,
   required WidgetRef ref,
   required _MarkdownEditingController controller,
   required String draftKey,
@@ -93,33 +112,40 @@ void _useComposeDraftLifecycle({
   required _IOSAttachmentPopoverController iosAttachmentPopover,
   required VoidCallback onDraftIdentityChanged,
 }) {
+  _useQueuedEdit(
+    context,
+    controller,
+    focusNode,
+    queuedEditText,
+    queuedBindings,
+    onQueuedBindingsChanged,
+    onQueuedEditChanged,
+  );
+  final editingQueuedMessage = queuedEditText != null;
   // Retire the old listener before restoring another scope's text: replacement
   // effects can run before the previous effect's cleanup.
   final owner = useMemoized(Object.new, [draftKey, draftIdentity]);
   final currentOwner = useRef(owner)..value = owner;
   final lastDraftIdentity = useRef<String?>(null);
   useEffect(() {
+    if (editingQueuedMessage) {
+      void changed() => draftRevision.value++;
+      controller.addListener(changed);
+      return () => controller.removeListener(changed);
+    }
     final identity = '$draftIdentity\u0000$draftKey';
     final shouldHydrate = lastDraftIdentity.value != identity;
     final identityChanged =
         lastDraftIdentity.value != null && lastDraftIdentity.value != identity;
     lastDraftIdentity.value = identity;
     final saved = ref.read(composeDraftsProvider.notifier).draftFor(draftKey);
-    void restoreBindings(ComposeDraft? draft) {
-      mentionMap.value
-        ..clear()
-        ..addAll({
-          for (final entry
-              in (draft?.mentionKeys ?? <String, String>{}).entries)
-            entry.key: MentionCandidate(
-              pubkey: entry.value,
-              displayName: entry.key,
-              requiresRevalidation: true,
-            ),
-        });
-    }
-
-    if (shouldHydrate) restoreBindings(saved);
+    // Text and bindings restore from one persisted snapshot, together.
+    final restored = controller.restoredMentions(saved);
+    void hydrate(String text) => controller.replaceDraft(
+      TextEditingValue(text: text),
+      mentions: restored,
+      mentionsInvalid: saved?.mentionsInvalid ?? false,
+    );
     if (identityChanged) {
       prefillText.value = null;
       draftRevision.value += 1;
@@ -135,41 +161,32 @@ void _useComposeDraftLifecycle({
       final staleAttachments = attachments.value;
       attachments.value = const [];
       unawaited(_deleteOwnedAttachments(staleAttachments));
-      controller.text = saved?.text ?? '';
+      hydrate(saved?.text ?? '');
     } else if (saved != null && controller.text.isEmpty) {
-      controller.text = saved.text;
+      hydrate(saved.text);
+    } else if (shouldHydrate && saved == null) {
+      controller.replaceDraft(controller.value, mentions: const []);
     }
 
     var lastPersistedText = controller.text;
-    var lastBindings = <String, String>{
-      for (final e in mentionMap.value.entries) e.key: e.value.pubkey,
-    };
+    var lastBindings = [for (final m in controller.bindings) m.toDraft()];
+    var lastInvalid = controller.mentionsInvalid;
     void persistDraft() {
       if (!identical(currentOwner.value, owner)) return;
       final text = controller.text;
       // An untouched agent prefill is not a draft.
       if (text == prefillText.value) return;
-      if (text != lastPersistedText) {
-        // Prune before the atomic snapshot, not in a later editor listener.
-        // Code formatting hides a binding without deleting its literal.
-        final retained = mentionOccurrences(
-          text.replaceAll('`', ' '),
-          mentionMap.value.keys,
-        ).map((range) => range.label).toSet();
-        // Whole-record taint has no literal to prune. Removing every @ is a
-        // safe reset; unrelated edits must not turn lost keys into name lookup.
-        mentionMap.value.removeWhere(
-          (label, _) =>
-              label.isEmpty ? !text.contains('@') : !retained.contains(label),
-        );
-      }
-      final bindings = <String, String>{
-        for (final e in mentionMap.value.entries) e.key: e.value.pubkey,
-      };
-      if (text == lastPersistedText && mapEquals(bindings, lastBindings)) {
+      // The editor already carried the bindings across the edit, so text and
+      // bindings are one snapshot here.
+      final bindings = [for (final m in controller.bindings) m.toDraft()];
+      final invalid = controller.mentionsInvalid;
+      if (text == lastPersistedText &&
+          invalid == lastInvalid &&
+          listEquals(bindings, lastBindings)) {
         return;
       }
       lastBindings = bindings;
+      lastInvalid = invalid;
       lastPersistedText = text;
       draftRevision.value += 1;
       ref
@@ -179,7 +196,8 @@ void _useComposeDraftLifecycle({
             channelId: channelId,
             threadHeadId: threadHeadId,
             text: text,
-            mentionKeys: bindings,
+            mentions: bindings,
+            mentionsInvalid: invalid,
             transcriptionId: voiceNote.value.insertedTranscriptionId.value,
           );
     }
@@ -197,16 +215,21 @@ void _useComposeDraftLifecycle({
         if (saved == null ||
             ((saved.text == lastPersistedText ||
                     saved.text == controller.text) &&
-                mapEquals(saved.mentionKeys, lastBindings))) {
+                saved.mentionsInvalid == lastInvalid &&
+                listEquals(saved.mentions, lastBindings))) {
           return;
         }
         // A newer draft: an ordinary send that fails must not restore over it.
         // Text and the keys its mentions are bound to change together.
         draftRevision.value += 1;
         lastPersistedText = saved.text;
-        lastBindings = Map.of(saved.mentionKeys);
-        restoreBindings(saved);
-        if (controller.text != saved.text) controller.text = saved.text;
+        lastBindings = List.of(saved.mentions);
+        lastInvalid = saved.mentionsInvalid;
+        controller.replaceDraft(
+          TextEditingValue(text: saved.text),
+          mentions: controller.restoredMentions(saved),
+          mentionsInvalid: saved.mentionsInvalid,
+        );
       },
     );
     return () {
@@ -274,4 +297,70 @@ void _useComposerBusy({
       );
     };
   }, [isSending, uploadingCount, preparingAttachments, isDraft]);
+}
+
+String _composeEditorKey(
+  String channelId,
+  String? threadHeadId,
+  String? queuedEditText,
+) {
+  final key = composeDraftKey(channelId, threadHeadId: threadHeadId);
+  return queuedEditText == null ? key : 'queue-edit:$key';
+}
+
+void _useQueuedEdit(
+  BuildContext context,
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  String? queuedEditText,
+  List<dynamic> queuedBindings,
+  ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
+  ValueChanged<String>? onQueuedEditChanged,
+) {
+  useEffect(() {
+    final text = queuedEditText;
+    if (text != null) {
+      controller.replaceDraft(
+        TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        ),
+        mentions: [
+          for (final raw in queuedBindings)
+            if (ComposeDraftMention.fromJson(raw, text) case final binding?)
+              _ComposerMention.restored(binding, text),
+        ],
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) focusNode.requestFocus();
+      });
+      void recordEdit() {
+        onQueuedBindingsChanged?.call([
+          for (final m in controller.bindings) m.toDraft().toJson(),
+        ]);
+        onQueuedEditChanged?.call(controller.text);
+      }
+
+      controller.addListener(recordEdit);
+      return () => controller.removeListener(recordEdit);
+    }
+    return null;
+  }, [controller]);
+}
+
+void _useCollapseWhenUnfocused(
+  FocusNode focusNode,
+  ValueNotifier<bool> isEmojiPickerOpen,
+  VoidCallback collapseComposer,
+) {
+  useEffect(() {
+    void collapseWhenUnfocused() {
+      if (!focusNode.hasFocus && !isEmojiPickerOpen.value) {
+        collapseComposer();
+      }
+    }
+
+    focusNode.addListener(collapseWhenUnfocused);
+    return () => focusNode.removeListener(collapseWhenUnfocused);
+  }, [focusNode]);
 }

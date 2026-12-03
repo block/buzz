@@ -3,20 +3,45 @@
 # database even when nextest fails or is interrupted.
 set -euo pipefail
 
-: "${BUZZ_POSTGRES_ADMIN_URL:?set BUZZ_POSTGRES_ADMIN_URL to an administrator database URL}"
+if [[ -z "${BUZZ_POSTGRES_ADMIN_URL:-}" ]]; then
+  cat >&2 <<'EOF'
+BUZZ_POSTGRES_ADMIN_URL is not set.
+For the local Docker Compose stack, run:
+  just test-postgres [nextest args...]
+  just test-search   [nextest args...]
+Or export BUZZ_POSTGRES_ADMIN_URL (e.g. postgres://buzz:buzz_dev@localhost:5432/postgres)
+along with PGHOST, PGPORT, PGUSER, and PGPASSWORD.
+EOF
+  exit 1
+fi
+
+if ! command -v cargo-nextest >/dev/null 2>&1; then
+  echo "cargo-nextest is required for PostgreSQL-backed tests." >&2
+  echo "Install it with: cargo install cargo-nextest --version 0.9.136 --locked (or: brew install cargo-nextest)" >&2
+  exit 1
+fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 resolve_pg_command() {
   local name="$1"
-  local candidate
+  local candidate=""
   if [[ -n "${PG_BIN_DIR:-}" ]]; then
     candidate="${PG_BIN_DIR}/${name}"
   else
     candidate="$(command -v "$name" || true)"
+    if [[ -z "$candidate" ]]; then
+      local dir
+      for dir in /opt/homebrew/opt/libpq/bin /opt/homebrew/opt/postgresql@17/bin /usr/local/opt/libpq/bin /usr/local/opt/postgresql@17/bin; do
+        if [[ -x "${dir}/${name}" ]]; then
+          candidate="${dir}/${name}"
+          break
+        fi
+      done
+    fi
   fi
   if [[ -z "$candidate" || ! -x "$candidate" ]]; then
-    echo "required PostgreSQL client is not executable: ${candidate:-$name}" >&2
+    echo "required PostgreSQL client is not executable: ${candidate:-$name} (install postgresql/libpq or set PG_BIN_DIR)" >&2
     exit 1
   fi
   printf '%s\n' "$candidate"

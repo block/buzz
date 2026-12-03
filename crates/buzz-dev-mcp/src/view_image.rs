@@ -322,14 +322,14 @@ async fn fetch_url(url: &str) -> Result<Vec<u8>, ErrorData> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| invalid_params(format!("invalid URL: {url} ({e})")))?;
     let auth = relay_media_get_auth(&parsed);
-    let mut client_builder = reqwest::Client::builder()
+    let mut client_builder = buzz_core::http::client_builder()
         .connect_timeout(FETCH_TIMEOUT)
         .timeout(FETCH_TIMEOUT);
-    if auth.is_some() {
-        // Do not forward Buzz auth headers to a redirect target. reqwest strips
-        // Authorization cross-host, but `x-auth-tag` is not on reqwest's
-        // sensitive-header list.
-        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+    if auth.is_none() {
+        // Public image fetches may follow redirects; authenticated Buzz media
+        // requests keep client_builder()'s Policy::none() so `x-auth-tag` is
+        // never forwarded to a redirect target.
+        client_builder = client_builder.redirect(reqwest::redirect::Policy::limited(10));
     }
     let client = client_builder
         .build()

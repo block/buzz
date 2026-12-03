@@ -12,14 +12,23 @@ set -euo pipefail
 
 resolve_pg_command() {
   local name="$1"
-  local candidate
+  local candidate=""
   if [[ -n "${PG_BIN_DIR:-}" ]]; then
     candidate="${PG_BIN_DIR}/${name}"
   else
     candidate="$(command -v "$name" || true)"
+    if [[ -z "$candidate" ]]; then
+      local dir
+      for dir in /opt/homebrew/opt/libpq/bin /opt/homebrew/opt/postgresql@17/bin /usr/local/opt/libpq/bin /usr/local/opt/postgresql@17/bin; do
+        if [[ -x "${dir}/${name}" ]]; then
+          candidate="${dir}/${name}"
+          break
+        fi
+      done
+    fi
   fi
   if [[ -z "$candidate" || ! -x "$candidate" ]]; then
-    echo "required PostgreSQL client is not executable: ${candidate:-$name}" >&2
+    echo "required PostgreSQL client is not executable: ${candidate:-$name} (install postgresql/libpq or set PG_BIN_DIR)" >&2
     exit 1
   fi
   printf '%s\n' "$candidate"
