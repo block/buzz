@@ -67,6 +67,8 @@ impl Mock {
         let updated_rooms = rooms.clone();
         let listed = rooms.clone();
         let participants = rooms.clone();
+        let got = rooms.clone();
+        let got_failures = fail_lists.clone();
         let removals = removed.clone();
         let server = tokio::spawn(async move {
             axum::serve(
@@ -124,6 +126,35 @@ impl Mock {
                                     livekit_protocol::ListParticipantsResponse { participants }
                                         .encode_to_vec()
                                         .into_response()
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/twirp/livekit.RoomService/GetParticipant",
+                        post(move |body: axum::body::Bytes| {
+                            let req =
+                                livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
+                            let fail = got_failures.lock().unwrap().contains(&req.room);
+                            let found = got
+                                .lock()
+                                .unwrap()
+                                .get(&req.room)
+                                .and_then(|p| p.iter().find(|p| p.identity == req.identity))
+                                .cloned();
+                            async move {
+                                match (fail, found) {
+                                    (false, Some(info)) => info.encode_to_vec().into_response(),
+                                    (true, _) => (
+                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        r#"{"code":"unavailable","msg":"injected"}"#,
+                                    )
+                                        .into_response(),
+                                    (false, None) => (
+                                        axum::http::StatusCode::NOT_FOUND,
+                                        r#"{"code":"not_found","msg":"participant does not exist"}"#,
+                                    )
+                                        .into_response(),
                                 }
                             }
                         }),

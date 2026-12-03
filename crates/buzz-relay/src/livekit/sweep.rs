@@ -141,9 +141,9 @@ impl Control {
                         self.trace_deny(pass, name, &info.identity);
                         self.remove(cause, name, &info.identity).await.is_err()
                     }
-                    Err(_) => {
+                    Err(error) => {
                         self.trace_unavailable(pass, name, &info.identity);
-                        true
+                        matches!(error, ControlError::Unavailable)
                     }
                 }
             });
@@ -237,10 +237,6 @@ impl Control {
         else {
             return Ok(None);
         };
-        let now = chrono::Utc::now().timestamp() as u64;
-        if presence::seat(info, *community, now, true).is_none() {
-            return Ok(None);
-        }
         let main = room_name(
             &self.config.prefix,
             Name::Main {
@@ -249,25 +245,58 @@ impl Control {
             },
         );
         let deps = [info.identity.clone(), identity(*agent, *admission)];
-        let listed = self.rooms.list_participants(&main).await.map_err(|error| {
-            tracing::warn!(operation = "ListParticipants", room = %main, error = super::control::service_error(&error), "LiveKit RoomService failed");
+        // Read the seat and its main room afresh, together: a renewal may have
+        // extended either since the pass listed them. Only Buzz authority
+        // reads separate these reads from the RemoveParticipant they decide.
+        let side = room_name(
+            &self.config.prefix,
+            Name::Side {
+                community: *community,
+                huddle: *huddle,
+                agent: *agent,
+                admission: *admission,
+            },
+        );
+        let (fresh, listed) = tokio::join!(
+            self.rooms.get_participant(&side, &info.identity),
+            self.rooms.list_participants(&main)
+        );
+        let unavailable = |room: &str, error: &livekit_api::services::ServiceError| {
+            tracing::warn!(
+                operation = "RejudgeSide",
+                room,
+                error = super::control::service_error(error),
+                "LiveKit RoomService failed"
+            );
             ControlError::Unavailable
+        };
+        // A seat that has left needs no removal, and a tombstone would only
+        // delay its rejoin: `Denied` here means gone, not refused.
+        let info = &fresh.map_err(|error| match super::control::service_error(&error) {
+            "not_found" => ControlError::Denied,
+            _ => unavailable(&side, &error),
         })?;
+        // A seat past its own lease is no seat, whatever its main room says.
+        let now = chrono::Utc::now().timestamp() as u64;
+        if presence::seat(info, *community, now, true).is_none() {
+            return Ok(None);
+        }
+        let listed = listed.map_err(|error| unavailable(&main, &error))?;
         let mut mains = Mains::new();
-        let mut unavailable = HashSet::new();
-        for info in listed.iter().filter(|p| deps.contains(&p.identity)) {
-            let key = (main.clone(), info.identity.clone());
-            match main_seat(state, *community, *huddle, info).await {
+        let mut unknown = HashSet::new();
+        for dep in listed.iter().filter(|p| deps.contains(&p.identity)) {
+            let key = (main.clone(), dep.identity.clone());
+            match main_seat(state, *community, *huddle, dep).await {
                 Ok(Some(seat)) => {
                     mains.insert(key, seat);
                 }
                 Ok(None) | Err(ControlError::Denied) => {}
                 Err(ControlError::Unavailable) => {
-                    unavailable.insert(key);
+                    unknown.insert(key);
                 }
             }
         }
-        self.judge_side(state, parsed, info, &mains, |key| unavailable.contains(key))
+        self.judge_side(state, parsed, info, &mains, |key| unknown.contains(key))
             .await
     }
 

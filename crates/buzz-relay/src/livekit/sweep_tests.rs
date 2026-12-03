@@ -388,6 +388,30 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
+    // The side seat itself is re-read too: a side listing taken before its own
+    // renewal, or before the seat left, never removes the current seat.
+    let mut lapsed = owner_side.clone();
+    lapsed.attributes.insert("buzz.deadline".into(), "1".into());
+    let mut departed = baseline.clone();
+    departed
+        .get_mut(&side_name)
+        .unwrap()
+        .retain(|p| p.identity != owner_side.identity);
+    for (current, case) in [
+        (baseline.clone(), "side listed before its own renewal"),
+        (departed, "side seat left after its listing"),
+    ] {
+        *mock.rooms.lock().unwrap() = current;
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(side_name.clone(), vec![lapsed.clone(), agent_side.clone()]);
+        mock.control.trace_steps.lock().unwrap().clear();
+        mock.control.sweep(&state).await.unwrap();
+        assert_eq!(removals(&mock), vec![], "{case}");
+        let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    }
 
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
