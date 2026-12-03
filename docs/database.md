@@ -101,10 +101,13 @@ a write that finishes under an already-admitted serving lease
 `guard_transaction_with_serving_lease`, which lets that exact unexpired lease
 complete while the community is `quiescing`. Keep it.
 
-A `CommunityTx` records the `Scope` it was admitted for. The begin helpers
-still take only a community, so they record that community's `Scope::Home`.
-That is a transitional default: it does not say which rows the transaction
-writes, and admission is still enforced by community.
+A `CommunityTx` records the `WriteScope` it was admitted for: one channel, one
+user, the community's home, or the whole community. `WriteScope` has no fleet
+or channel-list variant, so a write transaction always names one community.
+The begin helpers still take only a community, so they record
+`WriteScope::Community`: the transaction may write any channel. Writers move
+to a narrower scope one store area at a time. Admission is still enforced by
+community.
 
 Helpers that take `&mut CommunityTx` reject a raw transaction at compile time,
 but crate code can still bypass the type, and no table has a database fence

@@ -16,7 +16,7 @@ pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
-pub use scope::{Scope, HOME_CHANNEL_ID};
+pub use scope::{Scope, WriteScope, HOME_CHANNEL_ID};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;
@@ -156,13 +156,13 @@ async fn begin_community_write_transaction_with_metric_population(
         }
     };
     let tx = sqlx::Transaction::begin(connection, None).await?;
-    // Every caller names only a community today, so the transaction records
-    // that community's home scope. Callers move to the scope they write, one
-    // store area at a time.
+    // Every caller names only a community today, so the transaction may write
+    // any channel of it. Callers move to the scope they write, one store area
+    // at a time.
     CommunityTx::admit(
         tx,
         &deletion::DeletionStore::new(pool.clone()),
-        Scope::Home(community),
+        WriteScope::Community(community),
     )
     .await
 }

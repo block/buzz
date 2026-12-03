@@ -125,7 +125,7 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn admission_records_the_scope_and_rejects_fleet() {
+async fn admission_records_the_scope() {
     let db = Db::new(&DbConfig {
         database_url: crate::test_support::database_url(),
         ..DbConfig::default()
@@ -141,24 +141,15 @@ async fn admission_records_the_scope_and_rejects_fleet() {
         .unwrap();
     let store = DeletionStore::new(db.pool().clone());
 
-    let channel = Scope::Channel(community, Uuid::new_v4());
+    let channel = WriteScope::Channel(community, Uuid::new_v4());
     let tx = db.pool().begin().await.unwrap();
-    let admitted = CommunityTx::admit(tx, &store, channel.clone())
-        .await
-        .unwrap();
-    assert_eq!(admitted.scope(), &channel);
+    let admitted = CommunityTx::admit(tx, &store, channel).await.unwrap();
+    assert_eq!(admitted.scope(), channel);
     assert_eq!(admitted.community(), community);
     admitted.rollback().await.unwrap();
 
-    // Community-only constructors record the community's home scope.
+    // Community-only constructors record the whole community.
     let event_write = db.begin_event_write_transaction(community).await.unwrap();
-    assert_eq!(event_write.scope(), &Scope::Home(community));
+    assert_eq!(event_write.scope(), WriteScope::Community(community));
     event_write.rollback().await.unwrap();
-
-    let tx = db.pool().begin().await.unwrap();
-    let fleet = CommunityTx::admit(tx, &store, Scope::Fleet).await;
-    assert!(
-        matches!(fleet, Err(DbError::InvalidData(_))),
-        "a fleet scope names no community to admit: {fleet:?}"
-    );
 }
