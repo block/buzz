@@ -125,8 +125,8 @@ async fn event_write_transaction_preserves_legacy_acquisition_metrics() {
         )))
         .await;
     assert!(matches!(
-        result,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        result.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
 
     let counters = snapshotter
@@ -208,8 +208,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
     )
     .await;
     assert!(matches!(
-        direct,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        direct.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -221,8 +221,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
         .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await;
     assert!(matches!(
-        legacy,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        legacy.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -1412,7 +1412,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     .err()
     .expect("a full gate must reject the history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -1481,7 +1481,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
         .err()
         .expect("a lowered cap must reject the next history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "a lowered cap sheds as retryable; got {rejected:?}"
     );
     assert_eq!(db.history_read_gate().set_limit(cap), cap);
@@ -2081,7 +2081,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let elapsed = start.elapsed();
 
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(

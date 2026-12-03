@@ -54,7 +54,7 @@ impl Db {
     ) -> Result<UserDeletionTargets> {
         scope.fleet_key()?;
         let human = super::normalize_user_deletion_pubkey(pubkey)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -91,7 +91,7 @@ impl Db {
         if !after.is_empty() {
             validate_hash(after)?;
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -131,7 +131,7 @@ impl Db {
         for hash in hashes {
             validate_hash(hash)?;
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -177,7 +177,7 @@ impl Db {
         .bind(hash)
         .bind(targets.communities())
         .bind(targets.agent_keys()?)
-        .execute(self.pool())
+        .execute(&self.pool)
         .await?
         .rows_affected())
     }

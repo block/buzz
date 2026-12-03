@@ -85,7 +85,7 @@ impl Fixture {
         let flags = Arc::new(BackendFlags::default());
         state.search = Arc::new(
             SearchService::with_opensearch_switch(
-                state.db.pool().clone(),
+                buzz_db::SearchStore::from_pool(state.db.pool().clone()),
                 index.clone(),
                 Arc::clone(&flags) as Arc<dyn FlagEvaluator>,
             )
@@ -331,6 +331,31 @@ impl Recorded {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+
+    fn shadow_comparisons(&self) -> u64 {
+        self.counters
+            .iter()
+            .filter(|(key, _)| key.starts_with("buzz_search_shadow_comparison_total"))
+            .map(|(_, value)| *value)
+            .sum()
+    }
+
+    /// Wait until `want` shadow comparisons have been recorded (both OpenSearch
+    /// and Postgres observations received and logged).
+    async fn wait_for_shadow_comparisons(&mut self, want: u64) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.collect();
+            if self.shadow_comparisons() >= want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shadow comparisons never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// How a [`FakeCluster`] answers every request.
@@ -519,10 +544,12 @@ async fn shadow_serves_postgres_and_records_both_backends() {
     f.set_backend(1);
 
     let shared = word("shadowshared");
+    let pg_only = word("shadowpg");
     let os_only = word("shadowos");
     let missing = word("shadownone");
     let both = f.post(&c, c.private, &shared).await;
     f.index_as(&c, &both, &shared, c.private).await;
+    let pg_only_msg = f.post(&c, c.private, &pg_only).await;
     let indexed_only = f.post(&c, c.private, "unrelated words").await;
     f.index_as(&c, &indexed_only, &os_only, c.private).await;
 
@@ -534,12 +561,16 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         Ok(vec![both.id.to_hex()])
     );
     assert_eq!(
+        f.search(&c, &c.owner, &pg_only).await,
+        Ok(vec![pg_only_msg.id.to_hex()])
+    );
+    assert_eq!(
         f.search(&c, &c.owner, &os_only).await,
         Ok(vec![]),
         "Postgres serves in shadow mode"
     );
     assert_eq!(f.search(&c, &c.owner, &missing).await, Ok(vec![]));
-    recorded.wait_for_shadows(3).await;
+    recorded.wait_for_shadow_comparisons(4).await;
 
     for backend in ["postgres", "opensearch"] {
         let role = if backend == "postgres" {
@@ -554,20 +585,38 @@ async fn shadow_serves_postgres_and_records_both_backends() {
                     &[("backend", backend), ("role", role)]
                 )
                 .len(),
-            3,
+            4,
             "{backend} latency"
         );
     }
-    assert_eq!(recorded.requests("postgres", "primary", "hits"), 1);
+    assert_eq!(recorded.requests("postgres", "primary", "hits"), 2);
     assert_eq!(recorded.requests("postgres", "primary", "zero_results"), 2);
     assert_eq!(recorded.requests("opensearch", "shadow", "hits"), 2);
-    assert_eq!(recorded.requests("opensearch", "shadow", "zero_results"), 1);
-    let mut overlaps = recorded.samples("buzz_search_shadow_overlap_ratio", &[]);
+    assert_eq!(recorded.requests("opensearch", "shadow", "zero_results"), 2);
+
+    for outcome in ["both_hits", "pg_only", "os_only", "both_empty"] {
+        assert_eq!(
+            recorded.counter(
+                "buzz_search_shadow_comparison_total",
+                &[
+                    ("outcome", outcome),
+                    ("mode", "fulltext"),
+                    ("sort", "relevance"),
+                ],
+            ),
+            1,
+            "comparison outcome {outcome}"
+        );
+    }
+    let mut overlaps = recorded.samples(
+        "buzz_search_shadow_overlap_ratio",
+        &[("mode", "fulltext"), ("sort", "relevance")],
+    );
     overlaps.sort_by(f64::total_cmp);
     assert_eq!(
         overlaps,
-        vec![0.0, 1.0],
-        "shared word, then OpenSearch-only"
+        vec![0.0, 0.0, 1.0],
+        "pg_only, os_only, then shared word"
     );
 
     let raw = logs.raw();
@@ -576,11 +625,29 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         .map(|line| serde_json::from_str::<Value>(line).expect("JSON log line"))
         .filter(|line| line["message"] == "search shadow comparison")
         .collect();
-    assert_eq!(comparisons.len(), 3, "one line per comparison: {raw}");
+    assert_eq!(comparisons.len(), 4, "one line per comparison: {raw}");
     assert!(comparisons
         .iter()
-        .all(|line| line["community"] == c.tenant.community().to_string()));
-    for text in [&shared, &os_only, &missing] {
+        .all(|line| line["community"] == c.tenant.community().to_string()
+            && line["mode"] == "fulltext"
+            && line["sort"] == "relevance"
+            && line["word_count"] == 1
+            && line["postgres_ms"].is_u64()
+            && line["channel_scope_count"].is_u64()));
+    let pg_only_log = comparisons
+        .iter()
+        .find(|line| line["outcome"] == "pg_only")
+        .expect("pg_only comparison log");
+    assert_eq!(pg_only_log["pg_only_ids"], pg_only_msg.id.to_hex());
+    assert!(pg_only_log["min_pg_only_age_secs"].is_i64());
+    assert_eq!(pg_only_log["recall_at_page"], 0.0);
+    let both_hits_log = comparisons
+        .iter()
+        .find(|line| line["outcome"] == "both_hits")
+        .expect("both_hits comparison log");
+    assert_eq!(both_hits_log["recall_at_page"], 1.0);
+    assert!(both_hits_log["pg_only_ids"].is_null());
+    for text in [&shared, &pg_only, &os_only, &missing] {
         assert!(!raw.contains(text.as_str()), "query text logged: {raw}");
     }
     f.delete().await;
@@ -825,7 +892,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
             recorded.gauge("buzz_search_index_lag_seconds"),
         )
     };
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
@@ -850,7 +917,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("queue a change");
     }
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     let (depth, lag) = read(&mut recorded);
@@ -872,7 +939,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .drain()
         .await
         .expect("drain");
-    buzz_search::outbox_metrics::record(&pool)
+    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
         .await
         .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
@@ -900,14 +967,13 @@ async fn prefix_searches_follow_the_flag() {
     let c = f.community().await;
 
     // Postgres holds `pg_word`; the index holds the message under `os_word`.
-    // Both stay short enough for the index to keep their prefixes.
     let pg_word = word("prefixpg")[..16].to_owned();
     let os_word = word("prefixos")[..16].to_owned();
     let message = f.post(&c, c.private, &pg_word).await;
     f.index_as(&c, &message, &os_word, c.private).await;
-    let query = |word: &str| buzz_search::SearchQuery {
+    let query = |q: &str| buzz_search::SearchQuery {
         community: c.tenant.community(),
-        q: word[..12].to_owned(),
+        q: q.to_owned(),
         channel_scope: buzz_search::ChannelScope::Channels(vec![c.private]),
         kinds: Some(vec![9]),
         authors: None,
@@ -927,7 +993,7 @@ async fn prefix_searches_follow_the_flag() {
     let hits = f
         .state
         .search
-        .search(&query(&pg_word))
+        .search(&query(&pg_word[..12]))
         .await
         .expect("search");
     assert_eq!(found(hits), vec![message.id.to_bytes()], "Postgres serves");

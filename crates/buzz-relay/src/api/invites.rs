@@ -4,6 +4,8 @@
 //!
 //! - `POST /api/invites` — mint an invite code. Caller must hold the `owner`
 //!   or `admin` role in the tenant community (mirrors the kind:9030 authz).
+//!   On relays that require membership, an invite that never expires also
+//!   needs `confirm_never_expires`.
 //! - `GET /api/invites` — list the community's v2 invites, newest first.
 //!   Owner/admin only. Never returns a code or its hash.
 //! - `POST /api/invites/revoke` — revoke one v2 invite by `id` or by `code`.
@@ -42,6 +44,7 @@ use buzz_core::invite::{
 
 use crate::invite_token;
 use crate::state::AppState;
+use buzz_db::relay_invite::InviteExpiry;
 
 use super::{api_error, bridge, internal_error};
 mod claim_auth;
@@ -59,12 +62,17 @@ const CLAIM_RATE_LIMIT: u32 = 10;
 /// bound is required in addition to expiry.
 pub(crate) const CLAIM_RATE_CACHE_CAPACITY: u64 = 10_000;
 
+/// Refusal for an invite that never expires on a relay that requires membership.
+/// Buzz matches this exact text to offer the confirmation, so keep it stable.
+pub(crate) const NEVER_EXPIRES_REFUSAL: &str =
+    "invites that never expire are not allowed on relays that require membership";
+
 /// Body for `POST /api/invites`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MintInviteRequest {
     /// Requested lifetime in seconds. Must be between
     /// [`MIN_INVITE_TTL_SECS`] and
-    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 72 h.
+    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 30 days.
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     /// Maximum number of uses before the invite is exhausted. `None` (omitted
@@ -72,20 +80,47 @@ pub struct MintInviteRequest {
     /// must be an integer from 1 through [`MAX_INVITE_USES`].
     #[serde(default)]
     pub max_uses: Option<i32>,
+    /// `true` mints an invite that never expires; it stays claimable until
+    /// revoked or exhausted. Cannot be combined with `ttl_secs`. On relays
+    /// that require membership it is refused with 403 unless
+    /// `confirm_never_expires` is also set.
+    #[serde(default)]
+    pub never_expires: bool,
+    /// Confirms an invite that never expires on a relay that requires
+    /// membership. Only valid with `never_expires`.
+    #[serde(default)]
+    pub confirm_never_expires: bool,
 }
 
 pub(crate) fn validate_mint_request(
     request: &MintInviteRequest,
-) -> Result<(u64, Option<i32>), (StatusCode, Json<Value>)> {
-    let ttl = request.ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
-    if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "ttl_secs must be between {} and {MAX_INVITE_TTL_SECS}",
-                MIN_INVITE_TTL_SECS
-            ),
-        ));
+) -> Result<(InviteExpiry, Option<i32>), (StatusCode, Json<Value>)> {
+    let expiry = match (request.never_expires, request.ttl_secs) {
+        (true, Some(_)) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "never_expires cannot be combined with ttl_secs",
+            ))
+        }
+        (true, None) => InviteExpiry::Never,
+        (false, _) if request.confirm_never_expires => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "confirm_never_expires requires never_expires",
+            ))
+        }
+        (false, ttl) => InviteExpiry::After(ttl.unwrap_or(DEFAULT_INVITE_TTL_SECS)),
+    };
+    if let InviteExpiry::After(ttl) = expiry {
+        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "ttl_secs must be between {} and {MAX_INVITE_TTL_SECS}",
+                    MIN_INVITE_TTL_SECS
+                ),
+            ));
+        }
     }
 
     if let Some(max_uses) = request.max_uses {
@@ -97,7 +132,7 @@ pub(crate) fn validate_mint_request(
         }
     }
 
-    Ok((ttl, request.max_uses))
+    Ok((expiry, request.max_uses))
 }
 
 /// Body for `POST /api/invites/claim`.
@@ -260,7 +295,8 @@ pub(crate) fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value
 /// Mint an invite code — `POST /api/invites`, NIP-98 signed by an owner/admin.
 ///
 /// Returns the code, its expiry, and a shareable landing-page URL on the
-/// tenant host.
+/// tenant host. On relays that require membership, a request for an invite
+/// that never expires gets 403 unless it sets `confirm_never_expires`.
 pub async fn mint_invite(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -309,8 +345,9 @@ pub(crate) enum InviteGate {
 }
 
 /// Admission shared by the invite-management routes, in order: tenant bind,
-/// NIP-98 through NIP-FI admission for `method` and `path_and_query`, replay,
-/// relay membership and ban, the NIP-OA owner link, then `gate`.
+/// NIP-98 through NIP-FI admission for `method` and `path_and_query`, the
+/// shared API rate limit, replay, relay membership and ban, the NIP-OA owner
+/// link, then `gate`. Claim has its own limiter and does not come here.
 #[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 pub(crate) async fn admit_invite_caller(
     state: &Arc<AppState>,
@@ -355,9 +392,10 @@ pub(crate) async fn admit_invite_caller(
     let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
     let pubkey = caller.pubkey;
 
-    // Replay detection runs after NIP-98+assertion admission (both proofs verified).
+    // The shared per-pubkey API limit, then replay detection, after
+    // NIP-98+assertion admission (both proofs verified).
     caller
-        .replay(state, &tenant)
+        .rate_limit_and_replay(state, &tenant)
         .await
         .map_err(|e| e.into_response())?;
 
@@ -433,12 +471,23 @@ async fn mint_invite_inner(
         })?
     };
 
-    let (ttl, max_uses) = validate_mint_request(&request)?;
+    let (expiry, max_uses) = validate_mint_request(&request)?;
+    if matches!(expiry, InviteExpiry::Never)
+        && state.config.require_relay_membership
+        && !request.confirm_never_expires
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, NEVER_EXPIRES_REFUSAL));
+    }
 
     // Mint a v2 opaque, database-backed invite.
     let invite = state
         .db
-        .mint_relay_invite_as_admin(Scope::Home(tenant.community()), &sender_hex, ttl, max_uses)
+        .mint_relay_invite_as_admin(
+            Scope::Home(tenant.community()),
+            &sender_hex,
+            expiry,
+            max_uses,
+        )
         .await
         .map_err(map_mint_error)?;
 
@@ -884,9 +933,9 @@ mod postgres_tests {
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -905,6 +954,13 @@ mod postgres_tests {
             media_storage,
         );
         state.nip98_replay = Arc::new(AlwaysFreshReplayGuard);
+        // Real Redis for the shared API rate limit, which fails closed.
+        let limiter = buzz_pubsub::redis_connection(
+            &std::env::var("REDIS_URL").unwrap_or("redis://127.0.0.1:6379".into()),
+        )
+        .ok()?;
+        state.admission_rate_limiter =
+            Arc::new(buzz_pubsub::rate_limiter::RedisRateLimiter::new(limiter));
         Some(Arc::new(state))
     }
 
@@ -992,26 +1048,41 @@ mod postgres_tests {
 
     #[test]
     fn mint_request_validation_enforces_bounds_without_a_database() {
-        use super::validate_mint_request;
+        use super::{validate_mint_request, InviteExpiry};
 
         for (request, expected) in [
             (
                 super::MintInviteRequest::default(),
-                (crate::invite_token::DEFAULT_INVITE_TTL_SECS, None),
+                (
+                    InviteExpiry::After(crate::invite_token::DEFAULT_INVITE_TTL_SECS),
+                    None,
+                ),
             ),
             (
                 super::MintInviteRequest {
                     ttl_secs: Some(MIN_INVITE_TTL_SECS),
                     max_uses: Some(1),
+                    ..Default::default()
                 },
-                (MIN_INVITE_TTL_SECS, Some(1)),
+                (InviteExpiry::After(MIN_INVITE_TTL_SECS), Some(1)),
             ),
             (
                 super::MintInviteRequest {
                     ttl_secs: Some(MAX_INVITE_TTL_SECS),
                     max_uses: Some(MAX_INVITE_USES),
+                    ..Default::default()
                 },
-                (MAX_INVITE_TTL_SECS, Some(MAX_INVITE_USES)),
+                (
+                    InviteExpiry::After(MAX_INVITE_TTL_SECS),
+                    Some(MAX_INVITE_USES),
+                ),
+            ),
+            (
+                super::MintInviteRequest {
+                    never_expires: true,
+                    ..Default::default()
+                },
+                (InviteExpiry::Never, None),
             ),
         ] {
             assert_eq!(
@@ -1022,24 +1093,39 @@ mod postgres_tests {
 
         for request in [
             super::MintInviteRequest {
+                ttl_secs: Some(3600),
+                max_uses: None,
+                never_expires: true,
+                ..Default::default()
+            },
+            super::MintInviteRequest {
+                confirm_never_expires: true,
+                ..Default::default()
+            },
+            super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(0),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(-1),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(MAX_INVITE_USES + 1),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: Some(MIN_INVITE_TTL_SECS - 1),
                 max_uses: None,
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: Some(MAX_INVITE_TTL_SECS + 1),
                 max_uses: None,
+                ..Default::default()
             },
         ] {
             assert_eq!(
@@ -1084,6 +1170,9 @@ mod postgres_tests {
             serde_json::json!({ "max_uses": MAX_INVITE_USES + 1 }),
             serde_json::json!({ "ttl_secs": MIN_INVITE_TTL_SECS - 1 }),
             serde_json::json!({ "ttl_secs": MAX_INVITE_TTL_SECS + 1 }),
+            serde_json::json!({ "never_expires": true, "ttl_secs": 3600 }),
+            serde_json::json!({ "confirm_never_expires": true }),
+            serde_json::json!({ "ttl_secs": 3600, "confirm_never_expires": true }),
         ] {
             let response = post_json(
                 state.clone(),
@@ -1113,6 +1202,69 @@ mod postgres_tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn mint_never_expires_needs_confirmation_when_membership_is_required() {
+        let host = format!("invites-never-{}.example", Uuid::new_v4().simple());
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(&host)
+            .await
+            .expect("lookup")
+            .expect("community exists");
+        let _ = state
+            .db
+            .add_relay_member(
+                community.id,
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("seed owner");
+        let mut open = (*state).clone();
+        let mut config = (*open.config).clone();
+        config.require_relay_membership = false;
+        open.config = Arc::new(config);
+        let open = Arc::new(open);
+
+        let never = serde_json::json!({ "never_expires": true });
+        let confirmed = serde_json::json!({ "never_expires": true, "confirm_never_expires": true });
+        for (state, body, expected) in [
+            (&state, &never, StatusCode::FORBIDDEN),
+            (&state, &confirmed, StatusCode::OK),
+            (&open, &never, StatusCode::OK),
+            (&open, &confirmed, StatusCode::OK),
+        ] {
+            let response = post_json(
+                state.clone(),
+                &host,
+                "/api/invites",
+                &owner,
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{body}");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(
+                    json["error"],
+                    "invites that never expire are not allowed on relays that require membership"
+                );
+            } else {
+                assert_eq!(json["expires_at"], Value::Null, "{json}");
+            }
         }
     }
 

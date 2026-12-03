@@ -151,7 +151,7 @@ mod postgres_tests {
             .mint_relay_invite_as_admin(
                 Scope::Home(extra_id),
                 &owner.public_key().to_hex(),
-                3600,
+                buzz_db::relay_invite::InviteExpiry::After(3600),
                 Some(1),
             )
             .await

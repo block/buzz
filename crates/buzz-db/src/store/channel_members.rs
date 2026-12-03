@@ -5481,7 +5481,7 @@ mod postgres_tests {
             .replace_member_event(&stale)
             .await
             .expect_err("app must reject stale roster without trigger");
-        assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+        assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
             if db.code().as_deref() == Some("23514")
             && db.message() == "kind 39002 roster does not match canonical channel membership"));
         drop(snapshot);
@@ -5666,9 +5666,11 @@ mod postgres_tests {
                 .replace_addressable_event(Scope::Channel(community, channel.id), &event)
                 .await
                 .map(|(_, inserted)| inserted)
-                .map_err(|error| match error {
-                    DbError::Sqlx(error) => database_error(error),
-                    error => panic!("expected app database verdict for {name}, got {error:?}"),
+                .map_err(|error| match error.into_driver() {
+                    Ok(error) => database_error(error),
+                    Err(error) => {
+                        panic!("expected app database verdict for {name}, got {error:?}")
+                    }
                 });
             let expected =
                 expected_error.map_or(Ok(true), |message| Err(("23514".into(), message.into())));
@@ -5715,7 +5717,7 @@ mod postgres_tests {
             .await,
         ] {
             let error = result.expect_err("every event writer must reject stale roster");
-            assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+            assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
                 if db.code().as_deref() == Some("23514")
                 && db.message() == "kind 39002 roster does not match canonical channel membership"));
         }
@@ -5792,7 +5794,7 @@ mod postgres_tests {
             .await
             .expect("join old writer")
             .expect_err("old in-flight roster must be rejected");
-        assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+        assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
             if db.code().as_deref() == Some("23514")
             && db.message() == "kind 39002 roster does not match canonical channel membership"));
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id=$1")
