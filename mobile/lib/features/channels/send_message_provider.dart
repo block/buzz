@@ -122,15 +122,8 @@ class SendMessage {
         rethrow;
       }
       _ensureDeliveryValid();
-      switch (await _signedEventRelay.findEvent(saved)) {
-        case RelayCopy.stored:
-          return;
-        case RelayCopy.deleted:
-          journal!.deleted = true;
-          return;
-        case RelayCopy.missing:
-          rethrow;
-      }
+      if (await _signedEventRelay.containsEvent(saved)) return;
+      throw QueuedDeliveryUnconfirmed();
     }
 
     _ensureDeliveryValid();
@@ -175,15 +168,8 @@ class SendMessage {
             rethrow;
           }
           _ensureDeliveryValid();
-          switch (await _signedEventRelay.findEvent(saved)) {
-            case RelayCopy.stored:
-              break;
-            case RelayCopy.deleted:
-              journal!.deleted = true;
-              localMessage = null;
-              _removeLocalMessage(channelId, saved.id);
-            case RelayCopy.missing:
-              throw QueuedDeliveryUnconfirmed();
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
           }
         }
       }
@@ -392,7 +378,9 @@ final outboxSendMessageProvider = Provider<SendMessage>(
   (ref) => _sender(ref, timeline: false),
 );
 
-/// Shows an accepted saved send in its conversation, if that is open.
+/// Shows an accepted saved send in its conversation, if a page shows it.
+/// A chat the user left stays cached, and reading it would rebuild it and
+/// subscribe again, so the live subscription shows it there instead.
 final showOutboxAcceptedProvider = Provider(
   (ref) =>
       ({
@@ -403,7 +391,10 @@ final showOutboxAcceptedProvider = Provider(
         final messages = (personal
             ? meMessagesProvider
             : channelMessagesProvider)(channelId);
-        if (!ref.exists(messages)) return;
+        if (!ref.read(relaySessionProvider.notifier).showsChannel(channelId) ||
+            !ref.exists(messages)) {
+          return;
+        }
         ref.read(messages.notifier)
           ..addLocalMessage(event)
           ..completeLocalMessage(event.id);

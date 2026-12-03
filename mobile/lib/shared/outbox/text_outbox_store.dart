@@ -15,8 +15,10 @@ import '../relay/nostr_models.dart';
 typedef TextOutboxScope = ({String communityId, String pubkey});
 
 /// The recoverable states of a queued text send. A pending send is delivered
-/// automatically; a failed one waits for Retry or Discard.
-enum TextOutboxStatus { pending, failed }
+/// automatically; a failed one waits for Retry or Discard. An unconfirmed one
+/// may have been delivered and then deleted, so only the user can send it
+/// again.
+enum TextOutboxStatus { pending, failed, unconfirmed }
 
 /// Text and addressing settled by the composer before contacting the relay.
 typedef TextOutboxDraft = ({
@@ -62,8 +64,8 @@ final class TextOutboxMessage {
   final TextOutboxDraft draft;
   final TextOutboxStatus status;
 
-  /// The exact bytes to republish. Cleared only once the relay has refused
-  /// them as expired and a strong read shows it never stored them.
+  /// The exact bytes to republish. Cleared only once the relay can no longer
+  /// take them and a strong read doesn't show them.
   final NostrEvent? signedEvent;
 }
 
@@ -199,15 +201,15 @@ final class TextOutboxStore {
     scope: scope,
   );
 
-  /// Waits for Retry, which signs again: the relay refused the saved event as
-  /// expired and does not have it, so those bytes can never be delivered.
-  Future<void> markNotSent(TextOutboxScope scope, String id) => _run(
+  /// Waits for Send again, which signs again: the relay can't take the saved
+  /// event, and a read missing it can't tell undelivered from deleted.
+  Future<void> markUnconfirmed(TextOutboxScope scope, String id) => _run(
     (db) {
       _update(
         db,
         scope,
         id,
-        "status = 'failed', signed_event = NULL",
+        "status = 'unconfirmed', signed_event = NULL",
         const [],
       );
     },
@@ -228,12 +230,13 @@ final class TextOutboxStore {
     scope: scope,
   );
 
-  /// Requeues a failed row. A saved signature is republished unchanged.
+  /// Requeues a failed or unconfirmed row. A saved signature is republished
+  /// unchanged.
   Future<void> retry(TextOutboxScope scope, String id) => _run(
     (db) {
       db?.execute(
         "UPDATE outbox SET status = 'pending' WHERE community_id = ? "
-        "AND pubkey = ? AND id = ? AND status = 'failed'",
+        "AND pubkey = ? AND id = ? AND status != 'pending'",
         [scope.communityId, scope.pubkey, id],
       );
     },
@@ -246,7 +249,7 @@ final class TextOutboxStore {
     (db) {
       db?.execute(
         'DELETE FROM outbox WHERE community_id = ? AND pubkey = ? '
-        "AND id = ? AND status = 'failed'",
+        "AND id = ? AND status != 'pending'",
         [scope.communityId, scope.pubkey, id],
       );
     },

@@ -1132,6 +1132,7 @@ class ThreadDetailPage extends HookConsumerWidget {
                   channelId: channelId,
                   parentId: threadHead.id,
                   visibleEventIds: replies.map((reply) => reply.id),
+                  atBottom: true,
                 ),
             ],
           ),

@@ -84,11 +84,13 @@ class _ThreadOutbox extends ConsumerWidget {
     required this.channelId,
     required this.parentId,
     required this.visibleEventIds,
+    this.atBottom = false,
   });
 
   final String channelId;
   final String parentId;
   final Iterable<String> visibleEventIds;
+  final bool atBottom;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -100,6 +102,7 @@ class _ThreadOutbox extends ConsumerWidget {
       channelId: channelId,
       parentId: parentId,
       visibleEventIds: visibleEventIds,
+      atBottom: atBottom,
     );
   }
 }

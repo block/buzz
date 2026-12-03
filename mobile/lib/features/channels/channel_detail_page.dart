@@ -723,6 +723,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
             scope: outboxScope,
             channelId: channel.id,
             visibleEventIds: events.map((event) => event.id),
+            atBottom: !showsComposer && resolvedChannel.isDm,
           );
     final editAuthority = useEditAuthority(ref, events);
     final timelineMessages = useMemoized(

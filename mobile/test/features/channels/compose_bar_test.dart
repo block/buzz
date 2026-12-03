@@ -1667,6 +1667,38 @@ void main() {
       expect(savedDraft(), isNull);
     });
 
+    testWidgets('an offline mention without a roster queues it addressed', (
+      tester,
+    ) async {
+      final agent = 'e' * 64;
+      final queued = <(List<String>, List<List<String>>)>[];
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          overrides: [
+            relaySessionProvider.overrideWith(
+              () => _ConnectedRelay(status: SessionStatus.disconnected),
+            ),
+          ],
+          relayAgents: [_testAgent(agent)],
+          // A cold offline start has read no roster yet.
+          channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
+          onSend: (_, _, {mediaTags = const []}) async {
+            fail('Offline text should use the queue.');
+          },
+          onQueueText: (_, _, _, recipients, tags, {possiblySent}) async {
+            queued.add((recipients, tags));
+          },
+        ),
+      );
+
+      await _selectAndSendAgentMention(tester);
+
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(queued.single.$1, [agent]);
+      expect(queued.single.$2, isEmpty);
+    });
+
     testWidgets('a failed send restores an untouched cleared draft', (
       tester,
     ) async {

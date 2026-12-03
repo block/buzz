@@ -69,10 +69,12 @@ class _Relay extends RelaySessionNotifier {
   final published = <NostrEvent>[];
   final queries = <List<NostrFilter>>[];
   final stored = <NostrEvent>[];
-  final deletions = <NostrEvent>[];
 
   /// Holds each publish where the session waits on the relay's rate limit.
   Future<void>? gate;
+
+  /// Completes when a publish reaches the rate limit.
+  final atGate = Completer<void>();
 
   /// Runs once the event is on the wire, before the outcome.
   FutureOr<void> Function(NostrEvent)? onPublish;
@@ -86,6 +88,7 @@ class _Relay extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
     Future<bool> Function()? mayPublish,
   }) async {
+    if (!atGate.isCompleted) atGate.complete();
     await gate;
     if (mayPublish != null && !await mayPublish()) {
       throw StateError('Event no longer wanted');
@@ -105,18 +108,10 @@ class _Relay extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     queries.add(filters);
+    // Like the relay, a deleted event no longer reads.
     return [
-      for (final filter in filters) ...[
-        if (filter.ids != null)
-          ...stored.where((event) => filter.ids!.contains(event.id)),
-        if (filter.tags['#e'] case final targets?)
-          ...deletions.where(
-            (deletion) => deletion.tags.any(
-              (tag) =>
-                  tag.length > 1 && tag[0] == 'e' && targets.contains(tag[1]),
-            ),
-          ),
-      ],
+      for (final filter in filters)
+        ...stored.where((event) => filter.ids!.contains(event.id)),
     ];
   }
 }
@@ -256,7 +251,7 @@ void main() {
     expect(await store.list(_scope), isEmpty);
   });
 
-  for (final relayHas in ['exact', 'deleted', 'forged copy', 'nothing']) {
+  for (final relayHas in ['exact', 'forged copy', 'nothing']) {
     test('an expiry refusal asks a strong read: relay has $relayHas', () async {
       // Signed before a long outage.
       final draft = _draft('keep my message');
@@ -275,23 +270,6 @@ void main() {
       expect(await delivery(relay).drain(_scope, () => true), isTrue);
       final first = relay.published.single;
       if (relayHas == 'exact') relay.stored.add(first);
-      if (relayHas == 'deleted') {
-        // Stored, then deleted from another device: the id no longer reads.
-        relay.deletions.add(
-          NostrEvent(
-            id: 'd' * 64,
-            pubkey: first.pubkey,
-            createdAt: first.createdAt,
-            kind: EventKind.deletion,
-            tags: [
-              ['h', 'channel'],
-              ['e', first.id],
-            ],
-            content: '',
-            sig: '0' * 128,
-          ),
-        );
-      }
       if (relayHas == 'forged copy') {
         relay.stored.add(
           NostrEvent(
@@ -317,35 +295,32 @@ void main() {
           'kinds': [EventKind.streamMessage],
           'limit': 1,
           'ids': [first.id],
+          '#h': ['channel'],
           'since': first.createdAt,
           'until': first.createdAt,
           'consistency': 'strong',
         },
-        {
-          'kinds': [EventKind.deletion, EventKind.nip29DeleteEvent],
-          'limit': 1,
-          '#e': [first.id],
-          'consistency': 'strong',
-        },
       ]);
       expect(relay.published.map((event) => event.id), [first.id, first.id]);
-      if (relayHas == 'deleted') {
-        // Delivered and then deleted: never shown, never sent again.
-        expect(accepted, isEmpty);
-        expect(await store.list(_scope), isEmpty);
-        return;
-      }
       if (relayHas == 'exact') {
         expect(accepted.single.id, first.id);
         expect(await store.list(_scope), isEmpty);
         return;
       }
-      final notSent = (await store.list(_scope)).single;
-      expect(notSent.status, TextOutboxStatus.failed);
-      expect(notSent.signedEvent, isNull);
-      expect(notSent.draft.text, 'keep my message');
+      // A miss can't tell an undelivered send from a deleted one, so the
+      // text waits for the user rather than being signed again.
+      final unconfirmed = (await store.list(_scope)).single;
+      expect(unconfirmed.status, TextOutboxStatus.unconfirmed);
+      expect(unconfirmed.signedEvent, isNull);
+      expect(unconfirmed.draft.text, 'keep my message');
+      expect(
+        await delivery(relay, accepted: accepted).drain(_scope, () => true),
+        isFalse,
+      );
+      expect(relay.published, hasLength(2));
 
-      await store.retry(_scope, notSent.id);
+      // One Send again signs and delivers it.
+      await store.retry(_scope, unconfirmed.id);
       expect(
         await delivery(relay, accepted: accepted).drain(_scope, () => true),
         isFalse,
@@ -388,7 +363,7 @@ void main() {
   }
 
   for (final cause in ['content changed', 'recipient left']) {
-    for (final relayHas in ['stored', 'deleted', 'nothing']) {
+    for (final relayHas in ['stored', 'nothing']) {
       test('a saved send that no longer validates is looked up first: '
           '$cause, relay has $relayHas', () async {
         final draft = _draft(
@@ -403,22 +378,6 @@ void main() {
         await store.enqueue(_scope, 'next', _draft('next in line'));
         final relay = _Relay();
         if (relayHas == 'stored') relay.stored.add(saved);
-        if (relayHas == 'deleted') {
-          relay.deletions.add(
-            NostrEvent(
-              id: 'd' * 64,
-              pubkey: saved.pubkey,
-              createdAt: saved.createdAt,
-              kind: EventKind.nip29DeleteEvent,
-              tags: [
-                ['h', 'channel'],
-                ['e', saved.id],
-              ],
-              content: '',
-              sig: '0' * 128,
-            ),
-          );
-        }
         final accepted = <NostrEvent>[];
 
         expect(
@@ -426,7 +385,7 @@ void main() {
           isFalse,
         );
 
-        expect(relay.queries.single.first.ids, [saved.id]);
+        expect(relay.queries.single.single.ids, [saved.id]);
         // The saved event is never published again in its changed form, and
         // it never blocks the rows behind it.
         expect(relay.published.map((event) => event.content), ['next in line']);
@@ -435,11 +394,12 @@ void main() {
           relay.published.single.id,
         ]);
         final remaining = await store.list(_scope);
-        if (relayHas != 'nothing') {
+        if (relayHas == 'stored') {
           expect(remaining, isEmpty);
         } else {
+          // It may have been delivered and then deleted.
           expect(remaining.single.id, 'saved');
-          expect(remaining.single.status, TextOutboxStatus.failed);
+          expect(remaining.single.status, TextOutboxStatus.unconfirmed);
           expect(remaining.single.signedEvent, isNull);
         }
       });
@@ -454,7 +414,7 @@ void main() {
     relay.gate = gate.future;
 
     final drained = delivery(relay).drain(_scope, () => true);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await relay.atGate.future;
     store.beginRemoval(_scope.communityId);
     gate.complete();
 
@@ -492,20 +452,33 @@ void main() {
     await store.enqueue(_scope, 'open', _draft('to the open conversation'));
     await store.enqueue(
       _scope,
+      'left',
+      _draft('to a conversation the user left', channelId: 'left'),
+    );
+    await store.enqueue(
+      _scope,
       'closed',
       _draft('to a closed conversation', channelId: 'closed'),
     );
     final relay = _Relay([RelayAckLostError(), RelayAckLostError()]);
     final open = _RecordingMessages('channel');
+    final left = _RecordingMessages('left');
     final container = ProviderContainer(
       overrides: [
         relaySessionProvider.overrideWith(() => relay),
         relayConfigProvider.overrideWith(_Config.new),
         channelMessagesProvider('channel').overrideWith(() => open),
+        channelMessagesProvider('left').overrideWith(() => left),
       ],
     );
     addTearDown(container.dispose);
-    container.read(channelMessagesProvider('channel'));
+    container.listen(channelMessagesProvider('channel'), (_, _) {});
+    container
+        .read(relaySessionProvider.notifier)
+        .registerVisibleChannel('channel');
+    // Opened earlier this session: still cached, nobody shows it.
+    container.read(channelMessagesProvider('left'));
+    expect(container.exists(channelMessagesProvider('left')), isTrue);
     final runner = TextOutboxDelivery(
       store: store,
       releaseDraft: (_) async => true,
@@ -526,14 +499,17 @@ void main() {
 
     final delivered = relay.published.first.id;
     expect(open.calls, ['add $delivered', 'complete $delivered']);
+    // Reading a cached chat would rebuild it and subscribe again; its live
+    // subscription shows the send once the chat is open.
+    expect(left.calls, isEmpty);
     expect(container.exists(channelMessagesProvider('closed')), isFalse);
-    for (final channel in ['channel', 'closed']) {
+    for (final channel in ['channel', 'left', 'closed']) {
       expect(
         container.exists(localMessageSendAnimationProvider(channel)),
         isFalse,
       );
     }
-    expect(relay.published, hasLength(4));
+    expect(relay.published, hasLength(5));
     expect(await store.list(_scope), isEmpty);
   });
 

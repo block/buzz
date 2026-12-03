@@ -604,6 +604,7 @@ class ComposeBar extends HookConsumerWidget {
           selectedMentions: selectedMentions,
           currentPubkey: currentPubkey,
           draftMembers: draftMembers,
+          queuesOffline: onQueueText != null,
         );
       } catch (_) {
         // Nothing was sent and the draft is untouched, so Retry sends it again.

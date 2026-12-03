@@ -10,8 +10,8 @@ import 'send_message_provider.dart';
 ///
 /// Each send runs inside a [QueuedEventJournal], so the sender saves a new
 /// signature before it can reach the socket and republishes a saved one
-/// unchanged. Only the sender decides a saved event was never stored: after
-/// the relay refuses it as expired and a strong read misses it.
+/// unchanged. A saved event the relay can no longer take and a strong read
+/// misses waits for the user: it may have been delivered and then deleted.
 final class TextOutboxDelivery {
   TextOutboxDelivery({
     required this.store,
@@ -102,19 +102,16 @@ final class TextOutboxDelivery {
         );
       });
       validateScope();
-      if (journal.deleted) {
-        await store.remove(scope, message.id);
-        return false;
-      }
       showAccepted(message, signed);
       await store.remove(scope, message.id);
       return false;
     } on ActiveCommunityChangedError {
       return false;
     } on QueuedDeliveryUnconfirmed {
-      // Expired and not on the relay: those bytes can never be delivered.
+      // Those bytes can't be delivered now, and the relay may have deleted
+      // them, so the user decides whether to send the text again.
       if (!isCurrent()) return false;
-      await store.markNotSent(scope, message.id);
+      await store.markUnconfirmed(scope, message.id);
       return false;
     } on RelayEventRejectedException catch (error) {
       if (!isCurrent()) return false;
@@ -126,15 +123,13 @@ final class TextOutboxDelivery {
         await store.setStatus(scope, message.id, TextOutboxStatus.failed);
       }
       return transient;
+    } on MentionTagException {
+      // Unsigned text whose recipients can't be addressed waits for Retry
+      // rather than blocking every send behind it.
+      if (!isCurrent()) return false;
+      await store.setStatus(scope, message.id, TextOutboxStatus.failed);
+      return false;
     } on Exception catch (error) {
-      // The sender looked up a saved event before reporting either error,
-      // and the relay does not have it. Wait for Retry rather than blocking
-      // every send behind this one.
-      if (error is MentionTagException || error is QueuedEventChanged) {
-        if (!isCurrent()) return false;
-        await store.markNotSent(scope, message.id);
-        return false;
-      }
       debugPrint('Queued send will retry: ${error.runtimeType}');
       return isCurrent();
     } catch (error) {
