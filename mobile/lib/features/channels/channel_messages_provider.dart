@@ -201,8 +201,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _deletionOwnerQueue.pause();
       _summaryRefreshes.pause();
       _clearSubscription();
-      // Riverpod rebuilds later, if at all; until then a refresh is due.
-      _liveDetached = true;
+      _liveDetached = true; // A refresh is due until a rebuild, if any.
       _settleInit();
     });
 
