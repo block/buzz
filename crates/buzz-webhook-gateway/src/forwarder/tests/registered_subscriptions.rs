@@ -31,6 +31,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         revision: 1,
         integration_id,
         mutation: Mutation::PutIntegration {
+            create: true,
             registration: Some(Registration {
                 agent: agent.public_key(),
                 owner: owner.public_key(),
@@ -181,6 +182,10 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         );
         sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = NULL, owner_channel_id = $2 WHERE integration_id = $1")
             .bind(integration_id).bind(channel_owner).execute(pool).await.unwrap();
+        let Mutation::PutIntegration { create, .. } = &mut registration.mutation else {
+            unreachable!();
+        };
+        *create = false;
         registration.revision += 1;
         registration.operation_id = Uuid::new_v4();
         assert_eq!(

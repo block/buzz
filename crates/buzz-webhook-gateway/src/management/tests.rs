@@ -102,15 +102,39 @@ pub(super) fn put_body(operation_id: Uuid, revision: i64) -> serde_json::Value {
     })
 }
 
+async fn create_integration(fx: &Fixture) -> Uuid {
+    let path = "/v1/integrations";
+    let (status, body) = call(
+        fx,
+        &fx.relay,
+        "POST",
+        path,
+        path,
+        Some(put_body(Uuid::new_v4(), 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     let fx = fixture();
-    let id = Uuid::new_v4();
-    let path = format!("/v1/integrations/{id}");
+    let create = "/v1/integrations";
     let op = Uuid::new_v4();
 
-    let (status, body) = call(&fx, &fx.relay, "PUT", &path, &path, Some(put_body(op, 1))).await;
+    let (status, body) = call(
+        &fx,
+        &fx.relay,
+        "POST",
+        create,
+        create,
+        Some(put_body(op, 1)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let path = format!("/v1/integrations/{id}");
     assert_eq!(body["revision"], 1);
     assert_eq!(body["provider"], "github");
     assert_eq!(body["enabled"], true);
@@ -120,7 +144,15 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         format!("https://acme.communities.example.org/webhooks/{id}")
     );
 
-    let (status, replay) = call(&fx, &fx.relay, "PUT", &path, &path, Some(put_body(op, 1))).await;
+    let (status, replay) = call(
+        &fx,
+        &fx.relay,
+        "POST",
+        create,
+        create,
+        Some(put_body(op, 1)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay, body);
 
@@ -161,6 +193,17 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         call(&fx, &fx.relay, "PUT", &other, &other, Some(put_body(op, 1))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["error"], "operation_conflict");
+
+    let (status, _) = call(
+        &fx,
+        &fx.relay,
+        "PUT",
+        &other,
+        &other,
+        Some(put_body(Uuid::new_v4(), 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, conflict) = call(&fx, &fx.relay, "PUT", &path, &path, Some(put_body(op, 2))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
@@ -279,17 +322,8 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
 #[tokio::test]
 async fn secrets_are_sealed_with_the_keyring_and_rotated_with_grace() {
     let fx = fixture();
-    let id = Uuid::new_v4();
+    let id = create_integration(&fx).await;
     let path = format!("/v1/integrations/{id}");
-    call(
-        &fx,
-        &fx.relay,
-        "PUT",
-        &path,
-        &path,
-        Some(put_body(Uuid::new_v4(), 1)),
-    )
-    .await;
 
     let secret_path = format!("{path}/secret");
     let first = serde_json::json!({
@@ -356,17 +390,8 @@ async fn secrets_are_sealed_with_the_keyring_and_rotated_with_grace() {
 #[tokio::test]
 async fn deliveries_are_listed_without_payloads_and_paged() {
     let fx = fixture();
-    let id = Uuid::new_v4();
+    let id = create_integration(&fx).await;
     let path = format!("/v1/integrations/{id}");
-    call(
-        &fx,
-        &fx.relay,
-        "PUT",
-        &path,
-        &path,
-        Some(put_body(Uuid::new_v4(), 1)),
-    )
-    .await;
     for (n, secs) in [("d1", 0), ("d2", 10), ("d3", 10), ("d4", 20)] {
         fx.store
             .insert_delivery(crate::store::NewDelivery {
@@ -476,17 +501,8 @@ async fn deliveries_are_listed_without_payloads_and_paged() {
 #[tokio::test]
 async fn disable_and_enable_flip_the_flag_under_revision_control() {
     let fx = fixture();
-    let id = Uuid::new_v4();
+    let id = create_integration(&fx).await;
     let path = format!("/v1/integrations/{id}");
-    call(
-        &fx,
-        &fx.relay,
-        "PUT",
-        &path,
-        &path,
-        Some(put_body(Uuid::new_v4(), 1)),
-    )
-    .await;
     let envelope =
         |revision: i64| serde_json::json!({ "operation_id": Uuid::new_v4(), "revision": revision });
 
@@ -581,15 +597,8 @@ async fn malformed_requests_are_rejected_before_reaching_the_store() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    call(
-        &fx,
-        &fx.relay,
-        "PUT",
-        &path,
-        &path,
-        Some(put_body(Uuid::new_v4(), 1)),
-    )
-    .await;
+    let id = create_integration(&fx).await;
+    let path = format!("/v1/integrations/{id}");
     let secret_path = format!("{path}/secret");
     let too_long = serde_json::json!({
         "operation_id": Uuid::new_v4(),
