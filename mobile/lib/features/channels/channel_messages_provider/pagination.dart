@@ -28,21 +28,29 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     },
   );
 
-  /// Reads deep-link targets [ids] by ID, except those the caller already
-  /// holds in [known], which it takes from [ids].
+  /// Reads deep-link targets [ids] by ID. A caller's copy in [hints] may be
+  /// stale, deleted since, so it is never shown: its target is first looked
+  /// for in the newest window, which already leaves deleted rows out.
   Future<List<NostrEvent>> _targetEvents(
     Set<String> ids,
-    Iterable<NostrEvent> known,
+    Iterable<NostrEvent> hints,
   ) async {
-    final held = [
-      for (final event in known)
-        if (EventKind.channelTimelineContentKinds.contains(event.kind) &&
-            ids.remove(event.id))
-          event,
-    ];
-    if (ids.isEmpty) return held;
+    final window = <NostrEvent>[];
+    if (hints.any((event) => ids.contains(event.id))) {
+      for (
+        var settled = _initSettled;
+        _initInFlight && settled != null && !settled.isCompleted;
+        settled = _initSettled
+      ) {
+        await settled.future;
+      }
+      for (final event in _historyState.value ?? const <NostrEvent>[]) {
+        if (ids.remove(event.id)) window.add(event);
+      }
+    }
+    if (ids.isEmpty) return window;
     return [
-      ...held,
+      ...window,
       ...await _summarySession.fetchHistory(
         NostrFilter(
           kinds: EventKind.channelTimelineContentKinds,

@@ -44,6 +44,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _historyRefreshFailed = false;
   AsyncError<List<NostrEvent>>? _accessDenial;
   Future<bool>? _olderInFlight;
+  Completer<void>? _initSettled;
   bool _usingChannelWindow = false;
   ChannelPageCursor? _legacyHistoryCursor;
   bool _initialWindowQueryInFlight = false;
@@ -249,6 +250,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
 
   Future<void> _init() async {
     final initVersion = ++_initVersion;
+    final settled = _initSettled = Completer<void>();
     _initInFlight = true;
     _historyRefreshFailed = false;
     _clearSubscription();
@@ -405,6 +407,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
         _initInFlight = false;
         _deletionOwnerQueue.resume();
       }
+      settled.complete();
     }
   }
 
@@ -1120,10 +1123,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool isDetachedTarget(String eventId) => _isDetachedTarget(eventId);
 
   /// Loads specific deep-link targets that may fall outside the newest window.
-  /// Targets the caller already holds in [known] are not read again.
+  /// Targets in [hints] are read only when the newest window lacks them.
   Future<void> loadEventsById(
     Iterable<String> eventIds, {
-    Iterable<NostrEvent> known = const [],
+    Iterable<NostrEvent> hints = const [],
   }) async {
     if (_accessDenial != null) return;
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
@@ -1137,7 +1140,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     ids.removeAll(_deepLinkEvents.keys);
     if (ids.isEmpty) return;
 
-    final events = await _targetEvents(ids, known);
+    final events = await _targetEvents(ids, hints);
     // The session holds a lookup sent while disconnected and answers it after
     // authentication, past the connect's re-init. Only a denial retires it.
     if (!ref.mounted || _accessDenial != null) return;

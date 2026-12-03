@@ -1266,7 +1266,7 @@ void main() {
         );
         expect(page.channel.id, 'ops');
         expect(page.initialMessageId, messageId);
-        // The channel takes the hit's event rather than reading it again.
+        // The hit's event goes along as a hint the channel may skip a read on.
         expect(page.initialMessage, messageId == null ? null : same(event));
         expect(page.initialThreadRootId, threadRootId);
         // On a phone the thread replaces the channel, except for a

@@ -9593,9 +9593,9 @@ void main() {
         // Search held the target; the history between it and the newest
         // page has not loaded.
         final messagesNotifier = _FakeMessagesNotifier(
-          [message(10), for (var i = 60; i < 90; i++) message(i)],
+          [message(10), for (var i = 160; i < 190; i++) message(i)],
           olderPages: [
-            for (var page = 11; page > 3; page--)
+            for (var page = 31; page > 2; page--)
               [for (var i = page * 5; i < page * 5 + 5; i++) message(i)],
           ],
         )..detachedTargets = {'msg10'};
@@ -9612,7 +9612,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(messagesNotifier.knownEventIds, {'msg10'});
+        expect(messagesNotifier.hintedEventIds, {'msg10'});
 
         // Pages would land below the target, so it isn't short history.
         expect(findRichText('Target message'), findsOneWidget);
@@ -9627,6 +9627,16 @@ void main() {
         await tester.pumpAndSettle();
         expect(messagesNotifier.fetchOlderCalls, greaterThan(0));
         expect(findRichText('Target message'), findsOneWidget);
+
+        // At the clamped top edge a drag moves nothing, yet still pages on.
+        for (var drag = 0; drag < 6; drag++) {
+          await tester.drag(
+            find.byKey(const ValueKey('channel-message-list')),
+            const Offset(0, 2000),
+          );
+          await tester.pumpAndSettle();
+        }
+        expect(messagesNotifier.reachedOldest, isTrue);
       },
     );
 
@@ -23414,15 +23424,15 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   bool throwOlderFetch = false;
   final Map<String, ChannelWindowThreadSummary> summaries;
   final loadedEventIds = <String>{};
-  final knownEventIds = <String>{};
+  final hintedEventIds = <String>{};
   @override
   Future<void> loadEventsById(
     Iterable<String> eventIds, {
-    Iterable<NostrEvent> known = const [],
+    Iterable<NostrEvent> hints = const [],
   }) async {
     loadedEventIds.addAll(eventIds);
-    knownEventIds.addAll(known.map((event) => event.id));
-    await super.loadEventsById(eventIds, known: known);
+    hintedEventIds.addAll(hints.map((event) => event.id));
+    await super.loadEventsById(eventIds, hints: hints);
   }
 
   int fetchOlderCalls = 0;

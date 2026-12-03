@@ -13,7 +13,8 @@ class ChannelDetailPage extends ConsumerWidget {
   final String? initialAssistant;
   final String? initialMessageId;
 
-  /// The [initialMessageId] event when the caller already holds it.
+  /// A copy of the [initialMessageId] event, which may be stale: it spares
+  /// a read when the newest window has the target, and is never shown.
   final NostrEvent? initialMessage;
   final String? initialThreadRootId;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;

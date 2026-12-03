@@ -168,10 +168,10 @@ part 'channel_detail_page/dm_identity.dart';
 Future<void> _loadDeepLinkEvents(
   ChannelMessagesNotifier notifier,
   Set<String> eventIds, {
-  required List<NostrEvent> known,
+  required List<NostrEvent> hints,
 }) async {
   try {
-    await notifier.loadEventsById(eventIds, known: known);
+    await notifier.loadEventsById(eventIds, hints: hints);
   } catch (error) {
     debugPrint('deep-link: failed to load target messages: $error');
   }
@@ -597,7 +597,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         if (eventIds.isEmpty) return null;
         final notifier = ref.read(messagesProvider.notifier);
         unawaited(
-          _loadDeepLinkEvents(notifier, eventIds, known: [?initialMessage]),
+          _loadDeepLinkEvents(notifier, eventIds, hints: [?initialMessage]),
         );
         return () => notifier.releaseDeepLinkEvents(eventIds);
       },

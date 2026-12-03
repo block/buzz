@@ -79,6 +79,7 @@ class _MessageList extends HookConsumerWidget {
     final navigatingOldest = useRef(false);
     final olderFetchPaused = useRef(false);
     final viewportFillPages = useRef(0);
+    final checkOlderPages = useRef<VoidCallback?>(null);
     final boundaryFetchInFlight = useRef(false);
     final showLoadEarlier = useState(false);
     final oldestNavigationGeneration = useRef(0);
@@ -537,9 +538,8 @@ class _MessageList extends HookConsumerWidget {
             latestIsAtBoundary()) {
           return;
         }
-        // A dock or keyboard resize is a layout correction, not a navigation
-        // action. Keeping it instant avoids restarting a smooth scroll for
-        // every position report while the viewport settles.
+        // A layout correction, not navigation: instant, so a settling
+        // viewport doesn't restart a smooth scroll on every report.
         itemScrollController.jumpTo(index: 0);
       });
     }
@@ -604,6 +604,7 @@ class _MessageList extends HookConsumerWidget {
           );
         }
 
+        checkOlderPages.value = onPositionsChanged;
         itemPositionsListener.itemPositions.addListener(onPositionsChanged);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!disposed && context.mounted) onPositionsChanged();
@@ -716,9 +717,8 @@ class _MessageList extends HookConsumerWidget {
       return null;
     }, [channelId]);
 
-    // Composer size changes and keyboard metrics changes arrive in separate
-    // layout passes. Preserve the latest-message anchor for both, but only
-    // while the user has not deliberately left the tail.
+    // Composer and keyboard changes arrive in separate layout passes; keep
+    // the latest-message anchor for both unless the user left the tail.
     useEffect(() {
       realignLatestAfterLayoutChange();
       return null;
@@ -942,6 +942,8 @@ class _MessageList extends HookConsumerWidget {
               viewportFillPages.value = 0;
               hasUserScrolled.value = true;
               followsLatest.value = false;
+              // A drag at a clamped edge moves no positions, so check here.
+              checkOlderPages.value?.call();
               if (showUnreadNavigation) {
                 detachedWhileUnreadShown.value = true;
               }
@@ -1007,9 +1009,8 @@ class _MessageList extends HookConsumerWidget {
                 final entry = entryGroup.first;
                 final message = entry.message;
 
-                // Day boundary check — applies to all messages including system.
-                // Compare with the change that dates the previous group (see
-                // the day index above).
+                // Day boundary check for all messages, against the change
+                // that dates the previous group (see the day index above).
                 final prevEntry = chronIdx > 0
                     ? displayEntries[chronIdx - 1].first
                     : null;

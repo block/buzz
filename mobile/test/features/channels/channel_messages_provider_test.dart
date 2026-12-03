@@ -1601,9 +1601,9 @@ void main() {
     },
   );
 
-  test(
-    'takes a deep-link target the caller holds without reading it',
-    () async {
+  for (final inWindow in [true, false]) {
+    test('a caller\'s copy of a deep-link target is only a hint '
+        '(in window: $inWindow)', () async {
       final relaySession = _RecordingRelaySessionNotifier();
       final container = _buildContainer(relaySession);
       addTearDown(container.dispose);
@@ -1612,22 +1612,37 @@ void main() {
       await relaySession.subscribed;
       final notifier = container.read(provider.notifier);
 
-      // Search already holds the hit, so opening at it reads nothing by ID,
-      // even before the initial window settles.
-      await notifier.loadEventsById(
+      // Search's copy may be of a message deleted since it searched.
+      final load = notifier.loadEventsById(
         const ['hit'],
-        known: [_event(id: 'hit', createdAt: 10)],
+        hints: [_event(id: 'hit', createdAt: 10)],
       );
-      expect(relaySession.historyFilters.where((f) => f.ids != null), isEmpty);
-
-      relaySession.completeHistory([_event(id: 'newer', createdAt: 20)]);
+      await _pumpEventQueue();
+      relaySession.completeHistory([
+        if (inWindow) _event(id: 'hit', createdAt: 10),
+        _event(id: 'newer', createdAt: 20),
+      ]);
+      await _pumpEventQueue();
+      final idReads = relaySession.historyFilters.where((f) => f.ids != null);
+      // The newest window spares the read; otherwise the relay decides, and
+      // its ID read leaves a deleted message out.
+      expect(
+        idReads.map((f) => f.ids),
+        inWindow
+            ? isEmpty
+            : [
+                ['hit'],
+              ],
+      );
+      if (!inWindow) relaySession.completeTargetHistory(const []);
+      await load;
       await _pumpEventQueue();
       expect(container.read(provider).value?.map((event) => event.id), [
-        'hit',
+        if (inWindow) 'hit',
         'newer',
       ]);
-    },
-  );
+    });
+  }
 
   test('reports a deep-link target above unloaded history', () async {
     const id = _paddedId;
@@ -1654,13 +1669,13 @@ void main() {
     await _pumpEventQueue();
     final notifier = container.read(provider.notifier);
 
-    await notifier.loadEventsById(
-      [id('a10'), id('a100')],
-      known: [
-        _event(id: id('a10'), createdAt: 10),
-        _event(id: id('a100'), createdAt: 100),
-      ],
-    );
+    final load = notifier.loadEventsById([id('a10'), id('a100')]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([
+      _event(id: id('a10'), createdAt: 10),
+      _event(id: id('a100'), createdAt: 100),
+    ]);
+    await load;
     expect(notifier.isDetachedTarget(id('a10')), isTrue);
     expect(notifier.isDetachedTarget(id('a100')), isFalse);
     expect(notifier.isDetachedTarget(id('a50')), isFalse);
