@@ -85,6 +85,8 @@ jobs:
               - 'pnpm-lock.yaml'
             mobile:
               - 'mobile/**'
+              # Cross-client vectors that mobile tests read from the repo root.
+              - 'test-fixtures/**'
               - 'bin/flutter'
               - 'bin/dart'
               - 'bin/.flutter-*.pkg'
