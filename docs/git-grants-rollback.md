@@ -4,6 +4,24 @@ Stored grants (kind:9062, the `git_grants` table) replaced the NIP-OA `git=`
 tag grant. This is how to return to the tag grant on a database that has
 already applied migration 0114.
 
+## Rolling out
+
+A deletion executor from a release before stored grants doesn't purge
+`git_grants`. It can complete a community deletion and leave that
+community's grants behind. So follow the rollout order in
+[database.md](database.md#checklist-adding-a-tenant-owned-community_id-table):
+
+1. Apply migration 0114.
+2. Upgrade every deletion executor that can run, including a drain job
+   pinned to its own image, or suspend them and wait until no run is in
+   flight.
+3. Then deploy the relays that accept grants (kind:9062).
+4. Check it: issue one grant, delete that community with an upgraded
+   executor, and confirm its `git_grants` rows are gone.
+
+The rollback below keeps `git_grants` in the deletion catalogs, so every
+executor after it still purges the table.
+
 ## What stays
 
 A plain `git revert` of the grant commits removes three things that a
