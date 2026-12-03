@@ -119,7 +119,8 @@ pub(super) async fn land(
     state: &AppState,
     lease: &buzz_db::deletion::ServingWriteLease,
     change: Change<'_>,
-    decide: impl AsyncFnOnce(&mut buzz_db::AdmittedTx, &Authority) -> Result<Decision, Response> + Clone,
+    decide: impl AsyncFnOnce(&mut buzz_db::CommunityTx, &Authority) -> Result<Decision, Response>
+        + Clone,
 ) -> Result<Verdict, Response> {
     let (_guard, tracer) = LandGuard::arm(state.land_tracer.clone(), "git_land");
     let trace = Trace::new(&tracer, &change);
@@ -257,7 +258,7 @@ enum Judged {
 /// Hold the repository and read the authority the decision needs.
 async fn judge(
     state: &AppState,
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     change: &Change<'_>,
 ) -> Result<Judged, Response> {
     let Some(held) = git_land::hold(tx, change.repo).await.map_err(unavailable)? else {

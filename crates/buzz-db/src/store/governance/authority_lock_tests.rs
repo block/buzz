@@ -5,13 +5,13 @@ use std::time::Duration;
 const EMPTY_FLOOR: &str =
     r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#;
 
-async fn tx(f: &Fixture) -> AdmittedTx {
+async fn tx(f: &Fixture) -> CommunityTx {
     f.db.begin_event_write_transaction(f.community)
         .await
         .expect("begin transaction")
 }
 
-async fn prepare(f: &Fixture, mut tx: AdmittedTx, event: &Event) -> Result<Prepared> {
+async fn prepare(f: &Fixture, mut tx: CommunityTx, event: &Event) -> Result<Prepared> {
     let command = Command::parse(event).expect("parse command");
     fence_authority_write(&mut tx, &command.document)
         .await
@@ -37,7 +37,7 @@ fn command(f: &Fixture, id: &DocumentId, content: &str) -> Event {
 
 async fn assert_waits_for_writer(
     f: &Fixture,
-    mut writer: AdmittedTx,
+    mut writer: CommunityTx,
     event: &Event,
     revoked: bool,
 ) {
@@ -66,14 +66,14 @@ async fn assert_waits_for_writer(
     }
 }
 
-async fn backend_pid(tx: &mut AdmittedTx) -> i32 {
+async fn backend_pid(tx: &mut CommunityTx) -> i32 {
     sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(tx.conn())
         .await
         .expect("backend PID")
 }
 
-async fn wait_for_blocking_pid(blocker: &mut AdmittedTx, pid: i32) {
+async fn wait_for_blocking_pid(blocker: &mut CommunityTx, pid: i32) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool =

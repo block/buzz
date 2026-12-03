@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::channel::ChannelRecord;
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -1153,7 +1153,7 @@ pub async fn unhide_dm(
 /// a channel settings write before the channel row, so the message takes it
 /// before both.
 pub async fn lock_dm_for_unhide(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<bool> {
@@ -1184,7 +1184,7 @@ pub async fn lock_dm_for_unhide(
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
 pub async fn unhide_dm_for_recipients(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
@@ -1226,7 +1226,7 @@ pub struct DmVisibilityState {
 /// snapshot writer takes this lock before it reads, so an older hidden set can
 /// never replace a newer one.
 pub async fn lock_dm_visibility(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     relay_pubkey: &[u8],
     viewer: &[u8],
 ) -> Result<DmVisibilityState> {

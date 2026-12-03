@@ -73,7 +73,7 @@ pub(super) async fn read_state<T>(
     tenant: &TenantContext,
     repo: &buzz_core::governance::RepoCoordinate,
     actor: &nostr::PublicKey,
-    select: impl AsyncFnOnce(&mut buzz_db::AdmittedTx) -> Result<T, (StatusCode, Json<Value>)>,
+    select: impl AsyncFnOnce(&mut buzz_db::CommunityTx) -> Result<T, (StatusCode, Json<Value>)>,
 ) -> Result<T, (StatusCode, Json<Value>)> {
     use crate::api::git::reads;
     let unavailable = |error: &dyn std::fmt::Display| {

@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::observability::{self, LockType, TransactionOperation};
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{Db, DbError, Result};
 
 /// Result category for a parameterized-replaceable event write.
@@ -103,7 +103,7 @@ pub(crate) fn event_replacement_lock_key(
 /// current live head to have an exact event ID or restrict the operation to an
 /// idempotent replay.
 async fn replace_parameterized_event_in_transaction_impl(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &nostr::Event,
     d_tag: &str,
     channel_id: Option<Uuid>,
@@ -459,7 +459,7 @@ pub(crate) fn replacement_sql(in_channel: bool, hard_delete: bool) -> (&'static 
 /// behavior. Taken once per write: it is reentrant, but each take records an
 /// acquisition and a wait sample.
 pub(crate) async fn take_replacement_lock(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: i32,
     pubkey: &[u8],
     channel_id: Option<Uuid>,
@@ -490,7 +490,7 @@ pub(crate) async fn take_replacement_lock(
 /// commits only when the event was inserted and rolls back otherwise: a
 /// duplicate leaves the previous event retired on the transaction.
 pub(crate) async fn replace_addressable_event_under_lock(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<(StoredEvent, bool)> {
@@ -715,7 +715,7 @@ impl Db {
 
     /// Replace a NIP-33 event inside a caller-owned transaction.
     ///
-    /// The caller owns commit or rollback. Requiring [`AdmittedTx`] here and
+    /// The caller owns commit or rollback. Requiring [`CommunityTx`] here and
     /// in the internal state machine makes the advisory-lock contract explicit.
     ///
     /// On a duplicate or an error the replacement rolls back to its own
@@ -724,7 +724,7 @@ impl Db {
     /// too rather than continuing to write on it.
     pub async fn replace_parameterized_event_in_transaction(
         &self,
-        tx: &mut AdmittedTx,
+        tx: &mut CommunityTx,
         event: &nostr::Event,
         d_tag: &str,
         channel_id: Option<Uuid>,

@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0115) and upload lease attribution (0111).
-    for version in [106, 107, 111, 115] {
+    // Tenant tables (0106, 0107, 0116) and upload lease attribution (0111).
+    for version in [106, 107, 111, 116] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -691,6 +691,7 @@ mod postgres_tests {
             "operator_listener_pubkeys",
             "operator_listener_outbox",
             "community_auth_upgrades",
+            "search_index_generations",
         ] {
             if normalized[insert_pos..].contains(&format!("'{value}'")) {
                 globals.insert(value.to_owned());
@@ -1200,22 +1201,25 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 116);
-        assert_eq!(migrations[115].version, 116);
-        assert!(strip_sql_comments(migrations[115].sql.as_str())
+        assert_eq!(migrations.len(), 117);
+        assert_eq!(migrations[116].version, 117);
+        assert!(strip_sql_comments(migrations[116].sql.as_str())
             .contains("CREATE UNIQUE INDEX idx_git_grants_revoke_event"));
-        assert_eq!(migrations[114].version, 115);
+        assert_eq!(migrations[115].version, 116);
         assert!(
-            strip_sql_comments(migrations[114].sql.as_str()).contains("CREATE TABLE git_grants")
+            strip_sql_comments(migrations[115].sql.as_str()).contains("CREATE TABLE git_grants")
         );
-        assert_eq!(migrations[113].version, 114);
-        assert!(strip_sql_comments(migrations[113].sql.as_str())
+        assert_eq!(migrations[114].version, 115);
+        assert!(strip_sql_comments(migrations[114].sql.as_str())
             .contains("ADD COLUMN authority_version BIGINT NOT NULL DEFAULT 0"));
-        assert_eq!(migrations[112].version, 113);
-        assert!(migrations[112]
+        assert_eq!(migrations[113].version, 114);
+        assert!(migrations[113]
             .sql
             .as_str()
             .contains("idx_audit_governance_head"));
+        assert_eq!(migrations[112].version, 113);
+        assert!(strip_sql_comments(migrations[112].sql.as_str())
+            .contains("CREATE TABLE search_index_generations"));
         assert_eq!(migrations[111].version, 112);
         assert!(migrations[111]
             .sql
@@ -3998,6 +4002,7 @@ mod postgres_tests {
             "push_gateway_installations",
             "search_outbox",
             "search_backfill",
+            "search_index_generations",
         ] {
             assert_eq!(
                 columns(&desired, table).await,

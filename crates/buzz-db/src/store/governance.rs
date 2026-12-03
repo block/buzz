@@ -1,6 +1,6 @@
 //! Governance persistence. Commands never enter the ordinary event store.
 //! A caller commits the signed state and its audit entry in one admitted tx.
-use crate::{AdmittedTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result};
 use buzz_core::governance::{
     Body, Command, Document, DocumentId, ExpectedHead, GrantAction, RepoCoordinate,
 };
@@ -51,14 +51,14 @@ fn community_fence_key(community: CommunityId) -> String {
 }
 
 /// Hold the community's authority shared until the transaction ends.
-pub async fn fence_community_shared(tx: &mut AdmittedTx, community: CommunityId) -> Result<()> {
+pub async fn fence_community_shared(tx: &mut CommunityTx, community: CommunityId) -> Result<()> {
     community_fence(tx, community, true).await
 }
 /// Hold the community's authority alone until the transaction ends.
-pub async fn fence_community_exclusive(tx: &mut AdmittedTx, community: CommunityId) -> Result<()> {
+pub async fn fence_community_exclusive(tx: &mut CommunityTx, community: CommunityId) -> Result<()> {
     community_fence(tx, community, false).await
 }
-async fn community_fence(tx: &mut AdmittedTx, community: CommunityId, shared: bool) -> Result<()> {
+async fn community_fence(tx: &mut CommunityTx, community: CommunityId, shared: bool) -> Result<()> {
     if community != tx.community() {
         return Err(denied());
     }
@@ -75,11 +75,11 @@ async fn community_fence(tx: &mut AdmittedTx, community: CommunityId, shared: bo
 }
 /// Hold the repository's authority shared and return its version. An
 /// unknown repository is a denial.
-pub async fn fence_repo_shared(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<u64> {
+pub async fn fence_repo_shared(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<u64> {
     repo_fence(tx, repo, false).await
 }
 /// Hold the repository's authority alone, bump its version and return it.
-pub async fn fence_repo_exclusive(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<u64> {
+pub async fn fence_repo_exclusive(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<u64> {
     repo_fence(tx, repo, true).await?;
     let community = tx.community();
     let version: i64 = sqlx::query_scalar(
@@ -94,7 +94,7 @@ pub async fn fence_repo_exclusive(tx: &mut AdmittedTx, repo: &RepoCoordinate) ->
     .await?;
     u64::try_from(version).map_err(|_| invalid("invalid authority version"))
 }
-async fn repo_fence(tx: &mut AdmittedTx, repo: &RepoCoordinate, exclusive: bool) -> Result<u64> {
+async fn repo_fence(tx: &mut CommunityTx, repo: &RepoCoordinate, exclusive: bool) -> Result<u64> {
     let community = tx.community();
     let sql = if exclusive {
         "SELECT authority_version FROM git_repo_names \
@@ -115,7 +115,7 @@ async fn repo_fence(tx: &mut AdmittedTx, repo: &RepoCoordinate, exclusive: bool)
 
 /// Lock community before repository; protected labels also serialize with
 /// community-wide policy/schema updates. Both versions commit with the audit.
-pub async fn fence_authority_write(tx: &mut AdmittedTx, document: &DocumentId) -> Result<()> {
+pub async fn fence_authority_write(tx: &mut CommunityTx, document: &DocumentId) -> Result<()> {
     let community = tx.community();
     match document {
         DocumentId::Floor | DocumentId::Trusted | DocumentId::Labels(_) => {
@@ -129,7 +129,7 @@ pub async fn fence_authority_write(tx: &mut AdmittedTx, document: &DocumentId) -
     Ok(())
 }
 
-async fn fence_authority_read(tx: &mut AdmittedTx, document: &DocumentId) -> Result<()> {
+async fn fence_authority_read(tx: &mut CommunityTx, document: &DocumentId) -> Result<()> {
     let community = tx.community();
     fence_community_shared(tx, community).await?;
     if let Some(repo) = document.repo() {
@@ -139,7 +139,7 @@ async fn fence_authority_read(tx: &mut AdmittedTx, document: &DocumentId) -> Res
 }
 
 /// Read the accepted relay-authored head using the caller's transaction.
-pub async fn head(tx: &mut AdmittedTx, id: &DocumentId) -> Result<Option<Event>> {
+pub async fn head(tx: &mut CommunityTx, id: &DocumentId) -> Result<Option<Event>> {
     let community = tx.community();
     let value: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT detail->'state' FROM audit_log WHERE community_id=$1 \
@@ -156,7 +156,7 @@ pub async fn head(tx: &mut AdmittedTx, id: &DocumentId) -> Result<Option<Event>>
         .transpose()
 }
 
-pub(crate) async fn body(tx: &mut AdmittedTx, id: &DocumentId) -> Result<Option<Document>> {
+pub(crate) async fn body(tx: &mut CommunityTx, id: &DocumentId) -> Result<Option<Document>> {
     head(tx, id)
         .await?
         .map(|e| Document::parse(&e.content, id).map_err(invalid))
@@ -166,7 +166,7 @@ pub(crate) async fn body(tx: &mut AdmittedTx, id: &DocumentId) -> Result<Option<
 /// The repository's bound channel: its pin ([`crate::git_land::bind_channel`]),
 /// seeded from the announcement only while it has none. The announcement's
 /// author never supplies authority after that.
-pub async fn repo_channel(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Uuid> {
+pub async fn repo_channel(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<Uuid> {
     let community = tx.community();
     let tags: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT tags FROM events WHERE community_id=$1 AND kind=30617 AND pubkey=decode($2,'hex') \
@@ -195,7 +195,7 @@ pub async fn repo_channel(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<
 /// Whether governance is in force for `repo`: its community has a floor,
 /// which applies to every repository, or the repository has a document of
 /// its own. Reads of a governed repository are recorded.
-pub async fn governed(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<bool> {
+pub async fn governed(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<bool> {
     let community = tx.community();
     let documents = [
         DocumentId::Floor,
@@ -216,7 +216,7 @@ pub async fn governed(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<bool
 
 /// Unbanned. Archiving is a visibility hint, not a ban (NIP-IA), so it
 /// leaves governance exactly as it leaves pushes.
-async fn active(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
+async fn active(tx: &mut CommunityTx, key: &[u8]) -> Result<bool> {
     let community = tx.community();
     Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS (SELECT 1 FROM community_bans WHERE community_id=$1 AND pubkey=$2 \
@@ -227,7 +227,7 @@ async fn active(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
     .fetch_one(tx.conn())
     .await?)
 }
-async fn owner(tx: &mut AdmittedTx, key: &[u8]) -> Result<Option<Vec<u8>>> {
+async fn owner(tx: &mut CommunityTx, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let community = tx.community();
     Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
         "SELECT agent_owner_pubkey FROM users WHERE community_id=$1 AND pubkey=$2",
@@ -238,7 +238,7 @@ async fn owner(tx: &mut AdmittedTx, key: &[u8]) -> Result<Option<Vec<u8>>> {
     .await?
     .flatten())
 }
-async fn channel_role(tx: &mut AdmittedTx, ch: Uuid, key: &[u8]) -> Result<Option<String>> {
+async fn channel_role(tx: &mut CommunityTx, ch: Uuid, key: &[u8]) -> Result<Option<String>> {
     let community = tx.community();
     Ok(sqlx::query_scalar("SELECT m.role::text FROM channel_members m JOIN channels c ON c.community_id=m.community_id AND c.id=m.channel_id WHERE m.community_id=$1 AND m.channel_id=$2 AND m.pubkey=$3 AND m.removed_at IS NULL AND c.deleted_at IS NULL")
         .bind(community.as_uuid()).bind(ch).bind(key).fetch_optional(tx.conn()).await?)
@@ -249,7 +249,7 @@ fn reader(role: Option<&str>) -> bool {
 fn admin(role: Option<&str>) -> bool {
     matches!(role, Some("owner" | "admin"))
 }
-pub(crate) async fn community_admin(tx: &mut AdmittedTx, key: &[u8]) -> Result<bool> {
+pub(crate) async fn community_admin(tx: &mut CommunityTx, key: &[u8]) -> Result<bool> {
     let community = tx.community();
     let role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM relay_members WHERE community_id=$1 AND pubkey=encode($2,'hex') FOR SHARE",
@@ -263,7 +263,7 @@ pub(crate) async fn community_admin(tx: &mut AdmittedTx, key: &[u8]) -> Result<b
 /// Whether `key` administers `repo` in channel `ch`: directly, or, when
 /// `delegated`, through a live manage grant from an owner who does.
 async fn repo_admin(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     key: &[u8],
     ch: Uuid,
@@ -287,7 +287,7 @@ async fn repo_admin(
 /// The highest live grant level `owner` gave `agent` for `repo`. Callers
 /// separately cap it by the owner's channel role.
 pub async fn live_grant_level(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     agent: &[u8],
     owner: &[u8],
@@ -297,7 +297,7 @@ pub async fn live_grant_level(
     ))
 }
 
-async fn clock(tx: &mut AdmittedTx) -> Result<u64> {
+async fn clock(tx: &mut CommunityTx) -> Result<u64> {
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
             .fetch_one(tx.conn())
@@ -308,7 +308,7 @@ async fn clock(tx: &mut AdmittedTx) -> Result<u64> {
 /// Check the current authorization under the caller's authority fences.
 /// Hold the locks that protect the signer's authority until commit.
 pub async fn authorize(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     command: &Command,
     actor: &[u8],
     open: bool,
@@ -378,7 +378,7 @@ pub async fn authorize(
 /// Channel membership and an owner-capped live grant are independent routes.
 /// `open` permits nonmembers of the community, but never bypasses a ban.
 pub async fn authorize_read(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     id: &DocumentId,
     actor: &[u8],
     open: bool,
@@ -430,7 +430,7 @@ pub async fn authorize_read(
     Ok(())
 }
 
-async fn validate_against_floor(tx: &mut AdmittedTx, command: &Command) -> Result<()> {
+async fn validate_against_floor(tx: &mut CommunityTx, command: &Command) -> Result<()> {
     let Body::Labels { values } = &command.body.body else {
         return Ok(());
     };
@@ -455,7 +455,7 @@ impl Db {
     /// and `state`, then commits; any error must drop/rollback the transaction.
     pub async fn prepare_governance_command(
         &self,
-        tx: &mut AdmittedTx,
+        tx: &mut CommunityTx,
         event: &Event,
         keys: &Keys,
         open: bool,
@@ -628,7 +628,7 @@ impl Db {
 
 /// [`Db::governance_head`] in the caller's transaction, which commits it.
 pub async fn read_head(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     id: &DocumentId,
     actor: &[u8],
     open: bool,

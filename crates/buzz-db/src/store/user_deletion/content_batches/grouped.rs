@@ -1,6 +1,6 @@
 //! Session worklist and set-based validation/mutations. No caller-supplied SQL.
 use super::*;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use execute::{items, selection};
 
 fn tables(batch: &Value) -> Result<Vec<&str>> {
@@ -87,7 +87,7 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
     Ok(())
 }
 
-pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
+pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     let community = *tx.community().as_uuid();
     let number = batch["number"]
         .as_i64()
@@ -174,7 +174,7 @@ async fn children(
     Ok(())
 }
 
-async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
+async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.

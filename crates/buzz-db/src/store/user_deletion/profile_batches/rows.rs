@@ -117,7 +117,7 @@ pub(super) fn push(plan: &mut Plan, op: Operation, max: u32) -> Result<()> {
 }
 
 pub(super) async fn apply(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     scope: &Scope,
     op: &Operation,
     replacements: &HashMap<String, nostr::Event>,

@@ -1,5 +1,5 @@
 //! Append-only evidence read under the caller's admitted land transaction.
-use crate::{AdmittedTx, DbError, Result};
+use crate::{CommunityTx, DbError, Result};
 use buzz_core::governance::{Evidence, RepoCoordinate};
 use sqlx::Row;
 
@@ -21,7 +21,7 @@ pub struct EvidenceRow {
 /// filter by ref, base, producer eligibility or trust here. Only candidate
 /// heads can count; unrelated historical commits do not consume the cap.
 pub async fn read_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     heads: &[String],
 ) -> Result<Vec<EvidenceRow>> {
@@ -61,7 +61,7 @@ pub async fn read_in_transaction(
 /// Validate and fence an evidence append. The caller must append its audit row
 /// and commit in this same transaction. True means an already recorded event.
 pub async fn prepare(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &nostr::Event,
     open: bool,
 ) -> Result<(Evidence, bool)> {

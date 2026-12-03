@@ -97,7 +97,7 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn tx(&self) -> AdmittedTx {
+    async fn tx(&self) -> CommunityTx {
         crate::begin_community_write_transaction(
             &self.pool,
             self.community,
@@ -108,7 +108,7 @@ impl Fixture {
     }
 
     /// A transaction that gives up on any lock after a short wait.
-    async fn impatient_tx(&self) -> AdmittedTx {
+    async fn impatient_tx(&self) -> CommunityTx {
         let mut tx = self.tx().await;
         sqlx::query("SET LOCAL lock_timeout = '200ms'")
             .execute(tx.conn())

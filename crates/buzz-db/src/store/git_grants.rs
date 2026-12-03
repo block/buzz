@@ -8,7 +8,7 @@
 //! waits for every land in flight there); a community-wide one fences like a
 //! floor write (community alone), so it is ordered against every land.
 
-use crate::{AdmittedTx, DbError, Result};
+use crate::{CommunityTx, DbError, Result};
 use buzz_core::governance::RepoCoordinate;
 use buzz_core::governance::{Body, DocumentId, GrantAction, GrantCommand, GrantOp, GrantScope};
 use chrono::{DateTime, Utc};
@@ -107,7 +107,7 @@ fn covers(role: Option<&str>, level: &GrantAction) -> bool {
 }
 
 /// The community's grant lifetime cap, if it has a floor.
-async fn lifetime_cap(tx: &mut AdmittedTx) -> Result<Option<u64>> {
+async fn lifetime_cap(tx: &mut CommunityTx) -> Result<Option<u64>> {
     match crate::governance::body(tx, &DocumentId::Floor)
         .await?
         .map(|d| d.body)
@@ -140,7 +140,7 @@ fn cap_param(cap: Option<u64>) -> Result<Option<i64>> {
 /// The live grants `owner` issued to `agent` covering `repo`, for the caller
 /// to cap by the owner's current role. Pass the agent's recorded owner.
 pub async fn live(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     agent: &[u8],
     owner: &[u8],
@@ -191,7 +191,7 @@ pub fn deadline(grants: &[Grant], level: &GrantAction) -> Option<Option<DateTime
     )
 }
 
-async fn clock(tx: &mut AdmittedTx) -> Result<i64> {
+async fn clock(tx: &mut CommunityTx) -> Result<i64> {
     Ok(
         sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
             .fetch_one(tx.conn())
@@ -201,7 +201,7 @@ async fn clock(tx: &mut AdmittedTx) -> Result<i64> {
 
 /// Take the fences a grant write in `scope` needs and return the repository's
 /// bound channel, if it is one repository.
-async fn fence(tx: &mut AdmittedTx, scope: &GrantScope) -> Result<Option<Uuid>> {
+async fn fence(tx: &mut CommunityTx, scope: &GrantScope) -> Result<Option<Uuid>> {
     let community = tx.community();
     let channel = match scope {
         GrantScope::Repo(repo) => {
@@ -235,7 +235,7 @@ pub(crate) const REVOKE_REPLAY_SQL: &str =
 /// Validate and apply a signed grant command in an admitted transaction.
 /// The caller appends the audit entry for a non-replay outcome, then commits.
 pub async fn prepare_command(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     open: bool,
 ) -> Result<GrantOutcome> {
@@ -430,7 +430,7 @@ pub async fn prepare_command(
 /// community-wide ones whose issuer can currently read it there, so one
 /// repository's list reveals no grant that does not reach it.
 pub async fn list(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     actor: &[u8],
     open: bool,

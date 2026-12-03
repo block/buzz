@@ -5,7 +5,7 @@ CREATE TABLE git_repo_names (
     repo_id       TEXT NOT NULL,
     owner_pubkey  TEXT NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- Governed lands (migration 0114): see migrations/0114_git_repo_authority.sql.
+    -- Governed lands (migration 0115): see migrations/0115_git_repo_authority.sql.
     authority_version BIGINT NOT NULL DEFAULT 0,
     channel_id        UUID,
     manifest          TEXT,

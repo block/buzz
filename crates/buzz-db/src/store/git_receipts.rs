@@ -56,7 +56,7 @@ impl Db {
 
 /// [`Db::git_receipts`] in the caller's transaction, which commits it.
 pub async fn read_page(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     repo: &RepoCoordinate,
     actor: &[u8],
     before: Option<i64>,

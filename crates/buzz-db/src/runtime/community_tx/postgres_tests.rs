@@ -1,5 +1,6 @@
-//! Inspect staging at the real savepoint writer boundary, before a missing
-//! database row could hide incorrectly staged work from the enqueue worker.
+//! PostgreSQL tests for `CommunityTx`: scope admission, and staging at the
+//! real savepoint writer boundary, before a missing database row could hide
+//! incorrectly staged work from the enqueue worker.
 
 use super::*;
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
@@ -120,4 +121,35 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     }
     tx.commit().await.unwrap();
     db.push_enqueue.as_ref().unwrap().flush().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn admission_records_the_scope() {
+    let db = Db::new(&DbConfig {
+        database_url: crate::test_support::database_url(),
+        ..DbConfig::default()
+    })
+    .await
+    .unwrap();
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("community-tx-scope-{community}.example"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let store = DeletionStore::new(db.pool().clone());
+
+    let channel = WriteScope::Channel(community, Uuid::new_v4());
+    let tx = db.pool().begin().await.unwrap();
+    let admitted = CommunityTx::admit(tx, &store, channel).await.unwrap();
+    assert_eq!(admitted.scope(), channel);
+    assert_eq!(admitted.community(), community);
+    admitted.rollback().await.unwrap();
+
+    // Community-only constructors record the whole community.
+    let event_write = db.begin_event_write_transaction(community).await.unwrap();
+    assert_eq!(event_write.scope(), WriteScope::Community(community));
+    event_write.rollback().await.unwrap();
 }

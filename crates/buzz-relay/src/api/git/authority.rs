@@ -57,7 +57,7 @@ pub(crate) async fn credited_role(
 /// then the greater of direct membership and a live grant capped by the
 /// recorded owner's role.
 pub(crate) async fn credited(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     facts: &buzz_db::git_land::KeyFacts,
     repo: &RepoCoordinate,
     key: &[u8],

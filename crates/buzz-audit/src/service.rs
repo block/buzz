@@ -88,7 +88,7 @@ impl AuditService {
     /// Append to an already-admitted transaction, committing with its caller.
     /// The caller takes its domain locks before entering the audit chain.
     pub async fn log_in_transaction(
-        tx: &mut buzz_db::AdmittedTx,
+        tx: &mut buzz_db::CommunityTx,
         entry: NewAuditEntry,
     ) -> Result<AuditEntry, AuditError> {
         Self::log_in_transaction_before(tx, entry, None).await
@@ -96,7 +96,7 @@ impl AuditService {
 
     /// Append only if the insertion statement precedes the authorization expiry.
     pub async fn log_in_transaction_before(
-        tx: &mut buzz_db::AdmittedTx,
+        tx: &mut buzz_db::CommunityTx,
         entry: NewAuditEntry,
         valid_until: Option<i64>,
     ) -> Result<AuditEntry, AuditError> {

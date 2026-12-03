@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use nostr::Event;
 use uuid::Uuid;
 
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{Db, DbError, Result};
 
 /// Committed changes made by a workflow-coordinate deletion.
@@ -76,7 +76,7 @@ impl Db {
 }
 
 async fn delete_workflow_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     owner_pubkey: &[u8],
     d_tag: &str,
     deletion_created_at_secs: i64,
@@ -160,7 +160,7 @@ async fn delete_workflow_in_transaction(
 /// Delete a locked workflow and the rows that hang off it, children first, so
 /// no foreign-key action is needed: scheduled fires, approvals (of the workflow
 /// or any of its runs), then runs. Returns the workflow's `channel_id`.
-async fn delete_workflow_with_children(tx: &mut AdmittedTx, id: Uuid) -> Result<Option<Uuid>> {
+async fn delete_workflow_with_children(tx: &mut CommunityTx, id: Uuid) -> Result<Option<Uuid>> {
     let community = *tx.community().as_uuid();
     // Fires go before the run lock. A new fire claim key-share locks the
     // workflow, which is already locked. Attaching a run to a fire locks the

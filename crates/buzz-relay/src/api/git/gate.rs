@@ -22,7 +22,7 @@ use buzz_core::governance::{
 };
 use buzz_db::git_evidence::EvidenceRow;
 use buzz_db::git_land;
-use buzz_db::{AdmittedTx, DbError};
+use buzz_db::{CommunityTx, DbError};
 use buzz_git_gate as gate;
 
 use super::land::Authority;
@@ -56,7 +56,7 @@ pub(crate) struct Policy {
 /// Read the governance in force for `repo`. Call after `hold()`. A head that
 /// does not parse is an error, never an empty document.
 pub(crate) async fn read_policy(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
 ) -> Result<Policy, DbError> {
     let floor = match head(tx, &DocumentId::Floor).await? {
@@ -115,7 +115,7 @@ pub(crate) async fn read_policy(
 }
 
 async fn head(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     id: &DocumentId,
 ) -> Result<Option<(Body, nostr::EventId)>, DbError> {
     let Some(event) = buzz_db::governance::head(tx, id).await? else {
@@ -158,7 +158,7 @@ pub(super) struct Heads {
 #[allow(clippy::result_large_err)] // The land's closures return its Axum response.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn push(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     authority: &Authority,
     repo: &RepoCoordinate,
     actor: &[u8],
@@ -206,7 +206,7 @@ pub(super) async fn push(
 /// `open` is whether the community admits non-members.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn decide(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     authority: &Authority,
     repo: &RepoCoordinate,
     actor: &[u8],

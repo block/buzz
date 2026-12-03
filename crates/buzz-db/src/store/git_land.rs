@@ -22,7 +22,7 @@
 //!
 //! The repository's `git_repo_names.manifest` is the committed state; the
 //! object-store pointer is a cache written after commit.
-use crate::{AdmittedTx, Db, Result};
+use crate::{CommunityTx, Db, Result};
 use buzz_core::governance::RepoCoordinate;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
@@ -110,7 +110,7 @@ pub struct Swapped {
 /// timeouts, owner links), the channel's membership key
 /// (role changes, removals), and the channel row (archive). Call before
 /// reading any authority.
-pub async fn hold(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Option<Held>> {
+pub async fn hold(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<Option<Held>> {
     let community = tx.community();
     crate::governance::fence_community_shared(tx, community).await?;
     let row = sqlx::query(
@@ -146,7 +146,7 @@ pub async fn hold(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Option<H
 /// Shared, not taken in [`hold`], so first-touch readers pinning the same
 /// row never hold it against each other. `None` when the row has no
 /// manifest yet.
-pub async fn hold_manifest(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<Option<String>> {
+pub async fn hold_manifest(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<Option<String>> {
     let community = tx.community();
     let manifest: Option<Option<String>> = sqlx::query_scalar(
         "SELECT manifest FROM git_repo_names \
@@ -164,7 +164,7 @@ pub async fn hold_manifest(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result
 /// takes exclusively, so its rules cannot change before commit. Deleting the
 /// announcement takes no such key, but it only removes rules: a land judged
 /// under the stricter ones it removes is still allowed under what is left.
-pub(crate) async fn hold_announcement(tx: &mut AdmittedTx, repo: &RepoCoordinate) -> Result<()> {
+pub(crate) async fn hold_announcement(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<()> {
     let owner = hex::decode(&repo.owner)
         .map_err(|_| crate::DbError::InvalidData("invalid repository owner".into()))?;
     let key = crate::replaceable::event_replacement_lock_key(
@@ -181,7 +181,7 @@ pub(crate) async fn hold_announcement(tx: &mut AdmittedTx, repo: &RepoCoordinate
 }
 
 /// Hold the channel's membership key and then the channel row, both shared.
-pub(crate) async fn hold_channel(tx: &mut AdmittedTx, channel: Uuid) -> Result<()> {
+pub(crate) async fn hold_channel(tx: &mut CommunityTx, channel: Uuid) -> Result<()> {
     let community = tx.community();
     crate::channel_members::acquire_channel_membership_lock_shared(tx.conn(), community, channel)
         .await?;
@@ -196,7 +196,7 @@ pub(crate) async fn hold_channel(tx: &mut AdmittedTx, channel: Uuid) -> Result<(
 /// Pin the bound channel on a row that has none, then hold it. Only the first
 /// pin counts; afterwards a governed rebind is the only way to move it.
 pub async fn pin_channel(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     channel: Uuid,
 ) -> Result<Option<Uuid>> {
@@ -229,7 +229,7 @@ pub async fn pin_channel(
 /// own announcements compete. The update only fills a NULL; it waits only on
 /// a land that is pinning the same row in its own transaction.
 pub async fn bind_channel(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     announced: Option<Uuid>,
 ) -> Result<Option<Uuid>> {
@@ -262,7 +262,7 @@ pub async fn bind_channel(
 /// Move the pin to `channel`: a governed bind, whose command holds the
 /// repository's exclusive fence and has checked an admin of both channels.
 /// Nothing else moves a pin.
-pub async fn rebind(tx: &mut AdmittedTx, repo: &RepoCoordinate, channel: Uuid) -> Result<()> {
+pub async fn rebind(tx: &mut CommunityTx, repo: &RepoCoordinate, channel: Uuid) -> Result<()> {
     let community = tx.community();
     let moved = sqlx::query(
         "UPDATE git_repo_names SET channel_id = $4 \
@@ -290,14 +290,14 @@ pub async fn rebind(tx: &mut AdmittedTx, repo: &RepoCoordinate, channel: Uuid) -
 /// its agents', so the same order here cannot deadlock with it. Only one level
 /// is read: an owner's own owner is never locked. The owner link itself
 /// cannot move under the land, which holds admission.
-pub async fn key_facts(tx: &mut AdmittedTx, channel: Uuid, key: &[u8]) -> Result<KeyFacts> {
+pub async fn key_facts(tx: &mut CommunityTx, channel: Uuid, key: &[u8]) -> Result<KeyFacts> {
     load_key_facts(tx, channel, key, true).await
 }
 
 /// Read-door snapshot of key and owner facts, without roster row locks.
 /// Unlike a land, this snapshot does not fence later membership changes.
 pub async fn key_facts_for_read(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel: Uuid,
     key: &[u8],
 ) -> Result<KeyFacts> {
@@ -305,7 +305,7 @@ pub async fn key_facts_for_read(
 }
 
 async fn load_key_facts(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel: Uuid,
     key: &[u8],
     lock_membership: bool,
@@ -334,7 +334,7 @@ async fn load_key_facts(
 
 /// One key's facts, optionally locking its community membership for a land.
 async fn facts(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel: Uuid,
     key: &[u8],
     lock_membership: bool,
@@ -374,7 +374,7 @@ async fn facts(
 
 /// Whether the bound channel is archived (or gone), read under the land's
 /// lock on its row.
-pub async fn channel_closed(tx: &mut AdmittedTx, channel: Uuid) -> Result<bool> {
+pub async fn channel_closed(tx: &mut CommunityTx, channel: Uuid) -> Result<bool> {
     let community = tx.community();
     let open: Option<bool> = sqlx::query_scalar(
         "SELECT archived_at IS NULL AND deleted_at IS NULL FROM channels \
@@ -389,7 +389,7 @@ pub async fn channel_closed(tx: &mut AdmittedTx, channel: Uuid) -> Result<bool> 
 
 /// The tags of the repository's current announcement, read in the land.
 pub async fn announcement_tags(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
 ) -> Result<Option<Vec<Vec<String>>>> {
     let community = tx.community();
@@ -417,7 +417,7 @@ pub async fn announcement_tags(
 /// A second swap of the same row waits here for the first to commit, then
 /// sees the committed value and misses.
 pub async fn swap(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     seen: Option<&str>,
     new: &str,
@@ -471,7 +471,7 @@ const INTRODUCERS_SQL: &str = "SELECT DISTINCT coalesce(encode(u.agent_owner_pub
 /// Without a complete commit list, exclude every prior pusher.
 /// Resolve later ownership registrations under the land's admission fence.
 pub async fn introducers(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     commits: Option<&[String]>,
 ) -> Result<Vec<String>> {

@@ -62,7 +62,7 @@ pub(super) async fn query(
 /// takes ([`super::governance::read_state`]).
 async fn resolve(
     state: &AppState,
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     actor: &nostr::PublicKey,
     repo: &RepoCoordinate,
 ) -> buzz_db::Result<Value> {

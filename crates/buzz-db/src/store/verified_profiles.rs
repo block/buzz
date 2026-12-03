@@ -5,7 +5,7 @@
 //! retracted: on a relay that enforces NIP-FI, a key cannot post without a
 //! fresh issuer assertion, so a stale name labels only past activity.
 
-use crate::{AdmittedTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
@@ -55,7 +55,7 @@ pub struct ProfileAdmission<'a> {
     pub membership_required: bool,
 }
 
-async fn lock_profile(tx: &mut AdmittedTx, pubkey: &str) -> Result<()> {
+async fn lock_profile(tx: &mut CommunityTx, pubkey: &str) -> Result<()> {
     let key = format!("profile:{}:{pubkey}", tx.community().as_uuid());
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 30382))")
         .bind(key)

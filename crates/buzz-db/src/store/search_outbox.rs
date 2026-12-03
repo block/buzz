@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{AdmittedTx, Result};
+use crate::{CommunityTx, Result};
 
 /// Event kinds the search index holds; no other kind is ever indexed. They
 /// are the message kinds an edit can replace, so the list has one owner.
@@ -80,14 +80,16 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND table_name = 'search_outbox' \
                       AND column_name = 'parked_at' \
                 ) \
-                AND to_regclass('public.search_index_version') IS NOT NULL",
+                AND to_regclass('public.search_index_version') IS NOT NULL \
+                AND to_regclass('public.search_index_generations') IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
-            "the search_outbox table (with parked_at) or search_index_version sequence is \
-             missing; run migrations before enabling search indexing"
+            "the search_outbox table (with parked_at), search_index_version sequence or \
+             search_index_generations table is missing; run migrations before enabling \
+             search indexing"
                 .into(),
         ));
     }
@@ -168,7 +170,7 @@ pub async fn next_index_version(pool: &PgPool) -> Result<i64> {
 /// Call while the event's row still exists, before any physical delete in the
 /// same transaction.
 pub(crate) async fn enqueue_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: DateTime<Utc>,
     kind: i32,
@@ -196,7 +198,7 @@ pub(crate) async fn enqueue_in_transaction(
 /// [`enqueue_in_transaction`] for events named by key whose kinds the caller
 /// does not hold. Events of other kinds are skipped.
 pub(crate) async fn enqueue_events_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_ids: &[Vec<u8>],
     created_at: &[DateTime<Utc>],
 ) -> Result<()> {
@@ -297,7 +299,7 @@ pub struct SearchDocument {
 /// [`SearchOutboxBatch::complete`] rolls back and leaves the rows queued.
 #[must_use = "dropping a batch leaves its rows queued; call complete()"]
 pub struct SearchOutboxBatch {
-    tx: AdmittedTx,
+    tx: CommunityTx,
     /// Claimed rows and the events they name.
     rows: Vec<(Uuid, [u8; 32])>,
     /// Events to write to the index.
@@ -643,7 +645,7 @@ async fn claim_batch_inner(
 /// Read the current state of each live, searchable queued event, with the
 /// text of its latest live edit in place of its own.
 async fn read_documents(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
 ) -> Result<Vec<SearchDocument>> {
     let community = tx.community();
@@ -833,13 +835,14 @@ impl SearchOutboxStore {
         &self,
         limit: i64,
         skip: &[CommunityId],
+        generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip).await
+        crate::search_backfill::step(&self.pool, limit, skip, generation).await
     }
 
     /// See [`crate::search_backfill::remaining`].
-    pub async fn backfill_remaining(&self) -> Result<u64> {
-        crate::search_backfill::remaining(&self.pool).await
+    pub async fn backfill_remaining(&self, generation: i64) -> Result<u64> {
+        crate::search_backfill::remaining(&self.pool, generation).await
     }
 
     /// See [`crate::search_backfill::reset`].

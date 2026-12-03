@@ -1,9 +1,9 @@
 //! Transaction-bound persistence for the audit chain. Hashing stays in buzz-audit.
-use crate::{AdmittedTx, Result};
+use crate::{CommunityTx, Result};
 use chrono::{DateTime, Utc};
 
 /// Lock the community audit chain and return its current sequence/hash.
-pub async fn lock_head(tx: &mut AdmittedTx) -> Result<Option<(i64, Vec<u8>)>> {
+pub async fn lock_head(tx: &mut CommunityTx) -> Result<Option<(i64, Vec<u8>)>> {
     let community = tx.community();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("buzz_audit:{community}"))
@@ -42,7 +42,7 @@ pub struct Append<'a> {
 }
 
 /// Append under the caller's admitted transaction and previously acquired chain lock.
-pub async fn append(tx: &mut AdmittedTx, row: Append<'_>) -> Result<()> {
+pub async fn append(tx: &mut CommunityTx, row: Append<'_>) -> Result<()> {
     let community = tx.community();
     let result = sqlx::query("INSERT INTO audit_log (community_id, seq, hash, prev_hash, action, actor_pubkey, object_id, detail, created_at, hash_version) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 WHERE $11::bigint IS NULL OR clock_timestamp() < to_timestamp($11::double precision)")
         .bind(community.as_uuid()).bind(row.seq).bind(row.hash).bind(row.prev_hash)

@@ -22,7 +22,7 @@ use sqlx::{PgConnection, PgPool, Row as _};
 
 use crate::error::Result;
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-use crate::{AdmittedTx, CommunityId, Db, DbError};
+use crate::{CommunityId, CommunityTx, Db, DbError};
 
 /// Outcome of a name-reservation attempt.
 ///
@@ -104,7 +104,7 @@ pub async fn reserve_repo_name(
 }
 
 async fn reserve_repo_name_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     repo_id: &str,
     owner_pubkey: &str,
 ) -> Result<ReserveOutcome> {

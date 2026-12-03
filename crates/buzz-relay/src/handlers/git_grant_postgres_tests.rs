@@ -688,7 +688,7 @@ async fn a_land_orders_behind_a_revocation() {
     }
 }
 
-async fn live(f: &F, tx: &mut buzz_db::AdmittedTx) -> usize {
+async fn live(f: &F, tx: &mut buzz_db::CommunityTx) -> usize {
     buzz_db::git_grants::live(
         tx,
         &f.repo,

@@ -78,7 +78,7 @@ pub(crate) async fn decide(
 /// ends, so a state door selects what it shows after this, in `tx`, and a
 /// shown read is then recorded ([`record_in`]).
 pub(crate) async fn decide_in(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     repo: &RepoCoordinate,
     reader: &[u8],
     open: bool,
@@ -116,7 +116,7 @@ pub(crate) async fn decide_in(
 /// Record a shown read of `repo` in `tx`, if it is governed, with the
 /// manifest a Git door shows.
 pub(crate) async fn record_in(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     repo: &RepoCoordinate,
     reader: &[u8],
     door: Door,

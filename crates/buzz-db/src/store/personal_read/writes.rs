@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::{observability, AdmittedTx, Db, Result};
+use crate::{observability, CommunityTx, Db, Result};
 
 pub(super) fn event_id(value: &str) -> Option<Vec<u8>> {
     if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
@@ -26,7 +26,7 @@ pub(super) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
 /// Start the account if this is the actor's first read intent, then serialize
 /// private frontier writes, never shared conversation rows.
 pub(super) async fn lock_account(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
 ) -> Result<()> {
@@ -161,7 +161,7 @@ pub(super) async fn valid_target(
 /// Advance a monotone frontier. The anchor ID follows the greatest arrival;
 /// an equal arrival keeps the existing anchor.
 async fn frontier(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
     target: &ReadTarget,
@@ -184,7 +184,7 @@ async fn frontier(
 }
 
 pub(super) async fn apply(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
     intent: &ReadIntent,
