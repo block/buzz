@@ -175,20 +175,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         buzz_huddle_gate::identity(agent.key, agent.admission)
     );
     let mic = vec![TrackSource::Microphone as i32];
-    let human_sources = vec![
-        TrackSource::Microphone as i32,
-        TrackSource::Camera as i32,
-        TrackSource::ScreenShare as i32,
-    ];
-    let owner_main = participant(
-        &mock,
-        &owner,
-        &main,
-        huddle,
-        human_sources.clone(),
-        true,
-        deadline,
-    );
+    let owner_main = participant(&mock, &owner, &main, huddle, mic.clone(), true, deadline);
     let agent_main = participant(&mock, &agent, &main, huddle, mic.clone(), false, deadline);
     let owner_side = participant(&mock, &owner, &side, huddle, mic.clone(), false, deadline);
     let agent_side = participant(&mock, &agent, &side, huddle, vec![], true, deadline);
@@ -864,7 +851,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         &other_owner,
         &main,
         huddle,
-        human_sources,
+        mic.clone(),
         true,
         deadline,
     );

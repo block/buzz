@@ -66,7 +66,6 @@ impl Control {
                 publish: match grant.publish {
                     buzz_huddle_gate::Sources::None => Sources::None,
                     buzz_huddle_gate::Sources::Mic => Sources::Mic,
-                    buzz_huddle_gate::Sources::MicCameraScreen => Sources::MicCameraScreen,
                 },
                 subscribe: grant.subscribe,
             },
@@ -311,7 +310,6 @@ mod tests {
             let sources: Vec<&str> = match grant.publish {
                 Sources::None => vec![],
                 Sources::Mic => vec!["microphone"],
-                Sources::MicCameraScreen => vec!["microphone", "camera", "screen_share"],
             };
             assert_eq!(
                 serde_json::json!(sources),

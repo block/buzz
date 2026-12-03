@@ -57,7 +57,7 @@ Every token sets every grant explicitly. Anything not listed is false.
 
 | Seat | roomJoin | canPublish (sources) | canSubscribe | canPublishData | canUpdateOwnMetadata |
 |---|---|---|---|---|---|
-| Human, main room | true | microphone, camera, screen_share | true | false | false |
+| Human, main room | true | microphone | true | false | false |
 | Agent, main room | true | microphone | **false** | false | false |
 | Agent, its side room | true | none | true | false | false |
 | Agent's owner, side room | true | microphone | **false** | false | false |
@@ -204,7 +204,7 @@ admission of the same key cannot stand in for either.
 
 ```
 decide(p, Main{c})          = p.authorized ∧ p.community = c
-                              → { publish: mic (+camera, screen if human), subscribe: ¬agent }
+                              → { publish: mic, subscribe: ¬agent }
 decide(p, Side{c, agent a}) = p.authorized ∧ a.authorized ∧ a.agent ∧ p.community = a.community = c
                               ∧ ( p = a             → { publish: none, subscribe: true }
                                 | p.key = a.owner ∧ ¬p.agent → { publish: mic, subscribe: false } )

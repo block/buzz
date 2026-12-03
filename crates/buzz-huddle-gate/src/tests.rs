@@ -42,7 +42,7 @@ fn side(a: Party) -> Room {
     }
 }
 const HUMAN_MAIN: Grant = Grant {
-    publish: Sources::MicCameraScreen,
+    publish: Sources::Mic,
     subscribe: true,
 };
 const AGENT_MAIN: Grant = Grant {
