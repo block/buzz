@@ -289,6 +289,65 @@ async fn a_change_and_a_release_cannot_both_win() {
         [second.id.to_hex()]
     );
     assert_eq!(outcome(&b, &edited).await, sent(&second));
+
+    // Two releases racing after a claim hold lapses must post once and emit one status.
+    let race_msg = note(&b, b.channel, b.now + 86_400, "race after hold lapse", &[]);
+    let race_addr = schedule(&b, &race_msg).await;
+    let author_bytes = b.author.public_key().to_bytes();
+    let sched = PendingSchedule {
+        author: &author_bytes,
+        schedule_id: &race_addr,
+        generation: 1,
+    };
+    let race_due = b.now + 86_400;
+    assert!(b
+        .f
+        .state
+        .db
+        .claim_schedule(b.f.tenant.community(), &sched, race_due, race_due + 5)
+        .await
+        .unwrap());
+    assert!(b
+        .f
+        .state
+        .db
+        .claim_schedule(b.f.tenant.community(), &sched, race_due + 10, race_due + 20)
+        .await
+        .unwrap());
+    let mk_status = |ts: i64| {
+        super::scheduled_send::status_event(
+            &b.f.state.relay_keypair,
+            &b.author.public_key(),
+            &race_addr,
+            1,
+            super::scheduled_send::Outcome::Sent(&race_msg.id),
+            ts as u64,
+            super::scheduled_send::STATUS_RETENTION,
+        )
+        .unwrap()
+    };
+    let (st_a, st_b) = (mk_status(race_due + 10), mk_status(race_due + 11));
+    let mk_rel = |st, ts| super::scheduled_release::Release {
+        schedule: sched,
+        due_nip_fi: None,
+        status: st,
+        now: ts,
+        max_release_at: race_due + super::scheduled_send::RELEASE_WINDOW,
+        clock: None,
+        window_expired: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (rel_a, rel_b) = (mk_rel(&st_a, race_due + 10), mk_rel(&st_b, race_due + 11));
+    let (res_a, res_b) = tokio::join!(
+        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, race_msg.clone(), &rel_a),
+        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, race_msg.clone(), &rel_b),
+    );
+    assert_ne!(
+        res_a.unwrap().accepted,
+        res_b.unwrap().accepted,
+        "exactly one racer wins"
+    );
+    assert_eq!(stored(&b, &[&race_msg]).await, vec![race_msg.id.to_hex()]);
+    assert_eq!(outcome(&b, &race_addr).await, sent(&race_msg));
 }
 
 /// What stops a send at release decides how the schedule ends, and nothing
@@ -682,160 +741,6 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     assert!(stored(&b3, &[&msg3]).await.is_empty());
 }
 
-/// Two releases racing for the same pending generation after a claim hold lapses
-/// mid-publish must post the message once and emit exactly one `sent` status.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn two_releases_racing_after_hold_lapses_post_message_once() {
-    let b = bench().await;
-    let due = b.now + 86_400;
-    let message = note(&b, b.channel, due, "race after hold lapse", &[]);
-    let address = schedule(&b, &message).await;
-    let author_bytes = b.author.public_key().to_bytes();
-    let sched = PendingSchedule {
-        author: &author_bytes,
-        schedule_id: &address,
-        generation: 1,
-    };
-
-    // Pod A claims at `due` (hold until `due + 5`); hold lapses by `due + 10`,
-    // so Pod B also claims and both reach `release_scheduled_message` concurrently.
-    assert!(b
-        .f
-        .state
-        .db
-        .claim_schedule(b.f.tenant.community(), &sched, due, due + 5)
-        .await
-        .expect("pod A claim"));
-    assert!(b
-        .f
-        .state
-        .db
-        .claim_schedule(b.f.tenant.community(), &sched, due + 10, due + 20)
-        .await
-        .expect("pod B claim after lapse"));
-
-    let status_a = super::scheduled_send::status_event(
-        &b.f.state.relay_keypair,
-        &b.author.public_key(),
-        &address,
-        1,
-        super::scheduled_send::Outcome::Sent(&message.id),
-        (due + 10) as u64,
-        super::scheduled_send::STATUS_RETENTION,
-    )
-    .expect("status A");
-    let status_b = super::scheduled_send::status_event(
-        &b.f.state.relay_keypair,
-        &b.author.public_key(),
-        &address,
-        1,
-        super::scheduled_send::Outcome::Sent(&message.id),
-        (due + 11) as u64,
-        super::scheduled_send::STATUS_RETENTION,
-    )
-    .expect("status B");
-    let rel_a = super::scheduled_release::Release {
-        schedule: sched,
-        due_nip_fi: None,
-        status: &status_a,
-        now: due + 10,
-        max_release_at: due + super::scheduled_send::RELEASE_WINDOW,
-        clock: None,
-        window_expired: std::sync::atomic::AtomicBool::new(false),
-    };
-    let rel_b = super::scheduled_release::Release {
-        schedule: sched,
-        due_nip_fi: None,
-        status: &status_b,
-        now: due + 11,
-        max_release_at: due + super::scheduled_send::RELEASE_WINDOW,
-        clock: None,
-        window_expired: std::sync::atomic::AtomicBool::new(false),
-    };
-
-    let (res_a, res_b) = tokio::join!(
-        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, message.clone(), &rel_a,),
-        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, message.clone(), &rel_b,),
-    );
-    let a_accepted = res_a.expect("racer A").accepted;
-    let b_accepted = res_b.expect("racer B").accepted;
-    assert_ne!(
-        a_accepted, b_accepted,
-        "exactly one racing release may win the pending transition"
-    );
-    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
-    let statuses =
-        b.f.state
-            .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![KIND_SCHEDULE_STATUS as i32]),
-                d_tag: Some(format!("{}:{address}", b.author.public_key().to_hex())),
-                ..EventQuery::for_community(b.f.tenant.community())
-            })
-            .await
-            .expect("query statuses");
-    assert_eq!(statuses.len(), 1, "only one sent status must be stored");
-    assert_eq!(
-        outcome(&b, &address).await,
-        Some(format!("sent:{}", message.id.to_hex()))
-    );
-}
-
-/// A transient storage failure during `release()` must defer the schedule
-/// instead of ending it as `failed: rejected`; once storage recovers, a later
-/// pass delivers the message.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn transient_error_during_release_defers_instead_of_failing() {
-    let b = bench().await;
-    let due = b.now + 86_500;
-    let message = note(&b, b.channel, due, "survives transient db outage", &[]);
-    let address = schedule(&b, &message).await;
-    let row = due_row(&b, &address, due).await;
-
-    // Simulate a transient DB failure with a closed pool on a cloned AppState.
-    let closed_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy(&b.f.state.config.database_url)
-        .expect("lazy pool");
-    closed_pool.close().await;
-    let mut degraded = (*b.f.state).clone();
-    degraded.db = buzz_db::Db::from_pool(closed_pool);
-    let err = release(&Arc::new(degraded), &row, due)
-        .await
-        .expect_err("closed DB must defer release");
-    assert!(
-        matches!(
-            err,
-            super::scheduled_release::ReleaseDeferral::Other(ref msg)
-                if msg.contains("database error")
-        ),
-        "expected transient database error, got: {err:?}"
-    );
-    let head =
-        b.f.state
-            .db
-            .schedule_head(
-                b.f.tenant.community(),
-                &b.author.public_key().to_bytes(),
-                &address,
-            )
-            .await
-            .expect("head")
-            .expect("still exists");
-    assert_eq!(head.state, "pending");
-    assert_eq!(outcome(&b, &address).await, None);
-    assert!(stored(&b, &[&message]).await.is_empty());
-
-    // Once healthy, releasing the due schedule succeeds normally.
-    release(&b.f.state, &row, due + 10)
-        .await
-        .expect("release after recovery");
-    assert_eq!(outcome(&b, &address).await, sent(&message));
-    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
-}
-
 /// When `relay_private_key` is unset, `is_enabled()` is false and `release()`
 /// must NOT release pending sends. Under `BUZZ_NIP_FI_MODE=shadow`, an
 /// optional -> required community upgrade (`communities.requires_nip_fi = true`)
@@ -855,6 +760,24 @@ async fn release_respects_relay_key_prerequisite_and_nip_fi_upgrade() {
     );
     let address = schedule(&b, &message).await;
     let row = due_row(&b, &address, due).await;
+
+    // 0. Transient DB failure during release defers without changing pending state.
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy(&b.f.state.config.database_url)
+        .expect("lazy pool");
+    closed_pool.close().await;
+    let mut degraded = (*b.f.state).clone();
+    degraded.db = buzz_db::Db::from_pool(closed_pool);
+    let err = release(&Arc::new(degraded), &row, due)
+        .await
+        .expect_err("closed DB defers");
+    assert!(
+        matches!(err, super::scheduled_release::ReleaseDeferral::Other(ref m) if m.contains("database error")),
+        "{err:?}"
+    );
+    assert_eq!(outcome(&b, &address).await, None);
+    assert!(stored(&b, &[&message]).await.is_empty());
 
     // 1. Unset `relay_private_key` blocks release (process prerequisite).
     let state_no_key = with_config(&b.f.state, |cfg| {

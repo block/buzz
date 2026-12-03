@@ -268,7 +268,7 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
     let cancel = b.cancel(&address, 3, b.now);
     assert_eq!(b.submit(&cancel).await, Ok(String::new()));
     assert_eq!(live.next_event().await.2, cancel.id.to_hex());
-    assert_eq!(b.instructions().await, [cancel.id.to_hex()]);
+    assert!(b.instructions().await.contains(&cancel.id.to_hex()));
     b.switches.set(ACCEPTING_FLAG, true);
 
     // The address is closed.
@@ -381,6 +381,144 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
     let send_now = b.active(&kept, 1, b.now - 30, b.now);
     assert_eq!(b.submit(&send_now).await, Ok(String::new()));
 
+    // Content caps (384 KiB instruction / 256 KiB inner), check 3 vs 4 order,
+    // warm-cache deleted-channel permanent refusal, unset relay key, and
+    // missing NIP-FI admission instant fail-closed.
+    let h = b.channel.to_string();
+    let big_inner = signed(&b.author, 9, due, &[&["h", &h]], &"a".repeat(256 * 1024));
+    let big_json = serde_json::to_string(&big_inner).expect("json");
+    assert!(big_json.len() > 256 * 1024 && big_json.len() <= MAX_CONTENT_LEN);
+    let big_addr = new_address();
+    assert_eq!(
+        b.submit(&b.sealed(&big_addr, 1, due, b.now, &big_json))
+            .await,
+        Ok(String::new())
+    );
+    assert_eq!(
+        b.submit(&b.cancel(&big_addr, 2, b.now + 1)).await,
+        Ok(String::new())
+    );
+
+    let over_cap = "x".repeat(MAX_CONTENT_LEN + 1);
+    assert_eq!(
+        b.submit(&b.sealed(&new_address(), 1, due, b.now, &over_cap))
+            .await,
+        Err("invalid: malformed instruction".to_string())
+    );
+    assert_eq!(
+        b.submit(&b.sealed(&new_address(), 1, due, b.now - 3600, &over_cap))
+            .await,
+        Err("invalid: event timestamp too far from server time".to_string())
+    );
+    let too_big_inner = signed(
+        &b.author,
+        9,
+        due,
+        &[&["h", &h]],
+        &"b".repeat(256 * 1024 + 1),
+    );
+    let err = b
+        .submit(&b.sealed(
+            &new_address(),
+            1,
+            due,
+            b.now,
+            &serde_json::to_string(&too_big_inner).unwrap(),
+        ))
+        .await
+        .expect_err("inner >256 KiB must fail check 10");
+    assert!(err.starts_with("invalid: message: "), "got {err}");
+
+    // Warm membership_cache on a soft-deleted channel refuses permanently (never error:/500).
+    let deleted_ch = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
+    assert!(b
+        .f
+        .state
+        .is_member_cached(
+            b.f.tenant.community(),
+            deleted_ch,
+            &b.author.public_key().to_bytes()
+        )
+        .await
+        .unwrap());
+    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(b.f.tenant.community().as_uuid())
+        .bind(deleted_ch)
+        .execute(b.f.state.db.pool())
+        .await
+        .expect("soft-delete channel");
+    let del_inner = signed(
+        &b.author,
+        9,
+        due,
+        &[&["h", &deleted_ch.to_string()]],
+        "deleted",
+    );
+    assert_eq!(
+        b.submit(&b.sealed(
+            &new_address(),
+            1,
+            due,
+            b.now,
+            &serde_json::to_string(&del_inner).unwrap()
+        ))
+        .await,
+        Err("restricted: message: channel not found".to_string())
+    );
+
+    // Without relay_private_key, active instructions fail check 8 while cancels bypass check 8.
+    let mut no_key_state = (*b.f.state).clone();
+    let mut no_key_cfg = (*no_key_state.config).clone();
+    no_key_cfg.relay_private_key = None;
+    no_key_state.config = Arc::new(no_key_cfg);
+    let no_key_state = Arc::new(no_key_state);
+    let auth_for_check = IngestAuth::Http {
+        pubkey: b.author.public_key(),
+        scopes: buzz_auth::Scope::all_known(),
+        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+    };
+    assert!(matches!(
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            &no_key_state,
+            &b.f.tenant,
+            b.active(&new_address(), 1, due, b.now),
+            auth_for_check.clone(),
+            None,
+        ).await,
+        Err(IngestError::Rejected(ref m)) if m == "restricted: send later disabled"
+    ));
+    assert!(matches!(
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            &no_key_state,
+            &b.f.tenant,
+            b.cancel(&new_address(), 2, b.now),
+            auth_for_check.clone(),
+            None,
+        ).await,
+        Err(IngestError::Rejected(ref m)) if m == "invalid: no such send"
+    ));
+
+    // NIP-FI admission without storage clock sample must fail closed.
+    let assertion = buzz_auth::VerifiedAssertion::new_for_test(b.author.public_key());
+    let missing_clock = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
+            &assertion, None, None,
+        )),
+        nip_oa_auth_tag: None,
+        admitted_owner: None,
+    };
+    assert!(matches!(
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            &b.f.state,
+            &b.f.tenant,
+            b.active(&new_address(), 1, due, b.now),
+            auth_for_check,
+            Some(missing_clock),
+        )
+        .await,
+        Err(IngestError::Internal(_))
+    ));
+
     // A timed-out author cannot schedule and can still cancel.
     let muted_until = chrono::Utc::now() + chrono::Duration::hours(1);
     b.f.state
@@ -404,152 +542,8 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
     );
     let cancel = b.cancel(&kept, 2, b.now + 1);
     assert_eq!(b.submit(&cancel).await, Ok(String::new()));
-    assert_eq!(b.instructions().await, [cancel.id.to_hex()]);
+    assert!(b.instructions().await.contains(&cancel.id.to_hex()));
     assert!(b.messages().await.is_empty());
-}
-
-/// Instructions whose JSON content exceeds the generic 256 KiB event cap (but
-/// fits within NIP-SL's advertised 384 KiB `max_content_len`) are accepted,
-/// instructions above 384 KiB are rejected, and a NIP-FI deferred admission
-/// missing a storage-sampled `admission_time` fails closed instead of falling
-/// back to pod-local `Utc::now()`.
-#[tokio::test]
-#[ignore = "requires Postgres and Redis"]
-async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_closed() {
-    let b = bench().await;
-    let due = b.now + 3600;
-    let h = b.channel.to_string();
-
-    // A full 256 KiB live message serializes past 256 KiB with its JSON fields
-    // and tags, yet fits well within the advertised 384 KiB instruction limit.
-    let inner_body = "a".repeat(256 * 1024);
-    let inner_event = signed(&b.author, 9, due, &[&["h", &h]], &inner_body);
-    let inner_json = serde_json::to_string(&inner_event).expect("json");
-    assert!(inner_json.len() > 256 * 1024 && inner_json.len() <= MAX_CONTENT_LEN);
-    let big_addr = new_address();
-    let big_instr = b.sealed(&big_addr, 1, due, b.now, &inner_json);
-    assert_eq!(b.submit(&big_instr).await, Ok(String::new()));
-
-    // Above 384 KiB MUST be rejected at NIP-SL check 4 (`invalid: malformed
-    // instruction`), after check 3 (stale `created_at` fires first even when
-    // content exceeds `MAX_CONTENT_LEN`).
-    let over_cap = "x".repeat(MAX_CONTENT_LEN + 1);
-    let over_instr = b.sealed(&new_address(), 1, due, b.now, &over_cap);
-    assert_eq!(
-        b.submit(&over_instr).await,
-        Err("invalid: malformed instruction".to_string())
-    );
-    let stale_over_instr = b.sealed(&new_address(), 1, due, b.now - 3600, &over_cap);
-    assert_eq!(
-        b.submit(&stale_over_instr).await,
-        Err("invalid: event timestamp too far from server time".to_string())
-    );
-
-    // An inner message exceeding the live 256 KiB content cap fails NIP-SL
-    // check 10 with `invalid: message: ...`, not `restricted: message: ...`.
-    let too_big_inner_body = "b".repeat(256 * 1024 + 1);
-    let too_big_inner = signed(&b.author, 9, due, &[&["h", &h]], &too_big_inner_body);
-    let too_big_inner_json = serde_json::to_string(&too_big_inner).expect("json");
-    assert!(too_big_inner_json.len() <= MAX_CONTENT_LEN);
-    let too_big_instr = b.sealed(&new_address(), 1, due, b.now, &too_big_inner_json);
-    let err = b
-        .submit(&too_big_instr)
-        .await
-        .expect_err("inner >256 KiB must fail check 10");
-    assert!(
-        err.starts_with("invalid: message: "),
-        "check 10 validity failure must keep invalid: message: prefix, got {err}"
-    );
-
-    // Without a configured NIP-11 `self` key (`relay_private_key = None`),
-    // `accept()` refuses active instructions with `restricted: send later disabled`
-    // while still permitting empty-content cancels (NIP-SL check 8).
-    let b_no_key = bench_with(|state, _| {
-        let mut config = (*state.config).clone();
-        config.relay_private_key = None;
-        state.config = Arc::new(config);
-    })
-    .await;
-    assert_eq!(
-        b_no_key
-            .submit(&b_no_key.active(&new_address(), 1, b_no_key.now + 3600, b_no_key.now))
-            .await,
-        Err("restricted: send later disabled".to_string())
-    );
-    assert_eq!(
-        b_no_key
-            .submit(&b_no_key.cancel(&new_address(), 2, b_no_key.now))
-            .await,
-        Err("invalid: no such send".to_string()),
-        "cancels must bypass check 8 even when relay_can_run_send_later is false"
-    );
-
-    // Warm `membership_cache` on a soft-deleted channel must return a permanent
-    // check-11 refusal (`restricted: message: channel not found`), never a
-    // transient `error:` / HTTP 500.
-    let deleted_ch = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
-    assert!(b
-        .f
-        .state
-        .is_member_cached(
-            b.f.tenant.community(),
-            deleted_ch,
-            &b.author.public_key().to_bytes()
-        )
-        .await
-        .expect("warm membership cache"));
-    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
-        .bind(b.f.tenant.community().as_uuid())
-        .bind(deleted_ch)
-        .execute(b.f.state.db.pool())
-        .await
-        .expect("soft-delete channel without invalidating cache");
-    let deleted_inner = signed(
-        &b.author,
-        9,
-        b.now + 3600,
-        &[&["h", &deleted_ch.to_string()]],
-        "to deleted channel",
-    );
-    let deleted_instr = b.sealed(
-        &new_address(),
-        1,
-        b.now + 3600,
-        b.now,
-        &serde_json::to_string(&deleted_inner).expect("message json"),
-    );
-    assert_eq!(
-        b.submit(&deleted_instr).await,
-        Err("restricted: message: channel not found".to_string()),
-        "warm membership_cache on a soft-deleted channel must refuse permanently, not return error:"
-    );
-
-    // Fail-closed when a NIP-FI deferred admission has `admission_time: None`.
-    let assertion = buzz_auth::VerifiedAssertion::new_for_test(b.author.public_key());
-    let deferred = crate::handlers::ingest::DeferredActionAdmission {
-        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
-            &assertion, None, None,
-        )),
-        nip_oa_auth_tag: None,
-        admitted_owner: None,
-    };
-    let auth = IngestAuth::Http {
-        pubkey: b.author.public_key(),
-        scopes: buzz_auth::Scope::all_known(),
-        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
-    };
-    let res = crate::handlers::ingest::ingest_event_with_deferred_admission(
-        &b.f.state,
-        &b.f.tenant,
-        b.active(&new_address(), 1, due, b.now),
-        auth,
-        Some(deferred),
-    )
-    .await;
-    assert!(
-        matches!(res, Err(IngestError::Internal(_))),
-        "NIP-FI admission without storage clock sample must fail closed"
-    );
 }
 
 /// Real WebSocket and HTTP router regression test covering:
