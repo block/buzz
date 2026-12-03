@@ -102,7 +102,7 @@ mod postgres_tests {
         assert_eq!(json["url"], format!("https://{host}/invite/{code}"));
         assert_eq!(json["max_uses"], Value::Null);
         let expires_at = json["expires_at"].as_i64().expect("expires_at");
-        let default_expiry = chrono::Utc::now().timestamp() + 72 * 60 * 60;
+        let default_expiry = chrono::Utc::now().timestamp() + 30 * 24 * 60 * 60;
         assert!((default_expiry - 60..=default_expiry).contains(&expires_at));
         // The code is an ordinary relay invite: the join flow claims it.
         assert_eq!(claim(&state, &host, &joiner, &code).await, StatusCode::OK);

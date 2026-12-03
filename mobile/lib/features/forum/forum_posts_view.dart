@@ -81,6 +81,21 @@ class ForumPostsView extends HookConsumerWidget {
                     child: const Icon(BuzzIcons.plus),
                   )
                 : null,
+            bottomNavigationBar: isComposing.value
+                ? Align(
+                    alignment: Alignment.centerRight,
+                    heightFactor: 1,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: Grid.xxs),
+                      child: IconButton(
+                        onPressed: () => isComposing.value = false,
+                        icon: const Icon(BuzzIcons.x, size: 18),
+                        tooltip: 'Dismiss',
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                  )
+                : null,
             body: postsAsync.when(
               // A retry from an error shows loading, not the stale error and its Retry.
               skipLoadingOnRefresh: !postsAsync.hasError,
@@ -95,17 +110,26 @@ class ForumPostsView extends HookConsumerWidget {
               ),
               error: (e, _) => Padding(
                 padding: EdgeInsets.only(top: topInset),
-                child: LoadErrorView(
-                  message: 'Failed to load posts',
-                  onRetry: () => ref.invalidate(forumPostsProvider(channel.id)),
+                child: Center(
+                  child: SingleChildScrollView(
+                    child: LoadErrorView(
+                      message: 'Failed to load posts',
+                      onRetry: () =>
+                          ref.invalidate(forumPostsProvider(channel.id)),
+                    ),
+                  ),
                 ),
               ),
               data: (response) {
                 final posts = response.posts;
                 if (posts.isEmpty) {
-                  return _EmptyState(
-                    isMember: channel.isMember,
-                    isArchived: channel.isArchived,
+                  return Center(
+                    child: SingleChildScrollView(
+                      child: _EmptyState(
+                        isMember: channel.isMember,
+                        isArchived: channel.isArchived,
+                      ),
+                    ),
                   );
                 }
                 return BeeRefreshIndicator(
@@ -145,18 +169,6 @@ class ForumPostsView extends HookConsumerWidget {
           ),
         ),
         if (isComposing.value) ...[
-          Align(
-            alignment: Alignment.centerRight,
-            child: Padding(
-              padding: const EdgeInsets.only(right: Grid.xxs),
-              child: IconButton(
-                onPressed: () => isComposing.value = false,
-                icon: const Icon(BuzzIcons.x, size: 18),
-                tooltip: 'Dismiss',
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
-          ),
           ComposeBar(
             channelId: channel.id,
             hintText: 'Write your post\u2026',

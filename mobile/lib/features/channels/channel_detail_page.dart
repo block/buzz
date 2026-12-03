@@ -1,6 +1,7 @@
 import 'solo_follow_ups.dart';
 import 'solo_queue_store.dart';
 import '../../shared/widgets/app_list.dart';
+
 import 'package:duo_kit/duo_kit.dart';
 
 import '../../shared/widgets/ios_navigation_bar.dart';
@@ -791,6 +792,10 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       ValueChanged<String>? onEditChanged,
       VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
+      onMissingRecipient:
+          editText == null && personalChat && assistant.selected == null
+          ? () async => await assistant.openPicker?.call()
+          : null,
       onQueuedEditChanged: onEditChanged,
       removeEmptyEdit: removeEmptyEdit,
       queuedEditText: editText,
@@ -818,6 +823,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       onSend: submit,
     );
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: showsComposer || resolvedChannel.isForum,
       extendHeaderUnderRail: true,
       foreground:
           !resolvedChannel.isForum &&
@@ -1073,19 +1079,21 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                       BestieTranscriptionStatus(channelId: channel.id),
                       ?assistant.pendingNotice,
                       if (personalChat)
-                        SoloFollowUps(
-                          key: ValueKey(queueScope),
-                          scope: queueScope,
-                          agent: assistant.selected,
-                          busy: typingEntries.any(
-                            (entry) => entry.pubkey == assistant.selected,
+                        Flexible(
+                          child: SoloFollowUps(
+                            key: ValueKey(queueScope),
+                            scope: queueScope,
+                            agent: assistant.selected,
+                            busy: typingEntries.any(
+                              (entry) => entry.pubkey == assistant.selected,
+                            ),
+                            connected:
+                                placementKnown &&
+                                sessionStatus == SessionStatus.connected,
+                            channelId: channel.id,
+                            send: submit,
+                            composer: composer,
                           ),
-                          connected:
-                              placementKnown &&
-                              sessionStatus == SessionStatus.connected,
-                          channelId: channel.id,
-                          send: submit,
-                          composer: composer,
                         )
                       else
                         composer(submit),

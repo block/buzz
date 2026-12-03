@@ -71,7 +71,7 @@ pub(crate) const NEVER_EXPIRES_REFUSAL: &str =
 pub struct MintInviteRequest {
     /// Requested lifetime in seconds. Must be between
     /// [`MIN_INVITE_TTL_SECS`] and
-    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 72 h.
+    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 30 days.
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     /// Maximum number of uses before the invite is exhausted. `None` (omitted
@@ -924,9 +924,9 @@ mod postgres_tests {
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
