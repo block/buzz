@@ -58,8 +58,8 @@ backfills that community again.
 
 Each index the relay creates is a numbered generation, recorded in the
 deployment-wide `search_index_generations` table: generation `N` is an
-index `buzz-messages-v3-gN-<suffix>`, written only through its own alias
-`buzz-messages-v3-gN-<suffix>-write`. The suffix is random, so neither name
+index `buzz-messages-v4-gN-<suffix>`, written only through its own alias
+`buzz-messages-v4-gN-<suffix>-write`. The suffix is random, so neither name
 is ever reused, not even when a Postgres restore hands out a generation
 number again while the cluster kept that generation's index. A cluster that
 still resolves a deleted index's name for a while (as OpenSearch Serverless
@@ -72,9 +72,12 @@ Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
 
 The first relay with migration `0112` to hold the indexer lease records the
-index the alias `buzz-messages` points at (`buzz-messages-v3`, from before
-generations) as generation 1 and keeps its backfill progress. With no such
-index it records and creates `buzz-messages-v3-g1-<suffix>`. It also creates a
+index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
+before generations) as generation 1 and keeps its backfill progress. An
+adopted index of an older mapping version than the relay writes is never
+written: indexing stops until an operator replaces it, as in
+[Changing the mapping](#changing-the-mapping). With no such index it records
+and creates `buzz-messages-v4-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
 missing, or present without its write alias (created again under its old
@@ -89,12 +92,12 @@ and its `search_index_generations` rows to start over under the new one.
 
 Every index also carries the alias `buzz-messages`. A relay or
 `buzz-admin deletions` from before generations starts each indexing pass and
-each search purge by checking that this alias points only at
-`buzz-messages-v3`. So it keeps working while generation 1 is that index,
+each search purge by checking that this alias points only at its own
+index, such as `buzz-messages-v3`. So it keeps working while generation 1 is that index,
 and once a later generation exists its passes and purges fail with "alias
 points at ..." instead of writing. One case it does not cover: if the index
 is lost while such a relay holds the indexer lease, that relay creates
-`buzz-messages-v3` again under the reused name and indexes into it. A
+its index again under the reused name and indexes into it. A
 relay with generations never takes that index back: when it next holds the
 lease it reports the index unavailable. Upgrade every relay, then replace
 the index; the old relay's check fails once the new generation exists, and
@@ -270,13 +273,13 @@ words (`unsupported_syntax`), which OpenSearch does not read yet.
 
 The backends differ on edited messages: Postgres matches the text a message
 was stored with, and the index holds its latest edit. OpenSearch
-also matches words one or two typos away, and a query of three or more
-words needs only three quarters of them, when sorted by relevance. So
-shadow overlap drops for searches that touch edited messages, misspell a
-word or name more words than a message holds, and moving to `2` changes
-their results. Prefix searches overlap less too: OpenSearch
-completes a last word from 2 characters where Postgres needs 3 (a shorter
-one finds nothing there), and the two rank prefix matches differently.
+also matches words one or two typos away, and in a multi-word relevance
+search requires every completed word while treating the last word as
+optional. So shadow overlap drops for searches that touch edited messages,
+misspell a word or leave the last word unmatched, and moving to `2` changes
+their results. Prefix searches overlap less too: Postgres completes a
+trailing word from 3 characters, whereas OpenSearch matches whole words,
+stems and typos without prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
 every 30 seconds on a self-hosted cluster, on its own schedule on
@@ -284,7 +287,7 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v3-g2-<suffix>`), and a
+The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`), and a
 relay never writes into or searches an index of another version: while the
 active generation has another version, every indexing pass fails, searches
 through OpenSearch fail, and the outbox grows. To move to a new version:

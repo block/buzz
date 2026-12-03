@@ -453,6 +453,7 @@ void main() {
           ['public'],
           ['ttl', '86400'],
           ['ttl_deadline', '2026-05-14T19:54:06.989151+00:00'],
+          ['created_at', '1600000000'],
         ],
         content: '',
         sig: 'sig',
@@ -462,6 +463,7 @@ void main() {
     expect(details.ttlSeconds, 86400);
     expect(details.ttlDeadline, isNotNull);
     expect(details.ttlDeadline!.isUtc, isTrue);
+    expect(details.createdAt.millisecondsSinceEpoch, 1600000000 * 1000);
   });
 
   group('buildCreateChannelTags', () {

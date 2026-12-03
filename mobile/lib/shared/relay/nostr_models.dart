@@ -4,6 +4,12 @@ import 'package:flutter/foundation.dart';
 
 import 'thread_reference.dart';
 
+// The latest Unix second DateTime can represent.
+const _maxDateTimeUnixSeconds = 8640000000000;
+
+// NIP-CL `created_at`: a decimal string, as desktop parses it.
+final _decimalSeconds = RegExp(r'^(?:0|[1-9]\d{0,15})$');
+
 /// Nostr event kind constants.
 ///
 /// Keep in sync with `crates/buzz-core/src/kind.rs`.
@@ -299,6 +305,12 @@ class ChannelData {
   final List<String> participantPubkeys;
   final int? ttlSeconds;
   final DateTime? ttlDeadline;
+
+  /// When the channel was created, from the relay's NIP-CL `created_at` tag.
+  /// Unlike the event's own `created_at`, it stays put when the relay
+  /// republishes the metadata. Falls back to the event time for an event
+  /// without a valid tag (one an older relay published).
+  final DateTime createdAt;
   final bool isArchived;
 
   /// The relay's bare `["unlisted"]` flag: an unlisted channel is left out of
@@ -322,6 +334,7 @@ class ChannelData {
     this.participantPubkeys = const [],
     this.ttlSeconds,
     this.ttlDeadline,
+    required this.createdAt,
     this.isArchived = false,
     this.isUnlisted = false,
     this.joinsAsGuest = false,
@@ -356,6 +369,22 @@ class ChannelData {
     final ttlDeadline = ttlDeadlineRaw != null
         ? DateTime.tryParse(ttlDeadlineRaw)
         : null;
+    // NIP-CL `created_at` is untrusted decimal seconds. Accept only what
+    // desktop accepts (no sign, padding or leading zeros) within DateTime's
+    // range; anything else falls back to the event time.
+    final createdTag = event.getTagValue('created_at');
+    final tagSeconds =
+        createdTag != null && _decimalSeconds.hasMatch(createdTag)
+        ? int.parse(createdTag)
+        : null;
+    final createdAtSeconds =
+        tagSeconds != null && tagSeconds <= _maxDateTimeUnixSeconds
+        ? tagSeconds
+        : event.createdAt;
+    final createdAt = DateTime.fromMillisecondsSinceEpoch(
+      createdAtSeconds * 1000,
+      isUtc: true,
+    );
     // Relay republishes kind:39000 with `["archived", "true"]` when a channel
     // is archived (including the auto-archive emitted by the TTL reaper). The
     // tag value "false" is also accepted server-side, so only treat "true" as
@@ -387,6 +416,7 @@ class ChannelData {
       participantPubkeys: participants,
       ttlSeconds: ttlSeconds,
       ttlDeadline: ttlDeadline,
+      createdAt: createdAt,
       isArchived: isArchived,
       isUnlisted: event.tags.any((t) => t.isNotEmpty && t[0] == 'unlisted'),
       joinsAsGuest: joinsAsGuest,

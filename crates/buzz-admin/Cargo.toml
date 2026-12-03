@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 buzz-db = { workspace = true }
 buzz-deletion = { workspace = true }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-auth = { workspace = true }
 buzz-pubsub = { workspace = true }
 buzz-search = { workspace = true }

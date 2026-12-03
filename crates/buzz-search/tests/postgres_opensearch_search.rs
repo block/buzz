@@ -18,8 +18,8 @@ use search_suite::{search_suite_tests, Backend};
 // - prefix_mode_matches_final_token_prefix_without_changing_full_text and
 //   prefix_relevance_ranks_only_the_newest_matches: Postgres' own prefix
 //   rules (a three-character minimum, all words required, only the newest
-//   1000 matches ranked). OpenSearch's prefix and word matching are checked
-//   in postgres_opensearch_relevance.
+//   1000 matches ranked). OpenSearch's word matching (without prefix
+//   expansion) is checked in postgres_opensearch_relevance.
 search_suite_tests! {
     Backend::OpenSearch;
     #[ignore = "requires Postgres and OpenSearch"]
