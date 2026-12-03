@@ -4,9 +4,9 @@ import 'dart:convert';
 import '../../../shared/me/me_groups.dart';
 import 'channel_sections_storage.dart';
 
-/// The unified desktop sidebar layout (buzz-app `channel-workspaces`), read
-/// only. Desktop owns writes; mobile renders the same sections in the same
-/// order. Keep these rules in step with buzz-app's `sidebar-preferences.ts`,
+part 'workspace_filing.dart';
+
+/// The shared sidebar layout (buzz-app `channel-workspaces`). Keep these rules in step with buzz-app's `sidebar-preferences.ts`,
 /// `sidebar-registers.ts` and `sidebar-sections.ts`.
 const workspaceCoordinate = 'channel-workspaces';
 
@@ -143,6 +143,8 @@ class WorkspaceRecord {
   final Set<String> _removedSections;
   final Set<String> _unfiled;
   final bool _legacyImportClosed;
+
+  bool get importsLegacy => !_legacyImportClosed;
 
   const WorkspaceRecord._(
     this._sections,

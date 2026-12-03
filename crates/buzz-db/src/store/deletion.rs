@@ -6,6 +6,8 @@
 
 mod media_uploads;
 pub use media_uploads::MediaUploadActivity;
+mod search_index;
+pub use search_index::SEARCH_INDEX_RESWEEP_UNIT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -934,6 +936,22 @@ impl DeletionStore {
     /// this database.
     pub async fn search_index_maintained(&self) -> Result<bool> {
         crate::search_outbox::is_index_maintained(&self.pool).await
+    }
+
+    /// Every search index generation whose index may still exist; see
+    /// [`crate::search_index::live`]. Empty before a relay records one, or
+    /// before the migration that records them has run.
+    pub async fn search_index_generations(
+        &self,
+    ) -> Result<Vec<crate::search_index::IndexGeneration>> {
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.search_index_generations') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await?;
+        if !recorded {
+            return Ok(Vec::new());
+        }
+        crate::search_index::live(&self.pool).await
     }
 
     /// Take the next monotonic external version for OpenSearch document
@@ -1916,7 +1934,8 @@ impl DeletionStore {
         Ok(())
     }
 
-    /// Renew an owned claim and persist executor liveness.
+    /// Renew an owned claim, or a search-index re-sweep lease on a
+    /// `retention_pending` request, and persist executor liveness.
     pub async fn heartbeat(
         &self,
         token: &LeaseToken,
@@ -1933,7 +1952,8 @@ impl DeletionStore {
                AND request.lease_generation = $3 AND request.lease_until >= now() \
                AND request.blocked_at IS NULL \
                AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed', \
-                                      'postgres_purged', 'cache_purged', 'logically_verified') \
+                                      'postgres_purged', 'cache_purged', 'logically_verified', \
+                                      'retention_pending') \
                AND EXISTS (SELECT 1 FROM community_deletion_approvals approval \
                    WHERE approval.request_id = request.id \
                      AND approval.community_id = request.community_id \
@@ -2696,7 +2716,15 @@ impl DeletionStore {
             if changed > 0 {
                 reset_retry_streak_tx(&mut tx, token).await?;
             }
-            checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
+            checkpoint_purge_progress_tx(
+                &mut tx,
+                token,
+                DeletionStage::BindingsRemoved,
+                checkpoint,
+                changed,
+                done,
+            )
+            .await?;
             tx.commit().await?;
             tracing::info!(
                 request_id = %token.request_id,
@@ -3326,7 +3354,7 @@ impl DeletionStore {
 
     /// Take the shared community deletion lock inside an existing transaction.
     ///
-    /// See [`guard_community_write`].
+    /// See `guard_community_write`.
     pub async fn guard_transaction(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -3859,9 +3887,8 @@ async fn transition_community(
 /// be `active` and not tombstoned. Refusal is [`DbError::AccessDenied`];
 /// a lock timeout surfaces as the underlying `55P03` database error. The
 /// lock is transaction-scoped, so commit, rollback, or a dropped transaction
-/// releases it. Crates outside `buzz-db` that own their own transactions
-/// (the audit chain) admit through this function.
-pub async fn guard_community_write(
+/// releases it.
+pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {
@@ -4444,13 +4471,14 @@ async fn reset_retry_streak_tx(
     Ok(())
 }
 
-/// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
-/// until `done`. A batch that changed rows also records the lease generation
-/// as `progress_generation`, so [`DeletionStore::record_retry`] does not count
-/// that attempt's failure toward the retry block.
+/// Add `rows` to a `stage` purge unit's checkpoint. The checkpoint stays
+/// `started` until `done`. A batch that changed rows also records the lease
+/// generation as `progress_generation`, so [`DeletionStore::record_retry`]
+/// does not count that attempt's failure toward the retry block.
 async fn checkpoint_purge_progress_tx(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,
+    stage: DeletionStage,
     unit_key: &str,
     rows: u64,
     done: bool,
@@ -4476,7 +4504,7 @@ async fn checkpoint_purge_progress_tx(
         "#,
     )
     .bind(token.request_id)
-    .bind(DeletionStage::BindingsRemoved.to_string())
+    .bind(stage.to_string())
     .bind(unit_key)
     .bind(token.generation)
     .bind(i64::try_from(rows).unwrap_or(i64::MAX))
@@ -6856,15 +6884,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             let abort_result = abort_join
                 .expect("abort must not hang")
                 .expect("join abort");
-            if matches!(
-                &convergence_result,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ) || matches!(
-                &abort_result,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ) {
+            if matches!(&convergence_result, Err(DbError::Deadlock(_)))
+                || matches!(&abort_result, Err(DbError::Deadlock(_)))
+            {
                 deadlocks.push(format!(
                     "{stage}: convergence={convergence_result:?}, abort={abort_result:?}"
                 ));
@@ -8451,19 +8473,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("forward task");
 
         assert!(
-            !matches!(
-                &aborted,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&aborted, Err(DbError::Deadlock(_))),
             "abort must not report a PostgreSQL deadlock"
         );
         assert!(
-            !matches!(
-                &forwarding,
-                Err(DbError::Sqlx(sqlx::Error::Database(error)))
-                    if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&forwarding, Err(DbError::Deadlock(_))),
             "serialization must not report a PostgreSQL deadlock"
         );
 
@@ -8547,10 +8561,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("fence task")
             .expect_err("post-lock lease verification rejects aborted request");
         assert!(
-            !matches!(
-                &forward_error,
-                DbError::Sqlx(sqlx::Error::Database(error)) if error.code().as_deref() == Some("40P01")
-            ),
+            !matches!(&forward_error, DbError::Deadlock(_)),
             "serialization must not report a PostgreSQL deadlock"
         );
     }
@@ -9001,7 +9012,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "client bound must fire first"
         );
         assert!(
-            matches!(&error, DbError::Sqlx(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+            matches!(error.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
             "unexpected error: {error:?}"
         );
         let stalled_pid = stalled_pid.lock().unwrap().expect("operation ran");
@@ -9037,15 +9048,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             })
             .await
             .expect_err("slow statement must be cancelled");
-        let DbError::Sqlx(sqlx_error) = &error else {
-            panic!("unexpected error: {error:?}");
-        };
-        assert_eq!(
-            sqlx_error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref(),
-            Some("57014"),
+        assert!(
+            matches!(error, DbError::Cancelled(_)),
             "unexpected error: {error:?}"
         );
     }
@@ -9224,15 +9228,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         )
         .await
         .expect_err("a purge batch stays under the writer cap");
-        let DbError::Sqlx(sqlx_error) = &error else {
-            panic!("unexpected error: {error:?}");
-        };
-        assert_eq!(
-            sqlx_error
-                .as_database_error()
-                .and_then(|e| e.code())
-                .as_deref(),
-            Some("57014"),
+        assert!(
+            matches!(error, DbError::Cancelled(_)),
             "unexpected error: {error:?}"
         );
         let completed: BTreeSet<String> = sqlx::query_scalar(
@@ -10622,10 +10619,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .into_iter()
                 .map(CommunityId::from_uuid)
                 .collect();
-        let step = crate::search_backfill::step(&db.pool, 1, &others)
-            .await
-            .expect("backfill step")
-            .expect("the community's backfill");
+        let step = crate::search_backfill::step(
+            &db.pool,
+            1,
+            &others,
+            crate::search_index::FIRST_GENERATION,
+        )
+        .await
+        .expect("backfill step")
+        .expect("the community's backfill");
         assert_eq!((step.community, step.queued), (community, 1));
         assert_eq!(queued(community).await, 2);
 
@@ -10636,18 +10638,28 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 2);
         let mut skip = others.clone();
         skip.retain(|other| *other != bystander);
-        let step = crate::search_backfill::step(&db.pool, 10, &skip)
-            .await
-            .expect("backfill step")
-            .expect("the bystander's backfill");
+        let step = crate::search_backfill::step(
+            &db.pool,
+            10,
+            &skip,
+            crate::search_index::FIRST_GENERATION,
+        )
+        .await
+        .expect("backfill step")
+        .expect("the bystander's backfill");
         assert_eq!(
             step.community, bystander,
             "backfill skips a fenced community"
         );
         assert_eq!(
-            crate::search_backfill::step(&db.pool, 10, &skip)
-                .await
-                .expect("backfill step"),
+            crate::search_backfill::step(
+                &db.pool,
+                10,
+                &skip,
+                crate::search_index::FIRST_GENERATION
+            )
+            .await
+            .expect("backfill step"),
             None
         );
         assert_eq!(backfill(community).await, 1);

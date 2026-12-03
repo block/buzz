@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 buzz-db = { workspace = true }
 buzz-deletion = { workspace = true }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-auth = { workspace = true }
 buzz-pubsub = { workspace = true }
 buzz-search = { workspace = true }
@@ -37,12 +37,15 @@ sha2 = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-sqlx = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+sqlx = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
