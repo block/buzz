@@ -958,7 +958,7 @@ pub(crate) async fn put_members_with_event(
 }
 
 async fn put_personal_channel_members(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
     actor: &[u8],
@@ -1005,7 +1005,7 @@ async fn put_personal_channel_members(
 
 /// The creator of a private non-DM that has only held the creator and their agents.
 async fn personal_channel_creator(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<Vec<u8>>> {
     let community_id = tx.community();
