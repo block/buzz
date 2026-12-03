@@ -53,15 +53,7 @@ impl IdentityGateConfig {
             }
         };
         let block = read("BUZZ_USER_DELETION_IDENTITY_BLOCK_URL")?;
-        ensure!(
-            read("BUZZ_USER_DELETION_IDENTITY_DELETE_LOGIN_URL")?.is_none(),
-            "replace the separate login deletion URL with the combined account endpoint"
-        );
         let account = read("BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL")?;
-        ensure!(
-            std::env::var_os("BUZZ_USER_DELETION_IDENTITY_TOKEN_FILE").is_none(),
-            "remove the legacy identity token file setting after configuring workload authentication"
-        );
         let timeout = read("BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS")?;
         if block.is_none() && account.is_none() && timeout.is_none() {
             return Ok(None);

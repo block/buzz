@@ -110,17 +110,10 @@ fn after_purge_content(result: &Value) -> Result<Decision> {
     Err(invalid("missing content cleanup completion record"))
 }
 
-// Keep histories written by the earlier worker replayable.
-pub(super) fn is_final_account_stage(name: &str) -> bool {
-    matches!(name, "delete_account" | "delete_builderlab")
-}
-
 pub(super) fn rule(name: &str) -> Result<&'static Rule> {
     RULES
         .iter()
-        .find(|rule| {
-            rule.name == name || (rule.name == "delete_account" && is_final_account_stage(name))
-        })
+        .find(|rule| rule.name == name)
         .ok_or_else(|| invalid("unknown workflow stage"))
 }
 
@@ -140,7 +133,7 @@ pub(super) fn decision(stage: &EntityStage) -> Result<Decision> {
             }
         }
     }
-    if is_final_account_stage(&stage.stage) {
+    if stage.stage == "delete_account" {
         let target = stage.metadata_json["inputs"]["target"]
             .as_str()
             .ok_or_else(|| invalid("missing finalization target"))?;
@@ -227,9 +220,10 @@ impl Progress {
             let step = expected
                 .take()
                 .ok_or_else(|| invalid("stage exists after terminal outcome"))?;
-            if rule(&row.stage)?.name != step.name
+            let saved_rule = rule(&row.stage)?;
+            if saved_rule.name != step.name
                 || row.target_community_id != step.community
-                || rule(&row.stage)?.community_scope != row.target_community_id.is_some()
+                || saved_rule.community_scope != row.target_community_id.is_some()
                 || row.metadata_json["inputs"]
                     != inventory.inputs(&request.target, step.community)?
             {

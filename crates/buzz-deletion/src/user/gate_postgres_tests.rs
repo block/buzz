@@ -60,8 +60,8 @@ impl Fixture {
     fn options(&self) -> RunOptions {
         let origin = format!("http://{}", self.listener.local_addr().unwrap());
         let identity = IdentityGateConfig::new(
-            &format!("{origin}/api/goose/v1/identity/block-access"),
-            &format!("{origin}/api/goose/v1/identity/delete-account"),
+            &format!("{origin}/adapter/v1/identity/block-access"),
+            &format!("{origin}/adapter/v1/identity/delete-account"),
             HTTP_TIMEOUT,
         )
         .unwrap();
@@ -210,7 +210,7 @@ async fn confirmed_revocation_advances_to_drain_without_repeating_http() {
     let receipt = receipt(&f.subject());
     let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
         let revoke = f
-            .accept_post("/api/goose/v1/identity/block-access", &f.subject())
+            .accept_post("/adapter/v1/identity/block-access", &f.subject())
             .await;
         let saved = f.inspect().await;
         assert_eq!(
@@ -256,7 +256,7 @@ async fn lost_revocation_response_requires_inspection_after_restart() {
     let options = f.options();
     let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
         let stream = f
-            .accept_post("/api/goose/v1/identity/block-access", &f.subject())
+            .accept_post("/adapter/v1/identity/block-access", &f.subject())
             .await;
         // The server can have acted even though its response is lost.
         drop(stream);
@@ -321,7 +321,7 @@ async fn unconfirmed_revocation_stays_on_the_gate_without_saving_a_receipt() {
         }
         let (result, ()) = tokio::join!(f.run("worker-a", &options), async {
             let revoke = f
-                .accept_post("/api/goose/v1/identity/block-access", &f.subject())
+                .accept_post("/adapter/v1/identity/block-access", &f.subject())
                 .await;
             respond_with_status(revoke, status, &invalid).await;
         });
@@ -339,7 +339,7 @@ async fn unconfirmed_revocation_stays_on_the_gate_without_saving_a_receipt() {
     }
 }
 
-async fn at_final_stage(login_deleted: bool) -> Fixture {
+async fn at_final_stage() -> Fixture {
     use crate::user::transition::UserDeletionTransition;
     use buzz_db::entity_deletion::NextStage;
     let f = Fixture::new().await;
@@ -378,26 +378,6 @@ async fn at_final_stage(login_deleted: bool) -> Fixture {
     };
     assert_eq!(row.stage, "delete_account");
     assert_eq!(row.target_community_id, None);
-    if login_deleted {
-        sqlx::query(
-            "UPDATE entity_deletion_stage_history SET stage = 'delete_builderlab' WHERE id = $1",
-        )
-        .bind(row.id)
-        .execute(f.db.pool())
-        .await
-        .unwrap();
-        let mut login = f.subject();
-        login["auth0_deleted"] = json!(true);
-        f.store.start_stage(&lease, row.id).await.unwrap();
-        f.store
-            .save_stage_waiting(
-                &lease,
-                row.id,
-                json!({"reason":"login_deleted", "login_receipt":login}),
-            )
-            .await
-            .unwrap();
-    }
     assert!(f.store.release(&lease).await.unwrap());
     f
 }
@@ -413,7 +393,7 @@ async fn final_deletion_requires_one_matching_confirmation() {
         "unconfirmed",
         "success",
     ] {
-        let f = at_final_stage(false).await;
+        let f = at_final_stage().await;
         let mut options = f.options();
         assert_eq!(f.run("waiting", &options).await.unwrap(), 3);
         f.assert_no_more_http().await;
@@ -430,9 +410,10 @@ async fn final_deletion_requires_one_matching_confirmation() {
             .contains("endpoint changed"));
         other_provider.assert_no_more_http().await;
         options.identity = f.options().identity;
+        options.next_step = case == "success";
         let (result, ()) = tokio::join!(f.run("delete", &options), async {
             let stream = f
-                .accept_post("/api/goose/v1/identity/delete-account", &f.subject())
+                .accept_post("/adapter/v1/identity/delete-account", &f.subject())
                 .await;
             let mut reply = f.subject();
             reply["account_deleted"] = json!(true);
@@ -448,8 +429,13 @@ async fn final_deletion_requires_one_matching_confirmation() {
         });
         if case == "success" {
             assert_eq!(result.unwrap(), 0);
-            assert_eq!(f.inspect().await.request.status, "completed");
+            let saved = f.inspect().await;
+            assert!(saved
+                .stage_history
+                .iter()
+                .any(|row| row.stage == "wait_for_completion" && row.is_current));
             assert_eq!(f.run("again", &options).await.unwrap(), 0);
+            assert_eq!(f.inspect().await.request.status, "completed");
         } else {
             assert!(result.is_err());
             assert_ne!(f.inspect().await.request.status, "completed");
@@ -487,8 +473,8 @@ async fn swapped_deletion_routes_are_rejected_before_http() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn legacy_partial_deletion_stays_paused_and_completed_deletion_never_repeats() {
-    let unbound = at_final_stage(false).await;
+async fn final_deletion_requires_the_original_provider_endpoint() {
+    let unbound = at_final_stage().await;
     sqlx::query("UPDATE entity_deletion_stage_history SET metadata_json = metadata_json #- '{result,provider_endpoint}' WHERE request_id = $1 AND stage = 'gate_user'")
         .bind(unbound.id).execute(unbound.db.pool()).await.unwrap();
     let mut options = unbound.options();
@@ -500,37 +486,29 @@ async fn legacy_partial_deletion_stays_paused_and_completed_deletion_never_repea
         .to_string()
         .contains("inspect the original provider"));
     unbound.assert_no_more_http().await;
-    let f = at_final_stage(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unknown_saved_stage_stops_before_external_deletion() {
+    let f = at_final_stage().await;
     let mut options = f.options();
     options.cleanup_verified = true;
-    assert!(f.run("restart", &options).await.is_err());
-    options.identity = None;
-    assert!(f.run("unconfigured", &options).await.is_err());
-    // Reproduce the old worker's journal after *both* calls succeeded.
-    let current = f
-        .inspect()
+    sqlx::query(
+        "UPDATE entity_deletion_stage_history SET stage = 'unknown_stage'
+         WHERE request_id = $1 AND stage = 'delete_account'",
+    )
+    .bind(f.id)
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(f
+        .run("restart", &options)
         .await
-        .stage_history
-        .into_iter()
-        .find(|row| row.is_current)
-        .unwrap();
-    assert_eq!(current.stage, "delete_builderlab");
-    let lease = f
-        .store
-        .claim(f.id, "old-worker", crate::DEFAULT_LEASE_DURATION)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut account = f.subject();
-    account["account_deleted"] = json!(true);
-    let old_result = json!({"login_receipt":current.metadata_json["waiting"]["login_receipt"],"account_receipt":account});
-    f.store
-        .save_stage_success(&lease, current.id, old_result)
-        .await
-        .unwrap();
-    assert!(f.store.release(&lease).await.unwrap());
-    assert_eq!(f.run("resume-completed", &options).await.unwrap(), 0);
-    assert_eq!(f.inspect().await.request.status, "completed");
+        .unwrap_err()
+        .to_string()
+        .contains("unknown workflow stage"));
+    assert_ne!(f.inspect().await.request.status, "completed");
     f.assert_no_more_http().await;
 }
 

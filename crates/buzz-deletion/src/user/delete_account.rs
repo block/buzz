@@ -16,7 +16,7 @@ pub(super) async fn handle(
     ensure!(
         options.delete
             && !request.is_user_preview()
-            && super::workflow::is_final_account_stage(&row.stage)
+            && row.stage == "delete_account"
             && row.request_id == request.id
             && row.target_community_id.is_none()
             && row.metadata_json["inputs"]
@@ -80,7 +80,7 @@ pub(super) async fn handle(
             .await?;
         let receipt = identity.send(outbound).await?;
         ensure!(
-            matches_receipt(&receipt, request.id, &request.target, "account_deleted"),
+            matches_receipt(&receipt, request.id, &request.target),
             "account deletion unconfirmed; inspect the original account"
         );
         json!({"deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}})
@@ -99,14 +99,13 @@ pub(super) async fn handle(
 }
 
 pub(super) fn confirmed(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
-    receipt == &super::gate::skipped()
-        || matches_receipt(&receipt["deletion_receipt"], id, target, "account_deleted")
-        || (matches_receipt(&receipt["account_receipt"], id, target, "account_deleted")
-            && matches_receipt(&receipt["login_receipt"], id, target, "auth0_deleted"))
+    receipt == &super::gate::skipped() || matches_receipt(&receipt["deletion_receipt"], id, target)
 }
 
-fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str, flag: &str) -> bool {
-    receipt["request_id"] == json!(id) && receipt["pubkey"] == target && receipt[flag] == true
+fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
+    receipt["request_id"] == json!(id)
+        && receipt["pubkey"] == target
+        && receipt["account_deleted"] == true
 }
 
 #[cfg(test)]
@@ -114,10 +113,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn combined_receipt_cannot_complete_separate_deletions() {
+    fn saved_confirmation_requires_a_matching_deletion_receipt() {
         let id = uuid::Uuid::new_v4();
-        let combined =
-            json!({"request_id":id,"pubkey":"user","auth0_deleted":true,"account_deleted":true});
-        assert!(!confirmed(&combined, id, "user"));
+        let receipt = json!({"request_id":id,"pubkey":"user","account_deleted":true});
+        assert!(!confirmed(&receipt, id, "user"));
+        let result = json!({"deletion_receipt":receipt});
+        assert!(confirmed(&result, id, "user"));
+        assert!(!confirmed(&result, id, "other"));
+        assert!(!confirmed(&result, uuid::Uuid::new_v4(), "user"));
     }
 }

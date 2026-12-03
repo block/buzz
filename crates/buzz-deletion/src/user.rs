@@ -235,7 +235,7 @@ pub async fn run(command: Command) -> Result<i32> {
                     saved
                         .stage_history
                         .iter()
-                        .any(|row| workflow::is_final_account_stage(&row.stage)
+                        .any(|row| row.stage == "delete_account"
                             && (row.is_current || row.status == "completed")),
                     "verify cleanup after the request reaches delete_account"
                 );

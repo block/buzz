@@ -2,7 +2,9 @@
 
 **Never stop or restart a relay for user deletion, including rehearsals and production.**
 
-In delete mode the worker blocks the login, waits for media uploads to drain,
+**Phase 2 warning.** During cleanup, relays without write enforcement can still accept writes and uploads from the user and their agents, even after the provider revokes access. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side enforcement is planned for Phase 3.
+
+In delete mode with a configured provider, the worker blocks the login, waits for media uploads to drain,
 and runs the media and per-community cleanup stages. It then deletes the external
 login and account and checks outstanding community deletions. Read-only previews
 skip both identity stages. Global operator roles, listener registrations and
@@ -311,11 +313,10 @@ must match both and confirm that the login was blocked and access revoked.
 The final response must match the request ID and key and confirm account deletion.
 The operator's cleanup verification stays local to Buzz. If a call has an uncertain
 outcome, the worker saves an inspection marker and stops. Check the original
-account before taking further action. A partially completed deletion started
-by the older three-call worker also requires inspection. Earlier block receipts
-did not record which provider was called. Those requests stop before a new
-external deletion so the operator can reconcile the original provider and
-account. A saved, completed deletion continues to final review without another call.
+account before taking further action. If a saved stage is unrecognized or the block receipt cannot be tied to the
+configured provider, the worker stops before contacting the provider again.
+A saved `delete_account` result with a matching deletion receipt advances to
+final review without another call.
 
 Approval creates no stages. The first delete step saves the verified block receipt
 for `gate_user` and advances to `wait_for_draining`. The second step checks
@@ -459,13 +460,12 @@ checks for the uploader column at startup. Once every upload server is upgraded,
 allow older tickets with unknown uploaders to finish or expire before starting
 deletions. An active ticket with an unknown uploader holds the workflow at the drain.
 
-When the gate reports success, every upload by the user or their agents that
-can still write must already have a committed ticket visible to the drain.
-The real gate must coordinate closing admission with ticket creation on every
-serving replica. An upload that passed authentication just before the gate
-closed must either have a visible ticket or be refused before writing.
-Disconnecting sessions alone leaves a gap between authentication and ticket
-creation. The block receipt confirms the identity operation. Verify admission enforcement on the serving replicas when testing the deployment.
+In Phase 2 the block receipt confirms that the provider revoked access. The
+drain can see committed upload tickets. A relay without write enforcement can
+still admit a new upload after the drain checks. Phase 3 relay enforcement
+must coordinate admission with ticket creation on every serving replica so an
+upload admitted just before the block has a visible ticket or is refused
+before writing.
 
 The drain counts the user's own tickets and tickets from agents they currently
 own in the upload's community, matching media cleanup's ownership rule.

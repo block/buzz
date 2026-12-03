@@ -1,6 +1,8 @@
 # Preview, verify and run a user deletion
 
-**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Configure the identity endpoints for the test deployment and verify that the target and their agents lose write access. Keep the relay online throughout.
+**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Keep the relay online throughout. Configure the identity endpoints when testing with an external provider.
+
+**Phase 2 warning.** Even after the provider blocks login and revokes access, relays without write enforcement can still accept writes and uploads from the user and their agents during cleanup. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side write and upload blocking is planned for Phase 3.
 
 ## What changed in submit and run
 
@@ -204,7 +206,7 @@ jq '{status, execution, stages: [.stage_history[] | {stage, target_community_id,
 echo "Deletion exit code: $delete_rc"
 ```
 
-When `delete_account` reports `awaiting_verified_buzz_cleanup`, check the saved Buzz cleanup results for this request. Once verified, run `run_approved_deletion --cleanup-verified` and inspect again. The configured provider confirms deletion of the login and account in one response. With no provider configured, the worker records a skip and continues local deletion.
+When `delete_account` reports `awaiting_verified_buzz_cleanup`, check the saved Buzz cleanup results for this request. Once verified, run `run_approved_deletion --cleanup-verified` and inspect again. The configured provider confirms deletion of the login and account in one response. With no provider configured, the same `--cleanup-verified` step records a skip and continues local deletion.
 
 Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `wait_for_completion` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat `run_approved_deletion` and the **inspect** command for the same `DELETE_ID` and report path. For a stage limit or failure, inspect the current stage and retry time as in step 2. Keep the same deletion request and report when resuming. If its row file is incomplete or lost, keep any evidence you have, set `DELETE_REPORT` to a fresh filename and record the gap in the case. The new file covers subsequent work only.
 
