@@ -59,12 +59,7 @@ impl Fixture {
 
     fn options(&self) -> RunOptions {
         let origin = format!("http://{}", self.listener.local_addr().unwrap());
-        let identity = IdentityGateConfig::new(
-            &format!("{origin}/adapter/v1/identity/block-access"),
-            &format!("{origin}/adapter/v1/identity/delete-account"),
-            HTTP_TIMEOUT,
-        )
-        .unwrap();
+        let identity = IdentityGateConfig::new(&format!("{origin}/adapter"), HTTP_TIMEOUT).unwrap();
         RunOptions {
             db: Db::from_pool(self.db.pool().clone()),
             row_ids: None,
@@ -445,30 +440,32 @@ async fn final_deletion_requires_one_matching_confirmation() {
     }
 }
 
-#[tokio::test]
-async fn swapped_deletion_routes_are_rejected_before_http() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!(
-        "http://{}/custom-prefix/v1/identity",
-        listener.local_addr().unwrap()
-    );
-    assert!(IdentityGateConfig::new(
-        &format!("{base}/block-access"),
-        &format!("{base}/delete-account"),
-        HTTP_TIMEOUT,
-    )
-    .is_ok());
-    assert!(IdentityGateConfig::new(
-        &format!("{base}/delete-account"),
-        &format!("{base}/block-access"),
-        HTTP_TIMEOUT,
-    )
-    .is_err());
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
-            .await
-            .is_err()
-    );
+#[test]
+fn deletion_routes_keep_the_adapter_base_path() {
+    for (base, prefix) in [
+        ("https://identity.example.org", ""),
+        (
+            "https://identity.example.org/teams/adapter",
+            "/teams/adapter",
+        ),
+        (
+            "https://identity.example.org/teams/adapter/",
+            "/teams/adapter",
+        ),
+    ] {
+        let config = IdentityGateConfig::new(base, HTTP_TIMEOUT).unwrap();
+        let body = serde_json::json!({});
+        let block = config.prepare_block(&body).unwrap();
+        let delete = config.prepare_delete_account(&body).unwrap();
+        assert_eq!(
+            block.url().as_str(),
+            format!("https://identity.example.org{prefix}/v1/identity/block-access")
+        );
+        assert_eq!(
+            delete.url().as_str(),
+            format!("https://identity.example.org{prefix}/v1/identity/delete-account")
+        );
+    }
 }
 
 #[tokio::test]
@@ -520,12 +517,7 @@ fn cleartext_remote_endpoints_require_a_cluster_service_address() {
         ("identity.svc.cluster.local", false),
         ("identity.accounts.svc.cluster.local.example.org", false),
     ] {
-        let base = format!("http://{host}/v1/identity");
-        let config = IdentityGateConfig::new(
-            &format!("{base}/block-access"),
-            &format!("{base}/delete-account"),
-            HTTP_TIMEOUT,
-        );
+        let config = IdentityGateConfig::new(&format!("http://{host}"), HTTP_TIMEOUT);
         assert_eq!(config.is_ok(), valid, "{host}");
     }
 }

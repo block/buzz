@@ -294,12 +294,10 @@ INVENTORY_DIGEST=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.inventory_digest')
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete
 ```
 
-Configure both POST endpoints on the same origin and route prefix. Omit both for local-only deletion.
-
-| Setting | Required path suffix |
-| --- | --- |
-| `BUZZ_USER_DELETION_IDENTITY_BLOCK_URL` | `/v1/identity/block-access` |
-| `BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL` | `/v1/identity/delete-account` |
+Set `BUZZ_USER_DELETION_IDENTITY_BASE_URL` to the adapter base URL, for example
+`https://identity.example.org/adapter`. The worker appends `/v1/identity/block-access`
+and `/v1/identity/delete-account` to that base. For local-only deletion, omit all
+`BUZZ_USER_DELETION_IDENTITY_*` settings.
 
 The HTTP deadline defaults to 30 seconds. Set `BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS`
 to a value from 1 to 120 to override it. The worker uses its workload identity. In a

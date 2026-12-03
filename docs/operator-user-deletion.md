@@ -1,6 +1,6 @@
 # Preview, verify and run a user deletion
 
-**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Keep the relay online throughout. Configure the identity endpoints when testing with an external provider.
+**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Keep the relay online throughout. Configure the identity adapter base URL when testing with an external provider.
 
 **Phase 2 warning.** Even after the provider blocks login and revokes access, relays without write enforcement can still accept writes and uploads from the user and their agents during cleanup. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side write and upload blocking is planned for Phase 3.
 

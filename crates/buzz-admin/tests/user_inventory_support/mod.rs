@@ -10,15 +10,10 @@ async fn workflow_output(url: &str, args: &[&str]) -> Output {
 
 async fn workflow_output_with_identity(url: &str, args: &[&str], base: Option<&str>) -> Output {
     let mut command = Command::new(super::admin_binary());
-    for (name, route) in [
-        ("BLOCK", "block-access"),
-        ("DELETE_ACCOUNT", "delete-account"),
-    ] {
-        let key = format!("BUZZ_USER_DELETION_IDENTITY_{name}_URL");
-        command.env_remove(&key);
-        if let Some(base) = base {
-            command.env(key, format!("{base}/{route}"));
-        }
+    if let Some(base) = base {
+        command.env("BUZZ_USER_DELETION_IDENTITY_BASE_URL", base);
+    } else {
+        command.env_remove("BUZZ_USER_DELETION_IDENTITY_BASE_URL");
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
@@ -151,7 +146,7 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
     assert_eq!(workflow_cli(url, &["inspect", id], true).await, approved);
     let signer = nostr::Keys::generate().public_key().to_hex();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/v1/identity", listener.local_addr().unwrap());
+    let base = format!("http://{}", listener.local_addr().unwrap());
     let route = axum::Router::new().route("/v1/identity/block-access",
         axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
             axum::Json(serde_json::json!({"request_id":body["request_id"], "pubkey":body["pubkey"],

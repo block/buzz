@@ -275,25 +275,10 @@ Nostr-Federated-Identity: Bearer <compact-JWS-assertion>
 
 WebSocket connections send only `Nostr-Federated-Identity` on the upgrade request and then prove the key with NIP-42 AUTH. Blossom media routes carry a kind `24242` event in `Authorization`. See NIP-FI for both.
 
-## Security Considerations
-
-- Clients MUST send `session_token` only to the adapter's origin (the scheme, host, and port of `{adapter_base}`), and MUST NOT send it to a relay or any other origin. A leaked session token lets its holder request assertions for a key they control until the adapter binds the user to a key.
-- Clients MUST send agent grants only to the adapter's origin, under the same rule. Clients MUST NOT send a session token or agent grant through, or replay it to, a redirect target.
-- Clients and adapters MUST NOT log credentials: the `Authorization` and `Nostr-Authorization` header values on every adapter request, including `/v1/session`; the `handoff_secret` and `session_token` values in the code exchange request and response; `subject_token`, `owner_attestation`, and `access_token` in the agent grant exchange.
-
-## Privacy
-
-NIP-FI defines no public identity projection. Adapter responses are private login state by default. Clients MUST NOT publish `profile_projection` fields to a public Nostr profile unless the operator has explicitly opted into managed public profiles. Operators that want managed public profiles MUST make that an explicit policy choice and provide explicitly publishable `profile_projection` fields. Raw upstream claims, legal names, emails, issuer identifiers, subjects, and assertion contents MUST NOT be written to public Nostr events implicitly.
-
-## Out of scope
-
-- Discovery of which relays require enterprise identity and which adapter serves them.
-- The upstream identity protocol between the adapter and its identity provider.
-
 ## Optional operator account deletion
 
-A relay operator can configure two adapter endpoints for an approved account deletion.
-Both accept authenticated POST requests from the authorized operator workload.
+For an approved account deletion, a relay operator can configure the adapter base URL
+(`{adapter_base}`). Both routes accept authenticated POST requests from the authorized operator workload.
 Adapters MUST restrict these routes to that workload and validate the target in
 the configured identity domain. Clients and ordinary user sessions have no authority
 to invoke them. The operator configures authenticated transport separately.
@@ -305,11 +290,30 @@ It does not by itself guarantee deduplication.
 
 | Route | When called | Additional success fields |
 | --- | --- | --- |
-| `/v1/identity/block-access` | Before local cleanup. Block new access and revoke existing sessions and agent authorizations for the target. | `identity_blocked: true`, `identity_revoked: true`, and an RFC 3339 `revoked_at` |
-| `/v1/identity/delete-account` | After local cleanup is verified. Remove the target's upstream login and adapter account. | `account_deleted: true` once both are gone |
+| `POST {adapter_base}/v1/identity/block-access` | Before local cleanup. Block new access and revoke existing sessions and agent authorizations for the target. | `identity_blocked: true`, `identity_revoked: true`, and an RFC 3339 `revoked_at` |
+| `POST {adapter_base}/v1/identity/delete-account` | After local cleanup is verified. Remove the target's upstream login and adapter account. | `account_deleted: true` once both are gone |
 
-A block receipt confirms the adapter's actions. Communities that admit users
-without federated identity can still accept the key during cleanup or afterward.
+Before returning a block receipt, the adapter MUST stop issuing NIP-FI assertions
+for the user and for every agent grant the user authorized. It MUST disconnect
+the user's key and each affected agent key using the
+[NIP-FI issuer-to-relay Admin disconnect API](NIP-FI.md#admin-disconnect-api).
+
 A timeout, partial deletion, or response that fails to confirm the requested
 operation requires inspection before another attempt. A deployment without
 an identity provider can skip both operations and complete local cleanup.
+
+## Security Considerations
+
+- Clients MUST send `session_token` only to the adapter's origin (the scheme, host, and port of `{adapter_base}`), and MUST NOT send it to a relay or any other origin. A leaked session token lets its holder request assertions for a key they control until the adapter binds the user to a key.
+- Clients MUST send agent grants only to the adapter's origin, under the same rule. Clients MUST NOT send a session token or agent grant through, or replay it to, a redirect target.
+- Clients and adapters MUST NOT log credentials: the `Authorization` and `Nostr-Authorization` header values on every adapter request, including `/v1/session`; the `handoff_secret` and `session_token` values in the code exchange request and response; `subject_token`, `owner_attestation`, and `access_token` in the agent grant exchange.
+- A block receipt confirms the adapter revoked access. Communities that admit users without federated identity can still accept the user’s or an agent’s key during cleanup or afterward.
+
+## Privacy
+
+NIP-FI defines no public identity projection. Adapter responses are private login state by default. Clients MUST NOT publish `profile_projection` fields to a public Nostr profile unless the operator has explicitly opted into managed public profiles. Operators that want managed public profiles MUST make that an explicit policy choice and provide explicitly publishable `profile_projection` fields. Raw upstream claims, legal names, emails, issuer identifiers, subjects, and assertion contents MUST NOT be written to public Nostr events implicitly.
+
+## Out of scope
+
+- Discovery of which relays require enterprise identity and which adapter serves them.
+- The upstream identity protocol between the adapter and its identity provider.

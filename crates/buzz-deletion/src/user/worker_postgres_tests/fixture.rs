@@ -27,8 +27,7 @@ impl Fixture {
             db: Db::from_pool(self.pool.clone()),
             identity: Some(
                 crate::user::gate::IdentityGateConfig::new(
-                    &format!("{}/block-access", self.identity_base),
-                    &format!("{}/delete-account", self.identity_base),
+                    &self.identity_base,
                     Duration::from_secs(5),
                 )
                 .unwrap(),
@@ -215,7 +214,7 @@ pub(super) async fn approved_fixture(roles: &[&str]) -> Fixture {
         fail_listing,
         requests,
         deleted,
-        identity_base: format!("{endpoint}/v1/identity"),
+        identity_base: endpoint,
         storage,
         server,
     }

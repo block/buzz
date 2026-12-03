@@ -15,22 +15,15 @@ pub(in crate::user) struct IdentityGateConfig {
 }
 
 impl IdentityGateConfig {
-    pub(in crate::user) fn new(
-        block_url: &str,
-        account_url: &str,
-        timeout: Duration,
-    ) -> Result<Self> {
+    pub(in crate::user) fn new(base_url: &str, timeout: Duration) -> Result<Self> {
         ensure!(
             timeout >= Duration::from_secs(1) && timeout <= Duration::from_secs(120),
             "identity HTTP timeout must be between 1 and 120 seconds"
         );
-        let block_url = endpoint(block_url, "/v1/identity/block-access")?;
-        let account_url = endpoint(account_url, "/v1/identity/delete-account")?;
-        let directory = block_url.join(".")?;
-        ensure!(
-            account_url.join(".")? == directory,
-            "identity endpoints must use the same origin and route prefix"
-        );
+        let base = adapter_base(base_url)?;
+        let base = base.as_str().trim_end_matches('/');
+        let block_url = Url::parse(&format!("{base}/v1/identity/block-access"))?;
+        let account_url = Url::parse(&format!("{base}/v1/identity/delete-account"))?;
         let builder = buzz_core::http::client_builder()
             .no_proxy()
             .retry(reqwest::retry::never())
@@ -52,22 +45,20 @@ impl IdentityGateConfig {
                 Err(_) => anyhow::bail!("invalid identity gate configuration encoding"),
             }
         };
-        let block = read("BUZZ_USER_DELETION_IDENTITY_BLOCK_URL")?;
-        let account = read("BUZZ_USER_DELETION_IDENTITY_DELETE_ACCOUNT_URL")?;
-        let timeout = read("BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS")?;
-        if block.is_none() && account.is_none() && timeout.is_none() {
+        let Some(base) = read("BUZZ_USER_DELETION_IDENTITY_BASE_URL")? else {
+            // An incomplete provider configuration must not silently select local-only deletion.
+            ensure!(
+                !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"BUZZ_USER_DELETION_IDENTITY_")),
+                "set BUZZ_USER_DELETION_IDENTITY_BASE_URL or remove all deletion identity settings for local-only deletion"
+            );
             return Ok(None);
-        }
-        let timeout = timeout
+        };
+        let timeout = read("BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS")?
             .as_deref()
             .unwrap_or("30")
             .parse::<u64>()
             .map_err(|_| anyhow::anyhow!("invalid identity HTTP timeout"))?;
-        Ok(Some(Self::new(
-            &block.context("missing identity block URL")?,
-            &account.context("missing identity delete account URL")?,
-            Duration::from_secs(timeout),
-        )?))
+        Ok(Some(Self::new(&base, Duration::from_secs(timeout))?))
     }
 
     pub(in crate::user) fn provider_endpoint(&self) -> &str {
@@ -124,8 +115,9 @@ impl IdentityGateConfig {
     }
 }
 
-fn endpoint(value: &str, path: &str) -> Result<Url> {
-    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("invalid identity endpoint URL"))?;
+fn adapter_base(value: &str) -> Result<Url> {
+    let url =
+        Url::parse(value).map_err(|_| anyhow::anyhow!("invalid identity adapter base URL"))?;
     // The mesh intercepts a direct connection to the Kubernetes Service and
     // supplies mutual TLS. Numeric loopback also supports a local sidecar/test.
     let internal_http = url.scheme() == "http"
@@ -147,11 +139,7 @@ fn endpoint(value: &str, path: &str) -> Result<Url> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "identity endpoint requires HTTPS or HTTP to a cluster Service or numeric loopback address without credentials, query or fragment"
-    );
-    ensure!(
-        url.path().ends_with(path),
-        "identity endpoint requires route suffix {path}"
+        "identity adapter base URL requires HTTPS or HTTP to a cluster Service or numeric loopback address without credentials, query or fragment"
     );
     Ok(url)
 }
