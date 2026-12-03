@@ -1131,7 +1131,7 @@ mod postgres_tests {
         let run_id = state
             .db
             .create_workflow_run(
-                Scope::Home(community),
+                Scope::Community(community),
                 workflow_id,
                 None,
                 Some(&trigger_ctx_json),
@@ -1152,7 +1152,7 @@ mod postgres_tests {
         }
         let stored_workflow = state
             .db
-            .get_workflow(Scope::Home(community), workflow_id)
+            .get_workflow(Scope::Community(community), workflow_id)
             .await
             .expect("load stored workflow");
         let stored_definition: buzz_workflow::WorkflowDef =
@@ -1339,7 +1339,7 @@ mod postgres_tests {
         let def: buzz_workflow::WorkflowDef = serde_json::from_value(
             state
                 .db
-                .get_workflow(Scope::Home(community), workflow_id)
+                .get_workflow(Scope::Community(community), workflow_id)
                 .await
                 .expect("workflow")
                 .definition,
@@ -1366,7 +1366,7 @@ mod postgres_tests {
             let run_id = state
                 .db
                 .create_workflow_run(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     workflow_id,
                     None,
                     None,
@@ -1398,7 +1398,7 @@ mod postgres_tests {
             .expect("parse id");
             let stored = state
                 .db
-                .get_event_by_id_for_event_write(Scope::Home(community), id.as_bytes())
+                .get_event_by_id_for_event_write(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load event")
                 .expect("persisted DM");
@@ -1441,7 +1441,7 @@ mod postgres_tests {
             assert_eq!(
                 state
                     .db
-                    .query_events_for_event_write(Scope::Home(query.community_id), &query)
+                    .query_events_for_event_write(query.scope(), &query)
                     .await
                     .expect("notices")
                     .len(),
@@ -1588,7 +1588,7 @@ mod postgres_tests {
                     .to_vec();
                 state
                     .db
-                    .get_event_by_id_for_event_write(Scope::Home(community), &id_bytes)
+                    .get_event_by_id_for_event_write(Scope::Community(community), &id_bytes)
                     .await
                     .expect("query event")
                     .expect("event persisted")
@@ -1729,7 +1729,7 @@ mod postgres_tests {
             .to_vec();
         let stored = state
             .db
-            .get_event_by_id_for_event_write(Scope::Home(community), &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1757,7 +1757,7 @@ mod postgres_tests {
         // Thread metadata reflects a depth-1 reply parented on the root.
         let meta = state
             .db
-            .get_thread_metadata_by_event(Scope::Home(community), &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1845,7 +1845,10 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_thread_metadata_by_event(Scope::Home(community), parent_event.id.as_bytes())
+                .get_thread_metadata_by_event(
+                    Scope::Community(community),
+                    parent_event.id.as_bytes()
+                )
                 .await
                 .expect("query parent meta")
                 .is_none(),
@@ -1873,7 +1876,7 @@ mod postgres_tests {
             .to_vec();
         let meta = state
             .db
-            .get_thread_metadata_by_event(Scope::Home(community), &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1901,7 +1904,7 @@ mod postgres_tests {
         // reply→the immediate parent (matching the ingest resolver).
         let stored = state
             .db
-            .get_event_by_id_for_event_write(Scope::Home(community), &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1956,7 +1959,7 @@ mod postgres_tests {
             .to_vec();
         let root_only_meta = state
             .db
-            .get_thread_metadata_by_event(Scope::Home(community), &root_only_reply_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &root_only_reply_bytes)
             .await
             .expect("query root-only reply meta")
             .expect("root-only reply has thread metadata");
@@ -2454,7 +2457,7 @@ mod postgres_tests {
                 .to_vec();
             let stored = state
                 .db
-                .get_event_by_id_for_event_write(Scope::Home(community), &id_bytes)
+                .get_event_by_id_for_event_write(Scope::Community(community), &id_bytes)
                 .await
                 .expect("query event")
                 .expect("event persisted");
@@ -2576,7 +2579,7 @@ mod postgres_tests {
             state
                 .db
                 .update_workflow_run(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     run_id,
                     buzz_db::workflow::RunStatus::WaitingApproval,
                     1,
@@ -2598,7 +2601,7 @@ mod postgres_tests {
             .await;
             let resumed = state
                 .db
-                .get_workflow_run(Scope::Home(community), run_id)
+                .get_workflow_run(Scope::Community(community), run_id)
                 .await
                 .expect("load resumed run");
             let resumed_output = resumed

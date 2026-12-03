@@ -312,7 +312,7 @@ pub(crate) async fn create_channel_with_event(
 ) -> Result<ChannelCreate> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1100,7 +1100,7 @@ pub async fn lock_group_state_snapshot(
     // `Db::replace_addressable_event`, which stored these events before.
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        crate::Scope::Channel(community_id, channel_id),
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1789,7 +1789,7 @@ pub(crate) async fn apply_channel_metadata_event(
 ) -> Result<ChannelMetadataWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2393,7 +2393,7 @@ impl Db {
     {
         let (community_id, channel_id) = scope.channel_key()?;
         let mut tx = self
-            .begin_event_write_transaction(Scope::Channel(community_id, channel_id))
+            .begin_event_write_transaction(crate::WriteScope::Channel(community_id, channel_id))
             .await?;
         let mut locked =
             lock_channel_for_settings_write(&mut tx, channel_id, &ChannelUpdate::default()).await?;
@@ -3879,7 +3879,7 @@ mod postgres_tests {
             .expect("sign kind:0");
         assert!(
             Db::from_pool(pool.clone())
-                .replace_addressable_event(Scope::Home(community), &profile)
+                .replace_addressable_event(crate::Scope::Home(community), &profile)
                 .await
                 .expect("store kind:0")
                 .1

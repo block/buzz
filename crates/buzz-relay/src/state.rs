@@ -2144,7 +2144,7 @@ impl AppState {
                 pubkeys,
                 |pubkeys| async move {
                     Box::pin(self.db.get_active_membership_ids_bulk_read_at(
-                        Scope::Home(community_id),
+                        Scope::Community(community_id),
                         &pubkeys,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))

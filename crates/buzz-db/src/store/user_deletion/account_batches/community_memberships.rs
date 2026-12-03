@@ -53,7 +53,7 @@ impl UserDeletionStore {
         let mut tx = crate::CommunityTx::admit(
             raw,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
-            crate::Scope::Home(CommunityId::from_uuid(community)),
+            crate::WriteScope::Home(CommunityId::from_uuid(community)),
         )
         .await?;
         let keys = select(tx.conn(), options, op, None, true, summary).await?;

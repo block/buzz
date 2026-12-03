@@ -794,7 +794,7 @@ pub async fn execute_delete_with_marker(
 ) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;

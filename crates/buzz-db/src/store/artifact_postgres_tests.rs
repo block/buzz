@@ -118,7 +118,7 @@ impl Fixture {
     ) -> (Vec<buzz_core::StoredEvent>, i64) {
         self.db
             .query_artifacts(
-                Scope::Home(self.community),
+                Scope::Community(self.community),
                 key.public_key().as_bytes(),
                 &artifact::parse_query(&value).unwrap(),
                 count,
@@ -216,7 +216,7 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     assert!(f
         .db
         .soft_delete_event_and_update_thread(
-            Scope::Home(f.community),
+            Scope::Community(f.community),
             moved.id.as_bytes(),
             None,
             None
@@ -236,7 +236,7 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     assert!(f
         .db
         .soft_delete_event_and_update_thread(
-            Scope::Home(f.community),
+            Scope::Community(f.community),
             removal.event.id.as_bytes(),
             None,
             None
@@ -515,7 +515,7 @@ async fn root_anchor_and_tenant_boundaries() {
     let other = Fixture::new().await;
     assert!(!other
         .db
-        .artifact_accepted(Scope::Home(other.community), create.id.as_bytes())
+        .artifact_accepted(Scope::Community(other.community), create.id.as_bytes())
         .await
         .unwrap());
     let same_id = other.revision(d, "create", other.a, None, &other.owner, vec![]);
@@ -804,17 +804,27 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
     ));
 
     let (head, is_deletion) =
-        f.db.artifact_head(Scope::Home(f.community), reader.as_bytes(), ids[4], &[])
-            .await
-            .unwrap()
-            .unwrap();
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[4],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(head.event.id, deleted.id);
     assert!(is_deletion);
     let (head, is_deletion) =
-        f.db.artifact_head(Scope::Home(f.community), reader.as_bytes(), ids[0], &[])
-            .await
-            .unwrap()
-            .unwrap();
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[0],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(head.event.id, heads[0].id);
     assert!(!is_deletion);
     let (view, _) = f
@@ -847,7 +857,7 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
     assert!(f
         .db
         .artifact_head(
-            Scope::Home(f.community),
+            Scope::Community(f.community),
             f.peer.public_key().as_bytes(),
             private,
             &[]

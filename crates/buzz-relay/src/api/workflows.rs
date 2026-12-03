@@ -111,7 +111,7 @@ async fn authorize_workflow_read(
     let not_found = || api_error(StatusCode::NOT_FOUND, "workflow not found").into_response();
     let workflow = match state
         .db
-        .get_workflow(Scope::Home(tenant.community()), workflow_id)
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
         .await
     {
         Ok(workflow) => workflow,
@@ -217,7 +217,7 @@ async fn workflow_runs_inner(
     let mut rows = state
         .db
         .list_workflow_runs_page(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             workflow_id,
             query.before,
             query.before_id,
@@ -270,7 +270,7 @@ async fn run_approvals_inner(
 
     let run = state
         .db
-        .get_workflow_run(Scope::Home(tenant.community()), run_id)
+        .get_workflow_run(Scope::Community(tenant.community()), run_id)
         .await
         .map_err(|error| match error {
             buzz_db::error::DbError::NotFound(_) => {
@@ -285,7 +285,7 @@ async fn run_approvals_inner(
 
     let approvals = state
         .db
-        .get_run_approvals(Scope::Home(tenant.community()), workflow_id, run_id)
+        .get_run_approvals(Scope::Community(tenant.community()), workflow_id, run_id)
         .await
         .map_err(|error| internal_error(&format!("list run approvals: {error}")).into_response())?;
     Ok(Json(serde_json::json!({

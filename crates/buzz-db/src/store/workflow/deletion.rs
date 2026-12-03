@@ -27,10 +27,9 @@ impl Db {
     /// Reports committed changes independently of the optional workflow channel.
     /// No tombstone is retained: clients may intentionally publish backdated definitions.
     ///
-    /// Scope: any community scope (lookup by owner and `d` tag; the workflow's
-    /// channel is not known yet). The caller passes [`Scope::Home`]. A
-    /// cross-scope write: it deletes the workflow and its runs, approvals and
-    /// scheduled fires in whatever channel the workflow is.
+    /// Scope: [`Scope::Community`]. It looks the workflow up by owner and `d`
+    /// tag, so its channel is not known yet, and deletes the workflow and its
+    /// runs, approvals and scheduled fires in whatever channel the workflow is.
     #[datastore_span(name = "delete_workflow_by_coordinate", system = "postgresql")]
     pub async fn delete_workflow_by_coordinate(
         &self,
@@ -39,7 +38,10 @@ impl Db {
         d_tag: &str,
         deletion_created_at_secs: i64,
     ) -> Result<WorkflowDeletionOutcome> {
-        let mut tx = self.begin_event_write_transaction(scope).await?;
+        let community = scope.whole_community_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let outcome =
             delete_workflow_in_transaction(&mut tx, owner_pubkey, d_tag, deletion_created_at_secs)
                 .await?;
@@ -54,10 +56,10 @@ impl Db {
     /// Concurrent identical requests cannot split those two outcomes across commits.
     /// Authorization of the coordinate is the caller's responsibility.
     ///
-    /// Scope: any community scope. The deletion request is a channel-less
-    /// event and the workflow's channel is not known yet, so the caller
-    /// passes [`Scope::Home`]. A cross-scope write: it deletes the workflow in
-    /// whatever channel it is, and writes one mention row per p-tagged user
+    /// Scope: [`Scope::Community`]. The workflow's channel is not known yet,
+    /// and it deletes the workflow in whatever channel it is. A cross-scope
+    /// write: it also stores the deletion request, a channel-less event
+    /// ([`Scope::Home`]), and writes one mention row per p-tagged user
     /// ([`Scope::User`]).
     pub async fn insert_workflow_deletion(
         &self,
@@ -66,7 +68,10 @@ impl Db {
         owner_pubkey: &[u8],
         d_tag: &str,
     ) -> Result<(StoredEvent, bool, Option<Uuid>)> {
-        let mut tx = self.begin_event_write_transaction(scope).await?;
+        let community = scope.whole_community_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let (stored, inserted) =
             crate::event::insert_event_in_transaction(&mut tx, event, None).await?;
         if inserted {

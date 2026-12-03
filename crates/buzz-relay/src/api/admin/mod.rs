@@ -8183,7 +8183,7 @@ mod postgres_tests {
         // 3. Workflow disabled.
         let wf = state
             .db
-            .get_workflow(Scope::Home(cid), workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get_workflow");
         assert!(
@@ -9973,7 +9973,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10019,7 +10019,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10252,7 +10252,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10473,7 +10473,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10499,7 +10499,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after effects")
                 .enabled,
@@ -10585,7 +10585,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10731,7 +10731,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after fault")
                 .enabled,
@@ -10790,7 +10790,7 @@ mod postgres_tests {
 
         let wf_after = state
             .db
-            .get_workflow(Scope::Home(cid), workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get workflow after recovery");
         assert!(
@@ -11105,7 +11105,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11175,7 +11175,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11418,7 +11418,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(Scope::Home(cid), workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,

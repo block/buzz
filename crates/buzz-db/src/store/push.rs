@@ -209,7 +209,7 @@ pub async fn accept_lease_event(
     let author = event.pubkey.as_bytes();
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        crate::Scope::Home(community),
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1488,8 +1488,8 @@ impl Db {
 
     /// Complete matcher jobs from one claimed batch while the fence holds.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope write: the jobs are found by
-    /// event id, and the batch's events can be in any channel.
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "complete_push_match_batch", system = "postgresql")]
     pub async fn complete_push_match_batch(
         &self,
@@ -1497,14 +1497,14 @@ impl Db {
         claim_id: uuid::Uuid,
         event_ids: &[Vec<u8>],
     ) -> Result<u64> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::complete_match_batch(&self.pool, community, claim_id, event_ids).await
     }
 
     /// Release fenced matcher claims from one batch for retry.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope write: the jobs are found by
-    /// event id, and the batch's events can be in any channel.
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "retry_push_match_batch", system = "postgresql")]
     pub async fn retry_push_match_batch(
         &self,
@@ -1513,7 +1513,7 @@ impl Db {
         event_ids: &[Vec<u8>],
         next: DateTime<Utc>,
     ) -> Result<u64> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::retry_match_batch(&self.pool, community, claim_id, event_ids, next).await
     }
 
@@ -1580,10 +1580,10 @@ impl Db {
 
     /// Exclusively claim due wake jobs for one community.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope read and write: it claims due
-    /// wakes for every author in the community and joins each author's lease
-    /// row ([`Scope::User`]). It also joins each wake's source event, which
-    /// can be in any channel, and returns its channel.
+    /// Scope: [`Scope::Community`]. It joins each wake's source event, which
+    /// can be in any channel, and returns its channel. A cross-scope read and
+    /// write: it claims due wakes for every author in the community and joins
+    /// each author's lease row ([`Scope::User`]).
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
@@ -1591,15 +1591,15 @@ impl Db {
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<crate::push::ClaimedWake>> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::claim_due_wakes(&self.pool, community, limit, lease_until).await
     }
 
     /// Revalidate a wake's claim, source event, and current lease before send.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope read: it rereads the wake's
-    /// source event, which can be in any channel, and the wake author's
-    /// current lease row ([`Scope::User`]).
+    /// Scope: [`Scope::Community`]. It rereads the wake's source event, which
+    /// can be in any channel. A cross-scope read: it also reads the wake
+    /// author's current lease row ([`Scope::User`]).
     #[datastore_span(name = "revalidate_push_wake", system = "postgresql")]
     pub async fn revalidate_push_wake(
         &self,
@@ -1607,7 +1607,7 @@ impl Db {
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<crate::push::RevalidateWakeOutcome> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::revalidate_wake_for_send(&self.pool, community, id, claim_id).await
     }
 

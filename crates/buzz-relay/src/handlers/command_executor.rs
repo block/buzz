@@ -172,7 +172,10 @@ async fn persist_command_event_traced(
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(Scope::channel_or_home(tenant.community(), channel_id))
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel_id,
+        ))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -1061,7 +1064,7 @@ async fn handle_workflow_def(
 
     let existing_workflow = match state
         .db
-        .get_workflow(Scope::Home(tenant.community()), workflow_id)
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
         .await
     {
         Ok(workflow) => {
@@ -1207,7 +1210,7 @@ async fn handle_workflow_trigger(
     let community_id = tenant.community();
     let workflow = state
         .db
-        .get_workflow(Scope::Home(community_id), workflow_id)
+        .get_workflow(Scope::Community(community_id), workflow_id)
         .await
         .map_err(|_| IngestError::Rejected(WORKFLOW_NOT_FOUND.into()))?;
 
@@ -1311,7 +1314,7 @@ async fn handle_workflow_trigger(
                 tracing::error!("workflow_trigger: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        Scope::Home(community_id),
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         0,
@@ -1410,7 +1413,7 @@ async fn handle_approval_grant(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(Scope::Home(tenant.community()), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1452,7 +1455,7 @@ async fn handle_approval_grant(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Granted,
             Some(&self_bytes),
@@ -1521,7 +1524,7 @@ async fn handle_approval_deny(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(Scope::Home(tenant.community()), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1563,7 +1566,7 @@ async fn handle_approval_deny(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Denied,
             Some(&self_bytes),
@@ -1590,7 +1593,7 @@ async fn handle_approval_deny(
     let db = state.db.clone();
 
     tokio::spawn(async move {
-        let run = match db.get_workflow_run(Scope::Home(community_id), run_id).await {
+        let run = match db.get_workflow_run(Scope::Community(community_id), run_id).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("approval_deny: failed to fetch run {run_id}: {e}");
@@ -1609,7 +1612,7 @@ async fn handle_approval_deny(
         let cancel_msg = format!("workflow cancelled: approval denied by {pubkey_hex}");
         if let Err(e) = db
             .update_workflow_run(
-                Scope::Home(community_id),
+                Scope::Community(community_id),
                 run_id,
                 RunStatus::Cancelled,
                 run.current_step,
@@ -1648,7 +1651,7 @@ pub(crate) async fn resume_workflow_after_approval(
     workflow_id: Uuid,
     resume_index: usize,
 ) {
-    let run = match db.get_workflow_run(Scope::Home(community_id), run_id).await {
+    let run = match db.get_workflow_run(Scope::Community(community_id), run_id).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch run {run_id}: {e}");
@@ -1666,7 +1669,7 @@ pub(crate) async fn resume_workflow_after_approval(
     }
 
     let workflow = match db
-        .get_workflow(Scope::Home(community_id), workflow_id)
+        .get_workflow(Scope::Community(community_id), workflow_id)
         .await
     {
         Ok(w) => w,
@@ -1940,7 +1943,7 @@ mod postgres_tests {
         let keys = Keys::generate();
         let now = Timestamp::now().as_secs();
         let scope_of = |result: PersistResult| match result {
-            PersistResult::Inserted(tx) => tx.scope().clone(),
+            PersistResult::Inserted(tx) => buzz_db::Scope::from(tx.scope()),
             PersistResult::Duplicate => panic!("command must insert"),
         };
 
@@ -2098,7 +2101,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(Scope::Home(tenant.community()))
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(

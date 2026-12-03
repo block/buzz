@@ -474,7 +474,7 @@ async fn production_known_target_statements_prune_to_one_month() {
         );
         let mut tx = crate::begin_community_event_write_transaction(
             &db.pool,
-            crate::Scope::Home(community),
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -542,7 +542,7 @@ async fn production_known_target_deletion_locks_one_partition() {
     for round in 0..10 {
         let mut tx = crate::begin_community_event_write_transaction(
             &db.pool,
-            crate::Scope::Home(community),
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

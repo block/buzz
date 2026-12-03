@@ -21,7 +21,7 @@ async fn count_kind(
     state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![kind]),
                 channel_id: Some(channel_id),
@@ -340,7 +340,7 @@ async fn join_role_edit_is_applied_and_announced() {
     let notices = state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![40099]),
                 channel_id: Some(channel_id),
@@ -440,7 +440,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     let notices = state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![40099]),
                 channel_id: Some(channel_id),
