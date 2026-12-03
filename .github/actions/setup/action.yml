@@ -1,0 +1,54 @@
+name: Setup pinned tools
+description: Activate Hermit with a package cache; optionally install pnpm dependencies.
+inputs:
+  pnpm:
+    description: Install the pnpm workspace with a frozen lockfile and a cached store
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # Only pushes save caches; pull requests restore them. Per-PR copies would
+    # evict main's caches.
+    - name: Cache Hermit packages
+      if: github.event_name == 'push'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
+        # Contents depend on which tools the job provisions, so a job never
+        # saves an incomplete cache for another.
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('bin/.*.pkg') }}
+    - name: Restore Hermit packages
+      if: github.event_name != 'push'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('bin/.*.pkg') }}
+        restore-keys: hermit-${{ runner.os }}-${{ runner.arch }}-
+    - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+    - name: Fetch Node and pnpm
+      if: inputs.pnpm == 'true'
+      shell: bash
+      run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/pnpm --version'
+    - name: Resolve pnpm store
+      if: inputs.pnpm == 'true'
+      id: pnpm
+      shell: bash
+      run: echo "path=$(./bin/pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - name: Cache pnpm store
+      if: inputs.pnpm == 'true' && github.event_name == 'push'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm.outputs.path }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'bin/.pnpm-*.pkg') }}
+        restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore pnpm store
+      if: inputs.pnpm == 'true' && github.event_name != 'push'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm.outputs.path }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'bin/.pnpm-*.pkg') }}
+        restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
+    - name: Install locked dependencies
+      if: inputs.pnpm == 'true'
+      shell: bash
+      run: ./bin/pnpm install --frozen-lockfile

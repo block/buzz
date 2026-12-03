@@ -74,6 +74,7 @@ jobs:
               - 'deny.toml'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-*.yml'
+              - '.github/actions/**'
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
               - 'scripts/run-tests.sh'
@@ -103,6 +104,7 @@ jobs:
             web:
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
+              - '.github/actions/**'
               - 'scripts/ci-apt-retry.sh'
               - 'Justfile'
               - 'web/**'

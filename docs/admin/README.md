@@ -276,7 +276,7 @@ Choose the mode that fits your deployment:
   `BUZZ_ADMIN_AUTH=nip98` and add the operator pubkey(s) — never split these
   across separate rollouts, as a mode-flip without operators configured leaves
   no-one able to authenticate.
-- **Network-layer mode (e.g. Block's `bb-public` behind WARP+Okta):** set
+- **Network-layer mode (e.g. a relay behind an authenticating proxy or VPN):** set
   `BUZZ_ADMIN_AUTH=disabled` in your deploy config, then roll the new version.
 
 **Upgrading from a token-mode release:** token authentication was removed.

@@ -54,13 +54,14 @@ Yes, it's another AI-adjacent developer tool. We're sorry. The difference is wha
 
 ## Where to find things
 
-Buzz's open-source code lives in two repositories. The desktop app has its own; the relay and the mobile client are here.
+Buzz's open-source code is split across the repositories below. The relay, NIP specifications, shared Rust crates, the `buzz` CLI and the agent harness are here.
 
 | Component | Home |
 |---|---|
-| Desktop app | [block/buzz-app](https://github.com/block/buzz-app) |
+| Relay, shared crates, `buzz` CLI, agent harness | This repo ([block/buzz](https://github.com/block/buzz)); the relay is in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Desktop and web app | [block/buzz-app](https://github.com/block/buzz-app) |
 | Mobile client (iOS + Android) | This repo, in [`mobile/`](mobile/) |
-| Relay | This repo, in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Public plugin directory | [block/buzz-plugins](https://github.com/block/buzz-plugins) |
 
 ---
 

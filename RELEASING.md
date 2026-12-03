@@ -264,19 +264,6 @@ Buildkite pipeline accepts only an exact candidate tag.
 
 ---
 
-## Internal Releases
-
-For mobile, trigger the private
-[Release Mobile pipeline](https://buildkite.com/runway/buzz-mobile-releases) with
-an exact RC tag for the platform build being cut. For desktop, start
-[Release Desktop](https://buildkite.com/runway/sprout-releases) and enter the
-exact public source tag as `desktop_ref=desktop-v<version>`; a generic
-`v<version>` tag is intentionally rejected. See the
-[buzz-releases README](https://github.com/squareup/buzz-releases#cutting-a-release)
-for the rest of the private pipeline contract.
-
----
-
 ## What Gets Published
 
 Desktop publishes two GitHub releases:
