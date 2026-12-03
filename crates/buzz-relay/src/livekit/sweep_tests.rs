@@ -412,6 +412,36 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
+    // A failed re-read defers the seat: the pass fails, nothing is removed.
+    for (room, listing, case) in [
+        (&main_name, unjoined.clone(), "main re-read fails"),
+        (
+            &side_name,
+            vec![lapsed.clone(), agent_side.clone()],
+            "side re-read fails",
+        ),
+    ] {
+        *mock.rooms.lock().unwrap() = baseline.clone();
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(room.clone(), listing);
+        mock.fail_lists.lock().unwrap().insert(room.clone());
+        mock.control.trace_steps.lock().unwrap().clear();
+        assert!(mock.control.sweep(&state).await.is_err(), "{case}");
+        mock.fail_lists.lock().unwrap().clear();
+        assert_eq!(removals(&mock), vec![], "{case}");
+        let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+        assert!(
+            steps.iter().any(|s| matches!(
+                &s.action,
+                buzz_conformance::livekit::HuddleAction::Unavailable { identity, .. }
+                    if identity == &owner_side.identity
+            )),
+            "{case}: seat not deferred"
+        );
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    }
 
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
