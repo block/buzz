@@ -17,9 +17,33 @@ const CARRY_AFTER_CLOSE: &str = "buzz_db_activity_carry_unread_after_close_total
 struct Operands {
     /// The thread root, empty for a channel timeline.
     root: Vec<u8>,
-    /// The message a `mark_through`, `mark_read` or message `mark_unread`
-    /// names.
-    anchor: Option<[u8; 32]>,
+    /// What the intent changes.
+    op: Op,
+}
+
+/// An intent's change, with the message it names, if it names one.
+enum Op {
+    At(At),
+    Unread,
+    Carry,
+    State(ReadState),
+}
+
+/// An intent that names a message: what it does, and the message's id.
+struct At {
+    what: AtMessage,
+    id: [u8; 32],
+}
+
+/// What an intent that names a message does with it.
+#[derive(Clone, Copy)]
+enum AtMessage {
+    /// `mark_through`.
+    Through,
+    /// `mark_read`.
+    Read,
+    /// `mark_unread` with a `message_id`.
+    UnreadFrom,
 }
 
 fn operands(intent: &ReadIntent) -> Option<Operands> {
@@ -27,20 +51,26 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
         Some(root) => parse_event_id(root)?.to_vec(),
         None => Vec::new(),
     };
-    let anchor = match intent {
-        ReadIntent::MarkThrough { message_id, .. }
-        | ReadIntent::MarkRead { message_id, .. }
-        | ReadIntent::MarkUnread {
+    let at = |what, id: &str| {
+        Some(Op::At(At {
+            what,
+            id: parse_event_id(id)?,
+        }))
+    };
+    let op = match intent {
+        ReadIntent::MarkThrough { message_id, .. } => at(AtMessage::Through, message_id)?,
+        ReadIntent::MarkRead { message_id, .. } => at(AtMessage::Read, message_id)?,
+        ReadIntent::MarkUnread {
             message_id: Some(message_id),
             ..
-        } => Some(parse_event_id(message_id)?),
+        } => at(AtMessage::UnreadFrom, message_id)?,
         ReadIntent::MarkUnread {
             message_id: None, ..
-        }
-        | ReadIntent::CarryUnread { .. }
-        | ReadIntent::SetState { .. } => None,
+        } => Op::Unread,
+        ReadIntent::CarryUnread { .. } => Op::Carry,
+        ReadIntent::SetState { state, .. } => Op::State(*state),
     };
-    Some(Operands { root, anchor })
+    Some(Operands { root, op })
 }
 
 pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
@@ -160,13 +190,49 @@ async fn message(
     .transpose()
 }
 
+/// Whose write this is, and what `lock_account` read for it.
+#[derive(Clone, Copy)]
+struct Account<'a> {
+    community: CommunityId,
+    actor: &'a [u8],
+    /// The value of their change counter this write takes.
+    seq: i64,
+    /// Whether their NIP-RS carryover is still open.
+    carry_open: bool,
+}
+
+/// What an intent changes: a channel's timeline, or one thread of it (`root`
+/// is empty for the timeline).
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    channel: Uuid,
+    root: &'a [u8],
+}
+
+impl Context<'_> {
+    /// Whether the message is one of the context's own: a channel's
+    /// top-level message or broadcast reply, or a thread's root or reply.
+    fn holds(&self, msg: &Message) -> bool {
+        let root = self.root;
+        if root.is_empty() {
+            let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
+            return !is_reply || msg.broadcast;
+        }
+        msg.id == root || msg.root.as_deref() == Some(root)
+    }
+}
+
+/// Whether the person may change the context: a channel they can access, and
+/// for a thread, a root of that channel.
 async fn valid_target(
     conn: &mut PgConnection,
-    community: CommunityId,
-    actor: &[u8],
-    channel: Uuid,
-    root: &[u8],
+    account: Account<'_>,
+    context: Context<'_>,
 ) -> Result<bool> {
+    let Account {
+        community, actor, ..
+    } = account;
+    let Context { channel, root } = context;
     if !access(conn, community, actor, channel).await? {
         return Ok(false);
     }
@@ -200,11 +266,8 @@ enum Change<'a> {
 /// equal arrival keeps the existing anchor.
 async fn write(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-    root: &[u8],
-    seq: i64,
+    account: Account<'_>,
+    context: Context<'_>,
     change: Change<'_>,
 ) -> Result<()> {
     let (through, unread, state) = match change {
@@ -227,15 +290,15 @@ async fn write(
             state=COALESCE($8, f.state),
             seq=EXCLUDED.seq",
     )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .bind(target.channel_id)
-    .bind(root)
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
     .bind(through.map(|msg| msg.received_at))
     .bind(through.map(|msg| msg.id.as_slice()))
     .bind(unread)
     .bind(state)
-    .bind(seq)
+    .bind(account.seq)
     .execute(tx.conn())
     .await?;
     Ok(())
@@ -249,11 +312,8 @@ async fn write(
 /// on their own from that message on are unread again.
 async fn before(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-    root: &[u8],
-    seq: i64,
+    account: Account<'_>,
+    context: Context<'_>,
     msg: &Message,
 ) -> Result<()> {
     let position = msg.received_at - chrono::Duration::microseconds(1);
@@ -269,12 +329,12 @@ async fn before(
                 THEN $5 ELSE f.through_timestamp END,
             marked_unread=true, seq=EXCLUDED.seq",
     )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .bind(target.channel_id)
-    .bind(root)
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
     .bind(position)
-    .bind(seq)
+    .bind(account.seq)
     .execute(tx.conn())
     .await?;
     // The mentions of the messages `anchor` accepts for this context: a
@@ -293,29 +353,24 @@ async fn before(
                         AND tm.depth=1 AND tm.broadcast)
                 ELSE m.root_id=$5 OR m.event_id=$5 END",
     )
-    .bind(community.as_uuid())
-    .bind(hex::encode(actor))
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
     .bind(msg.received_at)
-    .bind(target.channel_id)
-    .bind(root)
+    .bind(context.channel)
+    .bind(context.root)
     .execute(tx.conn())
     .await?;
     Ok(())
 }
 
 /// Read one mention of the person on its own. Whether anything changed.
-async fn read_mention(
-    tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    msg: &Message,
-) -> Result<bool> {
+async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE event_mentions SET read_at=now()
          WHERE community_id=$1 AND pubkey_hex=$2 AND event_id=$3 AND read_at IS NULL",
     )
-    .bind(community.as_uuid())
-    .bind(hex::encode(actor))
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
     .bind(msg.id.as_slice())
     .execute(tx.conn())
     .await?
@@ -328,10 +383,8 @@ async fn read_mention(
 /// list's and `since`'s removed threads.
 async fn thread_listed(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-    root: &[u8],
+    account: Account<'_>,
+    context: Context<'_>,
 ) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM personal_read_frontiers f
@@ -339,53 +392,36 @@ async fn thread_listed(
                AND (f.state<>'default' OR f.marked_unread
                     OR COALESCE(f.engaged_at >= now() - make_interval(secs => $5), false)))",
     )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .bind(target.channel_id)
-    .bind(root)
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
     .bind(crate::store::activity::HORIZON_SECONDS as f64)
     .fetch_one(tx.conn())
     .await?)
 }
 
-/// An eligible message of the target's context: a channel's timeline
-/// message, or a thread's root or reply.
+/// An eligible message of the context: a channel's timeline message, or a
+/// thread's root or reply.
 async fn anchor(
     conn: &mut PgConnection,
     community: CommunityId,
-    target: &ReadTarget,
-    root: &[u8],
+    context: Context<'_>,
     id: &[u8],
 ) -> Result<Option<Message>> {
-    let Some(msg) = message(
-        conn,
-        community,
-        target.channel_id,
-        id,
-        Some(&ELIGIBLE_KINDS),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
-    if (root.is_empty() && is_reply && !msg.broadcast)
-        || (!root.is_empty() && msg.id != root && msg.root.as_deref() != Some(root))
-    {
-        return Ok(None);
-    }
-    Ok(Some(msg))
+    let msg = message(conn, community, context.channel, id, Some(&ELIGIBLE_KINDS)).await?;
+    Ok(msg.filter(|msg| context.holds(msg)))
 }
 
 /// Close the carryover on the person's first mark or unread. A `set_state` of
 /// any kind leaves it open.
-async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8]) -> Result<()> {
+async fn close_carry(tx: &mut CommunityTx, account: Account<'_>) -> Result<()> {
     sqlx::query(
         "UPDATE personal_read_accounts SET carry_closed_at=now()
          WHERE community_id=$1 AND actor=$2 AND carry_closed_at IS NULL",
     )
-    .bind(community.as_uuid())
-    .bind(actor)
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
     .execute(tx.conn())
     .await?;
     Ok(())
@@ -393,87 +429,94 @@ async fn close_carry(tx: &mut CommunityTx, community: CommunityId, actor: &[u8])
 
 async fn apply(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    seq: i64,
+    account: Account<'_>,
     intent: &ReadIntent,
     operands: &Operands,
-    carry_open: bool,
 ) -> Result<IntentOutcome> {
-    let outcome = apply_one(tx, community, actor, seq, intent, operands, carry_open).await?;
+    let outcome = apply_one(tx, account, intent, operands).await?;
     // A state change leaves it open: moving mutes over is the client's other
     // one-time startup step, and a later carry cannot undo a mute (a muted
     // scope never shows unread).
-    if carry_open
+    let closes_carry = account.carry_open
         && outcome == IntentOutcome::Applied
         && !matches!(
             intent,
             ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
-        )
-    {
-        close_carry(tx, community, actor).await?;
+        );
+    if closes_carry {
+        close_carry(tx, account).await?;
     }
     Ok(outcome)
 }
 
+/// Reads one mention on its own. A thread the person's list does not show
+/// stamps the conversation instead, which is always listed, so `since`
+/// reports the change and never a thread it did not list as removed.
+async fn mark_read(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    msg: &Message,
+) -> Result<IntentOutcome> {
+    if !read_mention(tx, account, msg).await? {
+        return Ok(IntentOutcome::Applied);
+    }
+    let stamped = if context.root.is_empty() || thread_listed(tx, account, context).await? {
+        context
+    } else {
+        Context {
+            channel: context.channel,
+            root: &[],
+        }
+    };
+    write(tx, account, stamped, Change::Touch).await?;
+    Ok(IntentOutcome::Applied)
+}
+
 async fn apply_one(
     tx: &mut CommunityTx,
-    community: CommunityId,
-    actor: &[u8],
-    seq: i64,
+    account: Account<'_>,
     intent: &ReadIntent,
     operands: &Operands,
-    carry_open: bool,
 ) -> Result<IntentOutcome> {
-    let target = intent.target();
-    let root = &operands.root;
-    if !valid_target(tx.conn(), community, actor, target.channel_id, root).await? {
+    let context = Context {
+        channel: intent.target().channel_id,
+        root: &operands.root,
+    };
+    if !valid_target(tx.conn(), account, context).await? {
         return Ok(IntentOutcome::Blocked);
     }
-    let msg = match &operands.anchor {
-        Some(id) => match anchor(tx.conn(), community, target, root, id).await? {
-            Some(msg) => Some(msg),
-            None => return Ok(IntentOutcome::Blocked),
-        },
-        None => None,
-    };
-    let change = match (intent, msg.as_ref()) {
-        (ReadIntent::MarkThrough { .. }, Some(msg)) => Change::Through(msg),
-        (ReadIntent::MarkUnread { .. }, Some(msg)) => {
-            before(tx, community, actor, target, root, seq, msg).await?;
+    let change = match &operands.op {
+        Op::At(at) => return at_message(tx, account, context, at).await,
+        Op::Unread => Change::Unread,
+        Op::Carry if !account.carry_open => {
+            // Still applied, so the client stops retrying it.
+            metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
             return Ok(IntentOutcome::Applied);
         }
-        (ReadIntent::MarkUnread { .. }, None) => Change::Unread,
-        (ReadIntent::CarryUnread { .. }, None) => {
-            if !carry_open {
-                // Still applied, so the client stops retrying it.
-                metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
-                return Ok(IntentOutcome::Applied);
-            }
-            Change::Unread
-        }
-        (ReadIntent::MarkRead { .. }, Some(msg)) => {
-            if !read_mention(tx, community, actor, msg).await? {
-                return Ok(IntentOutcome::Applied);
-            }
-            if !root.is_empty() && !thread_listed(tx, community, actor, target, root).await? {
-                // A thread the person's list does not show: stamp the
-                // conversation instead, which is always listed, so `since`
-                // reports the change and never a thread it did not list as
-                // removed.
-                let channel = ReadTarget {
-                    channel_id: target.channel_id,
-                    root_id: None,
-                };
-                write(tx, community, actor, &channel, &[], seq, Change::Touch).await?;
-                return Ok(IntentOutcome::Applied);
-            }
-            Change::Touch
-        }
-        (ReadIntent::SetState { state, .. }, _) => Change::State(*state),
-        _ => return Ok(IntentOutcome::Invalid),
+        Op::Carry => Change::Unread,
+        Op::State(state) => Change::State(*state),
     };
-    write(tx, community, actor, target, root, seq, change).await?;
+    write(tx, account, context, change).await?;
+    Ok(IntentOutcome::Applied)
+}
+
+/// Apply an intent that names a message: blocked unless the message is in
+/// its context.
+async fn at_message(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    at: &At,
+) -> Result<IntentOutcome> {
+    let Some(msg) = anchor(tx.conn(), account.community, context, &at.id).await? else {
+        return Ok(IntentOutcome::Blocked);
+    };
+    match at.what {
+        AtMessage::Through => write(tx, account, context, Change::Through(&msg)).await?,
+        AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
+        AtMessage::Read => return mark_read(tx, account, context, &msg).await,
+    }
     Ok(IntentOutcome::Applied)
 }
 
@@ -505,10 +548,13 @@ impl Db {
         deadlines(tx.conn()).await?;
         let actor = actor.to_bytes();
         let (seq, carry_open) = lock_account(&mut tx, community, &actor).await?;
-        let outcome = apply(
-            &mut tx, community, &actor, seq, intent, &operands, carry_open,
-        )
-        .await?;
+        let account = Account {
+            community,
+            actor: &actor,
+            seq,
+            carry_open,
+        };
+        let outcome = apply(&mut tx, account, intent, &operands).await?;
         match outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
