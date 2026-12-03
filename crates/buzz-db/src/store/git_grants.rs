@@ -455,13 +455,22 @@ pub async fn list(
     .fetch_all(tx.conn())
     .await?;
     let mut grants = Vec::with_capacity(rows.len());
+    // Whether each wildcard issuer can read the repository, read once per issuer.
+    let mut issuer_reads = std::collections::HashMap::new();
     for row in rows {
         let owner: Vec<u8> = row.try_get("owner_pubkey")?;
         let everywhere: bool = row.try_get("everywhere")?;
         if everywhere {
-            let facts = crate::git_land::key_facts_for_read(tx, channel, &owner).await?;
-            let reads = facts.key.admitted(open)
-                && covers(facts.key.channel_role.as_deref(), &GrantAction::Read);
+            let reads = match issuer_reads.get(&owner) {
+                Some(&reads) => reads,
+                None => {
+                    let facts = crate::git_land::key_facts_for_read(tx, channel, &owner).await?;
+                    let reads = facts.key.admitted(open)
+                        && covers(facts.key.channel_role.as_deref(), &GrantAction::Read);
+                    issuer_reads.insert(owner.clone(), reads);
+                    reads
+                }
+            };
             if !reads {
                 continue;
             }

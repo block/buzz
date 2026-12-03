@@ -489,6 +489,22 @@ async fn a_wildcard_follows_the_owners_current_role_in_each_repository() {
         [(wildcard.clone(), "*".to_string())]
     );
     assert!(listed(hidden.clone(), other.clone()).await.is_empty());
+    // An issuer's visibility is read once and holds for each of its grants.
+    let second = f
+        .grant(&f.owner, &GrantScope::Community, GrantAction::Push)
+        .await;
+    let mut both = listed(reads.clone(), other.clone()).await;
+    both.sort();
+    let mut expected = [
+        (wildcard.clone(), "*".to_string()),
+        (second.clone(), "*".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(both, expected);
+    assert!(listed(hidden.clone(), other.clone()).await.is_empty());
+    f.submit(&f.revoke_event(&f.owner, &GrantScope::Community, &second))
+        .await
+        .unwrap();
     // Wildcard read plus repo push: revoking the push leaves the read.
     f.role(read_ch, &f.owner, Some("admin")).await;
     f.submit(&f.revoke_event(&f.owner, &GrantScope::Community, &wildcard))
