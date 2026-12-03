@@ -401,7 +401,7 @@ pub(crate) async fn create_channel_with_event(
 /// recorded NIP-OA owner is `owner`. The owner record never changes once
 /// set, so the answer cannot go stale.
 async fn all_agents_of(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     pubkeys: &[Vec<u8>],
     owner: &[u8],
 ) -> Result<bool> {
@@ -414,7 +414,7 @@ async fn all_agents_of(
 }
 
 pub(crate) async fn agents_owned_by(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     pubkeys: &[&[u8]],
     owner: &[u8],
 ) -> Result<std::collections::HashSet<Vec<u8>>> {
@@ -1864,7 +1864,7 @@ async fn has_member_besides_sender_and_agents(
 /// `person` nor an agent whose NIP-OA owner is `person`. The caller holds the
 /// channel's membership lock, so the answer stays true until commit.
 pub(crate) async fn has_member_besides_person_and_agents(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     person: &[u8],
 ) -> Result<bool> {

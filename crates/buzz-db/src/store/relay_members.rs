@@ -546,7 +546,7 @@ pub(crate) async fn community_authority_at_commit(
 /// `tx` commits. Whether the actor may create under it is decided at commit
 /// with [`community_authority_at_commit`].
 pub(crate) async fn channel_creation_policy_on(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
 ) -> Result<buzz_core::community::ChannelCreationPolicy> {
     let community_id = tx.community();
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
@@ -567,7 +567,7 @@ pub(crate) async fn channel_creation_policy_on(
 /// `actor`, deciding the actor's authority under the membership-list lock. Call
 /// it last, just before commit (see [`community_authority_at_commit`]).
 pub(crate) async fn require_shared_creation_at_commit(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     policy: buzz_core::community::ChannelCreationPolicy,
     relay_pubkey: &[u8],
     actor: &[u8],
