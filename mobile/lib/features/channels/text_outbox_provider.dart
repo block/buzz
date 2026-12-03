@@ -9,7 +9,6 @@ import '../../shared/community/community_provider.dart';
 import '../../shared/me/me_assistants.dart';
 import '../../shared/drafts/compose_drafts_provider.dart';
 import '../../shared/mentions/mention_tags.dart';
-import '../../shared/outbox/text_outbox_delivery.dart';
 import '../../shared/outbox/text_outbox_store.dart';
 import '../../shared/relay/relay.dart';
 import '../../shared/share/share_suggestions.dart';
@@ -17,8 +16,8 @@ import 'channel.dart';
 import 'channel_management_provider.dart';
 import 'channels_provider.dart';
 import 'message_mention_pubkeys.dart';
-import 'pending_local_messages_provider.dart';
 import 'send_message_provider.dart';
+import 'text_outbox_delivery.dart';
 
 /// Whether this client has the native backup-excluded outbox directory.
 final textOutboxSupportedProvider = Provider<bool>(
@@ -80,7 +79,11 @@ final queueConversationTextProvider = Provider(
         if (scope == null || ref.read(textOutboxScopeProvider) != scope) {
           throw ActiveCommunityChangedError('Queued send changed communities.');
         }
-        final resolved = channel?.isDm == true
+        // A possibly delivered event is republished as signed, so its row
+        // keeps the recipients it was signed with.
+        final resolved = possiblySent != null
+            ? readMentionTags(possiblySent.tags).mentions
+            : channel?.isDm == true
             ? messageMentionPubkeys(
                 channel: channel!,
                 senderPubkey: scope.pubkey,
@@ -115,7 +118,6 @@ final queueConversationTextProvider = Provider(
 /// Runs the outbox across conversations while the signed-in app is active.
 final textOutboxRunnerProvider = Provider<void>((ref) {
   final store = ref.watch(textOutboxStoreProvider);
-  final session = ref.read(relaySessionProvider.notifier);
   var epoch = 0;
   var running = false;
   var requested = false;
@@ -159,9 +161,9 @@ final textOutboxRunnerProvider = Provider<void>((ref) {
               ),
               message.id,
             ),
-        prepare: (message, nowMilliseconds) async {
-          final draft = message.draft;
-          if (draft.implicitSoloAgent case final agent?) {
+        sender: ref.read(outboxSendMessageProvider),
+        prepare: (message) async {
+          if (message.draft.implicitSoloAgent case final agent?) {
             ref.invalidate(meAssistantOwnershipProvider(agent));
             final owned = await ref.read(
               meAssistantOwnershipProvider(agent).future,
@@ -175,59 +177,16 @@ final textOutboxRunnerProvider = Provider<void>((ref) {
               throw const MentionTagException(MentionTagError.notMember);
             }
           }
-          final sender = ref.read(
-            draft.personal ? meSendMessageProvider : sendMessageProvider,
-          );
-          return sender.signQueued(
-            id: message.id,
-            channelId: draft.channelId,
-            content: draft.content,
-            parentEventId: draft.parentId,
-            rootEventId: draft.rootId,
-            recipients: draft.recipients,
-            tags: draft.tags,
-            nowMilliseconds: nowMilliseconds,
-            isCurrent: isCurrent,
-          );
-        },
-        publish: session.publishQueued,
-        lookup: (event) async {
-          final events = await session.queryRelay([
-            NostrFilter(
-              ids: [event.id],
-              kinds: const [EventKind.streamMessage],
-              limit: 1,
-              extensions: const {'consistency': 'strong'},
-            ),
-          ]);
-          return events.any(
-            (match) =>
-                match.id == event.id &&
-                match.sig == event.sig &&
-                match.pubkey == event.pubkey,
-          );
-        },
-        showNotAccepted: (message, event) {
-          final draft = message.draft;
-          ref
-              .read(
-                draft.personal ? meSendMessageProvider : sendMessageProvider,
-              )
-              .showQueuedNotAccepted(draft.channelId, event);
         },
         showAccepted: (message, event) {
           final draft = message.draft;
-          ref
-              .read(
-                draft.personal ? meSendMessageProvider : sendMessageProvider,
-              )
-              .showQueuedAccepted(
-                draft.channelId,
-                event,
-                alreadyOptimistic: ref
-                    .read(pendingLocalMessagesProvider(draft.channelId))
-                    .containsKey(event.id),
-              );
+          if (event != null) {
+            ref.read(showOutboxAcceptedProvider)(
+              channelId: draft.channelId,
+              personal: draft.personal,
+              event: event,
+            );
+          }
           if (draft.parentId == null &&
               defaultTargetPlatform == TargetPlatform.iOS) {
             final channel = ref

@@ -52,10 +52,14 @@ jobs:
           filters: |
             rust:
               - 'crates/**'
+              # Every workspace member outside crates/ (Cargo.toml `members`).
+              # scripts/ci-selection.test.mjs fails when one is missing.
+              - 'examples/countdown-bot/**'
               - 'migrations/**'
               - 'schema/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'scripts/*-sqlx-boundary.py'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
               - 'scripts/postgres-test-*.sh'
@@ -111,6 +115,7 @@ jobs:
               - 'scripts/test-mobile-carousel.sh'
               - 'scripts/test-mobile-member-picker.sh'
               - 'scripts/test-mobile-setting-menu.sh'
+              - 'scripts/test-mobile-create-channel-accessibility.sh'
               - 'scripts/mobile-release.sh'
               - 'scripts/mobile-release-source.sh'
               - 'scripts/mobile-worktree-overrides.sh'
@@ -141,6 +146,7 @@ jobs:
               - 'scripts/test-mobile-carousel.sh'
               - 'scripts/test-mobile-member-picker.sh'
               - 'scripts/test-mobile-setting-menu.sh'
+              - 'scripts/test-mobile-create-channel-accessibility.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
       - name: Select runtime suites conservatively at the PR file-list limit

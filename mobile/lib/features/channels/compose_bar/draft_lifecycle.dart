@@ -1,14 +1,5 @@
 part of '../compose_bar.dart';
 
-ComposeBarOnSend _captureSendOrigin(GlobalKey key, ComposeBarOnSend send) {
-  final origin = ComposerSendOrigin.capture(key);
-  return (content, mentionPubkeys, {mediaTags = const []}) =>
-      ComposerSendOrigin.run(
-        origin,
-        () => send(content, mentionPubkeys, mediaTags: mediaTags),
-      );
-}
-
 bool _shouldQueueText(WidgetRef ref, String draftKey, String text) {
   if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
     return true;
@@ -18,6 +9,13 @@ bool _shouldQueueText(WidgetRef ref, String draftKey, String text) {
   final draft = ref.read(composeDraftsProvider.notifier).draftFor(draftKey);
   return draft?.outboxId != null && draft?.text == text;
 }
+
+/// Claims the open draft for the outbox, and says whether a send of its
+/// text must be queued rather than published now.
+typedef _ComposerOutbox = ({
+  Future<String?> Function(String text) claim,
+  bool Function(String text) shouldQueue,
+});
 
 Future<void> _sendTextOnlyDraft({
   required BuildContext context,
@@ -33,8 +31,7 @@ Future<void> _sendTextOnlyDraft({
   required _OutgoingMentions outgoing,
   required ComposeBarOnSend onSend,
   required ComposeBarOnQueueText? onQueueText,
-  required bool Function() shouldQueueText,
-  required Future<String?> Function(String text) claimOutboxSend,
+  required _ComposerOutbox outbox,
   required ScaffoldMessengerState? messenger,
 }) async {
   TextEditingValue? clearedDraftText;
@@ -77,8 +74,8 @@ Future<void> _sendTextOnlyDraft({
       return;
     }
     final tags = [...payload.mediaTags, ...outgoing.referenceTags];
-    if (onQueueText != null && shouldQueueText()) {
-      final id = await claimOutboxSend(submittedText);
+    if (onQueueText != null && outbox.shouldQueue(submittedText)) {
+      final id = await outbox.claim(submittedText);
       if (!context.mounted || draftChanged()) {
         return;
       }
@@ -149,7 +146,12 @@ Future<void> _sendTextOnlyDraft({
   }
 }
 
-Future<String?> Function(String) _useComposeDraftLifecycle({
+_ComposerOutbox _useComposeDraftLifecycle({
+  required String? queuedEditText,
+  required List<dynamic> queuedBindings,
+  required ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
+  required ValueChanged<String>? onQueuedEditChanged,
+  required FocusNode focusNode,
   required BuildContext context,
   required ObjectRef<_ComposerVoiceNote> voiceNote,
   required WidgetRef ref,
@@ -170,6 +172,16 @@ Future<String?> Function(String) _useComposeDraftLifecycle({
   required _IOSAttachmentPopoverController iosAttachmentPopover,
   required VoidCallback onDraftIdentityChanged,
 }) {
+  _useQueuedEdit(
+    context,
+    controller,
+    focusNode,
+    queuedEditText,
+    queuedBindings,
+    onQueuedBindingsChanged,
+    onQueuedEditChanged,
+  );
+  final editingQueuedMessage = queuedEditText != null;
   // Retire the old listener before restoring another scope's text: replacement
   // effects can run before the previous effect's cleanup.
   final owner = useMemoized(Object.new, [draftKey, draftIdentity]);
@@ -179,6 +191,11 @@ Future<String?> Function(String) _useComposeDraftLifecycle({
     (_) async => null,
   );
   useEffect(() {
+    if (editingQueuedMessage) {
+      void changed() => draftRevision.value++;
+      controller.addListener(changed);
+      return () => controller.removeListener(changed);
+    }
     final identity = '$draftIdentity\u0000$draftKey';
     final shouldHydrate = lastDraftIdentity.value != identity;
     final identityChanged =
@@ -315,7 +332,10 @@ Future<String?> Function(String) _useComposeDraftLifecycle({
     voiceNote: voiceNote,
     uploadError: uploadError,
   );
-  return (text) => claimOutboxSend.value(text);
+  return (
+    claim: (text) => claimOutboxSend.value(text),
+    shouldQueue: (text) => _shouldQueueText(ref, draftKey, text),
+  );
 }
 
 // Report aggregate work independently of rebuilds, including sub-frame failures.
@@ -366,4 +386,70 @@ void _useComposerBusy({
       );
     };
   }, [isSending, uploadingCount, preparingAttachments, isDraft]);
+}
+
+String _composeEditorKey(
+  String channelId,
+  String? threadHeadId,
+  String? queuedEditText,
+) {
+  final key = composeDraftKey(channelId, threadHeadId: threadHeadId);
+  return queuedEditText == null ? key : 'queue-edit:$key';
+}
+
+void _useQueuedEdit(
+  BuildContext context,
+  _MarkdownEditingController controller,
+  FocusNode focusNode,
+  String? queuedEditText,
+  List<dynamic> queuedBindings,
+  ValueChanged<List<Map<String, dynamic>>>? onQueuedBindingsChanged,
+  ValueChanged<String>? onQueuedEditChanged,
+) {
+  useEffect(() {
+    final text = queuedEditText;
+    if (text != null) {
+      controller.replaceDraft(
+        TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        ),
+        mentions: [
+          for (final raw in queuedBindings)
+            if (ComposeDraftMention.fromJson(raw, text) case final binding?)
+              _ComposerMention.restored(binding, text),
+        ],
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) focusNode.requestFocus();
+      });
+      void recordEdit() {
+        onQueuedBindingsChanged?.call([
+          for (final m in controller.bindings) m.toDraft().toJson(),
+        ]);
+        onQueuedEditChanged?.call(controller.text);
+      }
+
+      controller.addListener(recordEdit);
+      return () => controller.removeListener(recordEdit);
+    }
+    return null;
+  }, [controller]);
+}
+
+void _useCollapseWhenUnfocused(
+  FocusNode focusNode,
+  ValueNotifier<bool> isEmojiPickerOpen,
+  VoidCallback collapseComposer,
+) {
+  useEffect(() {
+    void collapseWhenUnfocused() {
+      if (!focusNode.hasFocus && !isEmojiPickerOpen.value) {
+        collapseComposer();
+      }
+    }
+
+    focusNode.addListener(collapseWhenUnfocused);
+    return () => focusNode.removeListener(collapseWhenUnfocused);
+  }, [focusNode]);
 }

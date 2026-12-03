@@ -14,8 +14,9 @@ import '../relay/nostr_models.dart';
 /// A local community and its signing identity.
 typedef TextOutboxScope = ({String communityId, String pubkey});
 
-/// The recoverable states of a queued text send.
-enum TextOutboxStatus { pending, failed, unconfirmed }
+/// The recoverable states of a queued text send. A pending send is delivered
+/// automatically; a failed one waits for Retry or Discard.
+enum TextOutboxStatus { pending, failed }
 
 /// Text and addressing settled by the composer before contacting the relay.
 typedef TextOutboxDraft = ({
@@ -55,14 +56,15 @@ final class TextOutboxMessage {
           jsonDecode(data) as Map<String, dynamic>,
         ),
         _ => null,
-      },
-      mayHaveSent = row['may_have_sent'] != 0;
+      };
 
   final String id;
   final TextOutboxDraft draft;
   final TextOutboxStatus status;
+
+  /// The exact bytes to republish. Cleared only once the relay has refused
+  /// them as expired and a strong read shows it never stored them.
   final NostrEvent? signedEvent;
-  final bool mayHaveSent;
 }
 
 /// Supplies a backup-excluded directory before SQLite can write any text.
@@ -98,6 +100,10 @@ final class TextOutboxStore {
   int _revision = 0;
   Future<void> _tail = Future.value();
   final _retiring = <String, int>{};
+
+  /// Completes when startup has removed sends for memberships no longer
+  /// saved. Delivery waits for it, so an orphan never replays.
+  Future<void> reconciled = Future.value();
 
   /// Fires after a successful write so readers can refresh.
   Stream<int> get changes => _changes.stream;
@@ -140,8 +146,8 @@ final class TextOutboxStore {
         '''
       INSERT INTO outbox (
         id, community_id, pubkey, channel_id, parent_id, root_id, text,
-        content, recipients, tags, solo_agent, personal, signed_event, may_have_sent
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        content, recipients, tags, solo_agent, personal, signed_event
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING
       ''',
         [
@@ -158,7 +164,6 @@ final class TextOutboxStore {
           draft.implicitSoloAgent,
           draft.personal ? 1 : 0,
           possiblySent == null ? null : jsonEncode(possiblySent.toJson()),
-          possiblySent == null ? 0 : 2,
         ],
       );
     },
@@ -181,58 +186,36 @@ final class TextOutboxStore {
     ],
   );
 
-  /// Saves a signature while the event can still be proven unsent.
+  /// Saves the signed bytes before they can reach the relay.
   Future<void> saveSignature(
     TextOutboxScope scope,
     String id,
     NostrEvent event,
   ) => _run(
     (db) {
-      _update(db, scope, id, 'signed_event = ?', [
-        jsonEncode(event.toJson()),
-      ], condition: ' AND may_have_sent = 0');
+      _update(db, scope, id, 'signed_event = ?', [jsonEncode(event.toJson())]);
     },
     write: true,
     scope: scope,
   );
 
-  /// Commits the uncertainty marker before the session writes to the socket.
-  Future<void> markAttempted(TextOutboxScope scope, String id) => _run((db) {
-    _update(
-      db,
-      scope,
-      id,
-      'may_have_sent = MIN(may_have_sent + 1, 2)',
-      const [],
-    );
-  }, scope: scope);
-
-  /// A definite refusal resolves only the current attempt. An older attempt
-  /// with no verdict keeps its possible delivery even if the retry is refused.
-  Future<void> recordRejection(
-    TextOutboxScope scope,
-    String id, {
-    required TextOutboxStatus status,
-    required bool definitive,
-  }) => _run(
+  /// Waits for Retry, which signs again: the relay refused the saved event as
+  /// expired and does not have it, so those bytes can never be delivered.
+  Future<void> markNotSent(TextOutboxScope scope, String id) => _run(
     (db) {
       _update(
         db,
         scope,
         id,
-        '''
-        status = ?, may_have_sent = CASE
-          WHEN ? = 1 AND may_have_sent = 1 THEN 0
-          ELSE may_have_sent END
-        ''',
-        [status.name, definitive ? 1 : 0],
+        "status = 'failed', signed_event = NULL",
+        const [],
       );
     },
     write: true,
     scope: scope,
   );
 
-  /// Persists a failed, pending, or delivery-unconfirmed status.
+  /// Persists a pending or failed status.
   Future<void> setStatus(
     TextOutboxScope scope,
     String id,
@@ -245,7 +228,7 @@ final class TextOutboxStore {
     scope: scope,
   );
 
-  /// Requeues a failed row without changing its signed identity.
+  /// Requeues a failed row. A saved signature is republished unchanged.
   Future<void> retry(TextOutboxScope scope, String id) => _run(
     (db) {
       db?.execute(
@@ -263,7 +246,7 @@ final class TextOutboxStore {
     (db) {
       db?.execute(
         'DELETE FROM outbox WHERE community_id = ? AND pubkey = ? '
-        "AND id = ? AND status IN ('failed', 'unconfirmed')",
+        "AND id = ? AND status = 'failed'",
         [scope.communityId, scope.pubkey, id],
       );
     },
@@ -365,12 +348,11 @@ void _update(
   TextOutboxScope scope,
   String id,
   String set,
-  List<Object?> values, {
-  String condition = '',
-}) {
+  List<Object?> values,
+) {
   db?.execute(
     'UPDATE outbox SET $set '
-    'WHERE community_id = ? AND pubkey = ? AND id = ?$condition',
+    'WHERE community_id = ? AND pubkey = ? AND id = ?',
     [...values, scope.communityId, scope.pubkey, id],
   );
   if (db?.updatedRows != 1) throw StateError('The queued message changed.');
@@ -408,13 +390,18 @@ void _transaction(Database db, void Function() body) {
 }
 
 void _migrate(Database db) {
-  const version = 2;
+  const version = 3;
   if (db.userVersion == version) return;
-  if (db.userVersion == 1) {
+  if (db.userVersion case 1 || 2) {
     _transaction(db, () {
-      // Version 1 did not count attempts. It may already include a lost ack
-      // followed by a refusal, so its nonzero marker remains unresolved.
-      db.execute('UPDATE outbox SET may_have_sent = 2 WHERE may_have_sent = 1');
+      // Earlier builds marked a send unconfirmed from an attempt counter and
+      // a read that could miss. Their saved bytes are republished instead:
+      // the relay accepts them, reports a duplicate, or refuses them as
+      // expired before a strong read decides. Their may_have_sent column is
+      // no longer read.
+      db.execute(
+        "UPDATE outbox SET status = 'pending' WHERE status = 'unconfirmed'",
+      );
       db.userVersion = version;
     });
     return;
@@ -440,8 +427,7 @@ void _migrate(Database db) {
         solo_agent TEXT,
         personal INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
-        signed_event TEXT,
-        may_have_sent INTEGER NOT NULL DEFAULT 0
+        signed_event TEXT
       )
       ''');
     db.execute('CREATE INDEX outbox_scope ON outbox(community_id, pubkey)');

@@ -103,10 +103,10 @@ struct ProvenIdentity {
 }
 
 impl ProvenIdentity {
-    fn matches(&self, issuer: &str, pubkey: &[u8]) -> bool {
+    fn matches(&self, issuer: &str, pubkey: &[u8], scope: buzz_auth::DenyScope) -> bool {
         self.nip_fi
             .as_ref()
-            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey))
+            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey, scope))
     }
 }
 
@@ -555,7 +555,12 @@ impl CommunityConnectionRegistry {
     /// and then runs the deny-set check, so such a socket is rejected there.
     ///
     /// Returns the number of connections closed.
-    pub fn disconnect_nip_fi(&self, issuer: &str, pubkey: &[u8]) -> usize {
+    pub fn disconnect_nip_fi(
+        &self,
+        issuer: &str,
+        pubkey: &[u8],
+        scope: buzz_auth::DenyScope,
+    ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
             let matches = entry
@@ -564,7 +569,7 @@ impl CommunityConnectionRegistry {
                 .proven_identity
                 .read()
                 .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey)))
+                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey, scope)))
                 .unwrap_or(false);
             if matches {
                 let control = &entry.value().1;
@@ -649,6 +654,10 @@ const REDIS_BOOTSTRAP_DRIVER_TIMEOUT: std::time::Duration =
 /// handshake, and PING together.
 pub async fn verify_redis_command_path(redis_url: &str) -> anyhow::Result<()> {
     let ping = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one-shot startup PING with its own driver timeouts, kept off the serving connection"
+        )]
         let client = redis::Client::open(redis_url)
             .map_err(|error| anyhow::anyhow!("{REDIS_BOOTSTRAP_FAILURE}: {error}"))?;
         let config = redis::AsyncConnectionConfig::new()
@@ -1110,7 +1119,12 @@ impl ConnectionManager {
     /// ordinary control buffer is full.
     ///
     /// Returns the number of connections closed.
-    pub fn disconnect_nip_fi(&self, issuer: &str, pubkey: &[u8]) -> usize {
+    pub fn disconnect_nip_fi(
+        &self,
+        issuer: &str,
+        pubkey: &[u8],
+        scope: buzz_auth::DenyScope,
+    ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
             let matches = entry
@@ -1122,7 +1136,7 @@ impl ConnectionManager {
                         entry.nip_fi.read().is_ok_and(|session| {
                             session
                                 .as_ref()
-                                .is_some_and(|s| s.matches(issuer, proven, pubkey))
+                                .is_some_and(|s| s.matches(issuer, proven, pubkey, scope))
                         })
                     })
                 })
@@ -1670,6 +1684,9 @@ pub struct AppState {
     pub tenant_host_cache: Arc<crate::host_cache::HostCache>,
     /// Lets concurrent misses on [`Self::tenant_host_cache`] share one read.
     pub(crate) tenant_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
+    /// Lets concurrent identical author lookups on the bridge `/query` path
+    /// share one read (see [`crate::shared_lookups`]).
+    pub(crate) shared_lookups: Arc<crate::shared_lookups::SharedLookups>,
 
     /// Runtime conformance tracer. Production binds [`crate::conformance::NoopTracer`]
     /// (zero cost). Conformance tests bind [`crate::conformance::JsonlTracer`] to
@@ -1848,8 +1865,7 @@ impl AppState {
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
-        let shared_read_wait =
-            db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
             db,
@@ -1974,6 +1990,7 @@ impl AppState {
                 10_000,
                 shared_read_wait,
             )),
+            shared_lookups: Arc::new(crate::shared_lookups::SharedLookups::new(shared_read_wait)),
             // Default to NoopTracer: production builds pay zero cost.
             // Conformance tests overwrite this with a JsonlTracer after
             // construction (see test helpers in
@@ -2705,7 +2722,10 @@ impl AppState {
                         }
                     };
                     let required = policy.as_ref().is_some_and(|policy| {
-                        crate::nip_fi_policy::effective(mode, policy.requires_nip_fi).enforces()
+                        self.config
+                            .nip_fi
+                            .effective_mode(policy.community_id, policy.requires_nip_fi)
+                            .enforces()
                     });
                     let outcome = if required {
                         "required"
@@ -3111,12 +3131,12 @@ async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::Ne
 /// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
 /// community refuses for good.
 fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    let database_error = match error {
-        buzz_audit::AuditError::Database(sqlx::Error::Database(e))
-        | buzz_audit::AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Database(e))) => e,
-        _ => return false,
-    };
-    matches!(database_error.code().as_deref(), Some("55P03" | "57014"))
+    match error {
+        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
+            e.is_lock_timeout() || e.is_statement_cancelled()
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -3229,7 +3249,7 @@ pub(crate) mod tests {
         );
         // No set_authenticated_pubkey — simulates pre-NIP-42 state.
 
-        let closed = mgr.disconnect_nip_fi("test-issuer", &pubkey);
+        let closed = mgr.disconnect_nip_fi("test-issuer", &pubkey, buzz_auth::DenyScope::WholeKey);
 
         assert_eq!(closed, 0, "unproven connection must not be closed");
         assert!(!cancel.is_cancelled(), "unproven connection must stay live");
@@ -3277,7 +3297,14 @@ pub(crate) mod tests {
         let (cancel_b, mut frames_b) = register(Some("https://issuer-b.example"));
         let (cancel_none, mut frames_none) = register(None);
 
-        assert_eq!(mgr.disconnect_nip_fi("https://issuer-a.example", &key), 1);
+        assert_eq!(
+            mgr.disconnect_nip_fi(
+                "https://issuer-a.example",
+                &key,
+                buzz_auth::DenyScope::WholeKey
+            ),
+            1
+        );
 
         assert!(cancel_a.is_cancelled(), "A session must be closed");
         assert!(
@@ -3339,7 +3366,7 @@ pub(crate) mod tests {
             Some(NipFiSession::new("test-issuer", None)),
         );
 
-        let closed = mgr.disconnect_nip_fi("test-issuer", &pubkey);
+        let closed = mgr.disconnect_nip_fi("test-issuer", &pubkey, buzz_auth::DenyScope::WholeKey);
 
         assert_eq!(closed, 1, "one matching connection must be closed");
         assert!(cancel.is_cancelled(), "connection token must be cancelled");
@@ -3383,7 +3410,11 @@ pub(crate) mod tests {
         let (cancel_none, mut frames_none, _gn) = register(None);
 
         assert_eq!(
-            registry.disconnect_nip_fi("https://issuer-a.example", &key),
+            registry.disconnect_nip_fi(
+                "https://issuer-a.example",
+                &key,
+                buzz_auth::DenyScope::WholeKey
+            ),
             1
         );
 
@@ -3425,7 +3456,14 @@ pub(crate) mod tests {
         );
         let _guard = registry.register(Uuid::new_v4(), community, control);
 
-        assert_eq!(registry.disconnect_nip_fi("test-issuer", &target_pubkey), 1);
+        assert_eq!(
+            registry.disconnect_nip_fi(
+                "test-issuer",
+                &target_pubkey,
+                buzz_auth::DenyScope::WholeKey
+            ),
+            1
+        );
         assert!(cancel.is_cancelled(), "audio socket must be cancelled");
         assert_eq!(
             *reason_rx.borrow(),
@@ -3473,8 +3511,14 @@ pub(crate) mod tests {
         audio.set_proven_identity(agent.clone(), owned);
         let _guard = registry.register(Uuid::new_v4(), community, audio);
 
-        assert_eq!(mgr.disconnect_nip_fi("test-issuer", &owner), 1);
-        assert_eq!(registry.disconnect_nip_fi("test-issuer", &owner), 1);
+        assert_eq!(
+            mgr.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
+            1
+        );
+        assert_eq!(
+            registry.disconnect_nip_fi("test-issuer", &owner, buzz_auth::DenyScope::WholeKey),
+            1
+        );
         assert!(root_owned.is_cancelled() && audio_cancel.is_cancelled());
         assert!(!root_other_issuer.is_cancelled());
         assert!(!root_ownerless.is_cancelled());
@@ -3501,7 +3545,14 @@ pub(crate) mod tests {
         peer_control.set_proven_identity(peer_pubkey, Some(NipFiSession::new("test-issuer", None)));
         let _peer_guard = registry.register(Uuid::new_v4(), community, peer_control);
 
-        assert_eq!(registry.disconnect_nip_fi("test-issuer", &target_pubkey), 1);
+        assert_eq!(
+            registry.disconnect_nip_fi(
+                "test-issuer",
+                &target_pubkey,
+                buzz_auth::DenyScope::WholeKey
+            ),
+            1
+        );
         assert!(
             target_cancel.is_cancelled(),
             "target audio socket must be cancelled"
@@ -3526,7 +3577,14 @@ pub(crate) mod tests {
         control.set_proven_identity(other_pubkey, Some(NipFiSession::new("test-issuer", None)));
         let _guard = registry.register(Uuid::new_v4(), community, control);
 
-        assert_eq!(registry.disconnect_nip_fi("test-issuer", &target_pubkey), 0);
+        assert_eq!(
+            registry.disconnect_nip_fi(
+                "test-issuer",
+                &target_pubkey,
+                buzz_auth::DenyScope::WholeKey
+            ),
+            0
+        );
         assert!(
             !cancel.is_cancelled(),
             "different-key socket must not be touched"
@@ -3546,7 +3604,14 @@ pub(crate) mod tests {
         // Intentionally skip set_proven_pubkey — simulates pre-auth state.
         let _guard = registry.register(Uuid::new_v4(), community, control);
 
-        assert_eq!(registry.disconnect_nip_fi("test-issuer", &target_pubkey), 0);
+        assert_eq!(
+            registry.disconnect_nip_fi(
+                "test-issuer",
+                &target_pubkey,
+                buzz_auth::DenyScope::WholeKey
+            ),
+            0
+        );
         assert!(
             !cancel.is_cancelled(),
             "pre-auth socket must not be touched"
@@ -3790,9 +3855,9 @@ pub(crate) mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3906,7 +3971,7 @@ pub(crate) mod tests {
             detail: serde_json::json!({"test": "lock-timeout-retry"}),
         };
 
-        // Mirrors buzz_audit::service::AUDIT_LOCK_NAMESPACE.
+        // Mirrors buzz_db::audit_log::AUDIT_LOCK_NAMESPACE.
         let lock_key = format!("buzz_audit:{community_id}");
         let mut holder = observer.acquire().await.expect("acquire lock holder");
         match held {
@@ -3927,7 +3992,7 @@ pub(crate) mod tests {
         }
         .expect("hold lock");
 
-        let audit = Arc::new(AuditService::new(audit_pool));
+        let audit = Arc::new(AuditService::new(buzz_db::AuditLog::from_pool(audit_pool)));
         let worker = tokio::spawn({
             let audit = Arc::clone(&audit);
             async move { log_audit_entry(&audit, entry).await }
@@ -5435,7 +5500,7 @@ pub(crate) mod tests {
         }
         assert_eq!(not_run_count(Ok(false)).await, 1, "inactive arm");
         assert_eq!(
-            not_run_count(Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))).await,
+            not_run_count(Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut))).await,
             1,
             "check-error arm"
         );
@@ -5486,7 +5551,7 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(error_cancel.clone()),
-                        || async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)) },
+                        || async { Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)) },
                         move |_| async move { started.store(true, Ordering::SeqCst) },
                         || async {},
                     )

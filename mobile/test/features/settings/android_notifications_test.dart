@@ -15,6 +15,8 @@ import 'package:buzz/shared/push/android_push_authority.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_relay_capability_provider.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/foreground_shown_recorder.dart';
+import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/relay/relay_provider.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
@@ -60,6 +62,7 @@ void main() {
         SharedPreferences.setMockInitialValues({});
         final prefs = await SharedPreferences.getInstance();
         final storage = CommunityStorage(secure: FakeSecureStorage());
+        final shown = _MemoryShownStore();
         final subscriptions = [
           BuzzPushSubscription(
             filter: BuzzPushFilter(kinds: const [9], pTags: ['a' * 64]),
@@ -130,6 +133,9 @@ void main() {
                 (_) async => advertised,
               ),
               appLifecycleProvider.overrideWith(_Lifecycle.new),
+              shownMessageStoreOpenerProvider.overrideWithValue(
+                () async => shown,
+              ),
             ],
             child: BuzzPushBootstrap(
               child: MaterialApp(
@@ -157,6 +163,8 @@ void main() {
           expect(gateway.installations, hasLength(1));
           expect(session.leases.last['active'], isTrue);
           expect(session.leases.last['endpoint'], isNotEmpty);
+          // Wakes can start from the time push was set up.
+          expect((await shown.newestShown(community.id))?.at, isNotNull);
 
           // The relay reconnects advertising a new executor key: the old key's
           // delegation is revoked while push stays on, and the lease carries a
@@ -286,6 +294,9 @@ void main() {
             return _descriptor;
           }),
           appLifecycleProvider.overrideWith(_Lifecycle.new),
+          shownMessageStoreOpenerProvider.overrideWithValue(
+            () async => _MemoryShownStore(),
+          ),
         ],
         child: const BuzzPushBootstrap(child: SizedBox()),
       ),
@@ -387,6 +398,69 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('turning push off while it delegates ends the attempt quietly', (
+    tester,
+  ) async {
+    fcmDeviceToken.value = 'test-fcm-token';
+    addTearDown(() => fcmDeviceToken.value = null);
+    final failures = <String>[];
+    final print = debugPrint;
+    debugPrint = (message, {wrapWidth}) {
+      if (message != null && message.contains('bootstrap failed')) {
+        failures.add(message);
+      }
+    };
+    final gateway = FakePushGateway(
+      nowSeconds: () => DateTime.now().millisecondsSinceEpoch ~/ 1000,
+    );
+    final delegated = Completer<void>();
+    gateway.holdResponseFor['/v1/delegations'] = delegated.future;
+    final session = _Connected();
+    final descriptorGate = Completer<void>();
+    await pumpBootstrap(
+      tester,
+      platform: TargetPlatform.android,
+      relayUrl: 'https://relay.example',
+      enabled: true,
+      session: session,
+      gateway: gateway,
+      descriptorGate: descriptorGate.future,
+      subscriptions: [
+        BuzzPushSubscription(
+          filter: BuzzPushFilter(kinds: const [9], pTags: ['a' * 64]),
+          notificationClass: 'default',
+        ),
+      ],
+    );
+    descriptorGate.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(gateway.bodiesFor('/v1/delegations'), hasLength(1));
+
+    // The gateway accepted the delegation; the opt-out lands before the phone
+    // hears back.
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(BuzzPushBootstrap)),
+    );
+    await container
+        .read(communityListProvider.notifier)
+        .setPushNotificationsEnabled(
+          container.read(communityListProvider).value!.single.id,
+          false,
+        );
+    delegated.complete();
+    await tester.pumpAndSettle();
+
+    // No lease is published, the new delegation is revoked, and the attempt
+    // ends as cancelled rather than failing into a retry.
+    expect(session.leases.where((lease) => lease['active'] == true), isEmpty);
+    expect(gateway.installations.values.single.revokedDelegations, isNotEmpty);
+    // Foundation checks its debug variables before teardowns run.
+    debugPrint = print;
+    expect(failures, isEmpty);
+    await unmount(tester);
+  });
+
   testWidgets('resuming while the relay reconnects refreshes the FCM token', (
     tester,
   ) async {
@@ -473,3 +547,40 @@ BuzzPushLeaseDescriptor _descriptorFor(String executorPubkey) =>
       maxEndpointLength: 2048,
       maxStringLength: 512,
     );
+
+/// A shown-message record in memory: widget tests run on a fake clock, which
+/// real file I/O never completes under.
+class _MemoryShownStore implements ShownMessageStore {
+  final _baselines = <String, DateTime>{};
+
+  @override
+  Future<ShownRecordNewest?> newestShown(String community) async =>
+      switch (_baselines[community]) {
+        final at? => (at: at, baseline: true),
+        null => null,
+      };
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) async {
+    if (restart) {
+      _baselines[community] = at;
+    } else {
+      _baselines.putIfAbsent(community, () => at);
+    }
+  }
+
+  @override
+  Future<bool> claim(String community, String eventId, DateTime createdAt) =>
+      throw UnimplementedError();
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => throw UnimplementedError();
+}

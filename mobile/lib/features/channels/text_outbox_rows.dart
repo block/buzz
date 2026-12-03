@@ -9,6 +9,8 @@ import '../../shared/widgets/feedback_snackbar.dart';
 import 'text_outbox_provider.dart';
 
 /// Keeps recoverable sends at the conversation tail while history reconnects.
+/// A row stays until its event is in the timeline from the relay; delivery
+/// never adds an optimistic bubble for it.
 class TextOutboxRows extends ConsumerWidget {
   const TextOutboxRows({
     super.key,
@@ -86,8 +88,7 @@ class _QueuedMessageRow extends ConsumerWidget {
 
     final label = switch (row.status) {
       TextOutboxStatus.pending => 'Pending',
-      TextOutboxStatus.failed => 'Failed',
-      TextOutboxStatus.unconfirmed => 'Delivery unconfirmed',
+      TextOutboxStatus.failed => 'Not sent',
     };
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: Grid.xs),
@@ -100,12 +101,11 @@ class _QueuedMessageRow extends ConsumerWidget {
             Wrap(
               alignment: WrapAlignment.end,
               children: [
-                if (row.status == TextOutboxStatus.failed)
-                  TextButton(
-                    onPressed: () =>
-                        recover((store) => store.retry(scope, row.id)),
-                    child: const Text('Retry'),
-                  ),
+                TextButton(
+                  onPressed: () =>
+                      recover((store) => store.retry(scope, row.id)),
+                  child: const Text('Retry'),
+                ),
                 TextButton(
                   onPressed: () =>
                       Clipboard.setData(ClipboardData(text: row.draft.text)),

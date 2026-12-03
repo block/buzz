@@ -1,73 +1,26 @@
 part of 'relay_session.dart';
 
-/// Publishes durable sends over the authenticated session.
-extension RelaySessionOutbox on RelaySessionNotifier {
-  /// Publishes a durable send after the outbox commits its attempt marker.
-  Future<NostrEvent> publishQueued(
-    NostrEvent event, {
-    required Future<bool> Function() beforeWire,
-    required void Function() validateScope,
-  }) => _publish(
-    event,
-    timeout: const Duration(seconds: 8),
-    mayPublish: beforeWire,
-    validatePublish: validateScope,
-  );
+// Kept beside its only users, since relay_session.dart is at its size limit.
+final _liveEventObserverLists = Expando<List<void Function(NostrEvent)>>();
 
-  Future<NostrEvent> _publish(
-    NostrEvent event, {
-    required Duration timeout,
-    Future<bool> Function()? mayPublish,
-    void Function()? validatePublish,
-  }) async {
-    final generation = _connectionGeneration;
-    if (_rateLimitGate.isActive) await _rateLimitGate.wait();
-    bool connected() => _isActiveConnection(generation) && _socketConnected;
-    if (!connected()) throw RelayNotConnectedError();
-    if ((mayPublish != null && !await mayPublish()) || !connected()) {
-      throw StateError('Event no longer wanted');
-    }
-    validatePublish?.call();
-
-    final completer = Completer<NostrEvent>();
-    final timer = Timer(timeout, () {
-      final pending = _pendingEvents.remove(event.id);
-      if (pending != null && !pending.completer.isCompleted) {
-        _noteNetwork(
-          NetworkEndpoint.relayPublish,
-          failure: NetworkFailure.timeout,
-          since: pending.startedAt,
-        );
-        pending.completer.completeError(
-          RelayAckTimeoutError(
-            'Event ${event.id} not acknowledged within $timeout',
-          ),
-        );
-      }
-    });
-
-    _pendingEvents[event.id] = _PendingEvent(
-      completer: completer,
-      timeout: timer,
-      startedAt: _now(),
-      queuedEvent: validatePublish == null ? null : event,
-    );
-
-    _socket?.send(['EVENT', event.toJson()]);
-    return completer.future;
+/// Observation of live deliveries, for work that must see every event the app
+/// receives without owning a subscription.
+extension RelaySessionLiveObservers on RelaySessionNotifier {
+  /// Calls [observer] with every event this session delivers to a live
+  /// subscription, once per subscription it matches, so the same event can
+  /// arrive more than once. It runs before the subscriber, must return at
+  /// once, and its throw is reported without costing the delivery. Returns
+  /// the function that removes it.
+  void Function() addLiveEventObserver(void Function(NostrEvent) observer) {
+    final observers = _liveEventObservers..add(observer);
+    return () => observers.remove(observer);
   }
+
+  List<void Function(NostrEvent)> get _liveEventObservers =>
+      _liveEventObserverLists[this] ??= [];
 }
 
 extension _RelaySessionDelivery on RelaySessionNotifier {
-  void _confirmQueuedEcho(NostrEvent event) {
-    final queued = _pendingEvents[event.id]?.queuedEvent;
-    if (queued != null &&
-        queued.pubkey == event.pubkey &&
-        queued.sig == event.sig) {
-      _handleOk(['OK', event.id, true, '']);
-    }
-  }
-
   void _scheduleFlush() {
     _flushTimer ??= Timer(
       const Duration(milliseconds: RelaySessionNotifier._eventBatchMs),
@@ -104,6 +57,22 @@ extension _RelaySessionDelivery on RelaySessionNotifier {
         _recentDeliveryKeys.clear();
       }
       _recentDeliveryKeys.add(deliveryKey);
+
+      // Observers are not subscribers: one that throws costs neither the
+      // subscriber nor the rest of the batch.
+      if (_liveEventObservers.isNotEmpty) {
+        for (final observer in List.of(_liveEventObservers)) {
+          try {
+            observer(buffered.event);
+          } catch (error, stackTrace) {
+            _diagnostics.reportError(
+              error,
+              stackTrace,
+              operation: DiagnosticOperation.eventSubscriber,
+            );
+          }
+        }
+      }
 
       // A subscriber that throws must not cost the rest of the batch: its
       // delivery keys are already recorded, so lost events never come back.

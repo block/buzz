@@ -7,7 +7,7 @@ const PUBKEY: &str = "5e4083a7a793d02575876eaf47932b4835999f5af2653d26250a909b45
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn owner_preview_is_available_but_submission_rolls_back_until_scope_is_supported() {
+async fn owner_is_frozen_in_ordinary_and_read_only_submissions() {
     let pool = PgPool::connect(&crate::test_support::database_url())
         .await
         .unwrap();
@@ -26,31 +26,68 @@ async fn owner_preview_is_available_but_submission_rolls_back_until_scope_is_sup
         .unwrap();
     let preview = store.generate_inventory(PUBKEY).await.unwrap();
     assert_eq!(preview["communities"][0]["relationship"], "owner");
-    let error = store.submit(PUBKEY, "operator", None).await.unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("owned-community execution is not supported yet"));
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM entity_deletion_requests WHERE target = $1")
-            .bind(PUBKEY)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(count, 0);
-
-    // A refused submission must not reserve the target or retain stale inventory.
-    sqlx::query("UPDATE relay_members SET role = 'member' WHERE community_id = $1 AND pubkey = $2")
-        .bind(community)
+    let saved = store.submit(PUBKEY, "operator", None).await.unwrap();
+    assert_eq!(saved.inventory_manifest.as_ref().unwrap(), &preview);
+    let agent_only = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities(id, host) VALUES ($1, 'former.example')")
+        .bind(agent_only)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let agent = nostr::Keys::generate().public_key().to_hex();
+    sqlx::query("INSERT INTO users(community_id,pubkey,agent_owner_pubkey,deactivated_at) VALUES($1,decode($2,'hex'),decode($3,'hex'),now())")
+        .bind(agent_only).bind(&agent).bind(PUBKEY).execute(&pool).await.unwrap();
+    let preview = store.generate_inventory(PUBKEY).await.unwrap();
+    assert_eq!(saved.inventory_manifest.as_ref().unwrap(), &preview);
+    // New membership changes live discovery after submission. Both previews
+    // must still use the original inventory, even when requested concurrently.
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(agent_only)
         .bind(PUBKEY)
         .execute(&pool)
         .await
         .unwrap();
-    let saved = store.submit(PUBKEY, "operator", None).await.unwrap();
-    assert_eq!(saved.status, "inventoried");
-    assert_eq!(
-        saved.inventory_manifest.as_ref().unwrap()["communities"][0]["relationship"],
-        "participant"
-    );
+    assert_ne!(store.generate_inventory(PUBKEY).await.unwrap(), preview);
+    let (first, second) = tokio::try_join!(
+        store.create_preview(saved.id),
+        store.create_preview(saved.id)
+    )
+    .unwrap();
+    assert_ne!(first.id, second.id);
+    let leases = Db::from_pool(pool.clone()).entity_deletion_store();
+    let ttl = std::time::Duration::from_secs(60);
+    let error = leases
+        .claim_for_mode(first.id, "worker", ttl, ExecutionMode::Delete)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("execution mode differs"));
+    let receipt = store
+        .approve(
+            first.id,
+            "approver",
+            saved.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(receipt
+        .to_string()
+        .contains(&format!("approve original request {}", saved.id)));
+    let inspection = leases.inspect(first.id).await.unwrap();
+    assert!(inspection.approvals.is_empty());
+    assert_eq!(inspection.execution.lease_generation, 0);
+    assert!(leases
+        .claim_for_mode(saved.id, "worker", ttl, ExecutionMode::ReadOnly)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("execution mode differs"));
+    for copy in [first, second] {
+        assert_ne!(copy.id, saved.id);
+        assert_eq!(copy.status, "inventoried");
+        assert_eq!(copy.inventory_manifest, saved.inventory_manifest);
+        assert_eq!(copy.inventory_digest, saved.inventory_digest);
+        assert!(store.create_preview(copy.id).await.is_err());
+    }
     store
         .approve(
             saved.id,
@@ -109,7 +146,7 @@ async fn channel_memberships_discover_participants_deduplicate_and_preserve_owne
                 .bind(community).bind(channel).bind(&key).bind(removed)
                 .execute(&pool).await.unwrap();
         }
-        if !removed && !unrelated {
+        if !unrelated && !removed {
             expected.push((community, relay_role));
         }
     }
@@ -128,7 +165,10 @@ async fn channel_memberships_discover_participants_deduplicate_and_preserve_owne
                 "participant"
             }
         );
-        assert_eq!(actual.as_object().unwrap().len(), 3);
+        if role == Some("owner") {
+            assert_eq!(actual["owned_by_human"], true);
+            assert_eq!(actual["other_owner_count"], 0);
+        }
     }
     let npub = nostr::PublicKey::parse(PUBKEY)
         .unwrap()
@@ -176,10 +216,16 @@ async fn current_inventory_includes_all_lifecycle_states_and_excludes_removed_me
         sqlx::query("UPDATE communities SET deletion_state = $2, archived_at = CASE WHEN $3 THEN '2026-01-01'::timestamptz END, deleted_at = CASE WHEN $2 = 'tombstone' THEN '2026-01-01'::timestamptz END WHERE id = $1")
             .bind(id).bind(state).bind(archived).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
-        expected.push(json!({
+        let mut item = json!({
             "community_id": id, "label": host,
             "relationship": if role == "owner" { "owner" } else { "participant" },
-        }));
+        });
+        if role == "owner" {
+            item["owned_by_human"] = true.into();
+            item["other_owner_count"] = 0.into();
+            item["other_member_count"] = 0.into();
+        }
+        expected.push(item);
     }
     let former = Uuid::new_v4();
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
@@ -215,6 +261,7 @@ async fn current_inventory_includes_all_lifecycle_states_and_excludes_removed_me
         inventory,
         json!({
             "communities": expected,
+            "workflow_version": 2,
         })
     );
     let npub = nostr::PublicKey::parse(PUBKEY)

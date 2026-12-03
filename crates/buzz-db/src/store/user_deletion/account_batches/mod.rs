@@ -1,5 +1,5 @@
 //! Bounded account-table cleanup for one community, shared by CLI and workflow.
-//! Deletion assumes relay and external writers are stopped.
+//! Deletion assumes no concurrent writes to the target data.
 
 use super::{normalize_user_deletion_pubkey, ExecutionMode, UserDeletionStore};
 use crate::{DbError, Result};
@@ -76,8 +76,6 @@ pub struct AccountBatchSummary {
     pub batches: u32,
     /// False if the invocation limit stopped before all supported operations.
     pub supported_scope_exhausted: bool,
-    /// Always false: profile, shared-state, device and access verification remain.
-    pub account_erasure_complete: bool,
 }
 
 impl UserDeletionStore {
@@ -119,7 +117,6 @@ impl UserDeletionStore {
             items: 0,
             batches: 0,
             supported_scope_exhausted: true,
-            account_erasure_complete: false,
         };
         if delete {
             let mut start_tx = self.pool.begin().await?;
@@ -148,6 +145,13 @@ impl UserDeletionStore {
                     timeouts(&mut tx).await?;
                     if let Some((lease, id)) = stage {
                         validate_stage(&mut tx, lease, id, options).await?;
+                    }
+                    if let Some(community) = options.community {
+                        crate::deletion::guard_community_write(
+                            &mut tx,
+                            crate::CommunityId::from_uuid(community),
+                        )
+                        .await?;
                     }
                     ownership::recheck(&mut tx, options, true).await?;
                     if op.table == "relay_operators" {
@@ -286,8 +290,7 @@ async fn start(
                 "historical superseded signed membership snapshots"]},
         "unsupported":["profile cleanup","remaining workflow handlers",
             "device ownership attribution",
-            "repository and config-backed authority revocation","cache and live-session invalidation"],
-        "account_erasure_complete":false}),
+            "repository and config-backed authority revocation","cache and live-session invalidation"]}),
     )
 }
 
@@ -411,33 +414,15 @@ async fn validate_stage(
     stage_id: Uuid,
     options: &Options,
 ) -> Result<()> {
-    use crate::store::entity_deletion::{lock_owned, validate_approved_inventory};
-    let request = lock_owned(tx, lease).await?;
-    validate_approved_inventory(tx, &request).await?;
-    let inputs =
-        super::UserDeletionInventory::read(&request)?.inputs(&request.target, options.community)?;
-    if request.status != "running"
-        || normalize_user_deletion_pubkey(&request.target)? != options.target
-    {
-        return Err(invalid("account stage target or status changed"));
-    }
-    let matches: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM entity_deletion_stage_history
-         WHERE id=$1 AND request_id=$2 AND stage='purge_account' AND is_current
-         AND status='running' AND target_community_id=$3 AND metadata_json->'inputs'=$4)",
+    super::validate_cleanup_stage(
+        tx,
+        lease,
+        stage_id,
+        "purge_account",
+        options.community,
+        &options.target,
     )
-    .bind(stage_id)
-    .bind(lease.request_id)
-    .bind(options.community)
-    .bind(inputs)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !matches {
-        return Err(invalid(
-            "account stage is not current or outside approved scope",
-        ));
-    }
-    Ok(())
+    .await
 }
 
 async fn timeouts(conn: &mut PgConnection) -> Result<()> {

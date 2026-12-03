@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'queued_event_journal.dart';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -89,44 +91,99 @@ class SendMessage {
           )
         : explicitMentions;
 
-    final tags = await _outgoingTags(
-      channelId: channelId,
-      parentEventId: parentEventId,
-      rootEventId: rootEventId,
-      recipients: resolvedMentions,
-      additionalTags: mediaTags,
-      authorPubkey: authorPubkey,
-      dmRecipientPubkeys: dmRecipientPubkeys,
-    );
+    final journal = QueuedEventJournal.current;
+    final saved = journal?.event;
+    final List<List<String>> tags;
+    try {
+      tags = await _outgoingTags(
+        channelId: channelId,
+        parentEventId: parentEventId,
+        rootEventId: rootEventId,
+        recipients: resolvedMentions,
+        additionalTags: mediaTags,
+        authorPubkey: authorPubkey,
+        dmRecipientPubkeys: dmRecipientPubkeys,
+      );
+      if (saved != null &&
+          (saved.pubkey != authorPubkey ||
+              saved.kind != EventKind.streamMessage ||
+              saved.content != content ||
+              saved.tags.length != tags.length ||
+              !Iterable<int>.generate(
+                tags.length,
+              ).every((i) => listEquals(saved.tags[i], tags[i])))) {
+        throw QueuedEventChanged();
+      }
+    } on Exception catch (error) {
+      // A saved event may already be on the relay even though the message
+      // would no longer be sent the same way, so check before reporting it.
+      if (saved == null ||
+          (error is! MentionTagException && error is! QueuedEventChanged)) {
+        rethrow;
+      }
+      _ensureDeliveryValid();
+      if (await _signedEventRelay.containsEvent(saved)) return;
+      rethrow;
+    }
 
     _ensureDeliveryValid();
     NostrEvent? localMessage;
     try {
-      await _signedEventRelay.submit(
-        kind: EventKind.streamMessage,
-        content: content,
-        tags: tags,
-        onSigned: (event) async {
-          await beforePublish?.call(event);
+      Future<void> insert(NostrEvent event) async {
+        await beforePublish?.call(event);
+        _ensureDeliveryValid();
+        validateDelivery?.call();
+        localMessage = event;
+        _markLocalMessageForAnimation(channelId, event.id);
+        _addLocalMessage(channelId, event);
+        ComposerSendOrigin.didInsertLocalMessage();
+      }
+
+      Future<void> signAndSend() async {
+        await _signedEventRelay.submit(
+          kind: EventKind.streamMessage,
+          content: content,
+          tags: tags,
+          onSigned: (event) async {
+            await journal?.persist(event);
+            await insert(event);
+          },
+          mayPublish: mayPublish,
+        );
+      }
+
+      if (saved == null) {
+        await signAndSend();
+      } else {
+        await insert(saved);
+        try {
+          await _signedEventRelay.publishExisting(
+            saved,
+            mayPublish: mayPublish,
+          );
+        } catch (failure) {
+          if (!failure.toString().contains(
+            'invalid: event timestamp too far from server time',
+          )) {
+            rethrow;
+          }
           _ensureDeliveryValid();
-          validateDelivery?.call();
-          localMessage = event;
-          _markLocalMessageForAnimation(channelId, event.id);
-          _addLocalMessage(channelId, event);
-          ComposerSendOrigin.didInsertLocalMessage();
-        },
-        mayPublish: mayPublish,
-      );
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
+          }
+        }
+      }
       final event = localMessage;
       if (event != null) _completeLocalMessage(channelId, event.id);
     } catch (error) {
       final event = localMessage;
-      var keepLocalMessage = false;
       try {
         final acknowledgementLost =
             error is RelayAckLostError || error is RelayAckTimeoutError;
-        if (error is! RelayNotConnectedError &&
-            !(acknowledgementLost && event != null)) {
+        // A journaled send already has a durable owner that retries it.
+        if (journal != null ||
+            (error is! RelayNotConnectedError &&
+                !(acknowledgementLost && event != null))) {
           rethrow;
         }
         final fallback = ComposerSendOrigin.queueAfterConnectionLoss(
@@ -134,12 +191,10 @@ class SendMessage {
         );
         if (fallback == null) rethrow;
         await fallback;
-        keepLocalMessage = acknowledgementLost;
         ComposerSendOrigin.finishQueuedSend();
       } finally {
-        if (event != null && !keepLocalMessage) {
-          _removeLocalMessage(channelId, event.id);
-        }
+        // A saved send shows as its Pending row until the relay accepts it.
+        if (event != null) _removeLocalMessage(channelId, event.id);
       }
     }
   }
@@ -309,65 +364,6 @@ class SendMessage {
   }
 }
 
-/// Uses the normal text sender for durable sends.
-extension QueuedTextSender on SendMessage {
-  /// Signs a queued message using only the composer’s resolved addressing.
-  Future<NostrEvent> signQueued({
-    required String id,
-    required String channelId,
-    required String content,
-    required String? parentEventId,
-    required String? rootEventId,
-    required List<String> recipients,
-    required List<List<String>> tags,
-    required int Function() nowMilliseconds,
-    required bool Function() isCurrent,
-  }) async {
-    final outgoing = await _outgoingTags(
-      channelId: channelId,
-      parentEventId: parentEventId,
-      rootEventId: rootEventId,
-      recipients: recipients,
-      additionalTags: tags,
-      authorPubkey: _signedEventRelay.pubkey,
-    );
-    _ensureDeliveryValid();
-    if (!isCurrent()) {
-      throw ActiveCommunityChangedError('Queued send changed communities.');
-    }
-    final milliseconds = nowMilliseconds();
-    return _signedEventRelay.sign(
-      kind: EventKind.streamMessage,
-      content: content,
-      tags: [
-        ...outgoing,
-        ['client-id', id],
-        ['ms', '${milliseconds % 1000}'],
-      ],
-      createdAt: milliseconds ~/ 1000,
-    );
-  }
-
-  /// Adds an already accepted event to the existing timeline immediately.
-  void showQueuedAccepted(
-    String channelId,
-    NostrEvent event, {
-    required bool alreadyOptimistic,
-  }) {
-    _ensureDeliveryValid();
-    if (!alreadyOptimistic) {
-      _addLocalMessage(channelId, event);
-    }
-    _completeLocalMessage(channelId, event.id);
-  }
-
-  /// Drops an optimistic row when delivery now needs a user decision.
-  void showQueuedNotAccepted(String channelId, NostrEvent event) {
-    _ensureDeliveryValid();
-    _removeLocalMessage(channelId, event.id);
-  }
-}
-
 final sendMessageProvider = Provider<SendMessage>((ref) => _sender(ref));
 
 /// Shares signing and delivery with channels, with Me's flat optimistic reader.
@@ -375,7 +371,32 @@ final meSendMessageProvider = Provider<SendMessage>(
   (ref) => _sender(ref, personal: true),
 );
 
-SendMessage _sender(Ref ref, {bool personal = false}) {
+/// Delivers saved sends without touching a timeline. A saved send shows as
+/// its outbox row until the relay accepts it, so delivery never opens a
+/// conversation and a retry never flashes a bubble.
+final outboxSendMessageProvider = Provider<SendMessage>(
+  (ref) => _sender(ref, timeline: false),
+);
+
+/// Shows an accepted saved send in its conversation, if that is open.
+final showOutboxAcceptedProvider = Provider(
+  (ref) =>
+      ({
+        required String channelId,
+        required bool personal,
+        required NostrEvent event,
+      }) {
+        final messages = (personal
+            ? meMessagesProvider
+            : channelMessagesProvider)(channelId);
+        if (!ref.exists(messages)) return;
+        ref.read(messages.notifier)
+          ..addLocalMessage(event)
+          ..completeLocalMessage(event.id);
+      },
+);
+
+SendMessage _sender(Ref ref, {bool personal = false, bool timeline = true}) {
   final messages = personal ? meMessagesProvider : channelMessagesProvider;
   final config = ref.watch(relayConfigProvider);
   return SendMessage(
@@ -386,15 +407,28 @@ SendMessage _sender(Ref ref, {bool personal = false}) {
     fetchMembers: (channelId) =>
         ref.read(channelMembersProvider(channelId).future),
     readUserCache: () => ref.read(userCacheProvider),
-    addLocalMessage: (channelId, event) =>
-        ref.read(messages(channelId).notifier).addLocalMessage(event),
-    markLocalMessageForAnimation: (channelId, eventId) => ref
-        .read(localMessageSendAnimationProvider(channelId).notifier)
-        .mark(eventId),
-    completeLocalMessage: (channelId, eventId) =>
-        ref.read(messages(channelId).notifier).completeLocalMessage(eventId),
-    removeLocalMessage: (channelId, eventId) =>
-        ref.read(messages(channelId).notifier).removeLocalMessage(eventId),
+    addLocalMessage: (channelId, event) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).addLocalMessage(event);
+      }
+    },
+    markLocalMessageForAnimation: (channelId, eventId) {
+      if (timeline) {
+        ref
+            .read(localMessageSendAnimationProvider(channelId).notifier)
+            .mark(eventId);
+      }
+    },
+    completeLocalMessage: (channelId, eventId) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).completeLocalMessage(eventId);
+      }
+    },
+    removeLocalMessage: (channelId, eventId) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).removeLocalMessage(eventId);
+      }
+    },
     isDeliveryValid: () {
       final currentConfig = ref.read(relayConfigProvider);
       return currentConfig.baseUrl == config.baseUrl &&

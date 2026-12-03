@@ -68,10 +68,19 @@ void main() {
         ));
       }
 
+      // Sign-in must not wait for the sweep's disk work.
+      final disk = Completer<void>();
+      final launch = TextOutboxStore(
+        directory: () async {
+          await disk.future;
+          return directory;
+        },
+      );
+      addTearDown(launch.close);
       final container = ProviderContainer(
         overrides: [
           communityStorageProvider.overrideWithValue(restricted),
-          textOutboxStoreProvider.overrideWithValue(outbox),
+          textOutboxStoreProvider.overrideWithValue(launch),
         ],
       );
       addTearDown(container.dispose);
@@ -79,6 +88,12 @@ void main() {
         (await container.read(authProvider.future)).community?.id,
         shown.id,
       );
+      var swept = false;
+      unawaited(launch.reconciled.then((_) => swept = true));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(swept, isFalse);
+      disk.complete();
+      await launch.reconciled;
       expect(
         (await outbox.list(hiddenScope)).single.draft.text,
         'a saved message',

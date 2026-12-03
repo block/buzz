@@ -1,6 +1,6 @@
 //! Fenced persistence of a handler waiting for external work.
 
-use super::leases::{lock_owned, validate_approved_inventory};
+use super::leases::{lock_owned, validate_workflow_inventory};
 use super::stages::require_running_stage;
 use super::*;
 
@@ -22,7 +22,7 @@ impl EntityDeletionStore {
         }
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        validate_workflow_inventory(&mut tx, &request).await?;
         require_running_stage(&mut tx, lease, stage_id).await?;
         sqlx::query(
             "UPDATE entity_deletion_stage_history

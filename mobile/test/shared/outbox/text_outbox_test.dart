@@ -1,29 +1,104 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:buzz/shared/outbox/text_outbox_delivery.dart';
+import 'package:buzz/features/channels/channel_management_provider.dart';
+import 'package:buzz/features/channels/channel_messages_provider.dart';
+import 'package:buzz/features/channels/local_message_send_animation_provider.dart';
+import 'package:buzz/features/channels/send_message_provider.dart';
+import 'package:buzz/features/channels/text_outbox_delivery.dart';
+import 'package:buzz/shared/crypto/event_signing.dart';
 import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:nostr/nostr.dart' as nostr;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
-const _scope = (communityId: 'first-community', pubkey: 'alice');
-const _otherCommunity = (communityId: 'other-community', pubkey: 'alice');
-const _otherSigner = (communityId: 'first-community', pubkey: 'bob');
+final _keys = nostr.Keys.generate();
+final _scope = (communityId: 'first-community', pubkey: _keys.public);
+final _otherCommunity = (communityId: 'other-community', pubkey: _keys.public);
+final _otherSigner = (communityId: 'first-community', pubkey: 'f' * 64);
+final _reference = 'b' * 64;
+const _expired = 'invalid: event timestamp too far from server time';
 
-TextOutboxDraft _draft(String text) => (
-  channelId: 'channel',
+TextOutboxDraft _draft(
+  String text, {
+  String channelId = 'channel',
+  List<String> recipients = const [],
+}) => (
+  channelId: channelId,
   parentId: 'parent',
   rootId: 'root',
   text: text,
   content: text,
-  recipients: const [],
-  tags: const [
-    ['mention', 'reference'],
+  recipients: recipients,
+  tags: [
+    ['mention', _reference],
   ],
   personal: false,
   implicitSoloAgent: null,
 );
+
+/// Signs [draft] as delivery would have, [age] ago.
+NostrEvent _sign(
+  TextOutboxDraft draft, {
+  String? content,
+  Duration age = Duration.zero,
+}) => NostrEvent.fromJson(
+  signNostrEvent(
+    kind: EventKind.streamMessage,
+    content: content ?? draft.content,
+    tags: [
+      ['h', draft.channelId],
+      ['e', draft.rootId!, '', 'root'],
+      ['e', draft.parentId!, '', 'reply'],
+      ['mention', _reference],
+    ],
+    secretKey: _keys.secret,
+    createdAt: DateTime.now().subtract(age).millisecondsSinceEpoch ~/ 1000,
+  ).toMap(),
+);
+
+/// The relay boundary. Each publish takes the next scripted outcome: null
+/// stores and accepts the event, anything else is thrown.
+class _Relay extends RelaySessionNotifier {
+  _Relay([List<Object?> outcomes = const []]) : outcomes = [...outcomes];
+
+  final List<Object?> outcomes;
+  final published = <NostrEvent>[];
+  final queries = <List<NostrFilter>>[];
+  final stored = <NostrEvent>[];
+
+  /// Runs once the event is on the wire, before the outcome.
+  FutureOr<void> Function(NostrEvent)? onPublish;
+
+  @override
+  SessionState build() => const SessionState(status: SessionStatus.connected);
+
+  @override
+  Future<NostrEvent> publish(
+    NostrEvent event, {
+    Duration timeout = const Duration(seconds: 8),
+    Future<bool> Function()? mayPublish,
+  }) async {
+    published.add(event);
+    await onPublish?.call(event);
+    final outcome = outcomes.isEmpty ? null : outcomes.removeAt(0);
+    if (outcome != null) throw outcome;
+    stored.add(event);
+    return event;
+  }
+
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    queries.add(filters);
+    return stored;
+  }
+}
 
 void main() {
   late Directory directory;
@@ -39,224 +114,327 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  NostrEvent sign(TextOutboxMessage row, int timestamp) => NostrEvent(
-    id: '${row.id}-${timestamp ~/ 1000}',
-    pubkey: _scope.pubkey,
-    createdAt: timestamp ~/ 1000,
-    kind: EventKind.streamMessage,
-    tags: [
-      ['h', row.draft.channelId],
-      ...row.draft.tags,
-    ],
-    content: row.draft.content,
-    sig: 'signature',
+  void reopen() {
+    store.close();
+    store = TextOutboxStore(directory: () async => directory);
+  }
+
+  TextOutboxDelivery delivery(
+    _Relay relay, {
+    List<NostrEvent>? accepted,
+    List<ChannelMember> members = const [],
+    Future<void> Function(TextOutboxMessage)? prepare,
+  }) => TextOutboxDelivery(
+    store: store,
+    releaseDraft: (_) async => true,
+    sender: SendMessage(
+      signedEventRelay: SignedEventRelay(session: relay, nsec: _keys.nsec),
+      fetchMembers: (_) async => members,
+      readUserCache: () => const {},
+      addLocalMessage: (_, _) {},
+      completeLocalMessage: (_, _) {},
+      removeLocalMessage: (_, _) {},
+    ),
+    prepare: prepare,
+    showAccepted: (_, event) => accepted?.add(event!),
   );
 
-  test(
-    'offline text survives restart and first signs in compose order',
-    () async {
-      var now = DateTime.fromMillisecondsSinceEpoch(4000000);
-      await store.enqueue(_scope, 'one', _draft('keep this text'));
-      await store.enqueue(_scope, 'one', _draft('keep this text'));
-      await store.enqueue(_scope, 'two', _draft('keep this text'));
-      await store.enqueue(_scope, 'three', _draft('last'));
-      store.close();
-      store = TextOutboxStore(directory: () async => directory);
-      now = now.add(const Duration(minutes: 16));
-      final beforeConnect = await store.list(_scope);
-      expect(beforeConnect.map((row) => row.id), ['one', 'two', 'three']);
-      expect(beforeConnect.every((row) => row.signedEvent == null), isTrue);
-      expect(beforeConnect.first.draft.recipients, isEmpty);
-      expect(beforeConnect.first.draft.tags, _draft('unused').tags);
-      final published = <NostrEvent>[];
+  test('offline text survives restart, waits for the orphan sweep, and signs '
+      'in compose order', () async {
+    await store.enqueue(_scope, 'one', _draft('first'));
+    await store.enqueue(_scope, 'one', _draft('duplicate tap'));
+    await store.enqueue(_scope, 'two', _draft('second'));
+    await store.enqueue(_otherSigner, 'orphan', _draft('removed signer'));
+    await store.enqueue(_scope, 'three', _draft('third'));
+    reopen();
+    final beforeConnect = await store.list(_scope);
+    expect(beforeConnect.map((row) => row.id), ['one', 'two', 'three']);
+    expect(beforeConnect.every((row) => row.signedEvent == null), isTrue);
+    expect(beforeConnect.first.draft.text, 'first');
 
-      final delivery = TextOutboxDelivery(
-        store: store,
-        releaseDraft: (_) async => true,
-        prepare: (row, timestamp) async => sign(row, timestamp()),
-        publish: (event, {required beforeWire, required validateScope}) async {
-          final row = (await store.list(_scope)).first;
-          expect(row.signedEvent?.toJson(), event.toJson());
-          expect(row.mayHaveSent, isFalse);
-          expect(await beforeWire(), isTrue);
-          validateScope();
-          expect((await store.list(_scope)).first.mayHaveSent, isTrue);
-          published.add(event);
-        },
-        lookup: (_) async => false,
-        showAccepted: (_, _) {},
-        now: () => now,
+    // Startup's sweep is still running when the relay connects.
+    final sweep = Completer<void>();
+    store.reconciled = sweep.future.then((_) => store.removeOrphans({_scope}));
+    final relay = _Relay();
+    relay.onPublish = (event) async {
+      // The exact bytes are saved before they reach the wire.
+      final saved = (await store.list(_scope)).first.signedEvent;
+      expect(saved?.toJson(), event.toJson());
+    };
+    final accepted = <NostrEvent>[];
+    final drained = delivery(
+      relay,
+      accepted: accepted,
+    ).drain(_scope, () => true);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(relay.published, isEmpty);
+    sweep.complete();
+
+    expect(await drained, isFalse);
+    expect(relay.published.map((event) => event.content), [
+      'first',
+      'second',
+      'third',
+    ]);
+    expect(relay.published.first.tags, [
+      ['h', 'channel'],
+      ['e', 'root', '', 'root'],
+      ['e', 'parent', '', 'reply'],
+      ['mention', _reference],
+    ]);
+    expect(accepted.map((event) => event.id), [
+      for (final event in relay.published) event.id,
+    ]);
+    expect(relay.queries, isEmpty);
+    expect(await store.list(_scope), isEmpty);
+    expect(await store.list(_otherSigner), isEmpty);
+  });
+
+  test('an unanswered send republishes its saved event without a lookup '
+      'across restarts', () async {
+    await store.enqueue(_scope, 'send', _draft('recoverable message'));
+    final relay = _Relay([
+      RelayAckLostError(),
+      RelayAckTimeoutError('no answer'),
+      RelayNotConnectedError(),
+    ]);
+    final accepted = <NostrEvent>[];
+
+    for (var attempt = 0; attempt < 3; attempt++) {
+      expect(await delivery(relay).drain(_scope, () => true), isTrue);
+      final row = (await store.list(_scope)).single;
+      expect(row.status, TextOutboxStatus.pending);
+      expect(row.signedEvent?.toJson(), relay.published.first.toJson());
+      reopen();
+    }
+    expect(
+      await delivery(relay, accepted: accepted).drain(_scope, () => true),
+      isFalse,
+    );
+
+    final first = relay.published.first.toJson();
+    expect(relay.published.map((event) => event.toJson()), [
+      first,
+      first,
+      first,
+      first,
+    ]);
+    expect(relay.queries, isEmpty);
+    expect(accepted.single.toJson(), first);
+    expect(await store.list(_scope), isEmpty);
+  });
+
+  for (final relayHas in ['exact', 'forged copy', 'nothing']) {
+    test('an expiry refusal asks a strong read: relay has $relayHas', () async {
+      // Signed before a long outage.
+      final draft = _draft('keep my message');
+      await store.enqueue(
+        _scope,
+        'send',
+        draft,
+        possiblySent: _sign(draft, age: const Duration(hours: 1)),
       );
-
-      expect(await delivery.drain(_scope, () => true), isFalse);
-      expect(published.map((event) => event.createdAt).toSet(), {
-        now.millisecondsSinceEpoch ~/ 1000,
-      });
-      expect(published.map((event) => event.id.split('-').first), [
-        'one',
-        'two',
-        'three',
+      final relay = _Relay([
+        RelayAckLostError(),
+        RelayEventRejectedException(_expired),
       ]);
-      expect(await store.list(_scope), isEmpty);
-    },
-  );
+      final accepted = <NostrEvent>[];
 
-  for (final scenario in ['retry', 'found', 'empty']) {
-    test('lost acknowledgement across restart: $scenario', () async {
-      var now = DateTime.fromMillisecondsSinceEpoch(7000000);
-      var signatures = 0;
-      final attempted = <NostrEvent>[];
-      final accepted = <String>[];
-      final lookups = <String>[];
-      await store.enqueue(_scope, 'send', _draft('recoverable message'));
-
-      TextOutboxDelivery delivery() => TextOutboxDelivery(
-        store: store,
-        releaseDraft: (_) async => true,
-        prepare: (row, timestamp) async {
-          signatures += 1;
-          return sign(row, timestamp());
-        },
-        publish: (event, {required beforeWire, required validateScope}) async {
-          expect(await beforeWire(), isTrue);
-          validateScope();
-          attempted.add(event);
-          if (attempted.length == 1) throw RelayAckLostError();
-        },
-        lookup: (event) async {
-          lookups.add(event.id);
-          return scenario == 'found';
-        },
-        showAccepted: (_, event) => accepted.add(event.id),
-        now: () => now,
-      );
-
-      expect(await delivery().drain(_scope, () => true), isTrue);
-      final first = attempted.single;
-      store.close();
-      store = TextOutboxStore(directory: () async => directory);
-      if (scenario != 'retry') now = now.add(const Duration(minutes: 16));
-
-      expect(await delivery().drain(_scope, () => true), isFalse);
-      final remaining = await store.list(_scope);
-      expect(signatures, 1);
-      expect(attempted.map((event) => event.toJson()), [
-        first.toJson(),
-        if (scenario == 'retry') first.toJson(),
-      ]);
-      expect(lookups, [if (scenario != 'retry') first.id]);
-      expect(accepted, [if (scenario != 'empty') first.id]);
-      if (scenario == 'empty') {
-        final uncertain = remaining.single;
-        expect(uncertain.status, TextOutboxStatus.unconfirmed);
-        expect(uncertain.draft.text, 'recoverable message');
-        await store.retry(_scope, uncertain.id);
-        await delivery().drain(_scope, () => true);
-        expect(signatures, 1);
-        expect(attempted, [first]);
-        expect(
-          (await store.list(_scope)).single.status,
-          TextOutboxStatus.unconfirmed,
+      expect(await delivery(relay).drain(_scope, () => true), isTrue);
+      final first = relay.published.single;
+      if (relayHas == 'exact') relay.stored.add(first);
+      if (relayHas == 'forged copy') {
+        relay.stored.add(
+          NostrEvent(
+            id: first.id,
+            pubkey: first.pubkey,
+            createdAt: first.createdAt,
+            kind: first.kind,
+            tags: first.tags,
+            content: first.content,
+            sig: '0' * 128,
+          ),
         );
-        await store.discard(_scope, uncertain.id);
-        expect(await store.list(_scope), isEmpty);
-      } else {
-        expect(remaining, isEmpty);
       }
+      reopen();
+      expect(
+        await delivery(relay, accepted: accepted).drain(_scope, () => true),
+        isFalse,
+      );
+
+      // Only the writer's copy decides: a replica may not have caught up.
+      expect(relay.queries.single.single.toJson(), {
+        'kinds': [EventKind.streamMessage],
+        'limit': 1,
+        'ids': [first.id],
+        'consistency': 'strong',
+      });
+      expect(relay.published.map((event) => event.id), [first.id, first.id]);
+      if (relayHas == 'exact') {
+        expect(accepted.single.id, first.id);
+        expect(await store.list(_scope), isEmpty);
+        return;
+      }
+      final notSent = (await store.list(_scope)).single;
+      expect(notSent.status, TextOutboxStatus.failed);
+      expect(notSent.signedEvent, isNull);
+      expect(notSent.draft.text, 'keep my message');
+
+      await store.retry(_scope, notSent.id);
+      expect(
+        await delivery(relay, accepted: accepted).drain(_scope, () => true),
+        isFalse,
+      );
+      expect(relay.published, hasLength(3));
+      expect(relay.published.last.id, isNot(first.id));
+      expect(accepted.single.id, relay.published.last.id);
+      expect(await store.list(_scope), isEmpty);
     });
   }
 
-  for (final priorLostAck in [false, true]) {
-    for (final rejection in ['blocked: archived', 'invalid: event timestamp']) {
-      test(
-        'retry after expiry, prior lost ack $priorLostAck, $rejection',
-        () async {
-          var now = DateTime.fromMillisecondsSinceEpoch(8000000);
-          final wire = <NostrEvent>[];
-          final lookups = <String>[];
-          final accepted = <String>[];
-          var rejected = false;
-          await store.enqueue(_scope, 'send', _draft('keep my message'));
+  for (final (refusal, transient) in [
+    ('blocked: archived', false),
+    ('rate-limited: slow down', true),
+  ]) {
+    test('a refusal keeps the saved event: $refusal', () async {
+      await store.enqueue(_scope, 'send', _draft('refused once'));
+      final relay = _Relay([RelayEventRejectedException(refusal)]);
+      final accepted = <NostrEvent>[];
 
-          TextOutboxDelivery delivery() => TextOutboxDelivery(
-            store: store,
-            releaseDraft: (_) async => true,
-            prepare: (row, timestamp) async => sign(row, timestamp()),
-            publish:
-                (event, {required beforeWire, required validateScope}) async {
-                  expect(await beforeWire(), isTrue);
-                  validateScope();
-                  wire.add(event);
-                  if (priorLostAck && wire.length == 1) {
-                    throw RelayAckLostError();
-                  }
-                  if (!rejected) {
-                    rejected = true;
-                    throw RelayEventRejectedException(rejection);
-                  }
-                },
-            lookup: (event) async {
-              lookups.add(event.id);
-              return true;
-            },
-            showAccepted: (_, event) => accepted.add(event.id),
-            now: () => now,
-          );
-
-          if (priorLostAck) {
-            expect(await delivery().drain(_scope, () => true), isTrue);
-          }
-          expect(await delivery().drain(_scope, () => true), isFalse);
-          final failed = (await store.list(_scope)).single;
-          expect(failed.status, TextOutboxStatus.failed);
-          expect(failed.mayHaveSent, priorLostAck);
-          expect(failed.draft.text, 'keep my message');
-          final original = wire.first.id;
-          expect(wire.every((event) => event.id == original), isTrue);
-
-          store.close();
-          store = TextOutboxStore(directory: () async => directory);
-          now = now.add(const Duration(minutes: 16));
-          await store.retry(_scope, failed.id);
-          expect(await delivery().drain(_scope, () => true), isFalse);
-          expect(lookups, priorLostAck ? [original] : isEmpty);
-          if (priorLostAck) {
-            expect(wire.map((event) => event.id), [original, original]);
-            expect(accepted, [original]);
-          } else {
-            expect(wire, hasLength(2));
-            expect(wire.last.id, isNot(original));
-            expect(accepted, [wire.last.id]);
-          }
-          expect(await store.list(_scope), isEmpty);
-        },
+      expect(await delivery(relay).drain(_scope, () => true), transient);
+      final row = (await store.list(_scope)).single;
+      expect(
+        row.status,
+        transient ? TextOutboxStatus.pending : TextOutboxStatus.failed,
       );
+      expect(row.signedEvent?.toJson(), relay.published.single.toJson());
+      if (!transient) await store.retry(_scope, row.id);
+
+      expect(
+        await delivery(relay, accepted: accepted).drain(_scope, () => true),
+        isFalse,
+      );
+      expect(relay.published.map((event) => event.id).toSet(), {
+        accepted.single.id,
+      });
+      expect(relay.queries, isEmpty);
+      expect(await store.list(_scope), isEmpty);
+    });
+  }
+
+  for (final cause in ['content changed', 'recipient left']) {
+    for (final onRelay in [true, false]) {
+      test('a saved send that no longer validates is looked up first: '
+          '$cause, on relay $onRelay', () async {
+        final draft = _draft(
+          'hello',
+          recipients: [if (cause == 'recipient left') 'c' * 64],
+        );
+        final saved = _sign(
+          draft,
+          content: cause == 'content changed' ? 'what was signed' : null,
+        );
+        await store.enqueue(_scope, 'saved', draft, possiblySent: saved);
+        await store.enqueue(_scope, 'next', _draft('next in line'));
+        final relay = _Relay();
+        if (onRelay) relay.stored.add(saved);
+        final accepted = <NostrEvent>[];
+
+        expect(
+          await delivery(relay, accepted: accepted).drain(_scope, () => true),
+          isFalse,
+        );
+
+        expect(relay.queries.single.single.ids, [saved.id]);
+        // The saved event is never published again in its changed form, and
+        // it never blocks the rows behind it.
+        expect(relay.published.map((event) => event.content), ['next in line']);
+        expect(accepted.map((event) => event.id), [
+          if (onRelay) saved.id,
+          relay.published.single.id,
+        ]);
+        final remaining = await store.list(_scope);
+        if (onRelay) {
+          expect(remaining, isEmpty);
+        } else {
+          expect(remaining.single.id, 'saved');
+          expect(remaining.single.status, TextOutboxStatus.failed);
+          expect(remaining.single.signedEvent, isNull);
+        }
+      });
     }
   }
 
-  test('member fetch failure preserves unsigned text until retry', () async {
-    await store.enqueue(_scope, 'one', _draft('mention was settled'));
-    var membersAvailable = false;
-    final delivery = TextOutboxDelivery(
-      store: store,
-      releaseDraft: (_) async => true,
-      prepare: (row, timestamp) async {
-        if (!membersAvailable) throw RelayNotConnectedError();
-        return sign(row, timestamp());
-      },
-      publish: (_, {required beforeWire, required validateScope}) async {
-        expect(await beforeWire(), isTrue);
-        validateScope();
-      },
-      lookup: (_) async => false,
-      showAccepted: (_, _) {},
+  test('a failed check before signing keeps unsigned text pending', () async {
+    await store.enqueue(_scope, 'one', _draft('ownership was settled'));
+    var available = false;
+    final relay = _Relay();
+    Future<void> prepare(TextOutboxMessage _) async {
+      if (!available) throw RelayNotConnectedError();
+    }
+
+    expect(
+      await delivery(relay, prepare: prepare).drain(_scope, () => true),
+      isTrue,
     );
-    expect(await delivery.drain(_scope, () => true), isTrue);
     final row = (await store.list(_scope)).single;
     expect(row.status, TextOutboxStatus.pending);
     expect(row.signedEvent, isNull);
-    membersAvailable = true;
-    expect(await delivery.drain(_scope, () => true), isFalse);
+    expect(relay.published, isEmpty);
+    available = true;
+    expect(
+      await delivery(relay, prepare: prepare).drain(_scope, () => true),
+      isFalse,
+    );
+    expect(await store.list(_scope), isEmpty);
+  });
+
+  test('delivery leaves timelines alone until the relay accepts', () async {
+    await store.enqueue(_scope, 'open', _draft('to the open conversation'));
+    await store.enqueue(
+      _scope,
+      'closed',
+      _draft('to a closed conversation', channelId: 'closed'),
+    );
+    final relay = _Relay([RelayAckLostError(), RelayAckLostError()]);
+    final open = _RecordingMessages('channel');
+    final container = ProviderContainer(
+      overrides: [
+        relaySessionProvider.overrideWith(() => relay),
+        relayConfigProvider.overrideWith(_Config.new),
+        channelMessagesProvider('channel').overrideWith(() => open),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(channelMessagesProvider('channel'));
+    final runner = TextOutboxDelivery(
+      store: store,
+      releaseDraft: (_) async => true,
+      sender: container.read(outboxSendMessageProvider),
+      showAccepted: (message, event) =>
+          container.read(showOutboxAcceptedProvider)(
+            channelId: message.draft.channelId,
+            personal: message.draft.personal,
+            event: event!,
+          ),
+    );
+
+    // Each backoff retry leaves the Pending row as the only trace.
+    expect(await runner.drain(_scope, () => true), isTrue);
+    expect(await runner.drain(_scope, () => true), isTrue);
+    expect(open.calls, isEmpty);
+    expect(await runner.drain(_scope, () => true), isFalse);
+
+    final delivered = relay.published.first.id;
+    expect(open.calls, ['add $delivered', 'complete $delivered']);
+    expect(container.exists(channelMessagesProvider('closed')), isFalse);
+    for (final channel in ['channel', 'closed']) {
+      expect(
+        container.exists(localMessageSendAnimationProvider(channel)),
+        isFalse,
+      );
+    }
+    expect(relay.published, hasLength(4));
     expect(await store.list(_scope), isEmpty);
   });
 
@@ -285,49 +463,79 @@ void main() {
     },
   );
 
-  test('version one attempt history stays uncertain after upgrade', () async {
-    await store.enqueue(_scope, 'one', _draft('saved before upgrading'));
-    final original = sign((await store.list(_scope)).single, 1000);
-    await store.saveSignature(_scope, 'one', original);
-    await store.markAttempted(_scope, 'one');
-    final database = sqlite3.open(p.join(directory.path, 'outbox.sqlite'));
-    database.userVersion = 1;
-    final signedBytes = database
-        .select('SELECT signed_event FROM outbox')
-        .single['signed_event'];
-    database.close();
+  for (final version in [1, 2]) {
+    test('version $version rows keep their saved bytes as pending', () async {
+      await store.enqueue(_scope, 'one', _draft('saved before upgrading'));
+      final original = _sign(_draft('saved before upgrading'));
+      await store.saveSignature(_scope, 'one', original);
+      final path = p.join(directory.path, 'outbox.sqlite');
+      final database = sqlite3.open(path);
+      database.execute(
+        'ALTER TABLE outbox ADD COLUMN may_have_sent INTEGER NOT NULL '
+        'DEFAULT 0',
+      );
+      database.execute(
+        "UPDATE outbox SET status = 'unconfirmed', may_have_sent = 2",
+      );
+      database.userVersion = version;
+      final signedBytes = database
+          .select('SELECT signed_event FROM outbox')
+          .single['signed_event'];
+      database.close();
 
-    final reopened = (await store.list(_scope)).single;
-    expect(reopened.signedEvent?.toJson(), original.toJson());
-    await store.recordRejection(
-      _scope,
-      reopened.id,
-      status: TextOutboxStatus.failed,
-      definitive: true,
-    );
-    expect((await store.list(_scope)).single.mayHaveSent, isTrue);
-    final upgraded = sqlite3.open(p.join(directory.path, 'outbox.sqlite'));
-    expect(upgraded.userVersion, 2);
-    expect(
-      upgraded.select('SELECT signed_event FROM outbox').single['signed_event'],
-      signedBytes,
-    );
-    upgraded.close();
-  });
+      final upgraded = (await store.list(_scope)).single;
+      expect(upgraded.status, TextOutboxStatus.pending);
+      expect(upgraded.signedEvent?.toJson(), original.toJson());
+      final reopened = sqlite3.open(path);
+      expect(reopened.userVersion, 3);
+      expect(
+        reopened
+            .select('SELECT signed_event FROM outbox')
+            .single['signed_event'],
+        signedBytes,
+      );
+      reopened.close();
+    });
+  }
 
   test('a newer schema retains the database and its original text', () async {
     await store.enqueue(_scope, 'first', _draft('keep this'));
     final database = sqlite3.open(p.join(directory.path, 'outbox.sqlite'));
-    database.userVersion = 3;
+    database.userVersion = 4;
     database.close();
     await expectLater(store.list(_scope), throwsStateError);
 
     final reopened = sqlite3.open(p.join(directory.path, 'outbox.sqlite'));
-    expect(reopened.userVersion, 3);
+    expect(reopened.userVersion, 4);
     expect(
       reopened.select('SELECT text FROM outbox').single['text'],
       'keep this',
     );
     reopened.close();
   });
+}
+
+class _Config extends RelayConfigNotifier {
+  @override
+  RelayConfig build() =>
+      RelayConfig(baseUrl: 'https://relay.example', nsec: _keys.nsec);
+}
+
+/// An open conversation's timeline, recording what delivery shows in it.
+class _RecordingMessages extends ChannelMessagesNotifier {
+  _RecordingMessages(super.channelId);
+
+  final calls = <String>[];
+
+  @override
+  AsyncValue<List<NostrEvent>> build() => const AsyncData([]);
+
+  @override
+  void addLocalMessage(NostrEvent event) => calls.add('add ${event.id}');
+
+  @override
+  void completeLocalMessage(String eventId) => calls.add('complete $eventId');
+
+  @override
+  void removeLocalMessage(String eventId) => calls.add('remove $eventId');
 }

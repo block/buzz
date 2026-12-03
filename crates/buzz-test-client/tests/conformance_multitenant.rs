@@ -38,6 +38,8 @@
 //! never be faked by an empty body. Lane ownership is noted per module.
 
 #![allow(clippy::todo, unused)]
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::time::Duration;
 
@@ -2107,7 +2109,7 @@ mod search_fts {
     ///
     /// Mutate-bite to confirm load-bearing: drop the community fences at
     /// BOTH layers of the search read path simultaneously:
-    ///   - `crates/buzz-search/src/query.rs::search` lines 160-161 (the FTS
+    ///   - `crates/buzz-db/src/store/search.rs::search` (the FTS
     ///     `WHERE community_id = $ctx` predicate); and
     ///   - `crates/buzz-db/src/event.rs::get_events_by_ids` lines 870-872
     ///     (the read-side `WHERE community_id = $1` predicate).

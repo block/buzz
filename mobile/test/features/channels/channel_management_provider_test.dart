@@ -453,6 +453,7 @@ void main() {
           ['public'],
           ['ttl', '86400'],
           ['ttl_deadline', '2026-05-14T19:54:06.989151+00:00'],
+          ['created_at', '1600000000'],
         ],
         content: '',
         sig: 'sig',
@@ -462,6 +463,7 @@ void main() {
     expect(details.ttlSeconds, 86400);
     expect(details.ttlDeadline, isNotNull);
     expect(details.ttlDeadline!.isUtc, isTrue);
+    expect(details.createdAt.millisecondsSinceEpoch, 1600000000 * 1000);
   });
 
   group('buildCreateChannelTags', () {
@@ -920,6 +922,52 @@ void main() {
     ]);
   });
 
+  test(
+    'a DM removal refreshes the list so its participants drop the member',
+    () async {
+      final relay = FakeRelay();
+      final container = ProviderContainer(
+        overrides: [
+          ...relay.overrides,
+          channelsProvider.overrideWith(_CountingRefreshes.new),
+        ],
+      );
+      addTearDown(container.dispose);
+      final connected = Completer<void>();
+      container.listen(relaySessionProvider, (_, state) {
+        if (state.status == SessionStatus.connected && !connected.isCompleted) {
+          connected.complete();
+        }
+      }, fireImmediately: true);
+      await connected.future;
+      final channels =
+          container.read(channelsProvider.notifier) as _CountingRefreshes;
+      await container.read(channelsProvider.future);
+      // Only a DM's list entry shows its members; a channel's needs no
+      // re-read.
+      for (final (type, refreshes) in [('stream', 0), ('dm', 1)]) {
+        channels.state = AsyncData([
+          Channel(
+            id: _channelId,
+            name: '',
+            channelType: type,
+            visibility: 'private',
+            description: '',
+            createdBy: 'owner',
+            createdAt: DateTime(2026),
+            memberCount: 3,
+            isMember: true,
+          ),
+        ]);
+        await container
+            .read(channelActionsProvider)
+            .removeMember(channelId: _channelId, pubkey: _memberPubkey);
+        expect(relay.published.last.kind, 9001);
+        expect(channels.refreshes, refreshes, reason: type);
+      }
+    },
+  );
+
   test('conversion keeps unrelated labels and preserves access settings', () {
     expect(buildSoloConversionTags(_channelId, ['buzz.solo', 'project']), [
       ['h', _channelId],
@@ -1332,6 +1380,16 @@ class _HeldRosterRelaySession extends RelaySessionNotifier {
 
   void disconnect() =>
       state = const SessionState(status: SessionStatus.disconnected);
+}
+
+class _CountingRefreshes extends ChannelsNotifier {
+  var refreshes = 0;
+
+  @override
+  Future<List<Channel>> build() async => const [];
+
+  @override
+  Future<void> refresh({bool fetchDirectory = false}) async => refreshes++;
 }
 
 class _ChannelsAfterLeave extends ChannelsNotifier {

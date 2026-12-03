@@ -27,12 +27,19 @@ class _ComposerInputTray extends HookWidget {
     final portal = useMemoized(OverlayPortalController.new);
     useListenable(focusNode);
     useListenable(tool);
+    useListenable(attachmentSurface);
+    final attachmentOpen =
+        tool.value == _InputTool.attachments &&
+        (defaultTargetPlatform != TargetPlatform.android ||
+            attachmentSurface.value != _AttachmentSurface.closed);
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final current = ModalRoute.of(context)?.isCurrent ?? true;
     final visible =
         enabled &&
-        (tool.value == _InputTool.attachments || suggestions != null) &&
-        (ModalRoute.of(context)?.isCurrent ?? true);
-    final expanded =
-        tool.value == _InputTool.attachments || suggestions != null;
+        (attachmentOpen || suggestions != null) &&
+        (current ||
+            (android && attachmentSurface.value == _AttachmentSurface.photos));
+    final expanded = attachmentOpen || suggestions != null;
     void type() {
       tool.value = null;
       attachmentSurface.value = _AttachmentSurface.closed;
@@ -46,7 +53,7 @@ class _ComposerInputTray extends HookWidget {
           portal.show();
         } else {
           portal.hide();
-          tool.value = null;
+          if (!android) tool.value = null;
         }
       });
       return null;
@@ -61,7 +68,6 @@ class _ComposerInputTray extends HookWidget {
           Offset.zero,
         );
         final availableWidth = math.max(0.0, info.childSize.width);
-        final attachmentOpen = tool.value == _InputTool.attachments;
         final content = attachmentOpen
             ? attachments(attachmentSurface.value)
             : suggestions?.key == const ValueKey('no-suggestions')
@@ -74,51 +80,69 @@ class _ComposerInputTray extends HookWidget {
           availableWidth,
           attachmentOpen && attachmentSurface.value == _AttachmentSurface.menu
               ? 280.0
+              : attachmentOpen &&
+                    defaultTargetPlatform == TargetPlatform.android
+              ? availableWidth
               : expanded
               ? 440.0
               : 560.0,
         );
-        final maxHeight = math.max(
-          48.0,
-          origin.dy - 8 - MediaQuery.paddingOf(context).top,
-        );
+        final top = MediaQuery.paddingOf(context).top;
+        final photos =
+            android && attachmentSurface.value == _AttachmentSurface.photos;
+        final anchor = photos && origin.dy - 8 - top < 320
+            ? math.min(
+                info.overlaySize.height -
+                    MediaQuery.viewPaddingOf(context).bottom,
+                origin.dy + info.childSize.height,
+              )
+            : origin.dy - 8;
+        final maxHeight = math.max(48.0, anchor - top);
+        Widget panel = content;
+        if (attachmentOpen &&
+            attachmentSurface.value != _AttachmentSurface.menu) {
+          final panelHeight = math.min(320.0, maxHeight);
+          panel = SizedBox(
+            height: photos ? math.max(240.0, panelHeight) : panelHeight,
+            child: content,
+          );
+          if (photos) panel = SingleChildScrollView(child: panel);
+        }
         return Positioned(
           left: origin.dx,
-          bottom: info.overlaySize.height - origin.dy + 8,
+          bottom: info.overlaySize.height - anchor,
           width: availableWidth,
-          child: Align(
-            alignment: Alignment.bottomLeft,
-            heightFactor: 1,
-            child: TapRegion(
-              groupId: portal,
-              consumeOutsideTaps: expanded,
-              onTapOutside: expanded ? (_) => type() : null,
-              child: TextFieldTapRegion(
-                child: _ComposerGlassScope(
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: _ComposerToolStripGlass(
-                      canvasSize: Size(availableWidth, maxHeight),
-                      phase: attachmentOpen
-                          ? attachmentSurface.value.name
-                          : suggestions != null
-                          ? 'suggestions'
-                          : 'strip',
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxHeight: maxHeight,
-                          minWidth: width,
-                          maxWidth: width,
+          child: Offstage(
+            offstage: !current,
+            child: TickerMode(
+              enabled: current,
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                heightFactor: 1,
+                child: TapRegion(
+                  groupId: portal,
+                  consumeOutsideTaps: expanded,
+                  onTapOutside: expanded ? (_) => type() : null,
+                  child: TextFieldTapRegion(
+                    child: _ComposerGlassScope(
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: _ComposerToolStripGlass(
+                          canvasSize: Size(availableWidth, maxHeight),
+                          phase: attachmentOpen
+                              ? attachmentSurface.value.name
+                              : suggestions != null
+                              ? 'suggestions'
+                              : 'strip',
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: maxHeight,
+                              minWidth: width,
+                              maxWidth: width,
+                            ),
+                            child: panel,
+                          ),
                         ),
-                        child:
-                            attachmentOpen &&
-                                attachmentSurface.value !=
-                                    _AttachmentSurface.menu
-                            ? SizedBox(
-                                height: math.min(320, maxHeight),
-                                child: content,
-                              )
-                            : content,
                       ),
                     ),
                   ),
@@ -157,6 +181,16 @@ class _ComposerToolStripGlass extends HookWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return Material(
+        key: const ValueKey('attachment-surface-popover'),
+        color: context.colors.surfaceContainerHighest,
+        elevation: 4,
+        borderRadius: BorderRadius.circular(24),
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      );
+    }
     final channel = useRef<MethodChannel?>(null);
     final measured = useRef<Size?>(null);
     final reducedMotion = MediaQuery.disableAnimationsOf(context);

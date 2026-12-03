@@ -5,15 +5,32 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Postgres full-text search for Buzz, scoped by community"
+description = "Community-scoped message search for Buzz: Postgres full-text search and OpenSearch"
 
 [dependencies]
 buzz-core   = { workspace = true }
 buzz-db     = { workspace = true }
-buzz-datastore-tracing = { workspace = true }
-sqlx        = { workspace = true }
+buzz-feature-flags = { workspace = true }
 uuid        = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
 metrics     = { workspace = true }
 tokio       = { workspace = true }
+opensearch  = { workspace = true }
+aws-config  = { workspace = true }
+aws-credential-types = { workspace = true }
+serde_json  = { workspace = true }
+hex         = { workspace = true }
+chrono      = { workspace = true }
+rand        = { workspace = true }
+
+[dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests seed and inspect rows directly. Production code reaches the database
+# only through buzz-db.
+sqlx = { workspace = true }
+tokio       = { workspace = true, features = ["test-util"] }
+nostr       = { workspace = true }
+axum        = { workspace = true }
+reqwest     = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }

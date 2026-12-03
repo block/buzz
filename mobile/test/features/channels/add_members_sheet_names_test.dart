@@ -7,7 +7,6 @@ import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme.dart';
-import 'package:buzz/shared/verified_profiles/verified_profile.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_proof.dart';
 import 'package:flutter/material.dart';
@@ -136,7 +135,7 @@ void main() {
         ...claimed.toJson(),
         'sig': '0' * 128,
       });
-      final discovery = Completer<VerifiedProfileDiscovery>();
+      final discovery = Completer<Object?>();
       final actions = _Actions();
       await tester.pumpWidget(
         ProviderScope(
@@ -177,7 +176,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       // The search waits for the relay to say who signs verified profiles.
       expect(find.text('glilienfeld'), findsNothing);
-      discovery.complete(VerifiedProfilesEnabled(authority));
+      discovery.complete(discoveryDocument(authority));
       await tester.pumpAndSettle();
 
       expect(find.text('glilienfeld'), findsOneWidget);

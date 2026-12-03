@@ -17,6 +17,9 @@
 //!   cargo test -p buzz-test-client --test e2e_git -- --ignored --nocapture
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;

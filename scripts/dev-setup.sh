@@ -111,7 +111,7 @@ fail_if_local_redis_blocks_compose
 # ---- Start services ---------------------------------------------------------
 
 log "Starting services and waiting for health..."
-"${REPO_ROOT}/bin/just" _ensure-services
+"${REPO_ROOT}/bin/just" search="${BUZZ_DEV_SEARCH:-}" _ensure-services
 
 # ---- Run migrations ---------------------------------------------------------
 
@@ -189,15 +189,20 @@ echo -e "  ${BLUE}Postgres${NC}    ${DATABASE_URL}"
 echo -e "  ${BLUE}Redis${NC}       ${REDIS_URL}"
 echo -e "  ${BLUE}Adminer${NC}     http://localhost:8082  (DB browser)"
 echo -e "  ${BLUE}Keycloak${NC}    http://localhost:8180  (admin / admin — local OAuth testing)"
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'buzz-opensearch'; then
+  echo -e "  ${BLUE}OpenSearch${NC}  http://localhost:9200  (message search index)"
+fi
 echo ""
 echo -e "  ${YELLOW}Next steps:${NC}"
 echo -e "    just relay                              # start the relay (terminal 1)"
 echo -e "    just dev                                # start the desktop app (terminal 2)"
+echo -e "    just search=1 relay                     # start the relay with local OpenSearch"
 echo ""
 echo -e "  ${YELLOW}Useful commands:${NC}"
-echo -e "    docker compose ps             # check service status"
-echo -e "    docker compose logs -f        # tail all logs"
-echo -e "    docker compose down           # stop services (keep data)"
+echo -e "    just ps                       # check service status (including OpenSearch)"
+echo -e "    just logs                     # tail all logs"
+echo -e "    just down                     # stop services (keep data)"
+echo -e "    just test-search              # run Postgres + OpenSearch search tests"
 echo -e "    ./scripts/dev-reset.sh        # wipe and start fresh"
 echo ""
 

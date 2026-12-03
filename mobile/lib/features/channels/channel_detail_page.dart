@@ -1,6 +1,9 @@
 import 'text_outbox_provider.dart';
 import 'text_outbox_rows.dart';
+import 'solo_follow_ups.dart';
+import 'solo_queue_store.dart';
 import '../../shared/widgets/app_list.dart';
+
 import 'package:duo_kit/duo_kit.dart';
 
 import '../../shared/widgets/ios_navigation_bar.dart';
@@ -133,6 +136,7 @@ import 'thread_replies_provider.dart';
 import 'open_channel_routes.dart';
 import 'reading_marks.dart';
 import 'timeline_message.dart';
+import 'edit_authority.dart';
 
 part 'channel_detail_page/message_list.dart';
 part 'channel_detail_page/initial_thread_route.dart';
@@ -710,8 +714,8 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     final retention = ephemeralChannelDisplay(resolvedChannel);
 
     // The page also rebuilds for read state, presence, roster and layout
-    // changes. Format only when the events themselves change: the notifier
-    // publishes a new list for every event change.
+    // changes. Reformat only when events, reaction identity, or trusted edit
+    // authorship changes; the notifier publishes a new list for event changes.
     final events = messagesState.value ?? const <NostrEvent>[];
     final outboxRows = outboxScope == null || resolvedChannel.isForum
         ? null
@@ -720,11 +724,23 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
             channelId: channel.id,
             visibleEventIds: events.map((event) => event.id),
           );
+    final editAuthority = useEditAuthority(ref, events);
     final timelineMessages = useMemoized(
       () => resolvedChannel.isForum
           ? <TimelineMessage>[]
-          : formatTimeline(events, currentPubkey: currentPubkey),
-      [events, currentPubkey, resolvedChannel.isForum],
+          : formatTimeline(
+              events,
+              currentPubkey: currentPubkey,
+              agentOwners: editAuthority.owners,
+              relayPubkey: editAuthority.relayKey,
+            ),
+      [
+        events,
+        currentPubkey,
+        resolvedChannel.isForum,
+        editAuthority.owners,
+        editAuthority.relayKey,
+      ],
     );
     final timelineEntries = buildMainTimelineEntries(
       // End events still update the original card through allMessages.
@@ -739,7 +755,135 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       relaySummaries: timeline.summaries,
     );
 
+    Future<void> submit(
+      String content,
+      List<String> mentionPubkeys, {
+      List<List<String>> mediaTags = const [],
+    }) async {
+      if (!placementKnown) {
+        ref.invalidate(meGroupsProvider);
+        throw StateError('Reconnect to verify this chat before sending.');
+      }
+      var recipients = mentionPubkeys;
+      if (personalChat) {
+        if (!resolvedChannel.isPersonalChat(
+          ref.read(myPubkeyProvider),
+          mePlacement?.asData?.value.channels ?? const [],
+        )) {
+          throw StateError('Refresh Solo before sending to this chat.');
+        }
+        recipients = await meRecipients(
+          ref,
+          channel.id,
+          assistant.selected,
+          mentionPubkeys,
+        );
+      }
+      final donate = activeShareSuggestionDonor(ref);
+      final displayName = resolvedChannel.displayLabel(
+        currentPubkey: ref.read(myPubkeyProvider),
+      );
+      await sendMessage.call(
+        channelId: channel.id,
+        content: content,
+        mentionPubkeys: recipients,
+        channel: resolvedChannel,
+        mediaTags: mediaTags,
+      );
+      donate(
+        channelId: channel.id,
+        displayName: displayName,
+        recipientCount: resolvedChannel.memberCount - 1,
+      );
+    }
+
+    Future<void> queueOffline(
+      String id,
+      String text,
+      String content,
+      List<String> recipients,
+      List<List<String>> tags, {
+      NostrEvent? possiblySent,
+    }) {
+      if (!placementKnown) {
+        ref.invalidate(meGroupsProvider);
+        throw StateError('Reconnect to verify this chat before sending.');
+      }
+      String? implicitAgent;
+      if (personalChat) {
+        if (!resolvedChannel.isPersonalChat(
+          outboxScope?.pubkey,
+          mePlacement?.asData?.value.channels ?? const [],
+        )) {
+          throw StateError('Refresh Solo before sending to this chat.');
+        }
+        if (recipients.isEmpty) {
+          implicitAgent = assistant.selected;
+          if (implicitAgent == null) {
+            throw StateError(
+              'Choose an agent in the chat header before sending.',
+            );
+          }
+          recipients = [implicitAgent];
+        }
+      }
+      return queueText(
+        scope: outboxScope,
+        id: id,
+        channelId: channel.id,
+        channel: resolvedChannel,
+        text: text,
+        content: content,
+        recipients: recipients,
+        tags: tags,
+        personal: personalChat,
+        implicitSoloAgent: implicitAgent,
+        possiblySent: possiblySent,
+      );
+    }
+
+    final queueScope =
+        '${ref.watch(relayConfigProvider).baseUrl}/$currentPubkey/${channel.id}';
+    Widget composer(
+      ComposeBarOnSend submit, [
+      String? editText,
+      Widget? queue,
+      ValueChanged<String>? onEditChanged,
+      VoidCallback? removeEmptyEdit,
+    ]) => ComposeBar(
+      onMissingRecipient:
+          editText == null && personalChat && assistant.selected == null
+          ? () async => await assistant.openPicker?.call()
+          : null,
+      onQueuedEditChanged: onEditChanged,
+      removeEmptyEdit: removeEmptyEdit,
+      queuedEditText: editText,
+      queuedBindings: editText == null
+          ? const []
+          : ref.read(soloQueueStore(queueScope)).editing?['bindings']
+                    as List? ??
+                const [],
+      onQueuedBindingsChanged: editText == null
+          ? null
+          : (bindings) {
+              final store = ref.read(soloQueueStore(queueScope));
+              store.editing?['bindings'] = bindings;
+            },
+      aboveComposer: queue,
+      channelId: channel.id,
+      focusNode: editText == null ? composerFocusNode : null,
+      prefillScopeMessages: personalChat || resolvedChannel.isDm
+          ? null
+          : [for (final entry in timelineEntries) entry.message],
+      onFocusRestorerChanged: editText != null
+          ? null
+          : (restoreFocus) => restoreComposerFocus.value = restoreFocus,
+      channelName: resolvedChannel.isDm ? '' : resolvedChannel.name,
+      onQueueText: editText == null && outboxSupported ? queueOffline : null,
+      onSend: submit,
+    );
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: showsComposer || resolvedChannel.isForum,
       extendHeaderUnderRail: true,
       foreground:
           !resolvedChannel.isForum &&
@@ -995,120 +1139,25 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                       BestieTranscriptionStatus(channelId: channel.id),
                       ?assistant.pendingNotice,
                       ?outboxRows,
-                      ComposeBar(
-                        channelId: channel.id,
-                        focusNode: composerFocusNode,
-                        prefillScopeMessages:
-                            personalChat || resolvedChannel.isDm
-                            ? null
-                            : [
-                                for (final entry in timelineEntries)
-                                  entry.message,
-                              ],
-                        onFocusRestorerChanged: (restoreFocus) =>
-                            restoreComposerFocus.value = restoreFocus,
-                        channelName: resolvedChannel.isDm
-                            ? ''
-                            : resolvedChannel.name,
-                        onQueueText: outboxSupported
-                            ? (
-                                id,
-                                text,
-                                content,
-                                recipients,
-                                tags, {
-                                possiblySent,
-                              }) {
-                                if (!placementKnown) {
-                                  ref.invalidate(meGroupsProvider);
-                                  throw StateError(
-                                    'Reconnect to verify this chat before sending.',
-                                  );
-                                }
-                                String? implicitAgent;
-                                if (personalChat) {
-                                  if (!resolvedChannel.isPersonalChat(
-                                    outboxScope?.pubkey,
-                                    mePlacement?.asData?.value.channels ??
-                                        const [],
-                                  )) {
-                                    throw StateError(
-                                      'Refresh Solo before sending to this chat.',
-                                    );
-                                  }
-                                  if (recipients.isEmpty) {
-                                    implicitAgent = assistant.selected;
-                                    if (implicitAgent == null) {
-                                      throw StateError(
-                                        'Choose an agent in the chat header before sending.',
-                                      );
-                                    }
-                                    recipients = [implicitAgent];
-                                  }
-                                }
-                                return queueText(
-                                  scope: outboxScope,
-                                  id: id,
-                                  channelId: channel.id,
-                                  channel: resolvedChannel,
-                                  text: text,
-                                  content: content,
-                                  recipients: recipients,
-                                  tags: tags,
-                                  personal: personalChat,
-                                  implicitSoloAgent: implicitAgent,
-                                  possiblySent: possiblySent,
-                                );
-                              }
-                            : null,
-                        onSend:
-                            (
-                              content,
-                              mentionPubkeys, {
-                              mediaTags = const <List<String>>[],
-                            }) async {
-                              if (!placementKnown) {
-                                ref.invalidate(meGroupsProvider);
-                                throw StateError(
-                                  'Reconnect to verify this chat before sending.',
-                                );
-                              }
-                              var recipients = mentionPubkeys;
-                              if (personalChat) {
-                                if (!resolvedChannel.isPersonalChat(
-                                  ref.read(myPubkeyProvider),
-                                  mePlacement?.asData?.value.channels ??
-                                      const [],
-                                )) {
-                                  throw StateError(
-                                    'Refresh Solo before sending to this chat.',
-                                  );
-                                }
-                                recipients = await meRecipients(
-                                  ref,
-                                  channel.id,
-                                  assistant.selected,
-                                  mentionPubkeys,
-                                );
-                              }
-                              final donate = activeShareSuggestionDonor(ref);
-                              final displayName = resolvedChannel.displayLabel(
-                                currentPubkey: ref.read(myPubkeyProvider),
-                              );
-                              await sendMessage.call(
-                                channelId: channel.id,
-                                content: content,
-                                mentionPubkeys: recipients,
-                                channel: resolvedChannel,
-                                mediaTags: mediaTags,
-                              );
-                              donate(
-                                channelId: channel.id,
-                                displayName: displayName,
-                                recipientCount: resolvedChannel.memberCount - 1,
-                              );
-                            },
-                      ),
+                      if (personalChat)
+                        Flexible(
+                          child: SoloFollowUps(
+                            key: ValueKey(queueScope),
+                            scope: queueScope,
+                            agent: assistant.selected,
+                            busy: typingEntries.any(
+                              (entry) => entry.pubkey == assistant.selected,
+                            ),
+                            connected:
+                                placementKnown &&
+                                sessionStatus == SessionStatus.connected,
+                            channelId: channel.id,
+                            send: submit,
+                            composer: composer,
+                          ),
+                        )
+                      else
+                        composer(submit),
                     ],
                   ),
                 ),

@@ -107,7 +107,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
     final resolvedChannel = displayedChannel.value;
     final solo = personalChat || resolvedChannel.isSolo;
     final regularChannel = !solo && !resolvedChannel.isDm;
-    final noun = solo ? 'chat' : 'channel';
+    const noun = 'conversation';
     final lifecycleName = solo
         ? resolvedChannel.name
         : '#${resolvedChannel.name}';
@@ -416,7 +416,9 @@ class ChannelDetailsPage extends HookConsumerWidget {
       } catch (_) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showFeedbackSnackBar(
-            const SnackBar(content: Text('Couldn’t join channel. Try again.')),
+            const SnackBar(
+              content: Text('Couldn’t join conversation. Try again.'),
+            ),
             kind: ToastKind.error,
           );
         }
@@ -455,6 +457,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
       },
     );
     final organizationCard = AppListCard(
+      sheetActions: true,
       iconColumnWidth: Grid.md,
       verticalPadding: _channelDetailsSectionPadding,
       children: [
@@ -468,6 +471,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
       ],
     );
     final channelActionsCard = AppListCard(
+      sheetActions: true,
       key: const ValueKey('channel-details-channel-card'),
       iconColumnWidth: aligned ? Grid.md : null,
       verticalPadding: _channelDetailsSectionPadding,
@@ -495,23 +499,23 @@ class ChannelDetailsPage extends HookConsumerWidget {
         if (!regularChannel && canFile) moveRow,
         AppListRow(
           icon: BuzzIcons.copy,
-          title: 'Copy channel name',
+          title: 'Copy conversation name',
           onTap: () {
             copyToClipboard(
               context,
               resolvedChannel.name,
-              message: 'Channel name copied',
+              message: 'Conversation name copied',
             );
           },
         ),
         AppListRow(
           icon: BuzzIcons.hash,
-          title: 'Copy channel ID',
+          title: 'Copy conversation ID',
           onTap: () {
             copyToClipboard(
               context,
               resolvedChannel.id,
-              message: 'Channel ID copied',
+              message: 'Conversation ID copied',
             );
           },
         ),
@@ -532,6 +536,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
       ),
     );
     final membersCard = AppListCard(
+      sheetActions: true,
       key: const ValueKey('channel-details-members-card'),
       label: solo ? null : memberLabel,
       dividerIndent: Grid.xs + memberSize + Grid.xs,
@@ -553,7 +558,12 @@ class ChannelDetailsPage extends HookConsumerWidget {
                 color: context.colors.onSurfaceVariant,
               ),
             ),
-            title: Text('Add members', style: context.textTheme.bodyLarge),
+            title: Text(
+              'Add members',
+              style: sheetActionTextStyle.copyWith(
+                color: context.colors.onSurface,
+              ),
+            ),
             trailing: const _ChannelDetailsChevron(),
             onTap: openAddMembers,
             verticalPadding: memberPadding,
@@ -590,7 +600,12 @@ class ChannelDetailsPage extends HookConsumerWidget {
             AppListRowRaw(
               key: const ValueKey('channel-details-members-row'),
               leading: SizedBox.square(dimension: memberSize),
-              title: Text('See all', style: context.textTheme.bodyLarge),
+              title: Text(
+                'See all',
+                style: sheetActionTextStyle.copyWith(
+                  color: context.colors.onSurface,
+                ),
+              ),
               trailing: const _ChannelDetailsChevron(),
               onTap: openMembers,
               verticalPadding: memberPadding,
@@ -607,6 +622,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
         canUnarchive ||
         canDelete;
     final lifecycleCard = AppListCard(
+      sheetActions: true,
       key: const ValueKey('channel-details-lifecycle-card'),
       iconColumnWidth: aligned ? Grid.md : null,
       verticalPadding: _channelDetailsSectionPadding,
@@ -630,23 +646,25 @@ class ChannelDetailsPage extends HookConsumerWidget {
         if (canJoin)
           AppListRow(
             icon: BuzzIcons.logIn,
-            title: isJoining.value ? 'Joining channel…' : 'Join channel',
+            title: isJoining.value
+                ? 'Joining conversation…'
+                : 'Join conversation',
             onTap: isJoining.value ? null : joinChannel,
           ),
         if (canLeave && resolvedChannel.isDm && !solo) leaveRow,
         if (lifecycleCapabilitiesLoading)
           const AppListRow(
             icon: BuzzIcons.loaderCircle,
-            title: 'Loading channel actions…',
+            title: 'Loading conversation actions…',
             trailing: BuzzLoadingIndicator(
               size: 20,
-              semanticLabel: 'Loading channel actions',
+              semanticLabel: 'Loading conversation actions',
             ),
           )
         else if (lifecycleCapabilitiesUnavailable)
           const AppListRow(
             icon: BuzzIcons.triangleAlert,
-            title: 'Channel actions unavailable',
+            title: 'Conversation actions unavailable',
           )
         else ...[
           if (canArchive)
@@ -915,6 +933,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
           (sheetSoloSettings?.call(renameRow, (settings) => settings) ??
               soloSettings?.call(renameRow) ??
               AppListCard(
+                sheetActions: true,
                 iconColumnWidth: Grid.md,
                 verticalPadding: _channelDetailsSectionPadding,
                 children: [renameRow],
@@ -923,6 +942,7 @@ class ChannelDetailsPage extends HookConsumerWidget {
         if (solo || regularChannel) channelActionsCard,
         if (showHuddle)
           AppListCard(
+            sheetActions: true,
             iconColumnWidth: Grid.md,
             verticalPadding: _channelDetailsSectionPadding,
             children: [ChannelHuddleRow(channel: resolvedChannel)],

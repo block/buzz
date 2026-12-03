@@ -1,9 +1,7 @@
 import 'text_outbox_provider.dart';
 import 'text_outbox_rows.dart';
 import 'message_author_visibility.dart';
-
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
-
 import 'message_swipe_reply.dart';
 import '../../shared/widgets/ios_scroll_to_top.dart';
 import 'message_footer_layout.dart';
@@ -25,6 +23,7 @@ import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import '../../shared/identity_names/identity_names_provider.dart';
 import '../../shared/mentions/agent_identity_provider.dart';
 import '../../shared/relay/relay.dart';
+import 'edit_authority.dart';
 import '../../shared/theme/theme.dart';
 import '../../shared/widgets/avatar_image.dart';
 import '../../shared/widgets/frosted_app_bar.dart';
@@ -48,6 +47,7 @@ import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'compose_bar.dart';
 import 'composer_dock_size_reporter.dart';
+import 'composer_geometry.dart';
 import 'date_formatters.dart';
 import 'dm_channel_labels.dart';
 import 'day_divider.dart';
@@ -89,7 +89,6 @@ part 'thread_detail_page/composer.dart';
 const _landingHighlightDuration = Duration(seconds: 3);
 const _landingHighlightDelay = Duration(milliseconds: 50);
 const _landingHighlightTransitionDuration = Duration(milliseconds: 300);
-const _landingHighlightOpacity = 0.12;
 
 /// Full-screen thread detail page.
 ///
@@ -999,6 +998,7 @@ class ThreadDetailPage extends HookConsumerWidget {
     final channelNamesMap = ref.watch(channelIdsByNameProvider);
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       foreground: threadViewportVisible
           ? Stack(
               children: [

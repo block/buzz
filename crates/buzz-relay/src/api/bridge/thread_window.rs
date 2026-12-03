@@ -56,15 +56,15 @@ fn database_error(context: &str, error: buzz_db::DbError) -> Error {
     if let buzz_db::DbError::ThreadWindowBudgetExceeded(_) = &error {
         return unavailable(&format!("{error}; reduce window work before retrying"));
     }
-    // Pool acquisition and PostgreSQL's statement/lock budgets may expire
-    // before the outer HTTP deadline. They are retryable, not internal faults.
-    let timed_out = match &error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => true,
-        buzz_db::DbError::Sqlx(sqlx::Error::Database(error)) => {
-            matches!(error.code().as_deref(), Some("57014" | "55P03"))
-        }
-        _ => false,
-    };
+    // An unreachable database and PostgreSQL's statement/lock budgets may
+    // expire before the outer HTTP deadline. They are retryable, not internal
+    // faults.
+    let timed_out = matches!(
+        error,
+        buzz_db::DbError::Unavailable(_)
+            | buzz_db::DbError::Cancelled(_)
+            | buzz_db::DbError::LockTimeout(_)
+    );
     if timed_out {
         tracing::warn!(%error, context, "thread window database timeout");
         unavailable("thread database timeout; retry window")
@@ -296,3 +296,29 @@ async fn query(
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::database_error;
+
+    #[test]
+    fn unreachable_database_is_a_retryable_timeout() {
+        // Any unreachable-database failure is retryable, not only an acquire
+        // timeout. The PostgreSQL statement-timeout case runs against a real
+        // server in `postgres_tests`.
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let (status, body) = database_error("pool", buzz_db::DbError::from(error));
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body.0,
+                serde_json::json!({"error":"thread database timeout; retry window"})
+            );
+        }
+        let (status, _) = database_error("pool", buzz_db::DbError::from(sqlx::Error::RowNotFound));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

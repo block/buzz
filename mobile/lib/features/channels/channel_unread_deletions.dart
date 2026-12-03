@@ -52,6 +52,15 @@ extension _UnreadDeletions on ChannelsNotifier {
     return true;
   }
 
+  /// The posts among [events] that a deletion seen so far removed.
+  Set<String> _deletedAmong(List<NostrEvent>? events) => {
+    for (final event in events ?? const <NostrEvent>[])
+      if (_unscopedUnreadDeletedIds.contains(event.id) ||
+          _unreadDeletedIdsByChannel[event.channelId]?.contains(event.id) ==
+              true)
+        event.id,
+  };
+
   void _applySavedMessageEdit(NostrEvent event, String channelId) {
     if (event.kind != EventKind.streamMessageEdit) return;
     _removeSavedMessageTargets(channelId, {
@@ -76,4 +85,14 @@ extension _UnreadDeletions on ChannelsNotifier {
       edited: edited,
     );
   }
+}
+
+/// Deletion evidence for readers outside the notifier.
+extension UnreadDeletionLookup on ChannelsNotifier {
+  /// Whether relay deletion evidence removed [eventId] in [channelId].
+  /// Activity drops these rows: its feed holds no deletions of its own.
+  bool isUnreadDeleted(String eventId, {String? channelId}) =>
+      _unscopedUnreadDeletedIds.contains(eventId) ||
+      (channelId != null &&
+          _unreadDeletedIdsByChannel[channelId]?.contains(eventId) == true);
 }

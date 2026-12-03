@@ -33,7 +33,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
     final storage = ref.read(communityStorageProvider);
     final communities = await storage.loadAll();
     if (communities.isEmpty) {
-      await _removeOutboxOrphans(storage);
+      _reconcileOutbox(storage);
       await syncCommunitySnapshot(ref, communities);
       return const AuthState(status: AuthStatus.unauthenticated);
     }
@@ -47,7 +47,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       await storage.saveActiveId(active.id);
 
       if (_hasValidNsec(active.nsec)) {
-        await _removeOutboxOrphans(storage);
+        _reconcileOutbox(storage);
         await syncCommunitySnapshot(ref, communities);
         return AuthState(status: AuthStatus.authenticated, community: active);
       }
@@ -60,14 +60,23 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
     }
 
     await storage.clearActiveId();
-    await _removeOutboxOrphans(storage);
+    _reconcileOutbox(storage);
     await syncCommunitySnapshot(ref, communities);
     return const AuthState(status: AuthStatus.unauthenticated);
   }
 
-  Future<void> _removeOutboxOrphans(CommunityStorage storage) async {
+  /// Starts the orphan sweep without holding up sign-in. The outbox waits
+  /// for it before delivering anything.
+  void _reconcileOutbox(CommunityStorage storage) {
+    final outbox = ref.read(textOutboxStoreProvider);
+    outbox.reconciled = _removeOutboxOrphans(storage, outbox);
+  }
+
+  Future<void> _removeOutboxOrphans(
+    CommunityStorage storage,
+    TextOutboxStore outbox,
+  ) async {
     try {
-      final outbox = ref.read(textOutboxStoreProvider);
       final retained = <TextOutboxScope>{};
       final unknownSigners = <String>{};
       for (final membership in await storage.loadPersistedMemberships()) {

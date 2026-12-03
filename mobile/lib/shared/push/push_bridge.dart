@@ -11,6 +11,7 @@ import '../relay/relay_provider.dart';
 import 'android_push_authority.dart';
 import 'android_push_gateway.dart';
 import 'android_push_keystore.dart';
+import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_snapshot.dart';
 
 const _channel = MethodChannel('buzz/push');
@@ -422,8 +423,14 @@ bool _wanted() => true;
 /// and accepted relay lease remain reusable and their generations do not move.
 ///
 /// On Android the grant comes from the Dart-side [AndroidPushAuthority], which
-/// needs the relay's [relayOrigin] and push key [relayPubkey] from its
-/// descriptor, where iOS native code fetches them itself.
+/// needs the relay's push key [relayPubkey] and metadata key
+/// [relayMetadataPubkey] (null when it advertises none) from its descriptor,
+/// where iOS native code fetches them itself. The metadata key is what the
+/// background wake trusts for channel titles. As on iOS, the state is kept
+/// under the origin of [relayUrl], the relay the phone is configured for, not
+/// the origin the relay advertises: one relay can't name another's origin and
+/// change what is trusted for it. A [relayUrl] with no such origin (a path,
+/// say) fails.
 ///
 /// [desiredRelays] (Android) are the relay origins whose push is on, which
 /// enrollment uses to revoke delegations no relay points at any more.
@@ -434,8 +441,8 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   String relayUrl,
   String gatewayUrl, {
   List<Community>? communitiesForSnapshotRefresh,
-  String? relayOrigin,
   String? relayPubkey,
+  String? relayMetadataPubkey,
   Set<String> Function()? desiredRelays,
   bool Function() stillWanted = _wanted,
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
@@ -443,23 +450,31 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   final BuzzPushEndpointGrant grant;
   if (defaultTargetPlatform == TargetPlatform.android) {
     final token = fcmDeviceToken.value;
-    if (token == null ||
-        relayOrigin == null ||
-        relayPubkey == null ||
-        desiredRelays == null) {
+    if (token == null || relayPubkey == null || desiredRelays == null) {
       throw StateError('Android push enrollment needs a token and a relay.');
     }
+    final relayOrigin = canonicalBuzzPushRelayOrigin(relayUrl);
     final AndroidPushGrant? enrolled;
     try {
       enrolled = await _androidPushAuthority.enroll(
         relayOrigin: relayOrigin,
         relayPubkey: relayPubkey,
+        relayMetadataPubkey: relayMetadataPubkey,
         endpoint: token,
         stillWanted: stillWanted,
         desiredRelays: desiredRelays,
       );
     } on AndroidPushAttestationUnavailable catch (error) {
       pushUnavailableReason.value = error.reason;
+      rethrow;
+    } on AndroidPushGatewayResponseInvalid catch (error, stackTrace) {
+      // As on iOS, only a reply the app cannot read is reported; refusals and
+      // transport failures are routine.
+      diagnostics.reportError(
+        error,
+        stackTrace,
+        operation: DiagnosticOperation.pushGatewayResponse,
+      );
       rethrow;
     }
     if (enrolled == null) return null;
@@ -521,15 +536,20 @@ void reportPushLeaseCleanupError(Object error, StackTrace stackTrace) {
   debugPrintStack(stackTrace: stackTrace);
 }
 
+/// Platforms whose native push code honors a confirmed age restriction.
+bool get _ageRestrictionPlatform =>
+    defaultTargetPlatform == TargetPlatform.iOS ||
+    defaultTargetPlatform == TargetPlatform.android;
+
 /// Restores notification presentation without reading community storage.
 Future<void> restoreAgeRestrictedBuzzNotifications() async {
-  if (defaultTargetPlatform != TargetPlatform.iOS) return;
+  if (!_ageRestrictionPlatform) return;
   await _channel.invokeMethod<void>('restoreAgeRestrictedNotifications');
 }
 
 /// Removes notifications rendered before a confirmed age restriction.
 Future<void> purgeAgeRestrictedBuzzNotifications() async {
-  if (defaultTargetPlatform != TargetPlatform.iOS) return;
+  if (!_ageRestrictionPlatform) return;
   await _channel.invokeMethod<void>('purgeAgeRestrictedNotifications');
 }
 
@@ -538,9 +558,14 @@ Future<void> registerBuzzPushCommunitySnapshot(
 ) async {
   if (defaultTargetPlatform != TargetPlatform.iOS) return;
   try {
+    // An unconfirmed opt-out stays in: until the relay confirms it,
+    // notifications may still arrive, and the extension must resolve them.
+    bool exported(Community community) =>
+        community.pushNotificationsEnabled ||
+        community.pushSubscriptionState.pendingTombstoneGeneration != null;
     final snapshots = [
       for (final community in communities)
-        if (community.pushNotificationsEnabled)
+        if (exported(community))
           BuzzPushCommunitySnapshot(
             id: community.id,
             name: community.name,
@@ -551,7 +576,7 @@ Future<void> registerBuzzPushCommunitySnapshot(
     ];
     final signingKeys = <String, String>{};
     for (final community in communities) {
-      if (!community.pushNotificationsEnabled) continue;
+      if (!exported(community)) continue;
       final nsec = community.nsec;
       if (nsec == null || nsec.isEmpty) continue;
       try {

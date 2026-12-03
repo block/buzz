@@ -30,7 +30,7 @@ cd "${REPO_ROOT}"
 # ---- Confirm ----------------------------------------------------------------
 
 if [[ "${1:-}" != "--yes" ]]; then
-  echo -e "${YELLOW}WARNING: This will DELETE all development data (desktop state, postgres, minio volumes).${NC}"
+  echo -e "${YELLOW}WARNING: This will DELETE all development data (desktop state, postgres, minio, opensearch volumes).${NC}"
   echo -e "   Installed Buzz app state and its production keyring are preserved."
   echo -e "   Redis data is ephemeral and always wiped on restart."
   echo ""
@@ -53,7 +53,7 @@ success "Desktop development state removed (installed Buzz state preserved)"
 # ---- Tear down --------------------------------------------------------------
 
 log "Stopping and removing containers + volumes..."
-docker compose down -v --remove-orphans 2>/dev/null || true
+docker compose --profile '*' down -v --remove-orphans 2>/dev/null || true
 success "Containers and volumes removed"
 
 # ---- Bring back up ----------------------------------------------------------
