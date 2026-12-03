@@ -507,6 +507,10 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     return () => _visibleChannelsByOwner.remove(owner);
   }
 
+  /// Whether a page on screen shows [channelId], so its timeline is listened to.
+  bool showsChannel(String channelId) =>
+      _visibleChannelsByOwner.containsValue(channelId);
+
   /// Force a reconnect (e.g., returning from background).
   Future<void> reconnect() async {
     _socketConnected = false;
