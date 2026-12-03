@@ -412,13 +412,29 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
-    // A failed re-read defers the seat: the pass fails, nothing is removed.
-    for (room, listing, case) in [
-        (&main_name, unjoined.clone(), "main re-read fails"),
+    // An unreadable re-read defers only what a fresh read could rescue: a
+    // main-dependency mismatch. A side row that refuses itself is removed.
+    let mut overgranted = owner_side.clone();
+    overgranted.permission.as_mut().unwrap().can_publish_sources =
+        vec![TrackSource::Microphone as i32, TrackSource::Camera as i32];
+    for (room, listing, expected, case) in [
+        (
+            &main_name,
+            unjoined.clone(),
+            vec![],
+            "main mismatch, main re-read fails",
+        ),
         (
             &side_name,
             vec![lapsed.clone(), agent_side.clone()],
-            "side re-read fails",
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "expired side, side re-read fails",
+        ),
+        (
+            &side_name,
+            vec![overgranted.clone(), agent_side.clone()],
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "over-granted side, side re-read fails",
         ),
     ] {
         *mock.rooms.lock().unwrap() = baseline.clone();
@@ -428,20 +444,60 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
             .insert(room.clone(), listing);
         mock.fail_lists.lock().unwrap().insert(room.clone());
         mock.control.trace_steps.lock().unwrap().clear();
-        assert!(mock.control.sweep(&state).await.is_err(), "{case}");
+        let result = mock.control.sweep(&state).await;
         mock.fail_lists.lock().unwrap().clear();
-        assert_eq!(removals(&mock), vec![], "{case}");
+        assert_eq!(removals(&mock), expected, "{case}");
+        assert_eq!(result.is_err(), expected.is_empty(), "{case}");
         let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
-        assert!(
-            steps.iter().any(|s| matches!(
+        let deferred = steps.iter().any(|s| {
+            matches!(
                 &s.action,
-                buzz_conformance::livekit::HuddleAction::Unavailable { identity, .. }
-                    if identity == &owner_side.identity
-            )),
-            "{case}: seat not deferred"
-        );
+                buzz_conformance::livekit::HuddleAction::Unavailable { room, identity, .. }
+                    if room == &side_name && identity == &owner_side.identity
+            )
+        });
+        assert_eq!(deferred, expected.is_empty(), "{case}: deferral");
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
+    // A seat kept on its fresh row is traced with that row's permission.
+    let mut unpermitted = owner_side.clone();
+    unpermitted.permission = None;
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    mock.stale_lists
+        .lock()
+        .unwrap()
+        .insert(side_name.clone(), vec![unpermitted, agent_side.clone()]);
+    mock.control.trace_steps.lock().unwrap().clear();
+    mock.control.sweep(&state).await.unwrap();
+    assert_eq!(removals(&mock), vec![], "permission granted after listing");
+    let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    assert!(
+        steps.iter().any(|s| matches!(
+            &s.action,
+            buzz_conformance::livekit::HuddleAction::Keep { room, identity, .. }
+                if room == &side_name && identity == &owner_side.identity
+        )),
+        "fresh Keep not traced"
+    );
+    buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    // The re-read takes the side seat before its main room. A renewal writes
+    // main then side, so a renewal landing after the main read would show a
+    // side deadline that main read cannot cover, and evict a valid seat.
+    *mock.rooms.lock().unwrap() = baseline.clone();
+    mock.stale_lists
+        .lock()
+        .unwrap()
+        .insert(main_name.clone(), unjoined.clone());
+    *mock.change_after_list.lock().unwrap() = Some((main_name.clone(), renewed.clone()));
+    mock.control.trace_steps.lock().unwrap().clear();
+    mock.control.sweep(&state).await.unwrap();
+    assert!(
+        mock.change_after_list.lock().unwrap().is_none(),
+        "main never re-read"
+    );
+    assert_eq!(removals(&mock), vec![], "renewal after the main re-read");
+    let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+    buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
 
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.

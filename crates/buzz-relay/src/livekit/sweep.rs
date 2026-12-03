@@ -126,15 +126,27 @@ impl Control {
             tasks.push(async move {
                 let unknown =
                     |key: &(String, String)| unlisted.contains(&key.0) || unavailable.contains(key);
+                let mut seen = std::borrow::Cow::Borrowed(info);
                 let mut verdict = self.judge_side(state, parsed, info, mains, unknown).await;
                 if matches!(verdict, Ok(None)) {
                     // Room listings are independent reads, so a main snapshot
                     // can predate a renewal or join its side snapshot shows.
-                    verdict = self.rejudge_side(state, parsed, info).await;
+                    // A fresh read may rescue the seat; an unreadable one
+                    // defers only what the side row alone does not refuse.
+                    verdict = match self.rejudge_side(state, parsed, info).await {
+                        Ok((fresh, verdict)) => {
+                            seen = std::borrow::Cow::Owned(fresh);
+                            Ok(verdict)
+                        }
+                        Err(ControlError::Unavailable) if !self.within_ceiling(parsed, info) => {
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    };
                 }
                 match verdict {
                     Ok(Some((holder, room))) => {
-                        self.trace_keep(pass, name, info, &holder, &room);
+                        self.trace_keep(pass, name, &seen, &holder, &room);
                         false
                     }
                     Ok(None) => {
@@ -220,14 +232,11 @@ impl Control {
         }
     }
 
-    /// Before removing a well-formed side seat, judge it again against a fresh
-    /// read of exactly its two main dependencies. Only that read can remove it.
-    async fn rejudge_side(
-        &self,
-        state: &AppState,
-        parsed: &Parsed,
-        info: &ParticipantInfo,
-    ) -> Result<Option<(buzz_huddle_gate::Party, Room)>, ControlError> {
+    /// Whether a side seat's own row is within what any main room could
+    /// grant it: parseable, unexpired, and permitted no more than `decide`
+    /// gives it beside the most generous agent of its room. Outside this, no
+    /// main read can rescue it.
+    fn within_ceiling(&self, parsed: &Parsed, info: &ParticipantInfo) -> bool {
         let Parsed::Ours(Name::Side {
             community,
             huddle,
@@ -235,7 +244,49 @@ impl Control {
             admission,
         }) = parsed
         else {
-            return Ok(None);
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        let Some(seat) = presence::seat(info, *community, now, true) else {
+            return false;
+        };
+        let agent = buzz_huddle_gate::Party {
+            key: *agent,
+            admission: *admission,
+            community: *community,
+            owner: Some(seat.party.owner.unwrap_or(seat.party.key)),
+            authorized: true,
+        };
+        let holder = buzz_huddle_gate::Party {
+            authorized: true,
+            ..seat.party
+        };
+        let room = Room::Side {
+            community: *community,
+            huddle: *huddle,
+            agent,
+        };
+        decide(&holder, &room)
+            .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
+    }
+
+    /// Before removing a side seat, judge it again on a fresh read of the
+    /// seat and then of exactly its two main dependencies, returning the row
+    /// it was judged on. Only that read can remove it.
+    async fn rejudge_side(
+        &self,
+        state: &AppState,
+        parsed: &Parsed,
+        info: &ParticipantInfo,
+    ) -> Result<(ParticipantInfo, Option<(buzz_huddle_gate::Party, Room)>), ControlError> {
+        let Parsed::Ours(Name::Side {
+            community,
+            huddle,
+            agent,
+            admission,
+        }) = parsed
+        else {
+            return Ok((info.clone(), None));
         };
         let main = room_name(
             &self.config.prefix,
@@ -244,10 +295,6 @@ impl Control {
                 huddle: *huddle,
             },
         );
-        let deps = [info.identity.clone(), identity(*agent, *admission)];
-        // Read the seat and its main room afresh, together: a renewal may have
-        // extended either since the pass listed them. Only Buzz authority
-        // reads separate these reads from the RemoveParticipant they decide.
         let side = room_name(
             &self.config.prefix,
             Name::Side {
@@ -256,10 +303,6 @@ impl Control {
                 agent: *agent,
                 admission: *admission,
             },
-        );
-        let (fresh, listed) = tokio::join!(
-            self.rooms.get_participant(&side, &info.identity),
-            self.rooms.list_participants(&main)
         );
         let unavailable = |room: &str, error: &livekit_api::services::ServiceError| {
             tracing::warn!(
@@ -270,18 +313,31 @@ impl Control {
             );
             ControlError::Unavailable
         };
+        // Read the seat first, then its main room. A renewal writes main
+        // before side, so a main read after a side read covers any deadline
+        // that side read shows; reading them together does not. Only Buzz
+        // authority reads separate these reads from the removal they decide.
         // A seat that has left needs no removal, and a tombstone would only
         // delay its rejoin: `Denied` here means gone, not refused.
-        let info = &fresh.map_err(|error| match super::control::service_error(&error) {
-            "not_found" => ControlError::Denied,
-            _ => unavailable(&side, &error),
-        })?;
+        let info = self
+            .rooms
+            .get_participant(&side, &info.identity)
+            .await
+            .map_err(|error| match super::control::service_error(&error) {
+                "not_found" => ControlError::Denied,
+                _ => unavailable(&side, &error),
+            })?;
         // A seat past its own lease is no seat, whatever its main room says.
         let now = chrono::Utc::now().timestamp() as u64;
-        if presence::seat(info, *community, now, true).is_none() {
-            return Ok(None);
+        if presence::seat(&info, *community, now, true).is_none() {
+            return Ok((info, None));
         }
-        let listed = listed.map_err(|error| unavailable(&main, &error))?;
+        let listed = self
+            .rooms
+            .list_participants(&main)
+            .await
+            .map_err(|error| unavailable(&main, &error))?;
+        let deps = [info.identity.clone(), identity(*agent, *admission)];
         let mut mains = Mains::new();
         let mut unknown = HashSet::new();
         for dep in listed.iter().filter(|p| deps.contains(&p.identity)) {
@@ -296,8 +352,10 @@ impl Control {
                 }
             }
         }
-        self.judge_side(state, parsed, info, &mains, |key| unknown.contains(key))
-            .await
+        let verdict = self
+            .judge_side(state, parsed, &info, &mains, |key| unknown.contains(key))
+            .await?;
+        Ok((info, verdict))
     }
 
     // Return the exact parties passed to decide so tracing never reauthorizes
