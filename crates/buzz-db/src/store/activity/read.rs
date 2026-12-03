@@ -187,7 +187,9 @@ fn mentioned_since_sql() -> String {
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
 /// arrived since the marker reports it too. Only channels of the types the
-/// list shows, so a busy system channel doesn't make every member recount.
+/// list shows, so a busy system channel doesn't make every member recount,
+/// and a thread only in a conversation the person is still in, as the list
+/// shows it.
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
@@ -204,7 +206,10 @@ fn changed_sql() -> String {
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
-    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND {legacy}
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
@@ -966,8 +971,14 @@ async fn removed_threads(
     since: Since,
     now: DateTime<Utc>,
 ) -> Result<Vec<Removed>> {
-    let rows = sqlx::query(
+    // Only in conversations the person is still in: leaving one, or its
+    // deletion, is reported by [`removed`], and its threads go with it.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
+         JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+            AND cm.pubkey = $2 AND cm.removed_at IS NULL
+         JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
+            AND c.deleted_at IS NULL AND {legacy}
          LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
          WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
             AND ((f.seq > $3 AND NOT (f.state <> 'default' OR f.marked_unread
@@ -975,7 +986,8 @@ async fn removed_threads(
                         false)))
                 OR (h.activity_at IS NULL AND h.updated_at >= $7))
          ORDER BY f.seq LIMIT $6",
-    )
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
     .bind(since.seq)
