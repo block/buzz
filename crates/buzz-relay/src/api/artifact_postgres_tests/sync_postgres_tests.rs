@@ -32,7 +32,7 @@ async fn accept(f: &Fixture, event: &Event) {
     let source = if envelope.op == buzz_core::artifact::ArtifactOp::Move {
         f.state
             .db
-            .artifact_home(Scope::Home(f.community), envelope.id)
+            .artifact_home(Scope::Community(f.community), envelope.id)
             .await
             .unwrap()
     } else {

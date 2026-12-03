@@ -48,8 +48,7 @@ impl Db {
     /// Find at most one page plus one look-ahead row, without a channel roster.
     ///
     /// Scope: any community scope. A query with `h` channels passes
-    /// [`Scope::Channels`]; one without passes [`Scope::Home`], a remaining
-    /// cross-scope read.
+    /// [`Scope::Channels`]; one without passes [`Scope::Community`].
     pub async fn artifact_sync_candidates(
         &self,
         scope: Scope,
@@ -118,8 +117,8 @@ impl Db {
     /// Omitted identities have the same unavailable meaning for every cause.
     ///
     /// Scope: any community scope (lookup by artifact id). A query with `h`
-    /// channels passes [`Scope::Channels`]; one without passes [`Scope::Home`],
-    /// a remaining cross-scope read.
+    /// channels passes [`Scope::Channels`]; one without passes
+    /// [`Scope::Community`].
     pub async fn artifact_sync_current(
         &self,
         scope: Scope,

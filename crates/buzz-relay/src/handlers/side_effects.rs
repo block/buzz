@@ -443,7 +443,7 @@ pub(crate) async fn authorized_standard_deletion_target(
     let Some(target) = state
         .db
         .get_event_by_id_including_deleted_for_event_write(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             target_id,
         )
         .await?
@@ -662,7 +662,7 @@ pub async fn validate_admin_event(
             || state
                 .db
                 .get_event_by_id_for_event_write(
-                    Scope::Home(tenant.community()),
+                    Scope::Community(tenant.community()),
                     event.id.as_bytes(),
                 )
                 .await?
@@ -3496,7 +3496,7 @@ async fn handle_a_tag_deletion(
             let deleted = state
                 .db
                 .soft_delete_by_coordinate(
-                    Scope::Home(tenant.community()),
+                    Scope::Community(tenant.community()),
                     kind_i32,
                     &pubkey_bytes,
                     d_tag,
@@ -3677,7 +3677,7 @@ async fn plan_standard_deletion_targets(
         let Some(target) = state
             .db
             .get_event_by_id_including_deleted_for_event_write(
-                Scope::Home(tenant.community()),
+                Scope::Community(tenant.community()),
                 &target_id,
             )
             .await?
@@ -3745,7 +3745,7 @@ async fn remove_deleted_reaction(
     };
     if let Ok(Some(react_target_event)) = state
         .db
-        .get_event_by_id_for_event_write(Scope::Home(tenant.community()), &react_target_id)
+        .get_event_by_id_for_event_write(Scope::Community(tenant.community()), &react_target_id)
         .await
     {
         let react_target_ts = chrono::DateTime::from_timestamp(
@@ -4798,7 +4798,7 @@ pub async fn persist_dm_message(
     let author = effective_message_author(event, &state.relay_keypair.public_key());
     let mut tx = state
         .db
-        .begin_event_write_transaction(Scope::Channel(tenant.community(), channel_id))
+        .begin_event_write_transaction(buzz_db::WriteScope::Channel(tenant.community(), channel_id))
         .await?;
     // Agent-only coordination (`audience: agents`) does not resurface a DM.
     let agents_only = event.tags.iter().any(|tag| {
@@ -4838,7 +4838,7 @@ pub async fn publish_dm_visibility_snapshot(
 ) -> anyhow::Result<()> {
     let mut tx = state
         .db
-        .begin_event_write_transaction(Scope::Home(tenant.community()))
+        .begin_event_write_transaction(buzz_db::WriteScope::Home(tenant.community()))
         .await?;
     let stored = write_dm_visibility_snapshot(&mut tx, state, viewer).await?;
     tx.commit().await?;

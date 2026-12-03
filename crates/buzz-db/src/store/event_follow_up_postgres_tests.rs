@@ -167,7 +167,7 @@ fn ttl_refresh_failures(snapshotter: &Snapshotter) -> Vec<(String, u64)> {
 }
 
 async fn begin_caller_owned_event_transaction(db: &Db, community: CommunityId) -> CommunityTx {
-    db.begin_event_write_transaction(Scope::Home(community))
+    db.begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin admitted event transaction")
 }

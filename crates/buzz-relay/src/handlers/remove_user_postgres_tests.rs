@@ -128,7 +128,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     );
     assert!(state
         .db
-        .get_event_by_id(Scope::Home(community), &removal.id.to_bytes())
+        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_none());
@@ -161,7 +161,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         .is_none());
     assert!(state
         .db
-        .get_event_by_id(Scope::Home(community), &removal.id.to_bytes())
+        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_some());

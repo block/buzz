@@ -181,6 +181,37 @@ impl EventQuery {
             exact_match: false,
         }
     }
+
+    /// The keys this query reads:
+    ///
+    /// - [`Scope::Channel`] when it names one channel.
+    /// - [`Scope::Home`] when it reads only channel-less events
+    ///   ([`EventQuery::global_only`]).
+    /// - [`Scope::Channels`] when it names a channel list. The list gains
+    ///   [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID) when the query keeps
+    ///   channel-less events.
+    /// - [`Scope::Community`] otherwise: the query reads every channel.
+    ///
+    /// The `Db` query methods require this scope.
+    pub fn scope(&self) -> Scope {
+        let community = self.community_id;
+        if let Some(channel) = self.channel_id {
+            return Scope::Channel(community, channel);
+        }
+        if self.global_only {
+            return Scope::Home(community);
+        }
+        match &self.channel_ids {
+            Some(channels) => {
+                let mut keys = channels.clone();
+                if self.channel_ids_include_global {
+                    keys.push(crate::HOME_CHANNEL_ID);
+                }
+                Scope::Channels(community, keys)
+            }
+            None => Scope::Community(community),
+        }
+    }
 }
 
 pub use crate::reaction::{insert_reaction_event_with_thread_metadata, ReactionEventInsertOutcome};
@@ -448,7 +479,7 @@ pub async fn insert_event(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        Scope::channel_or_home(community_id, channel_id),
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2249,7 +2280,7 @@ pub async fn insert_event_with_thread_metadata(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        Scope::channel_or_home(community_id, channel_id),
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2356,7 +2387,7 @@ pub async fn insert_canvas_head_checked(
 
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        Scope::Channel(community_id, channel_id),
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2431,13 +2462,13 @@ pub async fn insert_canvas_head_checked(
     Ok((stored, ChannelHeadWriteStatus::Inserted))
 }
 
-/// Reject a query whose scope names another community than the query does.
+/// Reject a query whose scope is not [`EventQuery::scope`], so the scope a
+/// router reads names the same keys the query's `WHERE` clause filters.
 fn check_query_scope(scope: &Scope, q: &EventQuery) -> Result<()> {
-    let community = scope.community_key()?;
-    if community != q.community_id {
+    let expected = q.scope();
+    if *scope != expected {
         return Err(DbError::InvalidData(format!(
-            "query is for community {}, but its scope is {scope:?}",
-            q.community_id.as_uuid()
+            "query reads {expected:?}, but its scope is {scope:?}"
         )));
     }
     Ok(())
@@ -2455,10 +2486,10 @@ impl Db {
         scope: Scope,
         event: &nostr::Event,
     ) -> Result<(StoredEvent, bool)> {
-        let (_, channel_id) = scope.channel_or_home_key()?;
+        let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            scope,
+            crate::WriteScope::channel_or_home(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2479,13 +2510,8 @@ impl Db {
     /// [`Db::query_events_routed`] instead — converting a caller is an
     /// explicit, per-callsite decision, never a change to this method.
     ///
-    /// Scope: [`Scope::Channel`] for a query with one `h` channel,
-    /// [`Scope::Channels`] for several `h` channels or the viewer's readable
-    /// channels. A query with neither passes [`Scope::Home`]; that is a
-    /// remaining cross-scope read. Any community scope is accepted, and its
-    /// community must equal [`EventQuery::community_id`]. Only the community
-    /// is checked: the scope's channels are not checked against the query's
-    /// channel ids.
+    /// Scope: [`EventQuery::scope`]. Any other scope is rejected, so the
+    /// scope names the same channels the query filters on.
     #[datastore_span(name = "query_events", system = "postgresql")]
     pub async fn query_events(&self, scope: Scope, q: &EventQuery) -> Result<Vec<StoredEvent>> {
         check_query_scope(&scope, q)?;
@@ -3009,10 +3035,10 @@ impl Db {
         event: &nostr::Event,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(StoredEvent, bool)> {
-        let (_, channel_id) = scope.channel_or_home_key()?;
+        let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            scope,
+            crate::WriteScope::channel_or_home(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3055,10 +3081,10 @@ impl Db {
         targets: &[crate::event::DeletionTarget<'_>],
         relay_signer: &nostr::Keys,
     ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
-        let (_, channel_id) = scope.channel_or_home_key()?;
+        let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            scope,
+            crate::WriteScope::channel_or_home(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3106,7 +3132,7 @@ impl Db {
         let (community_id, channel_id) = scope.channel_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            scope,
+            crate::WriteScope::Channel(community_id, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3526,7 +3552,7 @@ mod scope_rejection_tests {
         let query = EventQuery::for_community(community);
 
         let err = db
-            .query_events(Scope::Home(other), &query)
+            .query_events(Scope::Community(other), &query)
             .await
             .expect_err("community mismatch");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
@@ -3537,11 +3563,57 @@ mod scope_rejection_tests {
             .expect_err("fleet scope has no community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
+        // The scope must name the keys the query filters on, not just its
+        // community: a router would read the wrong channels otherwise.
+        let mut pinned = EventQuery::for_community(community);
+        pinned.channel_id = Some(Uuid::new_v4());
+        for scope in [
+            Scope::Community(community),
+            Scope::Home(community),
+            Scope::Channel(community, Uuid::new_v4()),
+        ] {
+            let err = db
+                .query_events(scope.clone(), &pinned)
+                .await
+                .expect_err("channel mismatch");
+            assert!(matches!(err, DbError::InvalidData(_)), "{scope:?}: {err:?}");
+        }
+        let err = db
+            .count_events(Scope::Home(community), &query)
+            .await
+            .expect_err("an unpinned query reads the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
         let err = db
             .get_event_by_id(Scope::Fleet, &[0u8; 32])
             .await
             .expect_err("fleet scope has no community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn event_query_scope_names_the_keys_the_query_filters() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let base = EventQuery::for_community(community);
+        assert_eq!(base.scope(), Scope::Community(community));
+
+        let mut q = base.clone();
+        q.channel_id = Some(channel);
+        assert_eq!(q.scope(), Scope::Channel(community, channel));
+
+        let mut q = base.clone();
+        q.global_only = true;
+        assert_eq!(q.scope(), Scope::Home(community));
+
+        let mut q = base.clone();
+        q.channel_ids = Some(vec![channel]);
+        assert_eq!(
+            q.scope(),
+            Scope::Channels(community, vec![channel, crate::HOME_CHANNEL_ID])
+        );
+        q.channel_ids_include_global = false;
+        assert_eq!(q.scope(), Scope::Channels(community, vec![channel]));
     }
 
     /// Writes refuse a scope that cannot own a row before they wait for a
@@ -3551,12 +3623,6 @@ mod scope_rejection_tests {
         let db = closed_db().await;
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let keys = nostr::Keys::generate();
-
-        let err = db
-            .begin_event_write_transaction(Scope::Fleet)
-            .await
-            .expect_err("fleet scope has no community");
-        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(30023), "")
             .sign_with_keys(&keys)
@@ -5369,7 +5435,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            Scope::Home(community),
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -5563,7 +5629,7 @@ mod postgres_tests {
         for i in 0..N {
             let mut tx = crate::begin_community_event_write_transaction(
                 &pool,
-                Scope::Home(community),
+                crate::WriteScope::Community(community),
                 crate::observability::WriterOperation::EventWrite,
             )
             .await
@@ -5991,7 +6057,7 @@ mod postgres_tests {
         // never the newer head that replaced it.
         let stale_deleted = db
             .soft_delete_by_coordinate(
-                Scope::Home(community),
+                Scope::Community(community),
                 kind,
                 &pubkey,
                 d_tag,
@@ -6024,7 +6090,7 @@ mod postgres_tests {
         // A tombstone at or after the head's own timestamp still deletes it.
         let current_deleted = db
             .soft_delete_by_coordinate(
-                Scope::Home(community),
+                Scope::Community(community),
                 kind,
                 &pubkey,
                 d_tag,
@@ -6214,7 +6280,7 @@ mod postgres_tests {
         // Open the join transaction and acquire FOR SHARE.
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            Scope::Home(community_id),
+            crate::WriteScope::Community(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

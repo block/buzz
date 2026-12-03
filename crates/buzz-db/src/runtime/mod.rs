@@ -16,7 +16,7 @@ pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
-pub use scope::{Scope, HOME_CHANNEL_ID};
+pub use scope::{Scope, WriteScope, HOME_CHANNEL_ID};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;
@@ -46,7 +46,7 @@ pub(crate) async fn insert_mentions(
 ) -> Result<()> {
     let mut tx = begin_community_event_write_transaction(
         pool,
-        Scope::channel_or_home(community_id, channel_id),
+        WriteScope::channel_or_home(community_id, channel_id),
         observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -143,12 +143,10 @@ pub(crate) async fn insert_mentions_in_transaction(
 /// deletion lock before any serving mutation.
 async fn begin_community_write_transaction_with_metric_population(
     pool: &PgPool,
-    scope: Scope,
+    scope: WriteScope,
     operation: observability::WriterOperation,
     metric_population: CommunityEventWriteMetricPopulation,
 ) -> Result<CommunityTx> {
-    // Reject a scope with no community before waiting for a connection.
-    scope.community_key()?;
     let connection = match metric_population {
         CommunityEventWriteMetricPopulation::TypedOnly => {
             observability::acquire_writer(pool, operation).await?
@@ -159,7 +157,7 @@ async fn begin_community_write_transaction_with_metric_population(
     };
     let tx = sqlx::Transaction::begin(connection, None).await?;
     // Admission locks the scope's community. Callers that have not moved to a
-    // narrower scope yet pass the community's home scope.
+    // narrower scope yet pass the whole community.
     CommunityTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), scope).await
 }
 
@@ -171,7 +169,7 @@ enum CommunityEventWriteMetricPopulation {
 
 pub(crate) async fn begin_community_event_write_transaction(
     pool: &PgPool,
-    scope: Scope,
+    scope: WriteScope,
     operation: observability::WriterOperation,
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
@@ -185,7 +183,7 @@ pub(crate) async fn begin_community_event_write_transaction(
 
 pub(crate) async fn begin_community_event_write_transaction_with_legacy_metrics(
     pool: &PgPool,
-    scope: Scope,
+    scope: WriteScope,
     operation: observability::WriterOperation,
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
@@ -206,7 +204,7 @@ pub(crate) async fn begin_community_write_transaction(
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        Scope::Home(community),
+        WriteScope::Community(community),
         operation,
         CommunityEventWriteMetricPopulation::TypedOnly,
     )
@@ -1981,9 +1979,7 @@ impl Db {
 
     /// Begin an event-write transaction admitted for the community of `scope`.
     ///
-    /// Scope: [`Scope::Channel`], [`Scope::Home`], [`Scope::User`] or
-    /// [`Scope::Channels`]; any scope but [`Scope::Fleet`] (which has no
-    /// community and is rejected). The transaction records `scope`.
+    /// Scope: any [`WriteScope`]. The transaction records `scope`.
     ///
     /// This is the only `Db` constructor for event-write transactions. It takes
     /// the shared community admission lock before returning, so callers that use
@@ -1998,7 +1994,7 @@ impl Db {
     /// Its own datastore span, so a writer acquire timeout is recorded with
     /// its typed error even when the caller maps the error into its own type.
     #[datastore_span(name = "begin_event_write_transaction", system = "postgresql")]
-    pub async fn begin_event_write_transaction(&self, scope: Scope) -> Result<CommunityTx> {
+    pub async fn begin_event_write_transaction(&self, scope: WriteScope) -> Result<CommunityTx> {
         let mut tx = begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
             scope,
@@ -2434,7 +2430,6 @@ mod floor_retirement_postgres_tests;
 #[cfg(test)]
 mod span_route_tests {
     use super::{Db, DbPoolRole};
-    use crate::Scope;
     use buzz_datastore_tracing::datastore_span;
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
@@ -2658,11 +2653,7 @@ mod span_route_tests {
         ));
         query.kinds = Some(vec![1]);
         let ((), fields) = named_records(async {
-            let mut read = Box::pin(db.query_events_routed(
-                Scope::Home(query.community_id),
-                "cancel_test",
-                &query,
-            ));
+            let mut read = Box::pin(db.query_events_routed(query.scope(), "cancel_test", &query));
             assert!(futures_util::poll!(read.as_mut()).is_pending());
             drop(read);
         })
