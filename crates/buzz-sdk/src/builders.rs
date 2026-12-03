@@ -954,6 +954,24 @@ pub fn build_update_channel(
     unlisted: Option<bool>,
     auto_join: Option<bool>,
 ) -> Result<EventBuilder, SdkError> {
+    build_update_channel_with_official(
+        channel_id, name, about, visibility, ttl, join_role, unlisted, auto_join, None,
+    )
+}
+
+/// Build a kind:9002 metadata update with an optional Official designation.
+#[allow(clippy::too_many_arguments)]
+pub fn build_update_channel_with_official(
+    channel_id: Uuid,
+    name: Option<&str>,
+    about: Option<&str>,
+    visibility: Option<&str>,
+    ttl: Option<Option<i32>>,
+    join_role: Option<buzz_core::channel::ChannelJoinRole>,
+    unlisted: Option<bool>,
+    auto_join: Option<bool>,
+    official: Option<bool>,
+) -> Result<EventBuilder, SdkError> {
     if name.is_none()
         && about.is_none()
         && visibility.is_none()
@@ -961,9 +979,10 @@ pub fn build_update_channel(
         && join_role.is_none()
         && unlisted.is_none()
         && auto_join.is_none()
+        && official.is_none()
     {
         return Err(SdkError::InvalidTag(
-            "at least one of name, about, visibility, ttl, join_role, unlisted, or auto_join must be provided"
+            "at least one of name, about, visibility, ttl, join_role, unlisted, auto_join, or official must be provided"
                 .into(),
         ));
     }
@@ -1012,6 +1031,9 @@ pub fn build_update_channel(
             "auto_join",
             if auto_join { "true" } else { "false" },
         ])?);
+    }
+    if let Some(official) = official {
+        tags.push(tag(&["official", if official { "true" } else { "false" }])?);
     }
     Ok(EventBuilder::new(Kind::Custom(9002), "").tags(tags))
 }
@@ -4280,6 +4302,27 @@ mod tests {
             .tags
             .iter()
             .any(|t| t.kind().to_string() == "auto_join"));
+    }
+
+    #[test]
+    fn update_channel_can_designate_and_clear_official() {
+        for (enabled, value) in [(true, "true"), (false, "false")] {
+            let event = sign(
+                build_update_channel_with_official(
+                    uuid(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(enabled),
+                )
+                .unwrap(),
+            );
+            assert!(has_tag(&event, "official", value));
+        }
     }
 
     #[test]

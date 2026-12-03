@@ -278,7 +278,9 @@ tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
 
 **Official channels.** Owners, admins and maintainers mark an open stream or
-forum channel official with kind:9002 `["official", "true"|"false"]`. Like
+forum channel official with kind:9002 `["official", "true"|"false"]`. Relays
+advertise this capability as `buzz-official-channels` in NIP-11
+`supported_extensions`. Like
 `auto_join`, it takes community authority, not a channel role, and the actor
 need not be a channel member; other tags in the same event still need their
 own authority. Just before commit, the edit takes the kind:13534 membership-list
