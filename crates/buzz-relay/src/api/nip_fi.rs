@@ -536,19 +536,16 @@ pub fn command_replay_guard(
     db: buzz_db::Db,
     mode: NipFiMode,
     max_connection_lifetime_secs: u64,
-    max_retained_records_per_issuer: i64,
 ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
     if mode.observes_only() {
         Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
             db,
             max_connection_lifetime_secs,
-            max_retained_records_per_issuer,
         ))
     } else {
         Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
             db,
             max_connection_lifetime_secs,
-            max_retained_records_per_issuer,
         ))
     }
 }
@@ -2270,8 +2267,6 @@ mod route_integration_tests {
             command_configs: cmd_configs.clone(),
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
-            max_retained_disconnect_records_per_issuer:
-                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -5180,20 +5175,12 @@ mod route_integration_tests {
             mode: NipFiDisconnectMode,
         ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
             match mode {
-                NipFiDisconnectMode::Enforce => {
-                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
-                        db,
-                        3600,
-                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-                    ))
-                }
-                NipFiDisconnectMode::Shadow => {
-                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
-                        db,
-                        3600,
-                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-                    ))
-                }
+                NipFiDisconnectMode::Enforce => Arc::new(
+                    crate::nip_fi_store::PostgresCommandReplayGuard::new(db, 3600),
+                ),
+                NipFiDisconnectMode::Shadow => Arc::new(
+                    crate::nip_fi_store::PostgresCommandReplayGuard::shadow(db, 3600),
+                ),
             }
         }
 
@@ -5211,10 +5198,6 @@ mod route_integration_tests {
                 db.clone(),
                 state.config.nip_fi.mode,
                 state.config.nip_fi.max_connection_lifetime_secs,
-                state
-                    .config
-                    .nip_fi
-                    .max_retained_disconnect_records_per_issuer,
             );
             Arc::new(state)
         }
@@ -5252,11 +5235,18 @@ mod route_integration_tests {
             let guard = pg_guard(db.clone(), NipFiDisconnectMode::Enforce);
             let now = chrono::Utc::now();
 
-            // 1. Active merge preserves max(until) at exact nanos and widens scope.
+            // 1. Active merge preserves max(until) at exact nanos and widens scope
+            // across all ordering combinations:
+            // - shorter later cutoff keeps max(until) and later cutoff
+            // - longer earlier cutoff extends until without narrowing cutoff
+            // - whole-key widens cutoff
+            // - later cutoff never narrows an existing whole-key entry
             let issuer = unique_issuer();
             let key = nostr::Keys::generate().public_key();
             let long_until =
                 chrono::DateTime::from_timestamp(now.timestamp() + 300, 987_654_321).unwrap();
+            let longer_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 420, 654_321_987).unwrap();
             let short_until =
                 chrono::DateTime::from_timestamp(now.timestamp() + 120, 111_000_000).unwrap();
             assert_eq!(
@@ -5299,6 +5289,32 @@ mod route_integration_tests {
                     }
                 )]
             );
+            // Longer-earlier-cutoff extends until without narrowing the cutoff.
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-2b",
+                        &key,
+                        longer_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 30),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(
+                    key,
+                    DenyEntry {
+                        until: longer_until,
+                        scope: DenyScope::IssuedThrough(now.timestamp() - 5),
+                    }
+                )]
+            );
             assert_eq!(
                 guard
                     .try_claim(claim(
@@ -5314,13 +5330,31 @@ mod route_integration_tests {
                     .unwrap(),
                 buzz_auth::ClaimOutcome::Claimed
             );
+            // Later cutoff never narrows an existing whole-key entry.
+            let latest_until = chrono::DateTime::from_timestamp(now.timestamp() + 480, 0).unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-4",
+                        &key,
+                        latest_until,
+                        DenyScope::IssuedThrough(now.timestamp() + 10),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
             assert_eq!(
                 guard.load_denies(&issuer, now).await.unwrap(),
-                vec![(key, DenyEntry::whole_key(long_until))]
+                vec![(key, DenyEntry::whole_key(latest_until))]
             );
 
             // 2. Unreadable stored cutoff fails load_denies closed while
-            // returning readable entries, and refuses active merges over it.
+            // returning readable entries, refuses active merges over it, and
+            // leaves both the jti unconsumed and the corrupted row unchanged.
             let bad_issuer = unique_issuer();
             let good = nostr::Keys::generate().public_key();
             let bad = nostr::Keys::generate().public_key();
@@ -5337,6 +5371,15 @@ mod route_integration_tests {
                 ))
                 .await
                 .unwrap();
+            // Drop the schema range CHECK in this scratch DB so we can test the
+            // defense-in-depth Rust decode/merge rejection path.
+            sqlx::query(
+                "ALTER TABLE nip_fi_disconnects \
+                 DROP CONSTRAINT nip_fi_disconnects_revoke_through_check",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
             sqlx::query(
                 "INSERT INTO nip_fi_disconnects ( \
                      mode, issuer, target_pubkey, is_active, revoke_through, \
@@ -5378,6 +5421,52 @@ mod route_integration_tests {
                 ))
                 .await
                 .is_err());
+            // The corrupted row must remain unchanged and the jti unconsumed.
+            let (stored_cutoff, stored_until): (Option<i64>, i64) = sqlx::query_as(
+                "SELECT revoke_through, until_secs FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(stored_cutoff, Some(i64::MAX), "corrupted row unchanged");
+            assert_eq!(stored_until, until.timestamp(), "corrupted until unchanged");
+            let jti_consumed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM nip_fi_command_replays \
+                 WHERE mode = 'enforce' AND issuer = $1 AND jti = 'merge-over-bad')",
+            )
+            .bind(&bad_issuer)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(!jti_consumed, "failed merge must leave jti unconsumed");
+            // Once the corrupted row is removed, the same jti succeeds.
+            sqlx::query(
+                "DELETE FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &bad_issuer,
+                        "merge-over-bad",
+                        &bad,
+                        until + chrono::Duration::seconds(60),
+                        DenyScope::IssuedThrough(now.timestamp()),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
 
             // 3. Cross-pod replay denial, forged-command non-consumption, and
             // deny-set-full retryability on the real Postgres guard.
@@ -5419,12 +5508,8 @@ mod route_integration_tests {
             config.nip_fi.registry.insert(test_issuer_policy());
             let mut state = build_test_app_state(1000, config).await;
             state.db = db.clone();
-            state.nip_fi_command_replay = command_replay_guard(
-                db.clone(),
-                NipFiMode::Enforce,
-                3600,
-                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-            );
+            state.nip_fi_command_replay =
+                command_replay_guard(db.clone(), NipFiMode::Enforce, 3600);
             let pod = Arc::new(state);
 
             let key = nostr::Keys::generate().public_key();
@@ -5539,8 +5624,6 @@ mod route_integration_tests {
                 command_configs: command_configs.clone(),
                 max_connection_lifetime_secs: 3600,
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
-                max_retained_disconnect_records_per_issuer:
-                    buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             };
             let pool = db.pool().clone();
             let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
@@ -5576,6 +5659,42 @@ mod route_integration_tests {
             )
             .expect("shadow installs command verifier");
             source.seed_snapshot_for_test(TEST_ISS, test_jwks()).await;
+            let boot_state = Arc::new(boot_state);
+            let boot_key = nostr::Keys::generate().public_key();
+            let boot_token = mint_token(&boot_key.to_hex(), 300, serde_json::json!({}));
+            assert_eq!(
+                post_command(&boot_state, &boot_token, &boot_key.to_hex())
+                    .await
+                    .0,
+                StatusCode::OK,
+                "AppState::new shadow guard must claim via real production wiring"
+            );
+            let boot_shadow_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'shadow' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let boot_enforce_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                boot_shadow_rows, 1,
+                "AppState::new claimed under mode=shadow"
+            );
+            assert_eq!(
+                boot_enforce_rows, 0,
+                "AppState::new left mode=enforce unclaimed"
+            );
 
             // 2. Shadow vs enforce pub/sub isolation + disjoint replay claims + bridge restore.
             let shadow = pod_in(&scratch, NipFiMode::Shadow).await;
@@ -5686,10 +5805,6 @@ mod route_integration_tests {
                 state.db.clone(),
                 state.config.nip_fi.mode,
                 state.config.nip_fi.max_connection_lifetime_secs,
-                state
-                    .config
-                    .nip_fi
-                    .max_retained_disconnect_records_per_issuer,
             );
             let key_source = Arc::new(
                 ProductionJwksSource::new(

@@ -129,7 +129,6 @@ pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
 pub use nip_fi_disconnect::{
     NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, StoredNipFiDeny,
-    DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
