@@ -1007,6 +1007,42 @@ async fn claim_dm_identity(
     }
 }
 
+/// Refusal for leaving or removing yourself from your note to self.
+pub const NOTE_TO_SELF_DEPARTURE_REFUSAL: &str = "a note to self cannot be left; hide it instead";
+
+/// Whether `channel_id` is `actor`'s note to self: a DM identified by `actor`
+/// alone whose only active member is `actor`. Known by its identity, not its
+/// size, as in [`grow_dm`]: a DM everyone else left also has one member, but
+/// no identity. Leaving it would leave its history with no reader, and the
+/// next open would start an empty note.
+pub(crate) async fn is_note_to_self<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> Result<bool> {
+    let hash = compute_participant_hash(&[actor]);
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM channels c \
+             WHERE c.community_id = $1 AND c.id = $2 AND c.channel_type = 'dm' \
+               AND c.participant_hash = $3 \
+               AND EXISTS (SELECT 1 FROM channel_members m \
+                           WHERE m.community_id = $1 AND m.channel_id = $2 \
+                             AND m.pubkey = $4 AND m.removed_at IS NULL) \
+               AND NOT EXISTS (SELECT 1 FROM channel_members m \
+                               WHERE m.community_id = $1 AND m.channel_id = $2 \
+                                 AND m.pubkey <> $4 AND m.removed_at IS NULL))",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(hash.as_slice())
+    .bind(actor)
+    .fetch_one(executor)
+    .await?;
+    Ok(found)
+}
+
 /// Keep `channel_id`'s fingerprint, if it is a DM, true to who is still in it
 /// after `removed` left or was removed. When a person left, the DM stops being
 /// any group's DM: it keeps its history for those still in it, and opening
@@ -1375,6 +1411,17 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
 // -- Db API -------------------------------------------------------------------
 
 impl Db {
+    /// Whether `channel_id` is `actor`'s note to self.
+    #[datastore_span(name = "is_note_to_self", system = "postgresql")]
+    pub async fn is_note_to_self(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        actor: &[u8],
+    ) -> Result<bool> {
+        crate::dm::is_note_to_self(&self.pool, community_id, channel_id, actor).await
+    }
+
     /// Find an existing DM by its participant hash.
     #[datastore_span(name = "find_dm_by_participants", system = "postgresql")]
     pub async fn find_dm_by_participants(

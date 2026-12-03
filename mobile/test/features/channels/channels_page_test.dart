@@ -961,6 +961,46 @@ void main() {
     expect(_dmTileAvatarInitial(tester, shortPubkey(b0b)), 'B');
   });
 
+  testWidgets('does not follow the viewer presence for a self-DM tile', (
+    tester,
+  ) async {
+    // The self-DM avatar is the viewer's own, and following the viewer's
+    // own presence would only spend relay reads on the phone in their hand.
+    const b0b =
+        'b0b0000000000000000000000000000000000000000000000000000000000000';
+    final relay = PresenceTestRelay()..emptySnapshots = true;
+    final selfDm = Channel(
+      id: 'dm-self',
+      name: 'DM',
+      channelType: 'dm',
+      visibility: 'open',
+      description: 'Direct message',
+      createdBy: b0b,
+      createdAt: DateTime(2025),
+      memberCount: 1,
+      participants: [shortPubkey(b0b)],
+      participantPubkeys: const [b0b],
+      isMember: true,
+    );
+    await tester.pumpWidget(
+      buildTestable(
+        profile: _FakeProfileNotifier(pubkey: b0b),
+        overrides: [
+          channelsProvider.overrideWith(() => _FakeNotifier([selfDm])),
+          relaySessionProvider.overrideWith(() => relay),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(_dmTileAvatarInitial(tester, shortPubkey(b0b)), 'B');
+    expect(relay.subscriptions, 0);
+    expect(relay.queries, isEmpty);
+    await tester.pump(const Duration(seconds: 60));
+    expect(relay.queries, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('sizes the community header for accessible text', (tester) async {
     await tester.pumpWidget(
       buildTestable(
