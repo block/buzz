@@ -2316,14 +2316,11 @@ pub(crate) async fn persist_put_user(
             return Ok((stored, false, String::new()));
         }
         buzz_db::channel_members::MemberPutEventWrite::Refused(errors) => {
-            if !batch
-                && matches!(
-                    errors.as_slice(),
-                    [buzz_db::DbError::SharedChannelCreationRestricted]
-                )
-            {
-                return Err(buzz_db::DbError::SharedChannelCreationRestricted.into());
-            }
+            let policy_only = report.rejected.is_empty()
+                && !errors.is_empty()
+                && errors.iter().all(|error| {
+                    matches!(error, buzz_db::DbError::SharedChannelCreationRestricted)
+                });
             for (target, error) in allowed.iter().zip(errors) {
                 report.reject(&target.pubkey, put_refusal_reason(error));
             }
@@ -2332,6 +2329,12 @@ pub(crate) async fn persist_put_user(
                 [(reason, _)] if !batch => reason.clone(),
                 _ => report.message(),
             };
+            if policy_only {
+                return Err(
+                    anyhow::Error::from(buzz_db::DbError::SharedChannelCreationRestricted)
+                        .context(message),
+                );
+            }
             return Err(buzz_db::DbError::AccessDenied(message).into());
         }
     };

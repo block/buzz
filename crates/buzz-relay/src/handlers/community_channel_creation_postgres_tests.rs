@@ -371,6 +371,73 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn creation_rejections_keep_the_client_error_and_target_report() {
+    let state = state().await;
+    let tenant = community(&state, "creation-rejections").await;
+    let owner = Keys::generate();
+    let actor = Keys::generate();
+    seed(&state, &tenant, &owner, "owner").await;
+    seed(&state, &tenant, &actor, "member").await;
+    let people: Vec<_> = (0..9).map(|_| Keys::generate()).collect();
+    for person in &people {
+        seed(&state, &tenant, person, "member").await;
+    }
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+    let personal = create(&state, &tenant, &actor, &[&["visibility", "private"]])
+        .await
+        .expect("personal channel");
+    let put = sign(
+        &actor,
+        9000,
+        [
+            strs(&["h", &personal.to_string()]),
+            strs(&["p", &people[0].public_key().to_hex(), "member"]),
+            strs(&["p", &people[1].public_key().to_hex(), "member"]),
+        ]
+        .into(),
+    );
+    let Err(refusal) = ingest_event(&state, &tenant, put, http_auth(&actor)).await else {
+        panic!("sharing must be refused");
+    };
+    assert!(
+        matches!(
+            refusal,
+            crate::handlers::ingest::IngestError::Rejected(ref message)
+                if message.starts_with("restricted: members: ")
+                    && message.contains(&people[0].public_key().to_hex())
+                    && message.contains(&people[1].public_key().to_hex())
+        ),
+        "{refusal:?}"
+    );
+
+    let mut tags = vec![
+        strs(&["h", &Uuid::new_v4().to_string()]),
+        strs(&["name", "size-limit-dm"]),
+        strs(&["channel_type", "dm"]),
+    ];
+    tags.extend(
+        people
+            .iter()
+            .map(|person| strs(&["p", &person.public_key().to_hex()])),
+    );
+    let oversized = sign(&actor, 9007, tags);
+    let Err(refusal) = ingest_event(&state, &tenant, oversized, http_auth(&actor)).await else {
+        panic!("a DM must stay within the people limit");
+    };
+    assert!(
+        matches!(
+            refusal,
+            crate::handlers::ingest::IngestError::Rejected(ref message)
+                if message.starts_with("invalid: ") && message.contains("9")
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn create_side_effects_do_not_provision_a_missing_channel() {
     let state = state().await;
     let tenant = community(&state, "missing-create").await;

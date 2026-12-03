@@ -4283,7 +4283,9 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_)
+                | buzz_db::DbError::GroupNameTaken(_)
+                | buzz_db::DbError::InvalidData(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 buzz_db::DbError::SharedChannelCreationRestricted => {
