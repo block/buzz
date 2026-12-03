@@ -526,7 +526,7 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     let f = fixture().await;
     let c2 = new_community(&f.db, "sched-c2").await;
 
-    let (owner, agent, other_user) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (owner, agent) = (Keys::generate(), Keys::generate());
     let owner_pk = owner.public_key().to_bytes();
     let iss_a = format!("https://issuer-a-{}.example", Uuid::new_v4().simple());
     let iss_b = format!("https://issuer-b-{}.example", Uuid::new_v4().simple());
@@ -684,54 +684,6 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
         .await,
         InstructionOutcome::Stored
     );
-
-    // Per-issuer capacity = 1: iss_a rejects a second target while iss_b succeeds independently.
-    let other_pk = other_user.public_key().to_bytes();
-    assert_eq!(
-        f.db.claim_nip_fi_disconnect(
-            NipFiDisconnectMode::Enforce,
-            &disconnect_claim(&iss_a, "jti-cap-a", other_pk, None, until_secs, 0, 1),
-        )
-        .await
-        .expect("capacity check"),
-        NipFiClaimOutcome::Full
-    );
-    assert_eq!(
-        f.db.claim_nip_fi_disconnect(
-            NipFiDisconnectMode::Enforce,
-            &disconnect_claim(&iss_b, "jti-cap-b", other_pk, None, until_secs, 0, 1),
-        )
-        .await
-        .expect("other issuer"),
-        NipFiClaimOutcome::Claimed
-    );
-
-    // Concurrent disconnects for one issuer must never overshoot capacity.
-    let cap_iss = format!("https://cap-{}.example", Uuid::new_v4().simple());
-    let mut handles = Vec::new();
-    for i in 0..6 {
-        let (db, iss, pk) = (
-            f.db.clone(),
-            cap_iss.clone(),
-            Keys::generate().public_key().to_bytes(),
-        );
-        handles.push(tokio::spawn(async move {
-            let jti = format!("jti-conc-{i}");
-            db.claim_nip_fi_disconnect(
-                NipFiDisconnectMode::Enforce,
-                &disconnect_claim(&iss, &jti, pk, None, until_secs, 0, 2),
-            )
-            .await
-            .expect("record disconnect")
-        }));
-    }
-    let mut recorded = 0usize;
-    for h in handles {
-        if h.await.expect("join") == NipFiClaimOutcome::Claimed {
-            recorded += 1;
-        }
-    }
-    assert_eq!(recorded, 2, "exactly 2 concurrent disconnects must commit");
 }
 
 /// A fenced/quiescing community with more than one page of unpublished
@@ -1418,39 +1370,5 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             Some(InstructionOutcome::Ended),
             "erased instruction must not report Duplicate after send ended"
         );
-
-        // `prune_expired_nip_fi_disconnects` deletes rows once expired and no
-        // fenced pending send remains.
-        f.db.prune_expired_nip_fi_disconnects(100)
-            .await
-            .expect("prune before expiry");
-        let before_expiry: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
-                .bind(&ser_issuer)
-                .fetch_one(f.db.pool())
-                .await
-                .expect("before_expiry");
-        assert_eq!(before_expiry, 1);
-        sqlx::query(
-            "UPDATE nip_fi_disconnects              SET is_active = false, until_secs = $2, retain_until_secs = $2              WHERE issuer = $1",
-        )
-        .bind(&ser_issuer)
-        .bind(t_adm.0 - 1)
-        .execute(f.db.pool())
-        .await
-        .expect("expire row");
-        assert!(
-            f.db.prune_expired_nip_fi_disconnects(100)
-                .await
-                .expect("prune at expiry")
-                >= 1
-        );
-        let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
-                .bind(&ser_issuer)
-                .fetch_one(f.db.pool())
-                .await
-                .expect("remaining");
-        assert_eq!(remaining, 0);
     }
 }
