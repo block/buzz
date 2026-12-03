@@ -5,7 +5,7 @@
 //! retracted: on a relay that enforces NIP-FI, a key cannot post without a
 //! fresh issuer assertion, so a stale name labels only past activity.
 
-use crate::{CommunityTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result, Scope};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
@@ -175,10 +175,10 @@ impl Db {
         let event = profile_event(keys, &input, old.as_ref())?;
         let stored = self
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &event,
                 input.pubkey,
-                None,
                 crate::replaceable::ParameterizedReplacePrecondition::Unconditional,
             )
             .await?;

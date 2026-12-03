@@ -46,7 +46,7 @@ pub(crate) async fn insert_mentions(
 ) -> Result<()> {
     let mut tx = begin_community_event_write_transaction(
         pool,
-        community_id,
+        WriteScope::channel_or_home(community_id, channel_id),
         observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -143,7 +143,7 @@ pub(crate) async fn insert_mentions_in_transaction(
 /// deletion lock before any serving mutation.
 async fn begin_community_write_transaction_with_metric_population(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
     metric_population: CommunityEventWriteMetricPopulation,
 ) -> Result<CommunityTx> {
@@ -156,15 +156,9 @@ async fn begin_community_write_transaction_with_metric_population(
         }
     };
     let tx = sqlx::Transaction::begin(connection, None).await?;
-    // Every caller names only a community today, so the transaction may write
-    // any channel of it. Callers move to the scope they write, one store area
-    // at a time.
-    CommunityTx::admit(
-        tx,
-        &deletion::DeletionStore::new(pool.clone()),
-        WriteScope::Community(community),
-    )
-    .await
+    // Admission locks the scope's community. Callers that have not moved to a
+    // narrower scope yet pass the whole community.
+    CommunityTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), scope).await
 }
 
 #[derive(Clone, Copy)]
@@ -175,12 +169,12 @@ enum CommunityEventWriteMetricPopulation {
 
 pub(crate) async fn begin_community_event_write_transaction(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        scope,
         operation,
         CommunityEventWriteMetricPopulation::TypedOnly,
     )
@@ -189,12 +183,12 @@ pub(crate) async fn begin_community_event_write_transaction(
 
 pub(crate) async fn begin_community_event_write_transaction_with_legacy_metrics(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        scope,
         operation,
         CommunityEventWriteMetricPopulation::LegacyCompatibility,
     )
@@ -210,7 +204,7 @@ pub(crate) async fn begin_community_write_transaction(
 ) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        WriteScope::Community(community),
         operation,
         CommunityEventWriteMetricPopulation::TypedOnly,
     )
@@ -1987,7 +1981,9 @@ impl Db {
         })
     }
 
-    /// Begin an event-write transaction admitted for `community`.
+    /// Begin an event-write transaction admitted for the community of `scope`.
+    ///
+    /// Scope: any [`WriteScope`]. The transaction records `scope`.
     ///
     /// This is the only `Db` constructor for event-write transactions. It takes
     /// the shared community admission lock before returning, so callers that use
@@ -1995,20 +1991,17 @@ impl Db {
     /// quiescing community rejects the write at entry rather than at its first
     /// fenced statement. The returned [`CommunityTx`] is the only type the
     /// event-write `*_in_transaction` helpers accept, and it carries
-    /// `community`, so the compiler rejects a raw transaction or one admitted
+    /// the scope's community, so the compiler rejects a raw transaction or one admitted
     /// for another community. Outside this crate, [`CommunityTx::commit`] is
     /// the only commit path; see [`CommunityTx`] for the in-crate limit.
     ///
     /// Its own datastore span, so a writer acquire timeout is recorded with
     /// its typed error even when the caller maps the error into its own type.
     #[datastore_span(name = "begin_event_write_transaction", system = "postgresql")]
-    pub async fn begin_event_write_transaction(
-        &self,
-        community: CommunityId,
-    ) -> Result<CommunityTx> {
+    pub async fn begin_event_write_transaction(&self, scope: WriteScope) -> Result<CommunityTx> {
         let mut tx = begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            community,
+            scope,
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2664,7 +2657,7 @@ mod span_route_tests {
         ));
         query.kinds = Some(vec![1]);
         let ((), fields) = named_records(async {
-            let mut read = Box::pin(db.query_events_routed("cancel_test", &query));
+            let mut read = Box::pin(db.query_events_routed(query.scope(), "cancel_test", &query));
             assert!(futures_util::poll!(read.as_mut()).is_pending());
             drop(read);
         })

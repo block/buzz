@@ -81,7 +81,12 @@ async fn execute(
     // The query's statement_timeout is the enforced execution budget.
     let (events, n) = state
         .db
-        .query_artifacts(tenant.community(), reader.as_bytes(), &query, count)
+        .query_artifacts(
+            crate::handlers::artifact_sync::query_scope(tenant.community(), &query),
+            reader.as_bytes(),
+            &query,
+            count,
+        )
         .await
         .map_err(|_| {
             api_error(

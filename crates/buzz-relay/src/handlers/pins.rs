@@ -6,7 +6,7 @@ use buzz_core::{
     kind::{event_kind_u32, KIND_CHANNEL_PINS, KIND_PIN_MESSAGE},
     StoredEvent, TenantContext,
 };
-use buzz_db::{pins::PinChange, DbError};
+use buzz_db::{pins::PinChange, DbError, Scope};
 use nostr::{Event, Tag};
 use uuid::Uuid;
 
@@ -94,8 +94,7 @@ pub(super) async fn persist(
     let write = state
         .db
         .apply_pin_command(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             event,
             &target,
             change,
