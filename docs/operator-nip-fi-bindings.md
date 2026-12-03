@@ -365,7 +365,10 @@ What this covers, and what it does not:
 - `403` is a replay: this command's `jti` was already used (stored in
   `nip_fi_command_replays`).
 - `503 deny set full` means the issuer's active deny set (`deny_set_capacity`)
-  is full. Nothing was recorded, so the same command can be retried.
+  or unexpired retained historical disconnect ceiling
+  (`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`, default `50000`,
+  counting only rows with `retain_until_secs > now`) is full. Nothing was
+  recorded, so the same command can be retried.
 - `503 authorization unavailable` after a PostgreSQL error means the outcome
   is unknown. If PostgreSQL committed before the reply was lost, the deny is
   already stored and its `jti` is used up, so a retry returns `403`. Send a
@@ -374,11 +377,14 @@ What this covers, and what it does not:
 ### Capacity
 
 `deny_set_capacity` applies to each issuer's active rows across all pods, not
-per pod. Expired active rows are demoted to historical (`is_active = false`) in
-place without overwriting them, and past-`until` disconnects record only their
-replay claim without touching active rows or `deny_set_capacity`. A
+per pod. `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` (default
+`50000`) independently caps unexpired retained historical (`is_active = false`
+and `retain_until_secs > now`) rows per `(mode, issuer)`; expired active rows
+are demoted in place and past-`until` disconnects insert historical rows for
+deferred-action fencing without touching active rows or `deny_set_capacity`. A
 single-leader background pruner removes expired replays and expired historical
-rows once `retain_until_secs` elapses.
+rows once `retain_until_secs` elapses and no pending deferred action depends on
+them.
 
 If a restore doesn't fit a pod's map, the pod stays closed and
 `buzz_nip_fi_deny_restore_failures_total{reason="capacity"}` increases. This
@@ -456,10 +462,18 @@ the upgrade.
   schedules and edits (`accepting: true`). Turning `accepting` off while
   keeping `enabled` on drains existing pending sends without accepting new ones.
 - **`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`** (default
-  `50000`): caps retained historical (`is_active = false`) rows in
-  `nip_fi_disconnects` per `(mode, issuer)`. The sweep-gated pruner keeps each
-  disconnect row until `ceil(max(recorded_at, until)) + max(L, 60s) + drift`
-  and thereafter only while a pending `scheduled_sends` row it fences remains.
+  `50000`): caps unexpired retained historical (`is_active = false` and
+  `retain_until_secs > now`) rows in `nip_fi_disconnects` per `(mode, issuer)`
+  so expired history waiting for the pruner never causes a `503 deny set full`.
+  The sweep-gated pruner keeps each disconnect row until
+  `ceil(max(recorded_at, until)) + max(L, 60s) + drift` and thereafter only
+  while a pending `scheduled_sends` row it fences remains in a non-tombstoned
+  community.
+- **Shadow → enforce bridge uniformity:** keep
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` uniform across the fleet during the
+  shadow → enforce switch so the scheduled-send release leader evaluates the
+  same disconnect namespaces (`enforce` + `shadow`) as pods accepting new
+  schedules.
 - **Session leader TCP keepalives:** `Db::try_lock_session_leader` sets
   per-session `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5`, and
   `tcp_keepalives_count = 3` (~30 s dead-peer detection) on the detached lock

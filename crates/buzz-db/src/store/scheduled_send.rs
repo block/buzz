@@ -1514,23 +1514,26 @@ impl Db {
         let mode_strs: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
-        let max_recorded: Option<(i64, i32)> = sqlx::query(
-            "SELECT recorded_at_secs, recorded_at_nanos \
-             FROM nip_fi_disconnects \
-             WHERE mode = ANY($1) \
-             ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC \
-             LIMIT 1",
-        )
-        .bind(&mode_strs)
-        .fetch_optional(&mut *conn)
-        .await?
-        .map(|row| -> Result<(i64, i32)> {
-            Ok((
-                row.try_get("recorded_at_secs")?,
-                row.try_get("recorded_at_nanos")?,
-            ))
-        })
-        .transpose()?;
+        let mut max_recorded: Option<(i64, i32)> = None;
+        for &mode in modes {
+            let row = sqlx::query(
+                "SELECT recorded_at_secs, recorded_at_nanos \
+                 FROM nip_fi_disconnects \
+                 WHERE mode = $1 \
+                 ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC \
+                 LIMIT 1",
+            )
+            .bind(mode.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(row) = row {
+                let rec = (
+                    row.try_get::<i64, _>("recorded_at_secs")?,
+                    row.try_get::<i32, _>("recorded_at_nanos")?,
+                );
+                max_recorded = Some(max_recorded.map_or(rec, |prev| prev.max(rec)));
+            }
+        }
 
         let Some(max_rec) = max_recorded else {
             return Ok(DisconnectSweepOutcome {
@@ -1606,7 +1609,7 @@ impl Db {
         .await?;
         drop(conn);
 
-        let drained = (rows.len() as i64) < limit;
+        let mut drained = (rows.len() as i64) < limit;
         if rows.is_empty() {
             return Ok(DisconnectSweepOutcome {
                 cancelled: 0,
@@ -1688,6 +1691,9 @@ impl Db {
                 },
             )
             .await;
+            if batch.is_empty() {
+                drained = false;
+            }
             total += batch.into_iter().sum::<u64>();
         }
         Ok(DisconnectSweepOutcome {

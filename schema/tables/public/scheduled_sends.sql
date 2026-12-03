@@ -48,8 +48,12 @@ CREATE INDEX idx_scheduled_sends_author_ended_text
     ON scheduled_sends (community_id, author, ended_at DESC, schedule_id) WHERE instruction_stored AND state <> 'pending';
 CREATE INDEX idx_scheduled_sends_expire_text
     ON scheduled_sends (ended_at, community_id) WHERE instruction_stored AND state IN ('failed', 'missed');
+CREATE INDEX idx_scheduled_sends_community_expire_text
+    ON scheduled_sends (community_id, ended_at) WHERE instruction_stored AND state IN ('failed', 'missed');
 CREATE INDEX idx_scheduled_sends_expire_status
     ON scheduled_sends (ended_at, community_id) WHERE ended_at IS NOT NULL AND NOT (state = 'cancelled' AND status_id IS NULL);
+CREATE INDEX idx_scheduled_sends_community_expire_status
+    ON scheduled_sends (community_id, ended_at) WHERE ended_at IS NOT NULL AND NOT (state = 'cancelled' AND status_id IS NULL);
 CREATE INDEX idx_scheduled_sends_channel
     ON scheduled_sends (community_id, channel_id) WHERE state = 'pending';
 CREATE INDEX idx_scheduled_sends_owner
