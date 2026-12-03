@@ -540,16 +540,19 @@ pub fn command_replay_guard(
     db: buzz_db::Db,
     mode: NipFiMode,
     max_connection_lifetime_secs: u64,
+    max_retained_records_per_issuer: i64,
 ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
     if mode.observes_only() {
         Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
             db,
             max_connection_lifetime_secs,
+            max_retained_records_per_issuer,
         ))
     } else {
         Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
             db,
             max_connection_lifetime_secs,
+            max_retained_records_per_issuer,
         ))
     }
 }
@@ -2271,6 +2274,8 @@ pub(crate) mod route_integration_tests {
             command_configs: cmd_configs.clone(),
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -5180,12 +5185,20 @@ pub(crate) mod route_integration_tests {
             mode: NipFiDisconnectMode,
         ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
             match mode {
-                NipFiDisconnectMode::Enforce => Arc::new(
-                    crate::nip_fi_store::PostgresCommandReplayGuard::new(db, 3600),
-                ),
-                NipFiDisconnectMode::Shadow => Arc::new(
-                    crate::nip_fi_store::PostgresCommandReplayGuard::shadow(db, 3600),
-                ),
+                NipFiDisconnectMode::Enforce => {
+                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
+                        db,
+                        3600,
+                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+                    ))
+                }
+                NipFiDisconnectMode::Shadow => {
+                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
+                        db,
+                        3600,
+                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+                    ))
+                }
             }
         }
 
@@ -5203,6 +5216,10 @@ pub(crate) mod route_integration_tests {
                 db.clone(),
                 state.config.nip_fi.mode,
                 state.config.nip_fi.max_connection_lifetime_secs,
+                state
+                    .config
+                    .nip_fi
+                    .max_retained_disconnect_records_per_issuer,
             );
             Arc::new(state)
         }
@@ -5513,8 +5530,12 @@ pub(crate) mod route_integration_tests {
             config.nip_fi.registry.insert(test_issuer_policy());
             let mut state = build_test_app_state(1000, config).await;
             state.db = db.clone();
-            state.nip_fi_command_replay =
-                command_replay_guard(db.clone(), NipFiMode::Enforce, 3600);
+            state.nip_fi_command_replay = command_replay_guard(
+                db.clone(),
+                NipFiMode::Enforce,
+                3600,
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+            );
             let pod = Arc::new(state);
 
             let key = nostr::Keys::generate().public_key();
@@ -5629,6 +5650,8 @@ pub(crate) mod route_integration_tests {
                 command_configs: command_configs.clone(),
                 max_connection_lifetime_secs: 3600,
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+                max_retained_disconnect_records_per_issuer:
+                    buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             };
             let pool = db.pool().clone();
             let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
@@ -5810,6 +5833,10 @@ pub(crate) mod route_integration_tests {
                 state.db.clone(),
                 state.config.nip_fi.mode,
                 state.config.nip_fi.max_connection_lifetime_secs,
+                state
+                    .config
+                    .nip_fi
+                    .max_retained_disconnect_records_per_issuer,
             );
             let key_source = Arc::new(
                 ProductionJwksSource::new(

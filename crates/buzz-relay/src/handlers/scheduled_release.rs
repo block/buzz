@@ -166,12 +166,16 @@ pub(crate) async fn store(
             (stored, inserted, Vec::new())
         }
     };
+    // `commit_now <= release.max_release_at` has already verified the live clock
+    // is inside the release window; pass `release.now` (which equals
+    // `release.status.created_at`) so `ended_at` is never later than the signed
+    // `sent` status timestamp.
     match buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
         &mut tx,
         &release.schedule,
         release.due_nip_fi,
         release.status,
-        commit_now,
+        release.now,
         RELEASE_WINDOW,
     )
     .await
@@ -372,6 +376,7 @@ pub(crate) async fn run_leader_loop(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let mut stepped_down = false;
                 let wait = if outcome.had_unclaimed_error {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
@@ -383,7 +388,8 @@ pub(crate) async fn run_leader_loop(
                             );
                         }
                         consecutive_failures = 0;
-                        follower_pause(follower_poll, 1, rand::random::<f64>())
+                        stepped_down = true;
+                        follower_poll
                     } else {
                         failed_pass_pause(consecutive_failures, rand::random::<f64>())
                     }
@@ -391,16 +397,22 @@ pub(crate) async fn run_leader_loop(
                     consecutive_failures = 0;
                     leader_poll
                 };
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = notified.as_mut() => {}
-                    () = tokio::time::sleep(wait) => {}
+                if stepped_down {
+                    if sleep_or_cancel(wait, &cancel).await {
+                        break;
+                    }
+                } else {
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = notified.as_mut() => {}
+                        () = tokio::time::sleep(wait) => {}
+                    }
                 }
             }
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
-                let pause = if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
+                if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
                     if leader.take().is_some() {
                         record_leader_gauge(false);
                         warn!(
@@ -409,11 +421,13 @@ pub(crate) async fn run_leader_loop(
                         );
                     }
                     consecutive_failures = 0;
-                    follower_pause(follower_poll, 1, rand::random::<f64>())
+                    if sleep_or_cancel(follower_poll, &cancel).await {
+                        break;
+                    }
                 } else {
-                    failed_pass_pause(consecutive_failures, rand::random::<f64>())
-                };
-                wait_or_wake(pause, &wake, &cancel).await;
+                    let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                    wait_or_wake(pause, &wake, &cancel).await;
+                }
             }
         }
     }

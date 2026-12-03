@@ -247,8 +247,7 @@ async fn a_change_and_a_release_cannot_both_win() {
         other.config = Arc::new(cfg);
     }
 
-    // One concurrent cross-process cancel-vs-release round (the DB suite runs
-    // the 16-round concurrency stress loop).
+    // Concurrent cross-process cancel-vs-release race: at most one wins.
     let message = note(&b, b.channel, due, "race", &[]);
     let address = schedule(&b, &message).await;
     let cancel = b.cancel(&address, 2, b.now + 1);

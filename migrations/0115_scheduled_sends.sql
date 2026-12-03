@@ -3,6 +3,7 @@
 -- unlisted community_id tables during deletion); Send Later flags default off
 -- until PR #10161 and this release are deployed fleet-wide.
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
 
 -- One row per schedule address. Every writer goes through community
 -- admission, and every state change is a conditional update of one row.
@@ -54,8 +55,12 @@ CREATE INDEX idx_scheduled_sends_author_ended_text
     ON scheduled_sends (community_id, author, ended_at DESC, schedule_id) WHERE instruction_stored AND state <> 'pending';
 CREATE INDEX idx_scheduled_sends_expire_text
     ON scheduled_sends (ended_at, community_id) WHERE instruction_stored AND state IN ('failed', 'missed');
+CREATE INDEX idx_scheduled_sends_community_expire_text
+    ON scheduled_sends (community_id, ended_at) WHERE instruction_stored AND state IN ('failed', 'missed');
 CREATE INDEX idx_scheduled_sends_expire_status
     ON scheduled_sends (ended_at, community_id) WHERE ended_at IS NOT NULL AND NOT (state = 'cancelled' AND status_id IS NULL);
+CREATE INDEX idx_scheduled_sends_community_expire_status
+    ON scheduled_sends (community_id, ended_at) WHERE ended_at IS NOT NULL AND NOT (state = 'cancelled' AND status_id IS NULL);
 CREATE INDEX idx_scheduled_sends_channel
     ON scheduled_sends (community_id, channel_id) WHERE state = 'pending';
 CREATE INDEX idx_scheduled_sends_owner
@@ -64,3 +69,10 @@ CREATE INDEX idx_scheduled_sends_issuer_author
     ON scheduled_sends (issuer, author) WHERE state = 'pending' AND issuer IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_owner
     ON scheduled_sends (issuer, owner) WHERE state = 'pending' AND issuer IS NOT NULL AND owner IS NOT NULL;
+
+-- Deferred-action (NIP-SL) indexes on the shared NIP-FI disconnect store.
+CREATE INDEX IF NOT EXISTS idx_nip_fi_disconnects_mode_issuer_retained
+    ON nip_fi_disconnects (mode, issuer, retain_until_secs)
+    WHERE NOT is_active;
+CREATE INDEX IF NOT EXISTS idx_nip_fi_disconnects_sweep_recorded
+    ON nip_fi_disconnects (mode, recorded_at_secs, recorded_at_nanos, id);
