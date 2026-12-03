@@ -69,8 +69,9 @@ pub mod datastore_span;
 mod test_support;
 
 pub use runtime::{
-    migration, replica_fence, AdmittedTx, ColdStartError, Db, DbConfig, DbConnectionOutcome,
-    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, SessionIdentity,
+    migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig, DbConnectionOutcome,
+    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, Scope,
+    SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
@@ -105,10 +106,10 @@ pub use store::{
     admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
     audit_log, channel, channel_members, community, community_auth, deletion, dm, entity_deletion,
     event, feed, git_repo, group_discovery, leader_lock, media, membership_snapshot, moderation,
-    nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
-    reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, search, search_backfill, search_outbox, storage_accounting, thread,
-    thread_window, user, user_deletion, user_deletion_fences, workflow,
+    nip_fi_binding, operator_identity_archive, operator_listener, partition, personal_read, pins,
+    product_feedback, push, reaction, read_state, relay_admin_actions, relay_invite, relay_members,
+    relay_operators, reminder, replaceable, search, search_backfill, search_index, search_outbox,
+    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;

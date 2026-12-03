@@ -65,9 +65,9 @@ impl DatastoreSpanError for ArchiveInventoryError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    fn span_db_error(&self) -> Option<&DbError> {
         match self {
-            Self::Db(error) => error.span_sqlx_error(),
+            Self::Db(error) => Some(error),
             _ => None,
         }
     }
@@ -112,7 +112,7 @@ impl Db {
             configured_operators,
         } = request;
         let mut tx = crate::begin_community_write_transaction(
-            self.pool(),
+            &self.pool,
             community,
             crate::observability::WriterOperation::EventWrite,
         )

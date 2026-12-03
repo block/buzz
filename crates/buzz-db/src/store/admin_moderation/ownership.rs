@@ -83,7 +83,7 @@ impl Db {
         community: CommunityId,
         root: &[u8],
     ) -> Result<IdentityInventory> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;

@@ -70,12 +70,9 @@ fn validate_reason(reason: Option<String>) -> Result<Option<String>, ApiError> {
     }
 }
 
+/// Lock or statement timeout (SQLSTATE 55P03 / 57014): nothing was applied.
 fn is_contention(e: &buzz_db::DbError) -> bool {
-    matches!(
-        e,
-        buzz_db::DbError::Sqlx(sqlx::Error::Database(db))
-            if matches!(db.code().as_deref(), Some("55P03" | "57014"))
-    )
+    e.is_lock_timeout() || e.is_statement_cancelled()
 }
 
 fn map_db_error(error: buzz_db::DbError) -> ApiError {

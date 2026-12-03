@@ -9,7 +9,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{observability, CommunityId, Db};
 use buzz_core::StoredEvent;
 
@@ -91,7 +91,7 @@ fn event_targets(event: &Event) -> Vec<Vec<u8>> {
 /// Insert one outbox row for each registered listener matching the event's
 /// `p` tags. The caller owns the transaction and must commit it with the event.
 pub(crate) async fn enqueue_mentions_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
 ) -> Result<u64> {
     let community_id = tx.community();

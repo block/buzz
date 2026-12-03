@@ -86,7 +86,7 @@ pub async fn archive(
 
 /// Archive an identity in the caller's admitted community. Returns whether it changed.
 pub(crate) async fn archive_in_tx(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     pubkey: &str,
     consent_path: &str,
     actor: &str,
@@ -129,7 +129,7 @@ pub async fn unarchive(pool: &PgPool, community_id: CommunityId, pubkey: &str) -
 }
 
 /// Unarchive an identity in the caller's admitted community. Returns whether it changed.
-pub(crate) async fn unarchive_in_tx(tx: &mut crate::AdmittedTx, pubkey: &str) -> Result<bool> {
+pub(crate) async fn unarchive_in_tx(tx: &mut crate::CommunityTx, pubkey: &str) -> Result<bool> {
     let result =
         sqlx::query("DELETE FROM archived_identities WHERE community_id = $1 AND pubkey = $2")
             .bind(tx.community().as_uuid())

@@ -516,6 +516,60 @@ void main() {
       expect(state.framesByAgent[agentKeychain.public], isNull);
     },
   );
+
+  test('orders out-of-order frames and keeps the newest 800', () async {
+    final ownerKeychain = nostr.Keys.generate();
+    final agentKeychain = nostr.Keys.generate();
+    final relaySession = _RecordingRelaySession();
+    final container = ProviderContainer(
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relayConfigProvider.overrideWith(
+          () => _FakeRelayConfigNotifier(nsec: ownerKeychain.nsec),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(observerRelayProvider);
+    await Future<void>.delayed(Duration.zero);
+
+    final start = DateTime.utc(2026, 4, 30, 12);
+    Map<String, dynamic> frame(int seq) => {
+      'seq': seq,
+      // Pairs of frames share a timestamp, so seq breaks the tie.
+      'timestamp': start.add(Duration(seconds: seq ~/ 2)).toIso8601String(),
+      'kind': 'marker',
+      'channelId': 'test-channel',
+    };
+    // Mostly in order, as the relay delivers them, with each batch reversed
+    // and one frame arriving 300 frames late.
+    final seqs = [for (var seq = 1; seq <= 900; seq++) seq];
+    for (var i = 0; i < seqs.length; i += 50) {
+      final batch = seqs.sublist(i, i + 50).reversed.toList()..remove(300);
+      if (i == 600) batch.add(300);
+      relaySession.emit(
+        _observerEvent(
+          ownerKeychain: ownerKeychain,
+          agentKeychain: agentKeychain,
+          payload: {
+            'seq': 10000 + i,
+            'timestamp': start.toIso8601String(),
+            'kind': 'batch',
+            'payload': {
+              'events': [for (final seq in batch) frame(seq)],
+            },
+          },
+        ),
+      );
+    }
+
+    final frames = container
+        .read(observerRelayProvider)
+        .framesByAgent[agentKeychain.public]!;
+    expect(frames.map((frame) => frame.seq), [
+      for (var seq = 101; seq <= 900; seq++) seq,
+    ]);
+  });
 }
 
 Map<String, dynamic> _observerFrameJson({

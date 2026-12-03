@@ -352,7 +352,7 @@ pub(crate) async fn create_channel_with_event(
 /// Inserts the channel row, its owner and its initial members on `tx`.
 /// Returns `false`, having written nothing, when `channel_id` already exists.
 async fn insert_channel_rows(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     channel: NewChannel<'_>,
 ) -> Result<bool> {
@@ -375,9 +375,9 @@ async fn insert_channel_rows(
         )));
     }
 
-    if channel_id.is_nil() {
+    if channel_id == crate::HOME_CHANNEL_ID {
         return Err(DbError::InvalidData(
-            "channel_id must not be nil (reserved for global fan-out)".into(),
+            "channel_id must not be the all-zero UUID (reserved for the community home)".into(),
         ));
     }
 
@@ -860,7 +860,7 @@ pub fn group_members_tags(
 /// Sign and replace one group-state event while the caller holds its
 /// replacement lock. The caller commits or rolls back the replacement.
 pub(crate) async fn replace_signed_group_state_under_lock(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     kind: i32,
     tags: Vec<nostr::Tag>,
@@ -1033,7 +1033,7 @@ pub struct LockedGroupStateSnapshot {
     pub latest_created_at: Option<u64>,
     kind: i32,
     relay_pubkey: Vec<u8>,
-    tx: crate::AdmittedTx,
+    tx: crate::CommunityTx,
     /// Times lock, reads and replacement as one `replace_addressable_event`
     /// transaction, which is where these writes were timed before.
     timer: crate::observability::TransactionTimer,
@@ -1239,7 +1239,7 @@ enum TtlLock {
 
 /// Takes the per-channel TTL advisory lock (see [`channel_ttl_lock_key`]) on `tx`.
 async fn lock_channel_ttl(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     mode: TtlLock,
 ) -> Result<()> {
@@ -1261,7 +1261,7 @@ async fn lock_channel_ttl(
 /// them with another transaction or after its commit, skip a lock, or take
 /// the locks in a different order.
 pub(crate) struct ChannelSettingsWriter<'tx> {
-    tx: &'tx mut crate::AdmittedTx,
+    tx: &'tx mut crate::CommunityTx,
     channel_id: Uuid,
     admission: bool,
     ttl: TtlLock,
@@ -1290,7 +1290,7 @@ impl ChannelSettingsWriter<'_> {
 
     /// The locked transaction, for writes that are not channel settings
     /// (for example, storing the event that requested the change).
-    pub(crate) fn tx(&mut self) -> &mut crate::AdmittedTx {
+    pub(crate) fn tx(&mut self) -> &mut crate::CommunityTx {
         self.tx
     }
 
@@ -1333,7 +1333,7 @@ impl ChannelSettingsWriter<'_> {
 ///
 /// Returns `ChannelNotFound` when the channel is missing or deleted.
 pub(crate) async fn lock_channel_for_settings_write<'tx>(
-    tx: &'tx mut crate::AdmittedTx,
+    tx: &'tx mut crate::CommunityTx,
     channel_id: Uuid,
     updates: &ChannelUpdate,
 ) -> Result<ChannelSettingsWriter<'tx>> {
@@ -1351,14 +1351,14 @@ pub(crate) async fn lock_channel_for_settings_write<'tx>(
 /// first or, under the lock, finds the channel deleted. A delete does not
 /// change the TTL, so the TTL lock is SHARED.
 async fn lock_channel_for_delete(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
 ) -> Result<ChannelSettingsWriter<'_>> {
     lock_channel_row(tx, channel_id, true, TtlLock::Shared).await
 }
 
 async fn lock_channel_row(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     admission: bool,
     ttl: TtlLock,
@@ -3861,5 +3861,40 @@ mod postgres_tests {
             1,
             "one lock per addressable replace"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_create_rejects_the_home_channel_id() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let creator = random_pubkey();
+
+        let result = create_channel_with_id(
+            &pool,
+            community,
+            crate::HOME_CHANNEL_ID,
+            "home",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &creator,
+            None,
+            &[],
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DbError::InvalidData(_))),
+            "the home channel id is reserved: {result:?}"
+        );
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(crate::HOME_CHANNEL_ID)
+                .fetch_one(&pool)
+                .await
+                .expect("count channels");
+        assert_eq!(rows, 0);
     }
 }
