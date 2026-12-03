@@ -270,7 +270,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     // Publish window geometry even when the first route uses a large title.
     let windowHeader = duoPortraitHeader(in: container.window)
     if let window = container.window {
-      let values = [window.bounds.width, window.bounds.height,
+      let values: [CGFloat] = [window.bounds.width, window.bounds.height,
                     windowHeader?.minX ?? 0, windowHeader?.minY ?? 0,
                     windowHeader?.width ?? 0, windowHeader?.height ?? 0]
       if reportedPortraitHeader != values {

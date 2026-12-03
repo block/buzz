@@ -54,6 +54,7 @@ void main() {
         'chat',
         'Plan my trip',
         agent,
+        project: 'workspace-deleted-since-drafting',
         initialMessage: message,
       );
       Future<String> send(MeChatCreation intent) => intent.complete(

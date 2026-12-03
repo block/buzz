@@ -1,15 +1,14 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 
+import '../../../shared/widgets/step_clock.dart';
+
 /// Desktop's three quiet opacity pulses. The containing row owns semantics.
 ///
-/// Every visible row steps from one shared clock at about 12 fps instead of
-/// animating at display rate. On Home each frame costs the app, backboardd
-/// and the kernel far more than painting the dots does, so the frame rate is
-/// the cost; sharing the clock also keeps rows in phase in the same frames.
+/// Every visible row steps from one shared [StepClock] at about 12 fps
+/// instead of animating at display rate, which also keeps rows in phase.
 class SoloWorkingDots extends HookWidget {
   const SoloWorkingDots({super.key, required this.color});
 
@@ -25,10 +24,10 @@ class SoloWorkingDots extends HookWidget {
     useEffect(() {
       if (!animate) return null;
       void onStep() => revision.value++;
-      _PulseClock.instance.add(onStep);
-      return () => _PulseClock.instance.remove(onStep);
+      _clock.add(onStep);
+      return () => _clock.remove(onStep);
     }, [animate]);
-    final phase = _PulseClock.instance.step / _PulseClock.stepsPerCycle;
+    final phase = _clock.phase;
     return ExcludeSemantics(
       child: RepaintBoundary(
         child: SizedBox(
@@ -65,55 +64,12 @@ class SoloWorkingDots extends HookWidget {
   }
 }
 
-/// Steps the 1400 ms pulse in 17 steps (about 12 fps) while any dots are
-/// visible and the app is in the foreground.
-class _PulseClock {
-  static final instance = _PulseClock();
-  static const stepsPerCycle = 17;
-  static const _period = Duration(microseconds: 1400000 ~/ stepsPerCycle);
-
-  final _listeners = <VoidCallback>{};
-  int step = 0;
-  Timer? _timer;
-  AppLifecycleListener? _lifecycle;
-
-  void add(VoidCallback listener) {
-    _listeners.add(listener);
-    _sync();
-  }
-
-  void remove(VoidCallback listener) {
-    _listeners.remove(listener);
-    _sync();
-  }
-
-  void _sync() {
-    if (_listeners.isEmpty) {
-      _lifecycle?.dispose();
-      _lifecycle = null;
-    } else {
-      _lifecycle ??= AppLifecycleListener(onStateChange: (_) => _sync());
-    }
-    final state = WidgetsBinding.instance.lifecycleState;
-    final foreground =
-        state == null ||
-        state == AppLifecycleState.resumed ||
-        state == AppLifecycleState.inactive;
-    if (_listeners.isNotEmpty && foreground) {
-      _timer ??= Timer.periodic(_period, (_) {
-        step = (step + 1) % stepsPerCycle;
-        for (final listener in List.of(_listeners)) {
-          listener();
-        }
-      });
-    } else {
-      _timer?.cancel();
-      _timer = null;
-    }
-  }
-}
+/// The 1400 ms pulse in 17 steps, about 12 fps.
+final _clock = StepClock(
+  cycle: const Duration(milliseconds: 1400),
+  stepsPerCycle: 17,
+);
 
 /// Whether the shared pulse timer exists, for tests.
 @visibleForTesting
-bool get debugSoloWorkingDotsClockRunning =>
-    _PulseClock.instance._timer != null;
+bool get debugSoloWorkingDotsClockRunning => _clock.running;
