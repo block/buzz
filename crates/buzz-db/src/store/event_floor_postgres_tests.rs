@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::replica_fence::{
     probe_once, ReplicaFence, CREATED_AT_FLOOR_SECS, FENCE_CLOCK_MARGIN_SECS,
 };
-use crate::{event, AdmittedTx, Db, DbError};
+use crate::{event, CommunityTx, Db, DbError};
 
 async fn fixture() -> (Db, CommunityId, Uuid, Keys) {
     let pool = PgPoolOptions::new()
@@ -72,7 +72,7 @@ async fn count(db: &Db, community: CommunityId, event: &Event) -> i64 {
         .expect("event count")
 }
 
-async fn begin(db: &Db, community: CommunityId) -> AdmittedTx {
+async fn begin(db: &Db, community: CommunityId) -> CommunityTx {
     db.begin_event_write_transaction(community)
         .await
         .expect("admission")

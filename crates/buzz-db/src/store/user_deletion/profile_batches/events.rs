@@ -235,7 +235,7 @@ pub(super) fn sign_snapshots(
 }
 
 pub(super) async fn replace_snapshot(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     scope: &Scope,
     op: &rows::Operation,
     replacements: &HashMap<String, Event>,

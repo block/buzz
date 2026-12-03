@@ -87,10 +87,10 @@ impl UserDeletionStore {
                 .as_ref()
                 .ok_or_else(|| invalid("missing relay signing key"))?;
             let relay = signer.public_key().to_bytes();
-            let mut tx = crate::AdmittedTx::admit(
+            let mut tx = crate::CommunityTx::admit(
                 raw,
                 &crate::deletion::DeletionStore::new(self.pool.clone()),
-                community,
+                crate::WriteScope::Channel(community, channel),
             )
             .await?;
             for kind in [39000, 39001, 39002] {
@@ -130,7 +130,7 @@ impl UserDeletionStore {
 }
 
 pub(super) async fn rebuild(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     signer: &nostr::Keys,
 ) -> Result<u8> {

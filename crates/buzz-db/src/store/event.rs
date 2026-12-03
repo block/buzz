@@ -18,7 +18,7 @@ use buzz_datastore_tracing::datastore_span;
 
 use crate::error::{DbError, Result};
 use crate::store::recent_pass::Range;
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db};
 
 // Compatibility exports preserve the pre-extraction public event-store paths.
 pub use crate::reminder::{
@@ -396,7 +396,7 @@ async fn huddle_started_link_exists_with_operation(
 /// A `false` return means the link was deleted or was never inserted, and the
 /// caller should abort the surrounding transaction.
 pub async fn huddle_started_link_exists_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     parent_channel_id: Uuid,
     ephemeral_channel_id: Uuid,
     creator_pubkey: &[u8],
@@ -465,7 +465,7 @@ pub async fn insert_event(
 /// rollback. On error, roll back or drop the transaction: the event row may
 /// already have been inserted before the app floor check rejected it.
 pub async fn insert_event_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<(StoredEvent, bool)> {
@@ -477,7 +477,7 @@ pub async fn insert_event_in_transaction(
 }
 
 async fn insert_event_on(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<(StoredEvent, bool)> {
@@ -1980,7 +1980,7 @@ pub struct ThreadMetadataParams<'a> {
 }
 
 pub(crate) async fn insert_event_with_thread_metadata_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
@@ -2192,7 +2192,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
 }
 
 pub(crate) async fn acquire_canvas_event_write_lock_if_needed(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
@@ -2209,7 +2209,7 @@ pub(crate) async fn acquire_canvas_event_write_lock_if_needed(
 
 /// Take the per-`(community, canvas kind, channel)` advisory lock that
 /// serializes canvas writes on one channel head, author excluded.
-async fn acquire_canvas_coordinate_lock(tx: &mut AdmittedTx, channel_id: Uuid) -> Result<()> {
+async fn acquire_canvas_coordinate_lock(tx: &mut CommunityTx, channel_id: Uuid) -> Result<()> {
     let community_id = tx.community();
     use crate::store::replaceable::event_replacement_lock_key;
 
@@ -2264,7 +2264,7 @@ pub async fn insert_event_with_thread_metadata(
 /// transaction, for callers that commit related writes with the event. The
 /// caller owns commit or rollback.
 pub async fn insert_event_with_thread_metadata_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
@@ -5301,7 +5301,7 @@ mod postgres_tests {
     /// trigger took `FOR UPDATE` on the channel tuple before testing
     /// `ttl_seconds`, so concurrent commits into one hot permanent channel
     /// queued at commit time, which no single-connection test can see. The
-    /// refresh now runs in [`AdmittedTx::commit`] as the last statement before
+    /// refresh now runs in [`CommunityTx::commit`] as the last statement before
     /// COMMIT.
     ///
     /// This inserts N events through the production admitted-transaction
@@ -5376,7 +5376,7 @@ mod postgres_tests {
         let snapshotter = recorder.snapshotter();
         {
             let _guard = metrics::set_default_local_recorder(&recorder);
-            let commits = futures_util::future::join_all(txs.into_iter().map(AdmittedTx::commit));
+            let commits = futures_util::future::join_all(txs.into_iter().map(CommunityTx::commit));
             for result in tokio::time::timeout(std::time::Duration::from_secs(10), commits)
                 .await
                 .expect("permanent-channel commits must not wait on the channel row")
