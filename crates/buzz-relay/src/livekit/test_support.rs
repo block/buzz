@@ -17,6 +17,8 @@ pub(super) struct Mock {
     pub fail_rooms: Arc<std::sync::atomic::AtomicBool>,
     pub fail_probes: Arc<std::sync::atomic::AtomicBool>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
+    /// One-shot listings, served before `rooms`: a room read before a change.
+    pub stale_lists: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
     pub server: tokio::task::JoinHandle<()>,
@@ -50,6 +52,8 @@ impl Mock {
         let fail_updates = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let fail_lists = Arc::new(Mutex::new(HashSet::<String>::new()));
         let list_failures = fail_lists.clone();
+        let stale_lists = Arc::new(Mutex::new(HashMap::<String, Vec<ParticipantInfo>>::new()));
+        let stale = stale_lists.clone();
         let fail_rooms = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let room_failure = fail_rooms.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
@@ -98,13 +102,17 @@ impl Mock {
                         post(move |body: axum::body::Bytes| {
                             let req =
                                 livekit_protocol::ListParticipantsRequest::decode(body).unwrap();
-                            let fail = list_failures.lock().unwrap().contains(&req.room);
-                            let participants = participants
-                                .lock()
-                                .unwrap()
-                                .get(&req.room)
-                                .cloned()
-                                .unwrap_or_default();
+                            let old = stale.lock().unwrap().remove(&req.room);
+                            let fail =
+                                old.is_none() && list_failures.lock().unwrap().contains(&req.room);
+                            let participants = old.unwrap_or_else(|| {
+                                participants
+                                    .lock()
+                                    .unwrap()
+                                    .get(&req.room)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            });
                             async move {
                                 if fail {
                                     (
@@ -223,6 +231,7 @@ impl Mock {
             fail_updates,
             fail_removals,
             fail_lists,
+            stale_lists,
             fail_rooms,
             fail_probes,
             server,

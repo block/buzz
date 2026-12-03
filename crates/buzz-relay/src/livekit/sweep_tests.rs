@@ -334,6 +334,74 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     }
     *mock.control.unavailable_main.lock().unwrap() = None;
 
+    // Room listings are independent reads. A main listing taken before a
+    // renewal or a join must not evict the side seat the later side listing
+    // shows; only a fresh read of the exact main dependencies may remove it.
+    let mut renewed = baseline.clone();
+    for (room, who) in [(&main_name, &owner_main), (&side_name, &owner_side)] {
+        let seat = renewed
+            .get_mut(room)
+            .unwrap()
+            .iter_mut()
+            .find(|p| p.identity == who.identity)
+            .unwrap();
+        seat.attributes
+            .insert("buzz.deadline".into(), (deadline + 60).to_string());
+    }
+    let mut unjoined = baseline[&main_name].clone();
+    unjoined.retain(|p| p.identity != owner_main.identity);
+    let renewed_side = renewed[&side_name].clone();
+    let side = baseline[&side_name].clone();
+    for (stale_main, current_main, side, expected, case) in [
+        (
+            &baseline[&main_name],
+            &renewed[&main_name],
+            &renewed_side,
+            vec![],
+            "old main, renewed side",
+        ),
+        (
+            &unjoined,
+            &baseline[&main_name],
+            &side,
+            vec![],
+            "main listed before its owner joined",
+        ),
+        (
+            &baseline[&main_name],
+            &baseline[&main_name],
+            &renewed_side,
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "fresh main still predates the side deadline",
+        ),
+        (
+            &unjoined,
+            &unjoined,
+            &side,
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "fresh main still lacks the owner",
+        ),
+    ] {
+        let rooms = HashMap::from([
+            (main_name.clone(), current_main.clone()),
+            (side_name.clone(), side.clone()),
+        ]);
+        *mock.rooms.lock().unwrap() = rooms;
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(main_name.clone(), stale_main.clone());
+        mock.control.trace_steps.lock().unwrap().clear();
+        mock.control.sweep(&state).await.unwrap();
+        assert_eq!(removals(&mock), expected, "{case}");
+        assert!(
+            mock.stale_lists.lock().unwrap().is_empty(),
+            "{case}: stale listing unused"
+        );
+        let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    }
+
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
     let _ = state

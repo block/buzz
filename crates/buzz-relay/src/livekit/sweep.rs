@@ -124,76 +124,28 @@ impl Control {
             let unlisted = &unlisted;
             let unavailable = &unavailable;
             tasks.push(async move {
-                if let Parsed::Ours(Name::Side {
-                    community,
-                    huddle,
-                    agent,
-                    admission,
-                }) = parsed
-                {
-                    let main = room_name(
-                        &self.config.prefix,
-                        Name::Main {
-                            community: *community,
-                            huddle: *huddle,
-                        },
-                    );
-                    // Each exact main dependency is valid, known invalid, or
-                    // unknown. Known invalidity removes before unknowns defer.
-                    let seat = presence::seat(
-                        info,
-                        *community,
-                        chrono::Utc::now().timestamp() as u64,
-                        true,
-                    );
-                    let holder = (main.clone(), info.identity.clone());
-                    let agent = (main.clone(), identity(*agent, *admission));
-                    let unknown = |key: &(String, String)| {
-                        unlisted.contains(&main) || unavailable.contains(key)
-                    };
-                    let invalid = seat.as_ref().is_none_or(|seat| {
-                        let holder_invalid = !unknown(&holder)
-                            && !mains.get(&holder).is_some_and(|holder| {
-                                seat.deadline <= holder.deadline
-                                    && seat.party.owner == holder.party.owner
-                                    && seat.parent == holder.parent
-                            });
-                        let agent_invalid = !unknown(&agent)
-                            && !mains
-                                .get(&agent)
-                                .is_some_and(|agent| seat.agent_deadline <= agent.deadline);
-                        holder_invalid || agent_invalid
-                    });
-                    if !invalid && (unknown(&holder) || unknown(&agent)) {
-                        // A failed listing is unknown; a room absent from ListRooms is not.
-                        // Unknown/deleted communities still fail closed.
-                        let community =
-                            buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
-                        match state.db.lookup_community_host(community).await {
-                            Ok(None) => {}
-                            _ => {
-                                self.trace_unavailable(pass, name, &info.identity);
-                                return true;
-                            }
-                        }
+                let unknown =
+                    |key: &(String, String)| unlisted.contains(&key.0) || unavailable.contains(key);
+                let mut verdict = self.judge_side(state, parsed, info, mains, unknown).await;
+                if matches!(verdict, Ok(None)) {
+                    // Room listings are independent reads, so a main snapshot
+                    // can predate a renewal or join its side snapshot shows.
+                    verdict = self.rejudge_side(state, parsed, info).await;
+                }
+                match verdict {
+                    Ok(Some((holder, room))) => {
+                        self.trace_keep(pass, name, info, &holder, &room);
+                        false
+                    }
+                    Ok(None) => {
+                        self.trace_deny(pass, name, &info.identity);
+                        self.remove(cause, name, &info.identity).await.is_err()
+                    }
+                    Err(_) => {
+                        self.trace_unavailable(pass, name, &info.identity);
+                        true
                     }
                 }
-                let (decision, mut failed) =
-                    match self.side_decision(state, parsed, info, mains).await {
-                        Ok(decision) => (decision, false),
-                        Err(ControlError::Unavailable) => {
-                            self.trace_unavailable(pass, name, &info.identity);
-                            return true;
-                        }
-                        Err(ControlError::Denied) => (None, false),
-                    };
-                if let Some((holder, room)) = decision {
-                    self.trace_keep(pass, name, info, &holder, &room);
-                } else {
-                    self.trace_deny(pass, name, &info.identity);
-                    failed |= self.remove(cause, name, &info.identity).await.is_err();
-                }
-                failed
             });
         }
         let mut checking = stream::iter(tasks).buffer_unordered(CONCURRENCY);
@@ -205,6 +157,118 @@ impl Control {
         } else {
             Ok(())
         }
+    }
+
+    /// Judge a side seat against its exact main dependencies: keep, remove
+    /// (`Ok(None)`), or defer (`Err`). Known invalidity removes before unknowns defer.
+    async fn judge_side(
+        &self,
+        state: &AppState,
+        parsed: &Parsed,
+        info: &ParticipantInfo,
+        mains: &Mains,
+        unknown: impl Fn(&(String, String)) -> bool,
+    ) -> Result<Option<(buzz_huddle_gate::Party, Room)>, ControlError> {
+        if let Parsed::Ours(Name::Side {
+            community,
+            huddle,
+            agent,
+            admission,
+        }) = parsed
+        {
+            let main = room_name(
+                &self.config.prefix,
+                Name::Main {
+                    community: *community,
+                    huddle: *huddle,
+                },
+            );
+            let seat = presence::seat(
+                info,
+                *community,
+                chrono::Utc::now().timestamp() as u64,
+                true,
+            );
+            let holder = (main.clone(), info.identity.clone());
+            let agent = (main, identity(*agent, *admission));
+            let invalid = seat.as_ref().is_none_or(|seat| {
+                let holder_invalid = !unknown(&holder)
+                    && !mains.get(&holder).is_some_and(|holder| {
+                        seat.deadline <= holder.deadline
+                            && seat.party.owner == holder.party.owner
+                            && seat.parent == holder.parent
+                    });
+                let agent_invalid = !unknown(&agent)
+                    && !mains
+                        .get(&agent)
+                        .is_some_and(|agent| seat.agent_deadline <= agent.deadline);
+                holder_invalid || agent_invalid
+            });
+            if !invalid && (unknown(&holder) || unknown(&agent)) {
+                // A failed listing is unknown; a room absent from ListRooms is not.
+                // Unknown/deleted communities still fail closed.
+                let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
+                match state.db.lookup_community_host(community).await {
+                    Ok(None) => {}
+                    _ => return Err(ControlError::Unavailable),
+                }
+            }
+        }
+        match self.side_decision(state, parsed, info, mains).await {
+            Err(ControlError::Denied) => Ok(None),
+            result => result,
+        }
+    }
+
+    /// Before removing a well-formed side seat, judge it again against a fresh
+    /// read of exactly its two main dependencies. Only that read can remove it.
+    async fn rejudge_side(
+        &self,
+        state: &AppState,
+        parsed: &Parsed,
+        info: &ParticipantInfo,
+    ) -> Result<Option<(buzz_huddle_gate::Party, Room)>, ControlError> {
+        let Parsed::Ours(Name::Side {
+            community,
+            huddle,
+            agent,
+            admission,
+        }) = parsed
+        else {
+            return Ok(None);
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        if presence::seat(info, *community, now, true).is_none() {
+            return Ok(None);
+        }
+        let main = room_name(
+            &self.config.prefix,
+            Name::Main {
+                community: *community,
+                huddle: *huddle,
+            },
+        );
+        let deps = [info.identity.clone(), identity(*agent, *admission)];
+        let listed = self.rooms.list_participants(&main).await.map_err(|error| {
+            tracing::warn!(operation = "ListParticipants", room = %main, error = super::control::service_error(&error), "LiveKit RoomService failed");
+            ControlError::Unavailable
+        })?;
+        let mut mains = Mains::new();
+        let mut unavailable = HashSet::new();
+        for info in listed.iter().filter(|p| deps.contains(&p.identity)) {
+            let key = (main.clone(), info.identity.clone());
+            match main_seat(state, *community, *huddle, info).await {
+                Ok(Some(seat)) => {
+                    mains.insert(key, seat);
+                }
+                Ok(None) | Err(ControlError::Denied) => {}
+                Err(ControlError::Unavailable) => {
+                    unavailable.insert(key);
+                }
+            }
+        }
+        self.judge_side(state, parsed, info, &mains, |key| unavailable.contains(key))
+            .await
     }
 
     // Return the exact parties passed to decide so tracing never reauthorizes
