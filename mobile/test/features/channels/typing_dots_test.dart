@@ -58,11 +58,13 @@ void main() {
   testWidgets('draws no frames while all three dots rest', (tester) async {
     await tester.pumpWidget(dots());
     await tester.pumpAndSettle();
-    // Step forward until every dot rests, then count frames for the rest of
-    // the cycle.
-    while (offsets(tester).any((y) => y != 0)) {
+    expect(offsets(tester).any((y) => y != 0), isTrue);
+    // Step forward until every dot rests, within one cycle, then count frames
+    // for the rest of the cycle.
+    for (var i = 0; i < 24 && offsets(tester).any((y) => y != 0); i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
+    expect(offsets(tester), [0, 0, 0]);
     var frames = 0;
     for (var i = 0; i < 10; i++) {
       await tester.binding.delayed(const Duration(milliseconds: 50));
