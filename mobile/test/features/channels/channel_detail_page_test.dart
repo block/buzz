@@ -19099,6 +19099,19 @@ void main() {
       expect(find.byType(ThreadDetailPage), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, [_testChannel.id]);
+      final navigator = Navigator.of(
+        tester.element(find.byType(ThreadDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, isEmpty);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, [_testChannel.id]);
 
       await tester.pageBack();
       await tester.pumpAndSettle();
@@ -19106,6 +19119,33 @@ void main() {
       expect(find.text('Open activity thread'), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, isEmpty);
+    });
+
+    testWidgets('a covered page does not count as showing its chat', (
+      tester,
+    ) async {
+      final relaySession = _TrackingRelaySession();
+      await tester.pumpWidget(
+        _buildTestable(messages: const [], relaySessionNotifier: relaySession),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
+
+      // Channel details or a DM opened from a profile cover the chat.
+      final navigator = Navigator.of(
+        tester.element(find.byType(ChannelDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isFalse);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
     });
   });
 
