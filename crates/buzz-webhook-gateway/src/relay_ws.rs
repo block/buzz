@@ -1,6 +1,8 @@
 //! A single authenticated relay session. The owner drives reads and writes,
 //! matching subscription IDs from relay messages.
 
+pub(crate) mod shared;
+
 use std::{sync::Arc, time::Duration};
 
 use buzz_ws_client::{NostrWsConnection, RelayMessage, WsClientError};
@@ -13,19 +15,29 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One authenticated connection; the caller owns reconnect and message routing.
 pub struct RelaySession {
-    connection: NostrWsConnection,
+    transport: Transport,
+}
+
+enum Transport {
+    Local(Box<NostrWsConnection>),
+    Remote(shared::SharedSession),
 }
 
 impl RelaySession {
-    pub(crate) fn from_connection(connection: NostrWsConnection) -> Self {
-        Self { connection }
+    pub(crate) fn shared(session: shared::SharedSession) -> Self {
+        Self {
+            transport: Transport::Remote(session),
+        }
     }
 
     pub(crate) async fn send_event(
         &mut self,
         event: Event,
     ) -> Result<buzz_ws_client::OkResponse, WsClientError> {
-        self.connection.send_event(event).await
+        match &mut self.transport {
+            Transport::Local(connection) => connection.send_event(event).await,
+            Transport::Remote(session) => session.publish(event).await,
+        }
     }
 
     /// Connect and complete NIP-42 authentication within a bounded time.
@@ -40,33 +52,41 @@ impl RelaySession {
         )
         .await
         .map_err(|_| WsClientError::Timeout)??;
-        Ok(Self { connection })
+        Ok(Self {
+            transport: Transport::Local(Box::new(connection)),
+        })
     }
 
     /// Send a subscription with raw Nostr filter objects.
     pub async fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
-        let mut request = vec![json!("REQ"), json!(id)];
-        request.extend(filters);
-        self.send(Value::Array(request)).await
+        match &mut self.transport {
+            Transport::Remote(session) => session.request(id, filters),
+            Transport::Local(connection) => {
+                let mut frame = vec![json!("REQ"), json!(id)];
+                frame.extend(filters);
+                shared::send(connection, Value::Array(frame)).await
+            }
+        }
     }
 
     /// Close a subscription.
     pub async fn close(&mut self, id: &str) -> Result<(), WsClientError> {
-        self.send(json!(["CLOSE", id])).await
+        match &mut self.transport {
+            Transport::Remote(session) => session.close(id),
+            Transport::Local(connection) => shared::send(connection, json!(["CLOSE", id])).await,
+        }
     }
 
     /// Read the next subscription message.
     pub async fn next(&mut self, wait: Duration) -> Result<RelayMessage, WsClientError> {
-        // Bound the whole read, including a Pong write, not just the socket read.
-        timeout(wait, self.connection.next_event(wait))
-            .await
-            .map_err(|_| WsClientError::Timeout)?
-    }
-
-    async fn send(&mut self, message: Value) -> Result<(), WsClientError> {
-        timeout(WRITE_TIMEOUT, self.connection.send_raw(&message))
-            .await
-            .map_err(|_| WsClientError::Timeout)?
+        timeout(wait, async {
+            match &mut self.transport {
+                Transport::Local(connection) => connection.next_event(wait).await,
+                Transport::Remote(session) => session.next().await,
+            }
+        })
+        .await
+        .map_err(|_| WsClientError::Timeout)?
     }
 }
 
