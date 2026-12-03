@@ -558,7 +558,15 @@ impl Indexer {
 
         let reason = outcome.reason.as_deref().unwrap_or("unknown");
         if !outcome.rejected.is_empty() {
-            warn!(%community, items = outcome.rejected.len(), reason, "search index rejected documents; their rows were parked");
+            let rejected_reason = outcome.rejected_reason.as_deref().unwrap_or(reason);
+            let sample_event_id = hex::encode(outcome.rejected[0]);
+            warn!(
+                %community,
+                items = outcome.rejected.len(),
+                reason = rejected_reason,
+                sample_event_id,
+                "search index rejected documents; their rows were parked"
+            );
             metrics::counter!("buzz_search_index_rejected_total")
                 .increment(outcome.rejected.len() as u64);
         }
