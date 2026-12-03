@@ -185,7 +185,7 @@ mod postgres_tests {
             state
                 .db
                 .update_relay_member_role(
-                    community,
+                    Scope::Home(community),
                     &admin.public_key().to_hex(),
                     role,
                     &state.relay_keypair,

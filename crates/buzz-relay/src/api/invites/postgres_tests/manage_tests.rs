@@ -482,7 +482,7 @@ mod postgres_tests {
         // Nothing was minted or revoked, and claim is not on the shared limit.
         let listed = state
             .db
-            .list_relay_invites(community, 50, None)
+            .list_relay_invites(Scope::Home(community), 50, None)
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);

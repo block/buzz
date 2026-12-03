@@ -1215,14 +1215,14 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let _ = state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
