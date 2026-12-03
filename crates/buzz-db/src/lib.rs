@@ -108,8 +108,8 @@ pub use store::{
     event, feed, git_repo, group_discovery, leader_lock, media, membership_snapshot, moderation,
     nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
     reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, search, search_backfill, search_outbox, storage_accounting, thread,
-    thread_window, user, user_deletion, user_deletion_fences, workflow,
+    reminder, replaceable, search, search_backfill, search_index, search_outbox,
+    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
