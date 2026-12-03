@@ -1588,6 +1588,8 @@ mod postgres_tests {
             "search_outbox",
             "search_backfill",
             "search_index_generations",
+            "nip_fi_command_replays",
+            "nip_fi_disconnects",
         ] {
             assert_eq!(
                 columns(&desired, table).await,

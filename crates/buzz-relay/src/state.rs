@@ -1874,8 +1874,12 @@ impl AppState {
         );
         let nip98_replay: Arc<dyn Nip98ReplayGuard> =
             Arc::new(RedisNip98ReplayGuard::new(redis_pool.clone()));
-        let nip_fi_command_replay =
-            crate::api::nip_fi::command_replay_guard(redis_pool.clone(), config.nip_fi.mode);
+        let nip_fi_command_replay = crate::api::nip_fi::command_replay_guard(
+            db.clone(),
+            config.nip_fi.mode,
+            config.nip_fi.max_connection_lifetime_secs,
+            config.nip_fi.max_retained_disconnect_records_per_issuer,
+        );
         let gif_http_client = crate::api::gifs::build_gif_http_client();
         let admission_rate_limiter = Arc::new(RedisRateLimiter::new(redis_pool.clone()));
         let audit_enabled = audit_arc.is_some();
