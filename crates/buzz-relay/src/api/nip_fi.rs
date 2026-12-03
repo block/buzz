@@ -199,6 +199,10 @@ pub async fn disconnect(
                 });
             }
 
+            if !mode.observes_only() {
+                state.notify_scheduled_send_wake();
+            }
+
             disconnected_response()
         }
         Err(err) => {
@@ -1063,7 +1067,7 @@ mod tests {
 // verified: the tests GO RED if either state field is absent (503 unavailable).
 
 #[cfg(test)]
-mod route_integration_tests {
+pub(crate) mod route_integration_tests {
     use super::*;
     use axum::{
         body::Body,
@@ -1079,7 +1083,7 @@ mod route_integration_tests {
     // ── Shared test key material ────────────────────────────────────────────
 
     // ES256 key pair — same material as command.rs tests, known-good.
-    const TEST_PRIVATE_KEY_PEM: &str =
+    pub(crate) const TEST_PRIVATE_KEY_PEM: &str =
         "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
 
     const TEST_ISS: &str = "https://idp.test.example.com";
@@ -1088,7 +1092,7 @@ mod route_integration_tests {
     const TEST_PATH: &str = "/api/nip-fi/disconnect";
 
     // Key ID used in both the JWKS and the JWT header.
-    const TEST_KID: &str = "route-test-key-1";
+    pub(crate) const TEST_KID: &str = "route-test-key-1";
 
     fn test_public_jwk() -> jsonwebtoken::jwk::Jwk {
         // Public-key coordinates extracted from TEST_PRIVATE_KEY_PEM (P-256),
@@ -1105,7 +1109,7 @@ mod route_integration_tests {
         .expect("valid test JWK")
     }
 
-    fn test_jwks() -> jsonwebtoken::jwk::JwkSet {
+    pub(crate) fn test_jwks() -> jsonwebtoken::jwk::JwkSet {
         jsonwebtoken::jwk::JwkSet {
             keys: vec![test_public_jwk()],
         }
@@ -1137,7 +1141,7 @@ mod route_integration_tests {
         jwks_config(TEST_ISS)
     }
 
-    fn jwks_config(iss: &str) -> buzz_auth::IssuerJwksConfig {
+    pub(crate) fn jwks_config(iss: &str) -> buzz_auth::IssuerJwksConfig {
         use buzz_auth::{IssuerJwksConfig, JwksSourceContract};
         let contract = JwksSourceContract::new(format!("{iss}/.well-known/jwks.json"), 300, 86400)
             .expect("valid JWKS contract");

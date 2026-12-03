@@ -553,37 +553,43 @@ record **fences** an admission when all of these hold:
   conservative early drift margin).  The connection's lifetime is counted from
   the admission instant.
 
-When a disconnect command passes step 7 of `VerifyCommandJwt`, the relay MUST
-close live sessions and propagate the deny entry immediately as specified
-above, regardless of deferred-action storage health.  A relay that supports
-deferred actions MUST also write the command's disconnect record to durable
-storage before answering `200`.  If writing the disconnect record fails or
-would exceed the per-issuer record bound below, live sessions remain closed and
-the relay MUST reject the command `503`.  An issuer that gets this `503`, or no
+When a disconnect command passes step 7 of `VerifyCommandJwt`, the durable
+disconnect store has already recorded the command's disconnect record atomically
+with the replay claim (including past-`until` disconnects, which write an
+immutable historical record without touching any active login deny entry or
+active deny-set cap), and the relay closes live sessions and propagates the deny
+entry immediately before answering `200`.  If committing the disconnect record
+fails or would exceed the per-issuer active or retained record bound, the relay
+MUST reject the command `503` without consuming `jti` (on capacity exhaustion)
+or closing sessions.  An issuer that gets an unknown-outcome `503`, or no
 answer, retries with a freshly signed command (new `jti`), because the `jti`
-and the deny entry of step 7 may already be recorded.  The retry writes its own
+and disconnect record may already have committed.  The retry writes its own
 record with its own `recorded_at`.  A command has taken full effect for
 deferred actions only when the relay answers `200`.
 
 The relay MUST bound the disconnect records it keeps per issuer, independently
-of the deny set bound and of other issuers.  With a maximum connection lifetime
-`L` and maximum deferred-action execution horizon `H` (for NIP-SL,
-`max_not_before_delta + release_window`), it MUST keep a record until at least
-`max(recorded_at, until) + L + H` (plus any drift cushion), unless a record it
-keeps fences every admission this one fences and stays retained at least as
+of the active deny-set bound and of other issuers.  With a maximum connection
+lifetime `L`, it MUST keep a record until at least `max(recorded_at, until) + L`
+(plus any drift cushion), and after that MUST continue keeping the record for as
+long as any pending deferred action it fences still exists, unless another kept
+record fences every admission this one fences and stays retained at least as
 long.
 
 Enforcement belongs to each deferred-action feature:
 
 1. On acceptance, the relay MUST check durable disconnect records against the
-   admission and refuse any fenced admission with `authorization_denied`.
+   admission and refuse any fenced admission with `authorization_denied`.  If
+   the instruction targets an existing pending deferred action whose stored
+   admission is already fenced, the relay MUST cancel that action and refuse
+   the replacement rather than restoring or overwriting it.
 2. Before executing a deferred action, the executor MUST re-check durable
    disconnect records inside the execution transaction against the stored
    admission metadata, serialized against disconnect recording so that a fenced
    action never commits after the disconnect command answers `200`, and cancel
    any fenced action instead of executing it.  Because admission time and
    `recorded_at` share one storage clock and disconnect records remain retained
-   across `L + H`, an acceptance that races a disconnect either fails at
+   until `max(recorded_at, until) + L` (plus drift) and while any fenced
+   pending action exists, an acceptance that races a disconnect either fails at
    acceptance or is cancelled before execution and never commits after `200`.
 3. A relay SHOULD asynchronously sweep pending deferred actions against durable
    disconnect records so cancellations and user-visible statuses surface
@@ -591,8 +597,8 @@ Enforcement belongs to each deferred-action feature:
 
 A relay MUST NOT accept deferred actions while any process answering disconnect
 commands for the same storage does not record disconnects as specified by this
-section.  Before running processes that do not enforce this section against the
-same storage, the operator MUST end every pending deferred action.
+section.  Processes that do not enforce this section MUST NOT run against
+storage holding pending deferred actions.
 
 A cancelled deferred action stays cancelled: a later assertion for the same key
 does not restore it.  [FI-TRACE-DEFERRED-ACTIONS]
@@ -1104,7 +1110,7 @@ deployment-local identifiers.  [FI-TRACE-DISCOVERY-PRIVATE]
 | `FI-TRACE-DEPENDENCY-FAIL-CLOSED` | An unreadable JWKS snapshot denies `authorization_unavailable`; no degraded Nostr-only access. |
 | `FI-TRACE-LEASE-BOUND` | A session closes at its earliest deadline; equality at any deadline is expired. |
 | `FI-TRACE-DENY-SET` | A pubkey in the deny set is denied `authorization_denied` on admission until `now >= until` when the entry covers the assertion — a whole-key entry covers every assertion, a cutoff entry only those with verified `iat <= C`, so `iat = C` denies and `iat = C + 0.5` admits; an expired or absent entry does not deny; a disconnect with C closes only sessions with `iat <= C`, and a session with `iat > C` survives every redelivery unless a stronger active merged entry widens the close scope (see Deny scope); a whole-key entry beats a same-deadline cutoff and the later of two cutoffs wins, in either order; an entry that expires before a merge is applied contributes nothing to it; a past-`until` command performs its scoped close — absent an active same-key entry it creates no future denial, while an active entry remains unchanged under the merge rule; a deny-set-full command is rejected `503` without closing sessions and without removing any existing entry; capacity is evaluated per issuer — one issuer's capacity exhaustion MUST NOT reject another issuer's command; a connection within the effective close scope that passes the deny-set check before a concurrent deny-entry insertion but completes admission after MUST still be terminated (the session's proven `k` and admitting issuer are registered before the deny-set check, ensuring the close scan catches it); a registered-but-not-admitted connection caught by the close scan MUST be cancelled terminally and MUST NOT later be admitted; a disconnect command from one issuer MUST NOT close a same-key connection registered under a different issuer, whether or not admission has completed; two overlapping commands for the same `(iss, pubkey)` in either delivery order result in `until = max(until_A, until_B)` — delivery order does not shorten the longer deny; a past-`until` command arriving over an active entry leaves the active entry's `until` unchanged; a successful disconnect responds `{"disconnected": true}` regardless of how many sessions were closed; the deny entry applies across all communities served by the relay under that issuer. |
-| `FI-TRACE-DEFERRED-ACTIONS` | A relay that executes deferred actions commits a disconnect record and the cancellation of every pending deferred action whose admission the record fences, across all communities, before it closes a connection or answers `200`; a command whose change does not commit, or that would exceed the per-issuer bound on disconnect records, is rejected `503` with no connection closed and nothing cancelled, and a freshly signed command then succeeds; a freshly signed retry of a command whose change committed on a relay that stopped before its answer writes its own record, closes the matching connections and is answered `200`; a deferred action is not accepted while a process that answers disconnect commands for the same storage does not apply this section; admission times and `recorded_at` are read from the clock of the durable storage, and an admission's time is read no later than its deny-set check; a deferred action of an agent whose recorded owner is the target is cancelled; a deferred action accepted under another issuer is not cancelled; under a cutoff C, a deferred action whose admitting assertion has `iat = C` is cancelled and refused, and one with `iat = C + 0.5` is neither; a deferred action is refused `authorization_denied` when its admission is fenced, including on a process that never received the session close and after a relay restart; an admission after both `recorded_at` and `until` is not fenced; an acceptance that races a command is either cancelled by it or refused, never left pending; a record is retained until `max(recorded_at, until)` plus the maximum connection lifetime, unless a record the relay keeps fences every admission it fences; a cancelled deferred action is not restored by a later assertion. |
+| `FI-TRACE-DEFERRED-ACTIONS` | A disconnect command commits its durable disconnect record atomically with its replay claim (including immutable historical rows for past-`until` commands without touching active entries or active capacity), closes matching live sessions, and propagates cross-pod before answering `200`; a command whose write fails or exceeds the per-issuer active or retained record bound is rejected `503` (capacity exhaustion leaves `jti` retryable), and a freshly signed retry writes its own record with its own `recorded_at`; a deferred action is not accepted while any process answering disconnect commands for the same storage does not record disconnects, and processes that do not enforce this section do not run against storage holding pending deferred actions; admission times and `recorded_at` use the durable storage clock with admission time no later than the deny-set check; acceptance refuses any fenced admission `authorization_denied` and refuses replacing a fenced-but-unswept pending action while cancelling it; execution re-checks durable disconnect records inside the execution transaction serialized against disconnect recording so a fenced action never commits after `200` and cancels instead; asynchronous sweeps cancel pending fenced actions of the target key and agents it owns under the command's issuer and scope across active communities (never cancelling actions accepted under another issuer or with `iat > C`); a disconnect record is retained until at least `max(recorded_at, until) + L` (plus drift) and thereafter while any pending deferred action it fences remains; a cancelled deferred action is not restored by a later assertion. |
 | `FI-TRACE-HTTP-INGRESS` | A protected HTTP request with both valid headers and matching pubkeys is admitted; absent, mismatched, or invalid assertion or NIP-98 event denies; a request presenting only one of the two denies; an active deny-set entry that covers the assertion denies; a route that cannot be classified as exempt is treated as protected; repeated, comma-combined, wrong-scheme, or alternative-credential `Authorization` fields deny `evidence_rejected`; a missing `Authorization` field denies `missing_evidence`; an authorization-relevant body without exactly one matching `payload` tag denies; the NIP-FI administrative API is not a protected surface.  For kind-24242 (Blossom) proofs on media routes: a `t=upload` proof with valid `x`, `server`, `expiration`, and freshness is admitted on `PUT /upload`; a `t=get` proof with valid `server`, `expiration`, and freshness is admitted on `GET\|HEAD /media/{hash…}`; a kind-24242 proof on any other route denies; an upload proof with absent or mismatched `server` tag denies; a read proof with absent or mismatched `server` tag denies; a proof with a duplicate, missing, or out-of-range `expiration` tag denies; a proof dated more than 120 seconds in the future denies; a proof older than 120 seconds denies; key mismatch between assertion `nostr_pubkey` and the kind-24242 event pubkey denies; an active deny-set entry that covers the assertion denies. |
 | `FI-TRACE-DENIAL-ORACLE` | Each public-class row produces its exact fixed bytes; all private-state rows compare byte-identical. |
 | `FI-TRACE-DISCOVERY-PRIVATE` | Complete discovery bytes do not expose issuer, audience, or deployment-private state. |

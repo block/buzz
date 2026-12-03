@@ -1278,8 +1278,7 @@ async fn publish_channel_ephemeral(
         None,
         super::ingest::ChannelWrite::Post,
     )
-    .await
-    .map_err(IngestError::Rejected)?;
+    .await?;
 
     // Mark as local before Redis publish to prevent double-delivery when
     // the event comes back through the Redis subscriber loop.

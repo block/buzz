@@ -4242,9 +4242,6 @@ pub(crate) mod tests {
         .await)
             .clone();
         state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
-        let mut config = (*state.config).clone();
-        config.nip_fi.deferred_actions_enabled = false;
-        state.config = Arc::new(config);
         Arc::new(state)
     }
 

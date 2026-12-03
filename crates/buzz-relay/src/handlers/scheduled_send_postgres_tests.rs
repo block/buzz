@@ -301,6 +301,7 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
                         owner: None,
                     }),
                     nip_fi: None,
+                    disconnect_modes: &[buzz_db::NipFiDisconnectMode::Enforce],
                     max_pending: MAX_PENDING,
                 },
                 b.now,
@@ -597,7 +598,6 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         let mut cfg = (*state.config).clone();
         cfg.require_relay_membership = false;
         cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-        cfg.nip_fi.deferred_actions_enabled = true;
         cfg.nip_fi.max_connection_lifetime_secs = 3600;
         let contract = buzz_auth::JwksSourceContract::new(
             format!("{issuer_for_cfg}/.well-known/jwks.json"),
@@ -788,22 +788,25 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
     );
 
     let (db_now_secs, _) = b.f.state.db.storage_clock_now().await.expect("db clock");
+    let claim = buzz_db::NipFiCommandClaim {
+        issuer: &issuer,
+        jti: "ws-live-past-until",
+        ttl_secs: 300,
+        target_pubkey: b.author.public_key().to_bytes(),
+        revoke_through: None,
+        until_secs: db_now_secs - 10, // `until` already in the past; `recorded_at >= T0`
+        until_nanos: 0,
+        active_capacity: 100,
+        retained_capacity: 100,
+        max_connection_lifetime_secs: 3600,
+    };
     assert_eq!(
         b.f.state
             .db
-            .record_nip_fi_disconnect(
-                &issuer,
-                &b.author.public_key().to_bytes(),
-                None,
-                db_now_secs - 10, // `until` already in the past; `recorded_at >= T0`
-                0,
-                3600,
-                buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
-                100,
-            )
+            .claim_nip_fi_disconnect(buzz_db::NipFiDisconnectMode::Enforce, &claim)
             .await
             .expect("record past-until disconnect"),
-        buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded
+        buzz_db::NipFiClaimOutcome::Claimed
     );
 
     let second_ev = b.active(&new_address(), 1, due, now);
@@ -910,9 +913,9 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
     let (rec_secs, rec_nanos) = b.f.state.db.storage_clock_now().await.expect("clock");
     sqlx::query(
         "INSERT INTO nip_fi_disconnects \
-         (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
+         (mode, issuer, target_pubkey, is_active, revoke_through, recorded_at_secs, recorded_at_nanos, \
           until_secs, until_nanos, retain_until_secs) \
-         VALUES ($1, $2, NULL, $3, $4, $5, 0, $6)",
+         VALUES ('enforce', $1, $2, true, NULL, $3, $4, $5, 0, $6)",
     )
     .bind(&issuer)
     .bind(http_author.public_key().to_bytes().as_slice())

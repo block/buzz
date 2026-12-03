@@ -836,13 +836,14 @@ async fn transient_error_during_release_defers_instead_of_failing() {
     assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
 }
 
-/// When NIP-FI evaluates (`Enforce` or `Shadow`) with `BUZZ_NIP_FI_DEFERRED_ACTIONS=false`,
-/// `is_enabled()` is false and `release()` must NOT release pending sends
-/// (even when the community's Send Later flags are enabled). Likewise when
-/// `relay_private_key` is unset, neither release nor status signing runs.
+/// When `relay_private_key` is unset, `is_enabled()` is false and `release()`
+/// must NOT release pending sends. Under `BUZZ_NIP_FI_MODE=shadow`, an
+/// optional -> required community upgrade (`communities.requires_nip_fi = true`)
+/// refuses pre-upgrade issuer-less sends at release as `failed: rejected` while
+/// preserving instruction text for `text_retention`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
+async fn release_respects_relay_key_prerequisite_and_nip_fi_upgrade() {
     let b = bench().await;
     let due = b.now + 86_600;
     let message = note(
@@ -855,41 +856,84 @@ async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
     let address = schedule(&b, &message).await;
     let row = due_row(&b, &address, due).await;
 
-    // 1. NIP-FI Enforce with deferred_actions_enabled = false, and unset relay_private_key, both block release.
-    for state_blocked in [
-        with_config(&b.f.state, |cfg| {
-            cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-            cfg.nip_fi.deferred_actions_enabled = false;
-        }),
-        with_config(&b.f.state, |cfg| {
-            cfg.relay_private_key = None;
-        }),
-    ] {
-        assert!(!super::scheduled_send::is_enabled(
-            &state_blocked,
-            b.f.tenant.community()
-        ));
-        release(&state_blocked, &row, due)
-            .await
-            .expect("blocked release returns Ok without sending");
-        assert!(stored(&b, &[&message]).await.is_empty());
-        assert_eq!(outcome(&b, &address).await, None);
-    }
-
-    // 2. Re-enabling deferred actions with the configured key releases normally.
-    let state_on = with_config(&b.f.state, |cfg| {
-        cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-        cfg.nip_fi.deferred_actions_enabled = true;
+    // 1. Unset `relay_private_key` blocks release (process prerequisite).
+    let state_no_key = with_config(&b.f.state, |cfg| {
+        cfg.relay_private_key = None;
     });
-    assert!(super::scheduled_send::is_enabled(
-        &state_on,
+    assert!(!super::scheduled_send::is_enabled(
+        &state_no_key,
         b.f.tenant.community()
     ));
-    release(&state_on, &row, due)
+    release(&state_no_key, &row, due)
         .await
-        .expect("release with deferred on");
-    assert_eq!(outcome(&b, &address).await, sent(&message));
-    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
+        .expect("blocked release returns Ok without sending");
+    assert!(stored(&b, &[&message]).await.is_empty());
+    assert_eq!(outcome(&b, &address).await, None);
+
+    // 2. Optional -> required NIP-FI upgrade under `BUZZ_NIP_FI_MODE=shadow`:
+    // an issuer-less send scheduled before the community required NIP-FI MUST
+    // NOT release once `communities.requires_nip_fi = true` flips the
+    // community's effective mode to `Enforce`. It ends `failed: rejected`
+    // (preserving text for `text_retention`).
+    sqlx::query("UPDATE communities SET requires_nip_fi = true WHERE id = $1")
+        .bind(b.f.tenant.community().as_uuid())
+        .execute(b.f.state.db.pool())
+        .await
+        .expect("enable requires_nip_fi");
+    let upgraded_row = due_row(&b, &address, due).await;
+    assert!(upgraded_row.community_requires_nip_fi);
+    let state_shadow = with_config(&b.f.state, |cfg| {
+        cfg.nip_fi.mode = buzz_auth::NipFiMode::Shadow;
+    });
+    release(&state_shadow, &upgraded_row, due)
+        .await
+        .expect("upgraded community release");
+    assert!(
+        stored(&b, &[&message]).await.is_empty(),
+        "issuer-less pre-upgrade send must not post after optional->required upgrade"
+    );
+    assert_eq!(
+        outcome(&b, &address).await,
+        Some("failed:rejected".to_string())
+    );
+    let head =
+        b.f.state
+            .db
+            .schedule_head(
+                b.f.tenant.community(),
+                &b.author.public_key().to_bytes(),
+                &address,
+            )
+            .await
+            .expect("head")
+            .expect("head present");
+    assert!(
+        head.instruction_stored,
+        "failed: rejected must retain instruction text for text_retention"
+    );
+
+    // 3. Reverting to optional allows a new issuer-less send to release
+    // normally under `Shadow`, while `Enforce` continues refusing issuer-less sends.
+    sqlx::query("UPDATE communities SET requires_nip_fi = false WHERE id = $1")
+        .bind(b.f.tenant.community().as_uuid())
+        .execute(b.f.state.db.pool())
+        .await
+        .expect("revert requires_nip_fi");
+    let msg2 = note(
+        &b,
+        b.channel,
+        due,
+        "releases while community is optional",
+        &[],
+    );
+    let addr2 = schedule(&b, &msg2).await;
+    let row2 = due_row(&b, &addr2, due).await;
+    assert!(!row2.community_requires_nip_fi);
+    release(&state_shadow, &row2, due)
+        .await
+        .expect("optional community release under shadow");
+    assert_eq!(outcome(&b, &addr2).await, sent(&msg2));
+    assert_eq!(stored(&b, &[&msg2]).await, vec![msg2.id.to_hex()]);
 }
 
 #[tokio::test]

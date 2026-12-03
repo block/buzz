@@ -443,3 +443,58 @@ is only carried on the verified assertion and never compared with a stored ID, s
 admission is unaffected. Anything outside the relay that recorded old policy IDs,
 such as dashboards, log queries or allow-lists, should expect new values after
 the upgrade.
+
+## Send Later (NIP-SL) and NIP-FI deferred actions
+
+### Settings and feature flags
+
+- **Process prerequisite:** `RELAY_PRIVATE_KEY` must be configured so the relay
+  advertises a stable NIP-11 `self` key for signing `kind:30361` status events.
+  Without it, Send Later stays disabled on that pod.
+- **`buzz.relay.scheduled-sends.enabled`** (per-community boolean feature flag,
+  default `false`): enables releasing pending sends and serving the NIP-11
+  `"nip-sl"` extension descriptor (`accepting: false` unless `accepting` is also
+  on).
+- **`buzz.relay.scheduled-sends.accepting`** (per-community boolean feature
+  flag, default `false`): implies `enabled` and accepts new `kind:30360`
+  schedules and edits (`accepting: true`). Turning `accepting` off while
+  keeping `enabled` on drains existing pending sends without accepting new ones.
+- **`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`** (default
+  `50000`): caps retained historical (`is_active = false`) rows in
+  `nip_fi_disconnects` per `(mode, issuer)`. The sweep-gated pruner keeps each
+  disconnect row until `ceil(max(recorded_at, until)) + max(L, 60s) + drift`
+  and thereafter only while a pending `scheduled_sends` row it fences remains.
+- **Session leader TCP keepalives:** `Db::try_lock_session_leader` sets
+  per-session `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5`, and
+  `tcp_keepalives_count = 3` (~30 s dead-peer detection) on the detached lock
+  connection. This applies to every `SessionLeader` on the relay (scheduled-send
+  release, search indexer, storage-usage delivery, usage metrics, and NIP-FI
+  store pruner).
+
+### Rollout order
+
+1. Ensure community-deletion skip support for unlisted `community_id` tables
+   (PR #10074) is deployed on every deletion executor before applying migration
+   `0114_scheduled_sends.sql`.
+2. Deploy the PostgreSQL NIP-FI disconnect store release (migration
+   `0113_nip_fi_disconnects.sql`) fleet-wide so every pod answering
+   `POST /api/nip-fi/disconnect` writes durable records to `nip_fi_disconnects`.
+3. Apply `0114_scheduled_sends.sql` and deploy the NIP-SL relay build to every
+   pod before enabling either Send Later feature flag.
+4. Enable `buzz.relay.scheduled-sends.accepting` (or `enabled`) per community.
+
+### Config-off vs. binary rollback
+
+- **Turning Send Later off by config is safe:** setting both
+  `buzz.relay.scheduled-sends.accepting` and `buzz.relay.scheduled-sends.enabled`
+  to `false` (or a feature-flag service outage) stops new schedules and pauses
+  releases while keeping `nip_fi_disconnects` enforcement and author cancels
+  working. Sends whose `[T, T + release_window]` elapses while Send Later is off
+  end as `missed` once Send Later is re-enabled and processes them.
+- **Binary rollback below the NIP-FI Postgres disconnect / NIP-SL floor is NOT
+  safe while sends are pending:** processes that do not enforce NIP-FI deferred
+  actions MUST NOT run against storage holding pending rows in
+  `scheduled_sends` (a pre-PR build answering `POST /api/nip-fi/disconnect`
+  would not write `nip_fi_disconnects`, or a pre-PR deletion executor would skip
+  `scheduled_sends`). To stop Send Later quickly during an incident, turn the
+  feature flags off rather than rolling back the relay binary.
