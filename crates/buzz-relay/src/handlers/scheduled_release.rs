@@ -432,47 +432,52 @@ pub(crate) struct PassOutcome {
     retention_succeeded: Option<bool>,
 }
 
-/// Watermark tracking which `nip_fi_disconnects.id` rows the leader has
-/// already swept. Resets to `0` on leadership acquisition and on periodic
-/// retention passes so any community that recovered from write-fencing or
-/// any concurrent accept-vs-disconnect race is also reconciled.
+/// Watermark tracking the highest `nip_fi_disconnects.(recorded_at_secs, recorded_at_nanos)`
+/// the leader has already swept. Resets to `None` on leadership acquisition and
+/// on periodic retention passes so any community that recovered from
+/// write-fencing or any concurrent accept-vs-disconnect race is also reconciled.
 ///
-/// To guard against out-of-order `BIGSERIAL` commits across concurrent
-/// issuers (`id = 11` committing before `id = 10`), `swept_through` only
-/// advances to a `max_id` after one full subsequent pass completes, ensuring
-/// any in-flight lower-id disconnect transaction has committed and been swept.
+/// Using `(recorded_at_secs, recorded_at_nanos)` instead of `id` guarantees
+/// in-place active-row merges (which widen scope without changing `id`) are
+/// swept promptly. To guard against out-of-order commits across concurrent
+/// issuers, `swept_through` only advances to a `max_recorded` after one full
+/// subsequent pass completes.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DisconnectSweepWatermark {
-    swept_through: i64,
-    pending_max_id: Option<i64>,
+    swept_through: Option<(i64, i32)>,
+    pending_max: Option<(i64, i32)>,
 }
 
 impl DisconnectSweepWatermark {
-    pub(crate) fn after_id(&self) -> i64 {
+    pub(crate) fn after_recorded(&self) -> Option<(i64, i32)> {
         self.swept_through
     }
 
     pub(crate) fn reset(&mut self) {
-        self.swept_through = 0;
-        self.pending_max_id = None;
+        self.swept_through = None;
+        self.pending_max = None;
     }
 
-    pub(crate) fn record_drained(&mut self, max_id: i64) {
-        if max_id <= self.swept_through {
-            self.pending_max_id = None;
+    pub(crate) fn record_drained(&mut self, max_recorded: Option<(i64, i32)>) {
+        let Some(max_rec) = max_recorded else {
+            self.pending_max = None;
+            return;
+        };
+        if self.swept_through.is_some_and(|s| max_rec <= s) {
+            self.pending_max = None;
             return;
         }
-        match self.pending_max_id {
-            Some(prev) if max_id == prev => {
-                self.swept_through = max_id;
-                self.pending_max_id = None;
+        match self.pending_max {
+            Some(prev) if max_rec == prev => {
+                self.swept_through = Some(max_rec);
+                self.pending_max = None;
             }
-            Some(prev) if max_id > prev => {
-                self.swept_through = prev;
-                self.pending_max_id = Some(max_id);
+            Some(prev) if max_rec > prev => {
+                self.swept_through = Some(prev);
+                self.pending_max = Some(max_rec);
             }
             _ => {
-                self.pending_max_id = Some(max_id);
+                self.pending_max = Some(max_rec);
             }
         }
     }
@@ -527,7 +532,7 @@ pub(crate) async fn run_pass_with_watermark(
     let retention_succeeded = if retention && !state.scheduled_release_cancel.is_cancelled() {
         let now = clock();
         if state.config.nip_fi.mode.evaluates() {
-            if let Err(e) = state.db.prune_expired_nip_fi_disconnects(now, 1_000).await {
+            if let Err(e) = state.db.prune_expired_nip_fi_disconnects(1_000).await {
                 warn!(
                     "nip-fi expired disconnect prune failed (isolated from release cadence): {e}"
                 );
@@ -570,16 +575,17 @@ enum ReleaseOutcome {
 }
 
 /// Bounded sweep cancelling pending schedules fenced by durable NIP-FI
-/// disconnect records newer than `watermark.after_id()`, one active community
-/// per admitted transaction.
+/// disconnect records newer than `watermark.after_recorded()`, one active
+/// community per admitted transaction.
 async fn cancel_disconnected_pass(
     state: &Arc<AppState>,
     now: i64,
     watermark: &mut DisconnectSweepWatermark,
 ) -> Result<(), DbError> {
     const MAX_DISCONNECT_SWEEP_BATCHES: usize = 20;
-    let after_id = watermark.after_id();
-    let mut observed_max_id: Option<i64> = None;
+    let modes = super::scheduled_send::deferred_disconnect_modes(state);
+    let after_recorded = watermark.after_recorded();
+    let mut observed_max: Option<(i64, i32)> = None;
     let mut drained = false;
     for _ in 0..MAX_DISCONNECT_SWEEP_BATCHES {
         if state.scheduled_release_cancel.is_cancelled() {
@@ -587,21 +593,20 @@ async fn cancel_disconnected_pass(
         }
         let outcome = state
             .db
-            .cancel_disconnected_schedules(now, after_id, PAGE)
+            .cancel_disconnected_schedules(modes, now, after_recorded, PAGE)
             .await?;
-        observed_max_id = Some(match observed_max_id {
-            Some(prev) => prev.min(outcome.max_id),
-            None => outcome.max_id,
-        });
+        observed_max = match (observed_max, outcome.max_recorded) {
+            (Some(prev), Some(curr)) => Some(prev.min(curr)),
+            (None, curr) => curr,
+            (prev, None) => prev,
+        };
         if outcome.drained {
             drained = true;
             break;
         }
     }
     if drained {
-        if let Some(max_id) = observed_max_id {
-            watermark.record_drained(max_id);
-        }
+        watermark.record_drained(observed_max);
     }
     Ok(())
 }
@@ -791,19 +796,9 @@ async fn end_unsent(
 
 /// Return the transient error reason if `error` represents a retryable runtime
 /// or storage failure rather than a permanent policy/validity refusal.
-///
-/// `check_channel_membership` and several ingest helpers return database errors
-/// as `"error: ..."` strings wrapped in `IngestError::Rejected` or
-/// `IngestError::AuthFailed`; treating those as transient prevents a recovered
-/// database blip from turning into a permanent `failed: rejected` status.
 fn transient_ingest_error(error: &IngestError) -> Option<&str> {
     match error {
         IngestError::Internal(reason) => Some(reason.as_str()),
-        IngestError::Rejected(reason) | IngestError::AuthFailed(reason)
-            if reason.starts_with("error:") =>
-        {
-            Some(reason.as_str())
-        }
         IngestError::Ban {
             refusal: BanRefusal::Unavailable,
             ..
@@ -1021,6 +1016,22 @@ async fn release_with_clock(
         }
     }
 
+    // Re-check the community's current NIP-FI policy at release time so a send
+    // scheduled without a NIP-FI assertion before an optional -> required
+    // upgrade cannot release once the community requires NIP-FI.
+    let effective_nip_fi_mode = state
+        .config
+        .nip_fi
+        .effective_mode(*community.as_uuid(), due.community_requires_nip_fi);
+    if effective_nip_fi_mode.denies_unconditionally() {
+        return Err(ReleaseDeferral::Other(
+            "nip-fi deny_protected mode active".to_string(),
+        ));
+    }
+    if effective_nip_fi_mode.enforces() && due.issuer.is_none() {
+        return Ok(end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?);
+    }
+
     // The author's message rate limit, as a live session meets it.
     // `scheduled_send::accept` persists any agent owner in `scheduled_sends.owner`,
     // so `due_owner.is_some()` avoids querying `users` on every human release.
@@ -1062,6 +1073,7 @@ async fn release_with_clock(
             Some(admitted_at_secs),
             Some(admitted_at_nanos),
         ) => Some(DueNipFi {
+            modes: super::scheduled_send::deferred_disconnect_modes(state),
             issuer,
             iat_secs,
             iat_nanos,
@@ -1221,7 +1233,7 @@ async fn refusal(
     .await
     {
         Ok(()) => {}
-        Err(reason) if reason.starts_with("error:") => return Err(reason),
+        Err(IngestError::Internal(reason)) => return Err(reason),
         Err(_) => return Ok(Refusal::Failed("not_permitted")),
     }
     let media_base =
@@ -1265,19 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn transient_ingest_error_catches_error_prefixed_rejections() {
-        assert_eq!(
-            transient_ingest_error(&IngestError::Rejected(
-                "error: database error: pool timed out".into()
-            )),
-            Some("error: database error: pool timed out")
-        );
-        assert_eq!(
-            transient_ingest_error(&IngestError::AuthFailed(
-                "error: database error: connection closed".into()
-            )),
-            Some("error: database error: connection closed")
-        );
+    fn transient_ingest_error_matches_typed_retryable_variants_only() {
         assert_eq!(
             transient_ingest_error(&IngestError::Internal("error: storage busy".into())),
             Some("error: storage busy")
@@ -1299,39 +1299,43 @@ mod tests {
             transient_ingest_error(&IngestError::Rejected("invalid: bad imeta".into())),
             None
         );
+        assert_eq!(
+            transient_ingest_error(&IngestError::AuthFailed("blocked: banned".into())),
+            None
+        );
     }
 
     #[test]
     fn disconnect_sweep_watermark_settles_before_advancing() {
         let mut wm = DisconnectSweepWatermark::default();
-        assert_eq!(wm.after_id(), 0);
+        assert_eq!(wm.after_recorded(), None);
 
-        // Empty table stays at 0.
-        wm.record_drained(0);
-        assert_eq!(wm.after_id(), 0);
+        // Empty table stays at None.
+        wm.record_drained(None);
+        assert_eq!(wm.after_recorded(), None);
 
         // First observation holds watermark for one settling pass.
-        wm.record_drained(5);
-        assert_eq!(wm.after_id(), 0);
+        wm.record_drained(Some((5, 0)));
+        assert_eq!(wm.after_recorded(), None);
 
-        // Unchanged max_id on the next pass advances swept_through.
-        wm.record_drained(5);
-        assert_eq!(wm.after_id(), 5);
+        // Unchanged max on the next pass advances swept_through.
+        wm.record_drained(Some((5, 0)));
+        assert_eq!(wm.after_recorded(), Some((5, 0)));
 
-        // Steady stream of new ids still advances past the previously settled id.
-        wm.record_drained(8);
-        assert_eq!(wm.after_id(), 5);
-        wm.record_drained(10);
-        assert_eq!(wm.after_id(), 8);
-        wm.record_drained(10);
-        assert_eq!(wm.after_id(), 10);
+        // Steady stream of new timestamps advances past the previously settled one.
+        wm.record_drained(Some((8, 100)));
+        assert_eq!(wm.after_recorded(), Some((5, 0)));
+        wm.record_drained(Some((10, 0)));
+        assert_eq!(wm.after_recorded(), Some((8, 100)));
+        wm.record_drained(Some((10, 0)));
+        assert_eq!(wm.after_recorded(), Some((10, 0)));
 
-        // Pruning shrinking max_id never regresses swept_through.
-        wm.record_drained(0);
-        assert_eq!(wm.after_id(), 10);
+        // Pruning shrinking max_recorded never regresses swept_through.
+        wm.record_drained(None);
+        assert_eq!(wm.after_recorded(), Some((10, 0)));
 
         // Reset returns to full sweep (leadership re-election / retention pass).
         wm.reset();
-        assert_eq!(wm.after_id(), 0);
+        assert_eq!(wm.after_recorded(), None);
     }
 }

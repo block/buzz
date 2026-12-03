@@ -10555,6 +10555,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                     owner: None,
                 }),
                 nip_fi: None,
+                disconnect_modes: &[crate::NipFiDisconnectMode::Enforce],
                 max_pending: 100,
             };
             db.store_schedule_instruction(community, &instruction, 0)

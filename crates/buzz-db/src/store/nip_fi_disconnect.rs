@@ -41,6 +41,46 @@ pub const MIN_NIP_FI_TIMESTAMP_SECS: i64 = -8_334_601_228_800;
 /// the `nip_fi_disconnects` timestamp `CHECK` constraints.
 pub const MAX_NIP_FI_TIMESTAMP_SECS: i64 = 8_210_266_876_799;
 
+/// Canonical NIP-FI deferred-action fence predicate (`NIP-FI.md` §Deferred
+/// actions), shared by acceptance, release-time rechecks, background
+/// disconnect sweeps, and sweep-gated disconnect pruning.
+macro_rules! nip_fi_fence_sql {
+    ($d:literal, $iat_s:literal, $iat_n:literal, $adm_s:literal, $adm_n:literal) => {
+        concat!(
+            "(",
+            $d,
+            "revoke_through IS NULL OR (",
+            $iat_s,
+            ", ",
+            $iat_n,
+            ") <= (",
+            $d,
+            "revoke_through, 0)) AND ((",
+            $adm_s,
+            ", ",
+            $adm_n,
+            ") <= (",
+            $d,
+            "recorded_at_secs, ",
+            $d,
+            "recorded_at_nanos) OR (",
+            $adm_s,
+            ", ",
+            $adm_n,
+            ") < (",
+            $d,
+            "until_secs, ",
+            $d,
+            "until_nanos))"
+        )
+    };
+}
+pub(crate) use nip_fi_fence_sql;
+
+/// Default maximum retained (`is_active = false`) disconnect records per
+/// `(mode, issuer)`.
+pub const DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER: i64 = 50_000;
+
 /// Minimum connection lifetime floor applied when sizing `retain_until_secs`,
 /// matching `ceil(max(recorded_at, until)) + max(L, 60s) + drift`.
 pub const MIN_DISCONNECT_LIFETIME_SECS: i64 = 60;
@@ -544,7 +584,12 @@ impl Db {
     }
 
     /// Delete up to `limit` expired rows from `nip_fi_disconnects` whose
-    /// `retain_until_secs` has elapsed and that are no longer active.
+    /// `retain_until_secs` has elapsed, that are no longer active, and that no
+    /// longer fence any pending row in `scheduled_sends`.
+    ///
+    /// Sweep-gated retention keeps disconnect rows around `max(L, 60s) + drift`
+    /// in steady state while holding them for up to the full 120-day schedule
+    /// horizon if a disconnect sweep is delayed or a community is write-fenced.
     #[datastore_span(name = "prune_expired_nip_fi_disconnects", system = "postgresql")]
     pub async fn prune_expired_nip_fi_disconnects(&self, limit: i64) -> Result<u64> {
         if limit <= 0 {
@@ -553,17 +598,49 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let (_, now_secs, now_nanos) = storage_clock_now_on(&mut conn).await?;
-        let deleted = sqlx::query(
+        let deleted = sqlx::query(concat!(
             "DELETE FROM nip_fi_disconnects \
              WHERE id IN ( \
-                 SELECT id FROM nip_fi_disconnects \
-                 WHERE retain_until_secs <= $1 \
-                   AND (NOT is_active OR (until_secs, until_nanos) <= ($1, $2)) \
-                 ORDER BY retain_until_secs, id \
+                 SELECT d.id FROM nip_fi_disconnects d \
+                 WHERE d.retain_until_secs <= $1 \
+                   AND (NOT d.is_active OR (d.until_secs, d.until_nanos) <= ($1, $2)) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM scheduled_sends s \
+                       JOIN communities c ON c.id = s.community_id \
+                       WHERE s.state = 'pending' \
+                         AND c.deletion_state <> 'tombstone' \
+                         AND s.issuer = d.issuer \
+                         AND s.author = d.target_pubkey \
+                         AND ",
+            nip_fi_fence_sql!(
+                "d.",
+                "s.iat_secs",
+                "s.iat_nanos",
+                "s.admitted_at_secs",
+                "s.admitted_at_nanos"
+            ),
+            "      ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM scheduled_sends s \
+                       JOIN communities c ON c.id = s.community_id \
+                       WHERE s.state = 'pending' \
+                         AND c.deletion_state <> 'tombstone' \
+                         AND s.issuer = d.issuer \
+                         AND s.owner = d.target_pubkey \
+                         AND ",
+            nip_fi_fence_sql!(
+                "d.",
+                "s.iat_secs",
+                "s.iat_nanos",
+                "s.admitted_at_secs",
+                "s.admitted_at_nanos"
+            ),
+            "      ) \
+                 ORDER BY d.retain_until_secs, d.id \
                  LIMIT $3 \
-                 FOR UPDATE SKIP LOCKED \
-             )",
-        )
+                 FOR UPDATE OF d SKIP LOCKED \
+             )"
+        ))
         .bind(now_secs)
         .bind(now_nanos)
         .bind(limit)

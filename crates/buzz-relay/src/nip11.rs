@@ -773,7 +773,7 @@ mod tests {
             assert!(document.get("self").is_none());
             assert!(document.get("send_later").is_none());
             let extensions = document["supported_extensions"].as_array().unwrap();
-            assert!(!extensions.contains(&serde_json::json!("buzz-send-later")));
+            assert!(!extensions.contains(&serde_json::json!("nip-sl")));
         }
 
         const CASES: [(&[buzz_feature_flags::BooleanFlag], Option<bool>); 4] = [
@@ -800,7 +800,7 @@ mod tests {
             .unwrap();
             let extensions = document["supported_extensions"].as_array().unwrap();
             assert_eq!(
-                extensions.contains(&serde_json::json!("buzz-send-later")),
+                extensions.contains(&serde_json::json!("nip-sl")),
                 accepting.is_some(),
                 "{} flags on",
                 on.len()

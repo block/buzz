@@ -64,17 +64,30 @@ pub const ACCEPTING_FLAG: BooleanFlag =
     BooleanFlag::new("buzz.relay.scheduled-sends.accepting", false);
 
 /// The NIP-11 `supported_extensions` entry that goes with the descriptor.
-pub(crate) const EXTENSION: &str = "buzz-send-later";
+pub(crate) const EXTENSION: &str = "nip-sl";
 
-fn nip_fi_blocks_deferred(state: &AppState) -> bool {
-    state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled
+/// Disconnect mode namespaces enforced by Send Later on this pod.
+///
+/// Always enforces `Enforce`; includes `Shadow` only on enforce pods with
+/// `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true`, never on shadow pods.
+pub(crate) fn deferred_disconnect_modes(
+    state: &AppState,
+) -> &'static [buzz_db::NipFiDisconnectMode] {
+    if state.config.nip_fi.mode.enforces() && state.config.nip_fi.accept_shadow_disconnects {
+        &[
+            buzz_db::NipFiDisconnectMode::Enforce,
+            buzz_db::NipFiDisconnectMode::Shadow,
+        ]
+    } else {
+        &[buzz_db::NipFiDisconnectMode::Enforce]
+    }
 }
 
 /// Whether this relay process meets the process-level prerequisites to run
 /// Send Later: a configured NIP-11 `self` key (so statuses verify across pods
-/// and restarts) and NIP-FI deferred-action enforcement when NIP-FI evaluates.
+/// and restarts).
 pub fn relay_can_run_send_later(state: &AppState) -> bool {
-    state.config.relay_private_key.is_some() && !nip_fi_blocks_deferred(state)
+    state.config.relay_private_key.is_some()
 }
 
 /// Whether send later is enabled (releasing pending sends) in `community`.
@@ -439,17 +452,14 @@ fn accepted(outcome: InstructionOutcome) -> Result<bool, IngestError> {
 
 /// A check that refuses a live send of the scheduled message refuses the
 /// instruction that carries it, for the same reason:
-/// - `error:` transient storage/runtime failures pass through unchanged as
-///   [`IngestError::Internal`] so clients do not mistake them for permanent refusals.
+/// - [`IngestError::Internal`] transient storage/runtime failures pass through
+///   unchanged so clients do not mistake them for permanent refusals.
 /// - `invalid:` validity failures (NIP-SL check 10) keep the `invalid: message: <reason>`
 ///   prefix, except channel-state refusals (`channel is archived`, `channel not found`)
 ///   which NIP-SL check 11 classifies under `restricted: message: <reason>`.
 /// - policy/permission refusals (NIP-SL check 11) use `restricted: message: <reason>`.
 fn scheduled_message_refusal(error: IngestError) -> IngestError {
-    let reword = |message: String| -> Result<String, String> {
-        if message.starts_with("error:") {
-            return Err(message);
-        }
+    let reword = |message: String| -> String {
         let (prefix, reason) = match message.split_once(": ") {
             Some(("invalid", reason))
                 if !matches!(reason, "channel is archived" | "channel not found") =>
@@ -459,19 +469,13 @@ fn scheduled_message_refusal(error: IngestError) -> IngestError {
             Some((_, reason)) => ("restricted", reason),
             None => ("restricted", message.as_str()),
         };
-        Ok(format!("{prefix}: message: {reason}"))
+        format!("{prefix}: message: {reason}")
     };
     match error {
         IngestError::Rejected(message) | IngestError::CanvasConflict(message) => {
-            match reword(message) {
-                Ok(msg) => IngestError::Rejected(msg),
-                Err(msg) => IngestError::Internal(msg),
-            }
+            IngestError::Rejected(reword(message))
         }
-        IngestError::AuthFailed(message) => match reword(message) {
-            Ok(msg) => IngestError::AuthFailed(msg),
-            Err(msg) => IngestError::Internal(msg),
-        },
+        IngestError::AuthFailed(message) => IngestError::AuthFailed(reword(message)),
         error @ (IngestError::Internal(_)
         | IngestError::Ban { .. }
         | IngestError::NipFiDenied(_)) => error,
@@ -648,12 +652,19 @@ pub(crate) async fn accept(
                 generation: instruction.generation,
                 active,
                 nip_fi,
+                disconnect_modes: deferred_disconnect_modes(state),
                 max_pending: MAX_PENDING,
             },
             now,
         )
         .await
         .map_err(internal)?;
+    if outcome == InstructionOutcome::Ended {
+        // If `store_schedule_instruction` durably cancelled a fenced-but-unswept
+        // pending head, nudge the release leader so its `kind:30361` status
+        // publishes promptly.
+        state.notify_scheduled_send_wake();
+    }
     let stored = accepted(outcome)?;
     if stored {
         if let Form::Active { not_before } = instruction.form {
@@ -1036,16 +1047,10 @@ mod tests {
             IngestError::AuthFailed(msg) if msg == "restricted: message: author is timed out"
         ));
         assert!(matches!(
-            scheduled_message_refusal(IngestError::Rejected(
+            scheduled_message_refusal(IngestError::Internal(
                 "error: database error: pool timed out".into()
             )),
             IngestError::Internal(msg) if msg == "error: database error: pool timed out"
-        ));
-        assert!(matches!(
-            scheduled_message_refusal(IngestError::AuthFailed(
-                "error: database error: closed".into()
-            )),
-            IngestError::Internal(msg) if msg == "error: database error: closed"
         ));
     }
 }

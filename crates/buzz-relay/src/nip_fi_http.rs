@@ -611,9 +611,7 @@ where
     if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
         crate::nip_fi_shadow::record_admit("http", &label);
     }
-    let admitted_at_storage = owner_state
-        .filter(|s| s.config.nip_fi.deferred_actions_enabled)
-        .and_then(|s| s.project_storage_admission_time(now_mono));
+    let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
     Ok(NipFiAdmission {
         proven_pubkey: proof.pubkey,
         assertion: Some(assertion),
@@ -2570,9 +2568,6 @@ mod tests {
             .expect("lazy pool");
         closed_pool.close().await;
         state.db = buzz_db::Db::from_pool(closed_pool);
-        let mut cfg = (*state.config).clone();
-        cfg.nip_fi.deferred_actions_enabled = true;
-        state.config = std::sync::Arc::new(cfg);
 
         let key = any_pubkey();
         let verifier = ScriptedVerifier::new(Ok(Some(key)));

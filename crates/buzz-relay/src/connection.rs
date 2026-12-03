@@ -373,11 +373,9 @@ fn build_nip_fi_gate(
     let Some(deadline) = deadline else {
         return crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone());
     };
-    let adm_mono = state
-        .config
-        .nip_fi
-        .deferred_actions_enabled
-        .then(std::time::Instant::now);
+    // Capture `Instant::now()` unconditionally so WebSocket cancels remain
+    // accepted even when Send Later is disabled for a community.
+    let adm_mono = Some(std::time::Instant::now());
     let adm_storage = adm_mono.and_then(|mono| state.project_storage_admission_time(mono));
     crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_times(
         deadline,

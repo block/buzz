@@ -1,6 +1,32 @@
 //! Schedule state transitions through the production entry points.
 
 use super::*;
+use crate::store::nip_fi_disconnect::{NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode};
+
+const ENFORCE_ONLY: &[NipFiDisconnectMode] = &[NipFiDisconnectMode::Enforce];
+
+fn disconnect_claim<'a>(
+    issuer: &'a str,
+    jti: &'a str,
+    target: [u8; 32],
+    revoke_through: Option<i64>,
+    until_secs: i64,
+    until_nanos: i32,
+    active_capacity: i64,
+) -> NipFiCommandClaim<'a> {
+    NipFiCommandClaim {
+        issuer,
+        jti,
+        ttl_secs: 300,
+        target_pubkey: target,
+        revoke_through,
+        until_secs,
+        until_nanos,
+        active_capacity,
+        retained_capacity: 100,
+        max_connection_lifetime_secs: 3600,
+    }
+}
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::postgres::PgPoolOptions;
 
@@ -111,6 +137,7 @@ async fn store_gen1(
                 generation: 1,
                 active: Some(active),
                 nip_fi,
+                disconnect_modes: ENFORCE_ONLY,
                 max_pending: 100,
             },
             now,
@@ -161,6 +188,7 @@ impl Fixture {
             generation,
             active,
             nip_fi: None,
+            disconnect_modes: ENFORCE_ONLY,
             max_pending: self.max_pending,
         };
         self.db
@@ -559,19 +587,21 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Disconnect writes only `nip_fi_disconnects` and does not touch `scheduled_sends`.
     let until_secs = now.0 + 60;
     assert_eq!(
-        f.db.record_nip_fi_disconnect(
-            &iss_a,
-            &owner_pk,
-            Some(cutoff),
-            until_secs,
-            0,
-            3600,
-            MAX_DEFERRED_HORIZON_SECS,
-            1, // per-issuer capacity = 1 to test independent bound below
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &disconnect_claim(
+                &iss_a,
+                "jti-owner-cutoff",
+                owner_pk,
+                Some(cutoff),
+                until_secs,
+                0,
+                1
+            ),
         )
         .await
         .expect("record disconnect"),
-        DisconnectRecordOutcome::Recorded
+        NipFiClaimOutcome::Claimed
     );
     assert_eq!(
         f.state(&owner, &s_exact).await,
@@ -582,20 +612,20 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Background disconnect sweep cancels fenced sends across active communities
     // while respecting `revoke_through` and issuer isolation.
     let swept =
-        f.db.cancel_disconnected_schedules(now.0, 0, 100)
+        f.db.cancel_disconnected_schedules(ENFORCE_ONLY, now.0, None, 100)
             .await
             .expect("cancel disconnected schedules");
     assert!(swept.cancelled >= 2);
     assert!(swept.drained);
-    assert!(swept.max_id > 0);
-    // Re-sweeping with `after_id = swept.max_id` short-circuits via MAX(id).
+    assert!(swept.max_recorded.is_some());
+    // Re-sweeping with `after_recorded = swept.max_recorded` short-circuits cleanly.
     let idle =
-        f.db.cancel_disconnected_schedules(now.0, swept.max_id, 100)
+        f.db.cancel_disconnected_schedules(ENFORCE_ONLY, now.0, swept.max_recorded, 100)
             .await
             .expect("idle disconnect sweep");
     assert_eq!(idle.cancelled, 0);
     assert!(idle.drained);
-    assert_eq!(idle.max_id, swept.max_id);
+    assert_eq!(idle.max_recorded, swept.max_recorded);
     assert_eq!(f.state(&owner, &s_exact).await, "cancelled");
     assert_eq!(f.state_in(c2, &agent, &s_agent_c2).await, "cancelled");
     assert_eq!(f.state(&owner, &s_half).await, "pending");
@@ -658,55 +688,38 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Per-issuer capacity = 1: iss_a rejects a second target while iss_b succeeds independently.
     let other_pk = other_user.public_key().to_bytes();
     assert_eq!(
-        f.db.record_nip_fi_disconnect(
-            &iss_a,
-            &other_pk,
-            None,
-            until_secs,
-            0,
-            3600,
-            MAX_DEFERRED_HORIZON_SECS,
-            1,
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &disconnect_claim(&iss_a, "jti-cap-a", other_pk, None, until_secs, 0, 1),
         )
         .await
         .expect("capacity check"),
-        DisconnectRecordOutcome::AtCapacity
+        NipFiClaimOutcome::Full
     );
     assert_eq!(
-        f.db.record_nip_fi_disconnect(
-            &iss_b,
-            &other_pk,
-            None,
-            until_secs,
-            0,
-            3600,
-            MAX_DEFERRED_HORIZON_SECS,
-            1,
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &disconnect_claim(&iss_b, "jti-cap-b", other_pk, None, until_secs, 0, 1),
         )
         .await
         .expect("other issuer"),
-        DisconnectRecordOutcome::Recorded
+        NipFiClaimOutcome::Claimed
     );
 
     // Concurrent disconnects for one issuer must never overshoot capacity.
     let cap_iss = format!("https://cap-{}.example", Uuid::new_v4().simple());
     let mut handles = Vec::new();
-    for _ in 0..6 {
+    for i in 0..6 {
         let (db, iss, pk) = (
             f.db.clone(),
             cap_iss.clone(),
             Keys::generate().public_key().to_bytes(),
         );
         handles.push(tokio::spawn(async move {
-            db.record_nip_fi_disconnect(
-                &iss,
-                &pk,
-                None,
-                until_secs,
-                0,
-                3600,
-                MAX_DEFERRED_HORIZON_SECS,
-                2,
+            let jti = format!("jti-conc-{i}");
+            db.claim_nip_fi_disconnect(
+                NipFiDisconnectMode::Enforce,
+                &disconnect_claim(&iss, &jti, pk, None, until_secs, 0, 2),
             )
             .await
             .expect("record disconnect")
@@ -714,7 +727,7 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     }
     let mut recorded = 0usize;
     for h in handles {
-        if h.await.expect("join") == DisconnectRecordOutcome::Recorded {
+        if h.await.expect("join") == NipFiClaimOutcome::Claimed {
             recorded += 1;
         }
     }
@@ -929,21 +942,15 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     // tenant communities (fenced or active). Then the single-leader disconnect
     // sweep cancels active communities and skips fenced/tombstoned ones.
     let outcome =
-        f.db.record_nip_fi_disconnect(
-            &issuer,
-            &author_bytes,
-            None,
-            now.0 - 1, // past `until` so a fresh reconnect after `recorded_at` is allowed
-            0,
-            3600,
-            MAX_DEFERRED_HORIZON_SECS,
-            100,
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &disconnect_claim(&issuer, "jti-fenced", author_bytes, None, now.0 - 1, 0, 100),
         )
         .await
         .expect("disconnect must commit even when one community is write-fenced");
-    assert_eq!(outcome, DisconnectRecordOutcome::Recorded);
+    assert_eq!(outcome, NipFiClaimOutcome::Claimed);
 
-    f.db.cancel_disconnected_schedules(now.0, 0, 100)
+    f.db.cancel_disconnected_schedules(ENFORCE_ONLY, now.0, None, 100)
         .await
         .expect("sweep disconnected schedules");
     assert_eq!(
@@ -952,29 +959,30 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     );
     assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
 
-    // The disconnect record's retention covers `L + MAX_DEFERRED_HORIZON_SECS`,
-    // surviving pruning well past `now + 7200` so an aborted community cannot
-    // later deliver `s_fenced`.
-    let retain_until: i64 = sqlx::query_scalar(
-        "SELECT MAX(retain_until_secs) FROM nip_fi_disconnects WHERE issuer = $1 AND target_pubkey = $2",
+    // Sweep-gated retention: even once `retain_until_secs` has elapsed, the
+    // pruner MUST retain the disconnect record while `s_fenced` is still
+    // pending (because the fenced community could later abort back to active).
+    sqlx::query("UPDATE nip_fi_disconnects SET retain_until_secs = $2 WHERE issuer = $1")
+        .bind(&issuer)
+        .bind(now.0 - 1)
+        .execute(f.db.pool())
+        .await
+        .expect("age retain_until_secs");
+    f.db.prune_expired_nip_fi_disconnects(100)
+        .await
+        .expect("sweep-gated prune");
+    let still_kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1 AND target_pubkey = $2",
     )
     .bind(&issuer)
     .bind(author_bytes.as_slice())
     .fetch_one(f.db.pool())
     .await
-    .expect("retain_until_secs");
-    assert!(
-        retain_until >= now.0 + MAX_DEFERRED_HORIZON_SECS,
-        "disconnect record must be retained across the full deferred horizon ({} < {})",
-        retain_until,
-        now.0 + MAX_DEFERRED_HORIZON_SECS
+    .expect("count retained disconnect");
+    assert_eq!(
+        still_kept, 1,
+        "pruner must keep expired disconnect row while a fenced pending send exists"
     );
-    sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1 AND retain_until_secs <= $2")
-        .bind(&issuer)
-        .bind(now.0 + 7200)
-        .execute(f.db.pool())
-        .await
-        .expect("simulate later issuer disconnect prune");
 
     // Abort deletion back to `active`: `due_schedules` now sees `s_fenced` with
     // its stored NIP-FI `admitted_at`, and `mark_schedule_sent_in_transaction`
@@ -988,6 +996,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
             .find(|r| r.community_id == fenced && r.schedule_id == s_fenced)
             .expect("un-fenced schedule visible");
     let due_fi = DueNipFi {
+        modes: ENFORCE_ONLY,
         issuer: due_row.issuer.as_deref().expect("issuer"),
         iat_secs: due_row.iat_secs.expect("iat_secs"),
         iat_nanos: due_row.iat_nanos.expect("iat_nanos"),
@@ -1084,12 +1093,65 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         generation: 2,
         active: Some(ACTIVE),
         nip_fi: fresh_fi,
+        disconnect_modes: ENFORCE_ONLY,
         max_pending: 100,
     };
+    // A fresh valid login MUST NOT replace a fenced-but-unswept pending send:
+    // `store_schedule_instruction` cancels it durably as `disconnected` and
+    // refuses the replacement as `Ended`.
     assert_eq!(
         f.db.store_schedule_instruction(fenced, &gen2_ins, T)
             .await
-            .expect("store gen 2"),
+            .expect("refuse replacing fenced send"),
+        InstructionOutcome::Ended
+    );
+    assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "cancelled");
+
+    // Once no fenced pending send remains, the sweep-gated pruner deletes the
+    // expired disconnect row.
+    assert!(
+        f.db.prune_expired_nip_fi_disconnects(100)
+            .await
+            .expect("prune after cancel")
+            >= 1
+    );
+    let after_prune: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1 AND target_pubkey = $2",
+    )
+    .bind(&issuer)
+    .bind(author_bytes.as_slice())
+    .fetch_one(f.db.pool())
+    .await
+    .expect("count after prune");
+    assert_eq!(
+        after_prune, 0,
+        "pruner deletes row once no fenced send remains"
+    );
+
+    // On an unfenced send, advancing to generation 2 protects it from a stale
+    // generation-1 `CancelTarget::Schedule` cancel.
+    let s_fresh = schedule_id();
+    let (_, stored) = store_gen1(&f.db, fenced, &author, &s_fresh, ACTIVE, fresh_fi, T).await;
+    assert_eq!(stored, InstructionOutcome::Stored);
+    let fresh_gen2_event = signed(
+        &author,
+        KIND_SCHEDULE_INSTRUCTION,
+        T - 80,
+        &[["d", &s_fresh], ["generation", "2"]],
+    );
+    let fresh_gen2_ins = ScheduleInstruction {
+        event: &fresh_gen2_event,
+        schedule_id: &s_fresh,
+        generation: 2,
+        active: Some(ACTIVE),
+        nip_fi: fresh_fi,
+        disconnect_modes: ENFORCE_ONLY,
+        max_pending: 100,
+    };
+    assert_eq!(
+        f.db.store_schedule_instruction(fenced, &fresh_gen2_ins, T)
+            .await
+            .expect("store fresh gen 2"),
         InstructionOutcome::Stored
     );
     let cancelled_stale =
@@ -1097,7 +1159,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
             fenced,
             CancelTarget::Schedule {
                 author: &author_bytes,
-                schedule_id: &s_fenced,
+                schedule_id: &s_fresh,
                 generation: 1,
             },
             "disconnected",
@@ -1107,9 +1169,9 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         .expect("cancel stale gen 1");
     assert_eq!(
         cancelled_stale, 0,
-        "stale generation-1 disconnect cancel must not cancel generation 2"
+        "stale generation-1 cancel must not cancel generation 2"
     );
-    assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
+    assert_eq!(f.state_in(fenced, &author, &s_fresh).await, "pending");
 }
 
 /// Concurrent accept-vs-disconnect without cross-feature locking:
@@ -1125,29 +1187,23 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
 async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
     let f = fixture().await;
 
-    for _ in 0..8 {
+    for i in 0..8 {
         let racer = Keys::generate();
         let racer_bytes = racer.public_key().to_bytes();
         let race_issuer = format!("https://issuer-race-{}.example", Uuid::new_v4().simple());
         let sched = schedule_id();
         let t0 = f.db.storage_clock_now().await.expect("race clock");
         let nip_fi = Some(fi_ctx(&race_issuer, (t0.0 - 10, 0), t0, None));
+        let race_jti = format!("jti-race-{i}");
+        let race_claim =
+            disconnect_claim(&race_issuer, &race_jti, racer_bytes, None, t0.0 - 1, 0, 100);
         let ((_, accept_outcome), disc_res) = tokio::join!(
             store_gen1(&f.db, f.community, &racer, &sched, ACTIVE, nip_fi, T),
-            f.db.record_nip_fi_disconnect(
-                &race_issuer,
-                &racer_bytes,
-                None,
-                t0.0 - 1, // past `until`, so fencing relies strictly on `T0 <= recorded_at`
-                0,
-                3600,
-                MAX_DEFERRED_HORIZON_SECS,
-                100,
-            )
+            f.db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &race_claim)
         );
         assert_eq!(
             disc_res.expect("race disconnect"),
-            DisconnectRecordOutcome::Recorded
+            NipFiClaimOutcome::Claimed
         );
         match accept_outcome {
             InstructionOutcome::Stored => {
@@ -1163,6 +1219,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                     generation: 1,
                 };
                 let due_fi = DueNipFi {
+                    modes: ENFORCE_ONLY,
                     issuer: &race_issuer,
                     iat_secs: t0.0 - 10,
                     iat_nanos: 0,
@@ -1181,7 +1238,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 drop(tx);
 
                 // Background sweep cancels it cleanly.
-                f.db.cancel_disconnected_schedules(t0.0, 0, 100)
+                f.db.cancel_disconnected_schedules(ENFORCE_ONLY, t0.0, None, 100)
                     .await
                     .expect("sweep racing send");
                 assert_eq!(f.state(&racer, &sched).await, "cancelled");
@@ -1210,19 +1267,21 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
 
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         assert_eq!(
-            f.db.record_nip_fi_disconnect(
-                &delayed_issuer,
-                &delayed_bytes,
-                None,
-                now_before.0 - 1,
-                0,
-                3600,
-                MAX_DEFERRED_HORIZON_SECS,
-                100,
+            f.db.claim_nip_fi_disconnect(
+                NipFiDisconnectMode::Enforce,
+                &disconnect_claim(
+                    &delayed_issuer,
+                    "jti-delayed",
+                    delayed_bytes,
+                    None,
+                    now_before.0 - 1,
+                    0,
+                    100
+                ),
             )
             .await
             .expect("record disconnect"),
-            DisconnectRecordOutcome::Recorded
+            NipFiClaimOutcome::Claimed
         );
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
@@ -1271,6 +1330,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             generation: 1,
         };
         let due_fi = DueNipFi {
+            modes: ENFORCE_ONLY,
             issuer: &ser_issuer,
             iat_secs: t_adm.0 - 10,
             iat_nanos: 0,
@@ -1316,15 +1376,17 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         let iss_for_disc = ser_issuer.clone();
         let disc_handle = tokio::spawn(async move {
             db_for_disc
-                .record_nip_fi_disconnect(
-                    &iss_for_disc,
-                    &ser_bytes,
-                    None,
-                    t_adm.0 + 60,
-                    0,
-                    3600,
-                    MAX_DEFERRED_HORIZON_SECS,
-                    100,
+                .claim_nip_fi_disconnect(
+                    NipFiDisconnectMode::Enforce,
+                    &disconnect_claim(
+                        &iss_for_disc,
+                        "jti-ser",
+                        ser_bytes,
+                        None,
+                        t_adm.0 + 60,
+                        0,
+                        100,
+                    ),
                 )
                 .await
         });
@@ -1333,14 +1395,14 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert!(
             !disc_handle.is_finished(),
-            "record_nip_fi_disconnect must serialize behind an in-flight release tx"
+            "claim_nip_fi_disconnect must serialize behind an in-flight release tx"
         );
 
-        // Committing the release unblocks `record_nip_fi_disconnect`.
+        // Committing the release unblocks `claim_nip_fi_disconnect`.
         release_tx.commit().await.expect("commit release");
         assert_eq!(
             disc_handle.await.expect("join").expect("disconnect"),
-            DisconnectRecordOutcome::Recorded
+            NipFiClaimOutcome::Claimed
         );
 
         // After `sent` erases the instruction (`instruction_stored = false`),
@@ -1357,16 +1419,9 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             "erased instruction must not report Duplicate after send ended"
         );
 
-        // `prune_expired_nip_fi_disconnects` deletes rows once `now >= retain_until_secs`
-        // even if that issuer never sends another disconnect.
-        let retain_until: i64 = sqlx::query_scalar(
-            "SELECT retain_until_secs FROM nip_fi_disconnects WHERE issuer = $1",
-        )
-        .bind(&ser_issuer)
-        .fetch_one(f.db.pool())
-        .await
-        .expect("retain_until_secs");
-        f.db.prune_expired_nip_fi_disconnects(retain_until - 1, 100)
+        // `prune_expired_nip_fi_disconnects` deletes rows once expired and no
+        // fenced pending send remains.
+        f.db.prune_expired_nip_fi_disconnects(100)
             .await
             .expect("prune before expiry");
         let before_expiry: i64 =
@@ -1376,8 +1431,16 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 .await
                 .expect("before_expiry");
         assert_eq!(before_expiry, 1);
+        sqlx::query(
+            "UPDATE nip_fi_disconnects              SET is_active = false, until_secs = $2, retain_until_secs = $2              WHERE issuer = $1",
+        )
+        .bind(&ser_issuer)
+        .bind(t_adm.0 - 1)
+        .execute(f.db.pool())
+        .await
+        .expect("expire row");
         assert!(
-            f.db.prune_expired_nip_fi_disconnects(retain_until, 100)
+            f.db.prune_expired_nip_fi_disconnects(100)
                 .await
                 .expect("prune at expiry")
                 >= 1

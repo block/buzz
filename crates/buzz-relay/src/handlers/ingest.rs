@@ -996,11 +996,11 @@ pub(crate) async fn check_channel_membership(
     pubkey_bytes: &[u8],
     channel: Option<&buzz_db::channel::ChannelRecord>,
     write: ChannelWrite,
-) -> Result<(), String> {
+) -> Result<(), IngestError> {
     let is_member = state
         .is_member_cached(community_id, ch_id, pubkey_bytes)
         .await
-        .map_err(|e| format!("error: database error: {e}"))?;
+        .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?;
     if is_member && write == ChannelWrite::Membership {
         return Ok(());
     }
@@ -1016,22 +1016,26 @@ pub(crate) async fn check_channel_membership(
                 fetched = ch;
                 &fetched
             }
-            Err(_) if !is_member => return Err(NOT_A_CHANNEL_MEMBER.to_string()),
-            Err(buzz_db::DbError::ChannelNotFound(_)) => {
-                return Err("invalid: channel not found".to_string());
+            Err(_) if !is_member => {
+                return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()))
             }
-            Err(e) => return Err(format!("error: database error: {e}")),
+            Err(buzz_db::DbError::ChannelNotFound(_)) => {
+                return Err(IngestError::Rejected(
+                    "invalid: channel not found".to_string(),
+                ));
+            }
+            Err(e) => return Err(IngestError::Internal(format!("error: database error: {e}"))),
         },
     };
     if !is_member && channel.visibility != "open" {
-        return Err(NOT_A_CHANNEL_MEMBER.to_string());
+        return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
     }
     if write == ChannelWrite::Post
         && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
             .await
-            .map_err(|e| format!("error: database error: {e}"))?
+            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
     {
-        return Err(MEMBERS_ONLY_POSTING.to_string());
+        return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.to_string()));
     }
     Ok(())
 }
@@ -1094,8 +1098,7 @@ pub(crate) async fn check_channel_write(
         channel.as_ref(),
         ChannelWrite::Post,
     )
-    .await
-    .map_err(IngestError::Rejected)?;
+    .await?;
     if channel.is_some_and(|ch| ch.archived_at.is_some()) {
         return Err(IngestError::Rejected("invalid: channel is archived".into()));
     }
@@ -1185,7 +1188,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
     event: &Event,
     channel_id: Uuid,
     state: &AppState,
-) -> Result<Option<ThreadMetadataOwned>, String> {
+) -> Result<Option<ThreadMetadataOwned>, IngestError> {
     let markers = buzz_core::nip10::parse_thread_markers(&event.tags);
 
     let (root_hex, parent_hex) = match markers.resolve() {
@@ -1193,8 +1196,8 @@ pub(crate) async fn resolve_nip10_thread_meta(
         None => return Ok(None),
     };
 
-    let parent_bytes =
-        hex::decode(&parent_hex).map_err(|_| "invalid parent event ID hex".to_string())?;
+    let parent_bytes = hex::decode(&parent_hex)
+        .map_err(|_| IngestError::Rejected("invalid: invalid parent event ID hex".to_string()))?;
 
     let (parent_event_result, parent_meta_result) = tokio::join!(
         state
@@ -1207,25 +1210,28 @@ pub(crate) async fn resolve_nip10_thread_meta(
 
     let reader = effective_message_author(event, &state.relay_keypair.public_key());
     let parent_event = parent_event_result
-        .map_err(|e| format!("error: db error looking up parent: {e}"))?
+        .map_err(|e| IngestError::Internal(format!("error: db error looking up parent: {e}")))?
         .filter(|parent| target_readable_in_channel(parent, channel_id, &reader))
-        .ok_or_else(|| "reply parent not found".to_string())?;
+        .ok_or_else(|| IngestError::Rejected("invalid: reply parent not found".to_string()))?;
 
     let parent_created =
         chrono::DateTime::from_timestamp(parent_event.event.created_at.as_secs() as i64, 0)
             .unwrap_or_else(Utc::now);
 
-    let client_root_bytes =
-        hex::decode(&root_hex).map_err(|_| "invalid root event ID hex".to_string())?;
+    let client_root_bytes = hex::decode(&root_hex)
+        .map_err(|_| IngestError::Rejected("invalid: invalid root event ID hex".to_string()))?;
 
-    let parent_meta = parent_meta_result
-        .map_err(|e| format!("error: db error looking up thread metadata: {e}"))?;
+    let parent_meta = parent_meta_result.map_err(|e| {
+        IngestError::Internal(format!("error: db error looking up thread metadata: {e}"))
+    })?;
 
     let (final_root_bytes, root_created, depth) = match parent_meta {
         Some(meta) => {
             let effective_root = meta.root_event_id.unwrap_or_else(|| parent_bytes.clone());
             if client_root_bytes != effective_root {
-                return Err("root tag does not match thread ancestry".to_string());
+                return Err(IngestError::Rejected(
+                    "invalid: root tag does not match thread ancestry".to_string(),
+                ));
             }
             let root_ts = if let Ok(Some(root_ev)) = state
                 .db
@@ -1239,7 +1245,9 @@ pub(crate) async fn resolve_nip10_thread_meta(
             };
             let depth = meta.depth + 1;
             if depth > 100 {
-                return Err("thread depth limit exceeded".to_string());
+                return Err(IngestError::Rejected(
+                    "invalid: thread depth limit exceeded".to_string(),
+                ));
             }
             (effective_root, root_ts, depth)
         }
@@ -1254,7 +1262,9 @@ pub(crate) async fn resolve_nip10_thread_meta(
             .await;
 
             if client_root_bytes != parent_root {
-                return Err("root tag does not match thread ancestry".to_string());
+                return Err(IngestError::Rejected(
+                    "invalid: root tag does not match thread ancestry".to_string(),
+                ));
             }
             (parent_root, root_created, depth)
         }
@@ -1536,12 +1546,9 @@ async fn validate_edit_ownership(
             // database errors keep their own message.
             check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Post)
                 .await
-                .map_err(|error| {
-                    if error.starts_with("error:") {
-                        error
-                    } else {
-                        EDIT_TARGET_DENIED.to_string()
-                    }
+                .map_err(|error| match error {
+                    IngestError::Internal(msg) => msg,
+                    _ => EDIT_TARGET_DENIED.to_string(),
                 })?;
         }
     } else {
@@ -2774,7 +2781,14 @@ pub(crate) async fn validate_event_imeta(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
             .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            .map_err(|e| match e {
+                crate::api::ImetaBlobError::Invalid(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
+                crate::api::ImetaBlobError::Storage(reason) => {
+                    IngestError::Internal(format!("error: {reason}"))
+                }
+            })?;
     }
     Ok(())
 }
@@ -3225,9 +3239,10 @@ async fn ingest_event_in_mode(
                 },
                 state_for_request(tenant, auth.pubkey()),
             );
-            auth_result.map_err(|e| match target_denial {
-                Some(reason) => target_denied(reason),
-                None => IngestError::Rejected(e),
+            auth_result.map_err(|e| match (target_denial, e) {
+                (_, err @ IngestError::Internal(_)) => err,
+                (Some(reason), _) => target_denied(reason),
+                (None, err) => err,
             })?;
         }
     }
@@ -3728,15 +3743,7 @@ async fn ingest_event_in_mode(
         && requires_h_channel_scope(kind_u32)
     {
         if let Some(ch_id) = channel_id {
-            resolve_nip10_thread_meta(tenant.community(), &event, ch_id, state)
-                .await
-                .map_err(|msg| {
-                    if msg.starts_with("error:") {
-                        IngestError::Internal(msg)
-                    } else {
-                        IngestError::Rejected(format!("invalid: {msg}"))
-                    }
-                })?
+            resolve_nip10_thread_meta(tenant.community(), &event, ch_id, state).await?
         } else {
             None
         }

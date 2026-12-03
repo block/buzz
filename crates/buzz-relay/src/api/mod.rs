@@ -18,7 +18,7 @@ pub mod profiles;
 pub mod workflows;
 
 // Re-export imeta helpers used by ingest pipeline.
-pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs};
+pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs, ImetaBlobError};
 
 use axum::{http::StatusCode, response::Json};
 
