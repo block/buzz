@@ -30,18 +30,24 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
 
   /// Reads deep-link targets [ids] by ID. A caller's copy in [hints] may be
   /// stale, deleted since, so it is never shown: its target is first looked
-  /// for in the newest window, which already leaves deleted rows out.
+  /// for in the newest window, which already leaves deleted rows out. An ID
+  /// released or taken by a newer [lookup] while waiting is left to that.
   Future<List<NostrEvent>> _targetEvents(
     Set<String> ids,
     Iterable<NostrEvent> hints,
+    Object lookup,
   ) async {
     final window = <NostrEvent>[];
     if (hints.any((event) => ids.contains(event.id))) {
-      while (_summaryMounted && _accessDenial == null && _windowRefreshDue) {
+      bool owned(String id) => identical(_deepLinkLookups[id], lookup);
+      while (_summaryMounted &&
+          _accessDenial == null &&
+          _windowRefreshDue &&
+          ids.any(owned)) {
         await _initSettled.future;
       }
       if (!_summaryMounted || _accessDenial != null) return const [];
-      ids.retainAll(_retainedDeepLinkEventIds);
+      ids.retainWhere(owned);
       for (final event in _historyState.value ?? const <NostrEvent>[]) {
         if (ids.remove(event.id)) window.add(event);
       }
@@ -57,6 +63,12 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
         ),
       ),
     ];
+  }
+
+  /// Wakes everything waiting on the end of a history load.
+  void _settleInit() {
+    if (!_initSettled.isCompleted) _initSettled.complete();
+    _initSettled = Completer<void>();
   }
 
   /// Whether a newest-window read is running or about to start.

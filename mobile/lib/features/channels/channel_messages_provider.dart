@@ -69,6 +69,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   final Set<String> _liveSummaryRootsDuringInitialWindowQuery = {};
   final Map<String, NostrEvent> _deepLinkEvents = {};
   final Set<String> _retainedDeepLinkEventIds = {};
+  final Map<String, Object> _deepLinkLookups = {}; // Each ID's newest lookup.
   final Map<String, String> _localReplyRoots = {};
   final Map<String, ChannelWindowThreadSummary> _queryThreadSummaries = {};
   final Map<String, ChannelWindowThreadSummary> _overflowFloors = {};
@@ -404,11 +405,6 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       }
       _settleInit();
     }
-  }
-
-  void _settleInit() {
-    if (!_initSettled.isCompleted) _initSettled.complete();
-    _initSettled = Completer<void>();
   }
 
   bool get isAccessDenied => _accessDenial != null;
@@ -1133,6 +1129,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
     if (ids.isEmpty) return;
     _retainedDeepLinkEventIds.addAll(ids);
+    final lookup = Object();
+    _deepLinkLookups.addAll({for (final id in ids) id: lookup});
 
     final existing = state.value ?? const <NostrEvent>[];
     for (final event in existing) {
@@ -1141,10 +1139,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     ids.removeAll(_deepLinkEvents.keys);
     if (ids.isEmpty) return;
 
-    final events = await _targetEvents(ids, hints);
-    // The session holds a lookup sent while disconnected and answers it after
-    // authentication, past the connect's re-init. Only a denial retires it.
-    if (!ref.mounted || _accessDenial != null) return;
+    final events = await _targetEvents(ids, hints, lookup);
+    // The session answers a read sent offline after the connect's re-init.
+    if (!ref.mounted || _accessDenial != null || events.isEmpty) return;
     for (final event in events) {
       if (event.channelId == channelId &&
           _retainedDeepLinkEventIds.contains(event.id)) {
@@ -1152,9 +1149,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       }
     }
 
-    // Let the initial history load publish the complete timeline once it
-    // finishes, and keep a failed one's Retry. A target-only list here would
-    // spend the UI's one-shot jump on a provisional ordering.
+    // Leave the initial load to publish the timeline, or keep its Retry: a
+    // target-only list would spend the one-shot jump on a provisional order.
     if (_initInFlight || state.hasError) return;
     final merged = _withDeepLinkEvents(
       state.value ?? _lastKnownMessages ?? const [],
@@ -1169,7 +1165,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     for (final id in eventIds) {
       _retainedDeepLinkEventIds.remove(id);
       _deepLinkEvents.remove(id);
+      _deepLinkLookups.remove(id);
     }
+    _settleInit(); // A lookup parked for these IDs wakes and retires.
   }
 
   List<NostrEvent> _withDeepLinkEvents(List<NostrEvent> events) {

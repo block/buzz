@@ -1708,6 +1708,55 @@ void main() {
     });
   }
 
+  test(
+    'abandoned offline opens of a hit leave one read for the last',
+    () async {
+      final relaySession = _RecordingRelaySessionNotifier(
+        historyResults: [
+          [_event(id: 'newer', createdAt: 20)],
+          [_event(id: 'newer', createdAt: 20)],
+        ],
+      );
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      var publishes = 0;
+      container.listen(provider, (_, _) => publishes++);
+      await relaySession.subscribed;
+      await _pumpEventQueue();
+      relaySession.setConnected(false);
+      await _pumpEventQueue();
+      final notifier = container.read(provider.notifier);
+      final hint = _event(id: 'hit', createdAt: 10);
+      final loads = <Future<void>>[];
+      var settled = 0;
+      publishes = 0;
+      for (var open = 0; open < 5; open++) {
+        if (open > 0) notifier.releaseDeepLinkEvents(const ['hit']);
+        final load = notifier.loadEventsById(const ['hit'], hints: [hint]);
+        loads.add(load.whenComplete(() => settled++));
+        await _pumpEventQueue();
+      }
+      // Each release retires its open's lookup at once, publishing nothing.
+      expect((settled, publishes), (4, 0));
+      relaySession.setConnected(true);
+      await _pumpEventQueue();
+      final reads = relaySession.historyFilters.where((f) => f.ids != null);
+      expect(reads.map((f) => f.ids), [
+        ['hit'],
+      ]);
+      relaySession.completeTargetHistory([hint]);
+      await Future.wait(loads);
+      await _pumpEventQueue();
+      // The reconnect's window, then the hit.
+      expect(publishes, 2);
+      expect(container.read(provider).value?.map((event) => event.id), [
+        'hit',
+        'newer',
+      ]);
+    },
+  );
+
   test('reports a deep-link target above unloaded history', () async {
     const id = _paddedId;
     String cursorKey(int createdAt, String eventId) =>
