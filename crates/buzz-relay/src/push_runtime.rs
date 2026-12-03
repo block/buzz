@@ -204,7 +204,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             if let Err(e) = state
                 .db
                 .retry_push_match_batch(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     batch.claim_id,
                     &ids,
                     Utc::now() + TimeDelta::seconds(2),
@@ -288,7 +288,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
     if let Err(e) = state
         .db
-        .complete_push_match_batch(Scope::Home(community), batch.claim_id, &completed)
+        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
         .await
     {
         warn!(%community, "push match batch completion failed: {e}");
@@ -296,7 +296,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     if let Err(e) = state
         .db
         .retry_push_match_batch(
-            Scope::Home(community),
+            Scope::Community(community),
             batch.claim_id,
             &retry,
             Utc::now() + TimeDelta::seconds(2),
@@ -539,7 +539,7 @@ async fn delivery_worker_loop(state: &AppState) {
                 let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
                 match state
                     .db
-                    .claim_due_push_wakes(Scope::Home(community), 16, until)
+                    .claim_due_push_wakes(Scope::Community(community), 16, until)
                     .await
                 {
                     Ok(wakes) => {
@@ -573,7 +573,7 @@ async fn deliver_one(
 ) {
     let outcome = match state
         .db
-        .revalidate_push_wake(Scope::Home(claimed.community), claimed.id, claimed.claim_id)
+        .revalidate_push_wake(Scope::Community(claimed.community), claimed.id, claimed.claim_id)
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
@@ -630,7 +630,7 @@ async fn deliver_one(
     // fence as the final database operation before transport.
     let outcome = match state
         .db
-        .revalidate_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+        .revalidate_push_wake(Scope::Community(outcome.community), outcome.id, outcome.claim_id)
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
@@ -1418,7 +1418,7 @@ mod postgres_tests {
             let stored = state
                 .db
                 .get_event_by_id(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     nostr::EventId::from_hex(&event_id).unwrap().as_bytes(),
                 )
                 .await
@@ -1473,7 +1473,7 @@ mod postgres_tests {
         let owner_mentions = state
             .db
             .query_events(
-                Scope::Home(community),
+                Scope::Community(community),
                 &buzz_db::EventQuery {
                     kinds: Some(vec![9]),
                     p_tag_hex: Some(owner.public_key().to_hex()),
@@ -1571,7 +1571,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(Scope::Home(community), id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1710,7 +1710,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(Scope::Home(community), id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");

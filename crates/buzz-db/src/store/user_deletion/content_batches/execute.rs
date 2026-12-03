@@ -168,7 +168,7 @@ pub(super) async fn execute_owned_batch(
     let mut tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(session.clone()),
-        crate::Scope::Home(crate::CommunityId::from_uuid(community)),
+        crate::WriteScope::Community(crate::CommunityId::from_uuid(community)),
     )
     .await?;
     grouped::execute(&mut tx, batch).await?;

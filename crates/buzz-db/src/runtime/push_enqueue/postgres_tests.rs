@@ -75,7 +75,7 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
     // swapped association must lose at least one wake. Receipt time is today.
     let mut events = Vec::new();
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .unwrap();
     for (kind, date) in [
@@ -134,7 +134,7 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
 
     let rolled_back = historical_event(&keys, 9, "2026-05-01T00:00:00Z");
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .unwrap();
     assert!(
@@ -147,7 +147,7 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
     assert!(queued_ids(&db, community).await.is_empty());
     let dropped = historical_event(&keys, 9, "2026-06-01T00:00:00Z");
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .unwrap();
     event::insert_event_in_transaction(&mut tx, &dropped, None)

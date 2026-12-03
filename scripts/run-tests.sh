@@ -598,7 +598,7 @@ run_unit_tests() {
 
   run_test_step "buzz-relay store-call scope tests" \
     cargo test -p buzz-relay --lib -- --exact --nocapture \
-      handlers::req::tests::event_query_scope_names_every_key_the_query_reads \
+      handlers::req::tests::channel_scoped_query_names_every_key_it_reads \
       handlers::artifact_sync::tests::requests_use_the_narrowest_scope_for_their_channels \
       state::tests::user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths
 

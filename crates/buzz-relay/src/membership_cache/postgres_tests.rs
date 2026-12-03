@@ -370,7 +370,7 @@ async fn fan_out_bulk_read_matches_single_user_membership() {
     }
     let capped = state
         .db
-        .get_active_membership_ids_bulk_read_at(Scope::Home(community), &heavy, 2)
+        .get_active_membership_ids_bulk_read_at(Scope::Community(community), &heavy, 2)
         .await
         .unwrap();
     for pubkey in &heavy {

@@ -287,10 +287,10 @@ impl Db {
         change: PinChange<'_>,
         relay_signer: &nostr::Keys,
     ) -> Result<PinCommandWrite> {
-        let (_, channel_id) = scope.channel_key()?;
+        let (community, channel_id) = scope.channel_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            scope,
+            crate::WriteScope::Channel(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;

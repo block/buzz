@@ -579,7 +579,7 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Channel(community_id, channel_id),
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -874,7 +874,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Channel(community_id, channel_id),
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2612,7 +2612,7 @@ impl Db {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Channel(community, channel_id),
+            crate::WriteScope::Channel(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2777,7 +2777,7 @@ impl Db {
                 .await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Channel(community_id, channel_id),
+            crate::WriteScope::Channel(community_id, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2926,9 +2926,8 @@ impl Db {
     /// [`Self::get_active_membership_ids_read_at`] for many pubkeys in one
     /// statement, as `(pubkey, channel_id)` rows, up to `limit` per pubkey.
     ///
-    /// Scope: [`Scope::Home`] as a placeholder for many [`Scope::User`] keys.
-    /// A cross-scope read: it reads each pubkey's memberships, not the
-    /// community's channel-less rows.
+    /// Scope: [`Scope::Community`]. It reads each pubkey's memberships in
+    /// every channel.
     #[datastore_span(name = "get_active_membership_ids_bulk", system = "postgresql")]
     pub async fn get_active_membership_ids_bulk_read_at(
         &self,
@@ -2936,7 +2935,7 @@ impl Db {
         pubkeys: &[Vec<u8>],
         limit: u32,
     ) -> Result<ReadAt<PubkeyChannels>> {
-        let community_id = scope.home_key()?;
+        let community_id = scope.whole_community_key()?;
         get_active_membership_ids_bulk_read_at(&self.pool, community_id, pubkeys, limit).await
     }
 
@@ -3063,11 +3062,11 @@ impl Db {
 
     /// Returns all bot-role members with their aggregated channel names in one community.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope read: it reads the bot
-    /// `channel_members` rows in every channel.
+    /// Scope: [`Scope::Community`]. It reads the bot `channel_members` rows in
+    /// every channel.
     #[datastore_span(name = "get_bot_members", system = "postgresql")]
     pub async fn get_bot_members(&self, scope: Scope) -> Result<Vec<BotMemberRecord>> {
-        let community_id = scope.home_key()?;
+        let community_id = scope.whole_community_key()?;
         get_bot_members(&self.pool, community_id).await
     }
 

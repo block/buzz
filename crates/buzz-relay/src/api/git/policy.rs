@@ -46,7 +46,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::{EventQuery, Scope};
+use buzz_db::EventQuery;
 
 use crate::state::AppState;
 
@@ -272,11 +272,7 @@ pub async fn hook_policy_check(
         limit: Some(1),
         ..EventQuery::for_community(community)
     };
-    let repo_event = match state
-        .db
-        .query_events(Scope::Home(query.community_id), &query)
-        .await
-    {
+    let repo_event = match state.db.query_events(query.scope(), &query).await {
         Ok(mut events) => {
             if let Some(event) = events.pop() {
                 event
@@ -478,6 +474,7 @@ pub fn generate_hook_hmac(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     fn make_request() -> HookCallbackRequest {
         HookCallbackRequest {

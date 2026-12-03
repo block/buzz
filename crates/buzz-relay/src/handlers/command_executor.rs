@@ -172,7 +172,10 @@ async fn persist_command_event_traced(
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(Scope::channel_or_home(tenant.community(), channel_id))
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel_id,
+        ))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -1934,7 +1937,7 @@ mod postgres_tests {
         let keys = Keys::generate();
         let now = Timestamp::now().as_secs();
         let scope_of = |result: PersistResult| match result {
-            PersistResult::Inserted(tx) => tx.scope().clone(),
+            PersistResult::Inserted(tx) => buzz_db::Scope::from(tx.scope()),
             PersistResult::Duplicate => panic!("command must insert"),
         };
 
@@ -2092,7 +2095,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(Scope::Home(tenant.community()))
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(

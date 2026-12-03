@@ -1536,10 +1536,7 @@ mod external_infra {
         let events = f
             .state
             .db
-            .query_events(
-                Scope::Home(notification_query.community_id),
-                &notification_query,
-            )
+            .query_events(notification_query.scope(), &notification_query)
             .await
             .unwrap();
         let event_ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
@@ -1607,10 +1604,7 @@ mod external_infra {
             let denied_events = f
                 .state
                 .db
-                .query_events(
-                    Scope::Home(notification_query.community_id),
-                    &notification_query,
-                )
+                .query_events(notification_query.scope(), &notification_query)
                 .await
                 .unwrap();
             assert_eq!(

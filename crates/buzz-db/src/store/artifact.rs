@@ -116,7 +116,9 @@ impl Db {
         if home != env.home {
             return Err(invalid("artifact scope is not the artifact home channel"));
         }
-        let mut tx = self.begin_event_write_transaction(scope).await?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Channel(community, home))
+            .await?;
         sqlx::query("SET LOCAL statement_timeout='5s'")
             .execute(tx.conn())
             .await?;

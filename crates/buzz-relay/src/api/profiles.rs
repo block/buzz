@@ -122,7 +122,7 @@ async fn search_inner(
     let stored = state
         .db
         .get_events_by_ids_at_routed(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             "profile_search_hydrate",
             &hit_keys,
         )

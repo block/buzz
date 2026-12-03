@@ -73,7 +73,7 @@ async fn count(db: &Db, community: CommunityId, event: &Event) -> i64 {
 }
 
 async fn begin(db: &Db, community: CommunityId) -> CommunityTx {
-    db.begin_event_write_transaction(Scope::Home(community))
+    db.begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("admission")
 }

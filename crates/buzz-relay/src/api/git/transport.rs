@@ -12,7 +12,6 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
-use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -783,10 +782,7 @@ pub(super) async fn authorize_git_read(
         limit: Some(1),
         ..buzz_db::EventQuery::for_community(community)
     };
-    let repo_event = match db
-        .query_events(Scope::Home(query.community_id), &query)
-        .await
-    {
+    let repo_event = match db.query_events(query.scope(), &query).await {
         Ok(mut events) => match events.pop() {
             Some(event) => event,
             None => return Err(denied()),
@@ -3214,7 +3210,7 @@ mod track_c_tests {
         query.d_tag = Some(repo);
         let events = state
             .db
-            .query_events(Scope::Home(query.community_id), &query)
+            .query_events(query.scope(), &query)
             .await
             .expect("query 30618");
         assert_eq!(events.len(), 1, "kind:30618 must be durable before release");
@@ -3338,7 +3334,7 @@ mod track_c_tests {
         query.d_tag = Some(repo);
         let events = state
             .db
-            .query_events(Scope::Home(query.community_id), &query)
+            .query_events(query.scope(), &query)
             .await
             .expect("query 30618");
         assert_eq!(
@@ -3408,7 +3404,7 @@ mod track_c_tests {
         query.d_tag = Some(repo);
         let events = state
             .db
-            .query_events(Scope::Home(query.community_id), &query)
+            .query_events(query.scope(), &query)
             .await
             .expect("query 30618");
         assert!(
@@ -3871,6 +3867,7 @@ mod track_c_tests {
 #[cfg(test)]
 mod sec005_postgres_tests {
     use super::*;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     // ── Pure decision helpers ────────────────────────────────────────────
@@ -4305,7 +4302,7 @@ mod sec005_postgres_tests {
         // at-or-before scoping in `soft_delete_by_coordinate`.
         let deleted =
             f.db.soft_delete_by_coordinate(
-                Scope::Home(f.community),
+                Scope::Community(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,
