@@ -652,8 +652,8 @@ class _SliverChannelsList extends HookConsumerWidget {
           .toList();
     }
 
-    stepper?.step = ({required bool forward, required bool unreadOnly}) {
-      if (!context.mounted) return;
+    bool step({required bool forward, required bool unreadOnly}) {
+      if (!context.mounted) return false;
       final pane = ConversationPaneScope.maybeOf(context);
       final rows = [
         for (final key in resolveMobileSectionOrder(keys, saved))
@@ -668,13 +668,26 @@ class _SliverChannelsList extends HookConsumerWidget {
         final start = selected < 0 ? (forward ? -1 : rows.length) : selected;
         final index = (start + (forward ? offset : -offset)) % rows.length;
         final channel = rows[index];
-        if (channel.id == pane?.selectedId) return;
+        if (channel.id == pane?.selectedId) return false;
         if (eligible(channel)) {
           openChat(channel);
-          return;
+          return true;
         }
       }
-    };
+      return false;
+    }
+
+    stepper?.step = step;
+    final lastStep = useRef<ConversationStep?>(null)..value = step;
+    // A key pressed after the list goes away steps nowhere and stays with the
+    // focused widget.
+    useEffect(
+      () => () {
+        final slot = stepper;
+        if (slot != null && slot.step == lastStep.value) slot.step = null;
+      },
+      [stepper],
+    );
     final empty = sectionKeyOf.isEmpty && layout.sections.isEmpty;
     // Align the start of the flat list with the bottom of the expanded
     // native title. The first section spacer then sits below the title.

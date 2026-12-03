@@ -53,6 +53,22 @@ Rect? bookDivisionOf(BuildContext context) {
 }
 
 final _compactPaneNavigators = Expando<GlobalKey<NavigatorState>>();
+final _paneNavigators = Expando<GlobalKey<NavigatorState>>();
+
+/// Whether a sheet or page pushed onto the detail pane's own navigator covers
+/// the selected conversation, in any layout. Shortcuts then leave their keys
+/// to it, so a step to another conversation can't discard an unsaved edit.
+bool conversationPaneDetailCovered(Route<dynamic> route) {
+  final navigator = _paneNavigators[route]?.currentState;
+  if (navigator == null) return false;
+  Route<dynamic>? top;
+  // A predicate that accepts the first route it sees pops nothing.
+  navigator.popUntil((nested) {
+    top = nested;
+    return true;
+  });
+  return top != null && top!.settings is! Page;
+}
 
 /// Unwinds a compact destination for a shortcut, without bypassing page vetoes.
 /// Returns false for other layouts or when a nested page refuses to close.
@@ -221,6 +237,9 @@ class AdaptiveConversationPane extends HookConsumerWidget {
             _compactPaneNavigators[ownerRoute] == navigator) {
           _compactPaneNavigators[ownerRoute] = null;
         }
+        if (ownerRoute != null && _paneNavigators[ownerRoute] == navigator) {
+          _paneNavigators[ownerRoute] = null;
+        }
       };
     }, [ownerRoute, navigator]);
     // The compact detail route that fully covers the list. While a detail
@@ -254,6 +273,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
             if (ownerRoute != null) {
               _compactPaneNavigators[ownerRoute] =
                   active && !wide && selected != null ? navigator : null;
+              _paneNavigators[ownerRoute] = active ? navigator : null;
             }
             // Pane surfaces meet at the fold so their header backdrops remain
             // continuous. Content insets below keep controls out of its bounds.

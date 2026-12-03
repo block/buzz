@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:buzz/features/activity/activity_page.dart';
 import 'package:buzz/features/activity/inbox_unread_provider.dart';
 import 'package:buzz/features/agents/agents_page.dart';
@@ -132,6 +134,46 @@ void main() {
         modifiers: [LogicalKeyboardKey.altLeft, LogicalKeyboardKey.shiftLeft],
       );
       expect(pane.selectedId, visited[1]);
+      // As on desktop, holding the chord steps once: repeats open nothing.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      final held = pane.selectedId;
+      expect(held, isNot(visited[1]));
+      for (var i = 0; i < 3; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.pumpAndSettle();
+      expect(pane.selectedId, held);
+      await chord(
+        LogicalKeyboardKey.arrowUp,
+        modifiers: [LogicalKeyboardKey.altLeft],
+      );
+      expect(pane.selectedId, visited[1]);
+
+      // A sheet over the conversation, such as Edit message, keeps the keys:
+      // stepping away would discard what it holds.
+      unawaited(
+        showModalBottomSheet<void>(
+          context: tester.element(find.byType(ChannelDetailPage)),
+          builder: (_) => const TextField(key: ValueKey('sheet-field')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await chord(
+        LogicalKeyboardKey.arrowDown,
+        modifiers: [LogicalKeyboardKey.altLeft],
+      );
+      await chord(LogicalKeyboardKey.digit1, modifiers: [mod]);
+      expect(pane.selectedId, visited[1]);
+      expect(find.byKey(const ValueKey('sheet-field')), findsOneWidget);
+      Navigator.of(
+        tester.element(find.byKey(const ValueKey('sheet-field'))),
+      ).pop();
+      await tester.pumpAndSettle();
 
       // Mod+L puts the caret in the open conversation's composer.
       expect(
@@ -205,6 +247,18 @@ void main() {
         find.byKey(const ValueKey('keyboard-shortcuts-help')),
         findsNothing,
       );
+
+      // At phone width the keyboard keeps its own keys: Option+Arrow moves
+      // the caret, and Mod+K opens nothing.
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      await chord(
+        LogicalKeyboardKey.arrowDown,
+        modifiers: [LogicalKeyboardKey.altLeft],
+      );
+      expect(pane.selectedId, visited[1]);
+      await chord(LogicalKeyboardKey.keyK, modifiers: [mod]);
+      expect(find.byType(SearchPage), findsNothing);
     },
   );
 }

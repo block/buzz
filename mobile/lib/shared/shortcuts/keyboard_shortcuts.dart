@@ -28,8 +28,8 @@ SingleActivator modifierActivator(SingleActivator activator) =>
 /// Hardware keyboard shortcuts for the app's workspace.
 ///
 /// Each keeps desktop Buzz's default binding for the same action, so the keys
-/// people learn on one client work on the other. Only conversation stepping
-/// repeats while its keys are held; a held Mod+K opens one Search.
+/// people learn on one client work on the other. None repeats while its keys
+/// are held, as on desktop: a held Option+Down opens one conversation.
 enum AppShortcut {
   search('Search', [
     SingleActivator(LogicalKeyboardKey.keyK, meta: true, includeRepeats: false),
@@ -64,16 +64,34 @@ enum AppShortcut {
     ),
   ]),
   previousConversation('Previous conversation', [
-    SingleActivator(LogicalKeyboardKey.arrowUp, alt: true),
+    SingleActivator(
+      LogicalKeyboardKey.arrowUp,
+      alt: true,
+      includeRepeats: false,
+    ),
   ]),
   nextConversation('Next conversation', [
-    SingleActivator(LogicalKeyboardKey.arrowDown, alt: true),
+    SingleActivator(
+      LogicalKeyboardKey.arrowDown,
+      alt: true,
+      includeRepeats: false,
+    ),
   ]),
   previousUnreadConversation('Previous unread conversation', [
-    SingleActivator(LogicalKeyboardKey.arrowUp, alt: true, shift: true),
+    SingleActivator(
+      LogicalKeyboardKey.arrowUp,
+      alt: true,
+      shift: true,
+      includeRepeats: false,
+    ),
   ]),
   nextUnreadConversation('Next unread conversation', [
-    SingleActivator(LogicalKeyboardKey.arrowDown, alt: true, shift: true),
+    SingleActivator(
+      LogicalKeyboardKey.arrowDown,
+      alt: true,
+      shift: true,
+      includeRepeats: false,
+    ),
   ]),
   previousCommunity('Switch to previous community', [
     SingleActivator(
@@ -146,13 +164,14 @@ int? communityShortcutIndex(KeyEvent event, HardwareKeyboard keyboard) {
   return null;
 }
 
-/// Steps to the next or previous conversation a list shows.
+/// Steps to the next or previous conversation a list shows. Returns whether
+/// it opened one.
 typedef ConversationStep =
-    void Function({required bool forward, required bool unreadOnly});
+    bool Function({required bool forward, required bool unreadOnly});
 
 /// Where a conversation list leaves its [ConversationStep] for the keyboard.
 /// The list fills it as it builds, so a key always steps through the rows it
-/// last showed.
+/// last showed, and clears it when it goes away.
 class ConversationStepperSlot {
   ConversationStep? step;
 }
@@ -175,6 +194,22 @@ VoidCallback registerShortcutComposer(
   return () => _composers.remove(entry);
 }
 
+/// Whether [editable] is a text field other than a composer, such as the
+/// message edit sheet's, which keeps Option+Arrow for its caret.
+bool _inFieldOutsideComposer(EditableTextState editable) {
+  final composers = {
+    for (final entry in _composers)
+      if (entry.context.mounted) entry.context,
+  };
+  if (composers.isEmpty) return true;
+  var inComposer = false;
+  editable.context.visitAncestorElements((ancestor) {
+    inComposer = composers.contains(ancestor);
+    return !inComposer;
+  });
+  return !inComposer;
+}
+
 /// Focuses the newest composer whose route is showing; null when none is.
 VoidCallback? shortcutComposerFocus() {
   for (final entry in _composers.reversed) {
@@ -185,12 +220,28 @@ VoidCallback? shortcutComposerFocus() {
   return null;
 }
 
-/// The action an [AppShortcut] runs now, or null when it has none here: the
-/// key then goes on to the focused widget.
-typedef AppShortcutAction = VoidCallback? Function(AppShortcut shortcut);
+/// The action an [AppShortcut] runs now, or null when it has none here. The
+/// action returns whether it did anything; when it didn't, or there is no
+/// action, the key goes on to the focused widget.
+typedef AppShortcutAction = bool Function()? Function(AppShortcut shortcut);
 
-/// Runs [actionFor]'s actions from a hardware keyboard while this widget's
-/// route is the current one.
+/// [action] as an [AppShortcutAction] result that always handles its key.
+bool Function()? handles(VoidCallback? action) => action == null
+    ? null
+    : () {
+        action();
+        return true;
+      };
+
+const _conversationSteps = {
+  AppShortcut.previousConversation,
+  AppShortcut.nextConversation,
+  AppShortcut.previousUnreadConversation,
+  AppShortcut.nextUnreadConversation,
+};
+
+/// Runs [actionFor]'s actions from a hardware keyboard while [enabled] and
+/// this widget's route is the current one.
 ///
 /// It sees keys before the focused widget, as desktop's shortcuts do, so
 /// Option+Arrow steps conversations from the composer. A key it has no
@@ -200,7 +251,8 @@ class AppKeyboardShortcuts extends StatefulWidget {
   const AppKeyboardShortcuts({
     required this.actionFor,
     required this.child,
-    this.onBack,
+    this.enabled = true,
+    this.coveredWithin,
     this.onCommunity,
     this.onBackWhenCovered,
     super.key,
@@ -208,9 +260,13 @@ class AppKeyboardShortcuts extends StatefulWidget {
 
   final AppShortcutAction actionFor;
 
-  /// Go back within this widget's route, which it passes so callers need not
-  /// look it up (and depend on it) themselves.
-  final void Function(Route<dynamic> route)? onBack;
+  /// Whether the shortcuts apply here at all.
+  final bool enabled;
+
+  /// Whether something inside this widget's route, such as a sheet on a nested
+  /// navigator, sits over the content the shortcuts act on. That route then
+  /// owns the keys.
+  final bool Function(Route<dynamic> route)? coveredWithin;
 
   /// Selects the community at a switcher index; returns whether one exists.
   final bool Function(int index)? onCommunity;
@@ -241,7 +297,9 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
   }
 
   KeyEventResult _handle(KeyEvent event) {
-    if (event is KeyUpEvent || !mounted) return KeyEventResult.ignored;
+    if (event is KeyUpEvent || !mounted || !widget.enabled) {
+      return KeyEventResult.ignored;
+    }
     final editable = FocusManager.instance.primaryFocus?.context
         ?.findAncestorStateOfType<EditableTextState>();
     // Keys belong to an input method while it is composing text.
@@ -257,6 +315,10 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
       }
       return KeyEventResult.ignored;
     }
+    final route = ModalRoute.of(context);
+    if (route != null && (widget.coveredWithin?.call(route) ?? false)) {
+      return KeyEventResult.ignored;
+    }
     final community = communityShortcutIndex(event, keyboard);
     if (community != null) {
       return widget.onCommunity?.call(community) ?? false
@@ -265,18 +327,19 @@ class _AppKeyboardShortcutsState extends State<AppKeyboardShortcuts> {
     }
     for (final shortcut in AppShortcut.values) {
       if (!shortcut.accepts(event, keyboard)) continue;
-      final route = ModalRoute.of(context);
+      // Like desktop, a text field other than the composer keeps Option+Arrow.
+      if (_conversationSteps.contains(shortcut) &&
+          editable != null &&
+          _inFieldOutsideComposer(editable)) {
+        return KeyEventResult.ignored;
+      }
       final action = switch (shortcut) {
-        AppShortcut.help => () => showKeyboardShortcutsHelp(context),
-        AppShortcut.back => switch ((widget.onBack, route)) {
-          (final onBack?, final route?) => () => onBack(route),
-          _ => null,
-        },
+        AppShortcut.help => handles(() => showKeyboardShortcutsHelp(context)),
         _ => widget.actionFor(shortcut),
       };
-      if (action == null) return KeyEventResult.ignored;
-      action();
-      return KeyEventResult.handled;
+      return action?.call() ?? false
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
     }
     return KeyEventResult.ignored;
   }
