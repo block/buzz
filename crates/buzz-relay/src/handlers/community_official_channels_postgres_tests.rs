@@ -1,6 +1,8 @@
 //! Postgres-backed tests for official channels: kind:9002 `official`, its
 //! NIP-32 labels on kind:39000 and `#l` discovery.
 
+use std::time::Duration;
+
 use nostr::Keys;
 use uuid::Uuid;
 
@@ -165,14 +167,34 @@ async fn maintainers_designate_official_channels_members_can_find() {
     );
 }
 
-/// `official` authority is decided again at commit, under the membership-list
-/// lock: an official-only edit racing a revoke waits for it and is then
-/// refused.
+async fn wait_for_membership_lock_waiters(pool: &sqlx::PgPool, key: i64, expected: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1",
+            )
+            .bind(key)
+            .fetch_one(pool)
+            .await
+            .expect("read membership-list lock waiters");
+            if waiting == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected} membership-list lock waiters"));
+}
+
+/// The official edit passes validation while the grant is still active, then
+/// sees the revoke that queued for the membership-list lock first.
 /// Mutation: drop the authority recheck from `apply_channel_metadata_event`
 /// → the edit commits with the grant already revoked → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn an_official_edit_racing_a_revoke_is_refused() {
+async fn an_official_edit_queued_after_a_revoke_is_refused() {
     let state = state().await;
     let tenant = community(&state, "official-race").await;
     let (owner, maintainer, creator) = (Keys::generate(), Keys::generate(), Keys::generate());
@@ -187,17 +209,17 @@ async fn an_official_edit_racing_a_revoke_is_refused() {
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
         .await
         .expect("pool");
-    let mut revoke = pool.begin().await.expect("begin");
-    sqlx::query(
-        "UPDATE relay_members SET grants = array_remove(grants, 'maintainer') \
-         WHERE community_id = $1 AND pubkey = $2",
-    )
-    .bind(tenant.community().as_uuid())
-    .bind(maintainer.public_key().to_hex())
-    .execute(&mut *revoke)
-    .await
-    .expect("revoke");
-    lock_membership_list(&mut revoke, &state, &tenant).await;
+    let mut holder = pool.begin().await.expect("begin lock holder");
+    lock_membership_list(&mut holder, &state, &tenant).await;
+    let key = buzz_db::relay_members::membership_list_lock_key(
+        tenant.community(),
+        state.relay_keypair.public_key().as_bytes(),
+    );
+    let revoke = tokio::spawn({
+        let (state, tenant, maintainer) = (state.clone(), tenant.clone(), maintainer.clone());
+        async move { set_grant(&state, &tenant, &owner, &maintainer, "maintainer", false).await }
+    });
+    wait_for_membership_lock_waiters(&pool, key, 1).await;
 
     let designate = tokio::spawn({
         let (state, tenant, maintainer) = (state.clone(), tenant.clone(), maintainer.clone());
@@ -212,10 +234,19 @@ async fn an_official_edit_racing_a_revoke_is_refused() {
             .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(!designate.is_finished(), "the edit waits for the revoke");
-    revoke.commit().await.expect("commit");
-    assert!(designate.await.expect("edit task").is_err());
+    wait_for_membership_lock_waiters(&pool, key, 2).await;
+    holder.commit().await.expect("release membership-list lock");
+    tokio::time::timeout(Duration::from_secs(10), revoke)
+        .await
+        .expect("revoke completes after releasing the lock")
+        .expect("revoke task")
+        .expect("revoke grant");
+    let refusal = tokio::time::timeout(Duration::from_secs(10), designate)
+        .await
+        .expect("edit completes after releasing the lock")
+        .expect("edit task")
+        .expect_err("edit refused after the revoke");
+    assert!(refusal.contains("community authority changed"), "{refusal}");
     assert!(
         !state
             .db

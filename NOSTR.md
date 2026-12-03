@@ -281,9 +281,12 @@ membership table and publishes them in the roster.
 forum channel official with kind:9002 `["official", "true"|"false"]`. Like
 `auto_join`, it takes community authority, not a channel role, and the actor
 need not be a channel member; other tags in the same event still need their
-own authority, and the authority is decided again just before commit,
-under the kind:13534 membership-list lock. `true` needs a channel the event leaves open, listed and
-unarchived; either value needs it open. kind:39000 carries the NIP-32 labels
+own authority. Just before commit, the edit takes the kind:13534 membership-list
+lock and reads the committed role and grants. If a roster change takes the
+lock first, the edit sees the change once it commits. If the edit takes the
+lock first, the roster change waits for the edit to finish. `true` needs a
+channel the event leaves open, listed and unarchived; either value needs it
+open. kind:39000 carries the NIP-32 labels
 `["L", "buzz.community"]` and `["l", "official", "buzz.community"]` only while
 the channel is official, open, listed and unarchived. Designation joins nobody
 and changes no access, posting rights or notifications; each change is

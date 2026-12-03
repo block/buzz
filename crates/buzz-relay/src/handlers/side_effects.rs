@@ -1545,8 +1545,7 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
 /// kind:9002 tags that any member who may post may change.
 const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 
-/// kind:9002 tags that a relay owner or admin may change, whatever their
-/// channel role.
+/// kind:9002 tags gated by community authority independently of channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join", "official"];
 
 /// The value of a kind:9002 `["<name>", "true"|"false"]` tag, refusing any
