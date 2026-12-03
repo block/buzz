@@ -127,8 +127,11 @@ impl Fixture {
         self.index.refresh().await.expect("refresh");
     }
 
+    /// Documents for `community` in the configured index itself, not through
+    /// the read alias, which may also cover a recorded generation.
     async fn count(&self, community: CommunityId) -> u64 {
         self.index
+            .at_index(self.index.index_name())
             .count_community_documents(community)
             .await
             .expect("count documents")
@@ -251,10 +254,10 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
     }
 }
 
-/// A bulk write that lands after verification passed is removed by the
-/// drain's re-sweep once the request has been finished long enough, counted
-/// on its checkpoint, and reported. Mutation oracles: drop the re-sweep's
-/// purge → the planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
+/// Bulk writes that land after verification passed, in any index the purge
+/// covers, are removed by the drain's re-sweep once the request has been
+/// finished long enough, counted on its checkpoint, and reported. Mutation oracles: drop the re-sweep's
+/// purge, or purge only the configured index → a planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn resweep_removes_documents_written_after_verification() {
@@ -269,11 +272,43 @@ async fn resweep_removes_documents_written_after_verification() {
         "a finished search purge does not show as running"
     );
 
-    // A timed-out indexer bulk request lands after verification.
+    // Timed-out indexer bulk requests land after verification: one in the
+    // configured index, one in a generation recorded by a later rebuild.
     fixture
         .write(fixture.target, &[document("late resweep target")])
         .await;
     assert_eq!(fixture.count(fixture.target).await, 1);
+    let generation = buzz_db::search_index::register_first(
+        fixture.db.pool(),
+        fixture.index.generation_names(1),
+        buzz_search::opensearch::MAPPING_VERSION as i32,
+        false,
+    )
+    .await
+    .expect("record an index generation");
+    let rebuilt = fixture.index.at(&generation);
+    rebuilt
+        .ensure()
+        .await
+        .expect("create the generation's index");
+    let version = fixture
+        .services
+        .store
+        .next_search_index_version()
+        .await
+        .expect("version");
+    assert!(rebuilt
+        .write(
+            fixture.target,
+            &[document("late rebuilt target")],
+            &[],
+            version
+        )
+        .await
+        .expect("write to the generation")
+        .failed
+        .is_empty());
+    rebuilt.refresh().await.expect("refresh the generation");
 
     assert!(
         fixture.claim_resweep().await.is_none(),
@@ -292,9 +327,16 @@ async fn resweep_removes_documents_written_after_verification() {
     .await
     .expect("re-sweep");
     assert_eq!(output.error, None);
-    assert_eq!(output.deleted_search_documents, 1);
+    assert_eq!(output.deleted_search_documents, 2);
 
     assert_eq!(fixture.count(fixture.target).await, 0);
+    assert_eq!(
+        rebuilt
+            .count_community_documents(fixture.target)
+            .await
+            .expect("count the generation"),
+        0
+    );
     assert_eq!(fixture.count(fixture.bystander).await, 1);
 
     let request = fixture
@@ -311,18 +353,22 @@ async fn resweep_removes_documents_written_after_verification() {
     assert_eq!(checkpoint.status, "completed");
     assert_eq!(
         checkpoint.detail,
-        serde_json::json!({"search_index": true, "deleted_search_documents": 1})
+        serde_json::json!({"search_index": true, "deleted_search_documents": 2})
     );
 
     let warnings = logs.records();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["level"], "WARN");
-    assert_eq!(warnings[0]["fields"]["deleted"], 1);
+    assert_eq!(warnings[0]["fields"]["deleted"], 2);
 
     assert!(
         fixture.claim_resweep().await.is_none(),
         "a finished re-sweep runs once"
     );
+    rebuilt
+        .delete()
+        .await
+        .expect("delete the generation's index");
     fixture.index.delete().await.expect("delete test index");
 }
 

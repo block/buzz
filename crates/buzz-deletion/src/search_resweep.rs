@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     purge_search_index, require_search_index_if_maintained, run_with_heartbeat,
-    stop_claim_executor, LoopMode, Services, StageOutcome, RETRY_DELAY,
+    search_index_targets, stop_claim_executor, LoopMode, Services, StageOutcome, RETRY_DELAY,
 };
 
 /// How long a request stays `retention_pending` before its re-sweep: far
@@ -73,15 +73,20 @@ pub(crate) async fn resweep_search_index(
             let Some(search) = require_search_index_if_maintained(services).await? else {
                 return Ok(None);
             };
-            purge_search_index(
-                services,
-                search,
-                token,
-                DeletionStage::RetentionPending,
-                &heartbeat_lost,
-            )
-            .await
-            .map(Some)
+            // Every generation, like the stage purge: a late write may have
+            // landed in any of them.
+            let mut deleted = 0;
+            for index in search_index_targets(services, search).await? {
+                deleted += purge_search_index(
+                    services,
+                    &index,
+                    token,
+                    DeletionStage::RetentionPending,
+                    &heartbeat_lost,
+                )
+                .await?;
+            }
+            Ok(Some(deleted))
         }
     })
     .await;
