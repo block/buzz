@@ -268,6 +268,7 @@ pub(super) async fn verify_remaining(
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))",include_str!("authored.sql"));
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(options.community)

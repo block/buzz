@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0111).
-    for version in [106, 107, 111] {
+    // Tenant tables (0106, 0107, 0112) and upload lease attribution (0111).
+    for version in [106, 107, 111, 112] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1203,7 +1203,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 114);
+        assert_eq!(migrations.len(), 115);
+        assert_eq!(migrations[114].version, 115);
+        assert!(strip_sql_comments(migrations[114].sql.as_str())
+            .contains("CREATE TABLE scheduled_sends"));
         assert_eq!(migrations[113].version, 114);
         assert!(migrations[113]
             .sql
@@ -1911,6 +1914,7 @@ mod postgres_tests {
             "nip_fi_profile_heads",
             "media_uploaders",
             "media_publications",
+            "scheduled_sends",
             "search_outbox",
             "search_backfill",
         ];
@@ -3974,6 +3978,8 @@ mod postgres_tests {
             "media_uploaders",
             "audit_log",
             "media_publications",
+            "scheduled_sends",
+            "nip_fi_disconnects",
             "relay_members",
             "relay_invites",
             "relay_admin_actions",
@@ -4069,6 +4075,8 @@ mod postgres_tests {
             "community_auth_upgrades",
             "community_serving_write_leases",
             "entity_deletion_requests",
+            "scheduled_sends",
+            "nip_fi_disconnects",
             "entity_deletion_stage_history",
             "user_deletion_fences",
             "entity_deletion_approvals",
@@ -4974,7 +4982,7 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains("(missing=scheduled_sends,search_backfill,search_outbox, unknown=)"),
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -5063,7 +5071,7 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains("(missing=scheduled_sends,search_backfill,search_outbox, unknown=)"),
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");

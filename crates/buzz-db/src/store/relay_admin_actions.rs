@@ -534,6 +534,14 @@ pub async fn execute_ban_with_marker(
 
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community_id, target_pubkey)
         .await?;
+    // The ban ends the pending scheduled sends of this key and of its agents.
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Pubkey(target_pubkey),
+        "banned",
+        Utc::now().timestamp(),
+    )
+    .await?;
 
     let marker = sqlx::query(
         r#"

@@ -159,9 +159,8 @@ When a send ends, the relay publishes one status. The exception is the author's 
 | `cancelled` | `banned` | The author or the author's owner is banned in the community |
 | `cancelled` | `disconnected` | A NIP-FI disconnect record fences the admission that carried the send ([Federated identity](#federated-identity)) |
 | `cancelled` | `channel_deleted` | The channel is deleted |
-| `cancelled` | `withdrawn` | The relay operator ends the send before a version change that could not keep it |
 
-The relay cancels a send in the same atomic change that records the ban, the disconnect or the channel deletion. For a disconnect, that is before it answers the issuer. It MUST apply the `banned` and `channel_deleted` rows again at release, which catches an instruction that was being accepted while the ban or the deletion was recorded. An owner here is the owner stored with the send ([Acceptance checks](#acceptance-checks)).
+The relay cancels a send in the same atomic change that records a ban or a channel deletion, and MUST apply the `banned` and `channel_deleted` checks again at release to catch an instruction accepted concurrently. For a NIP-FI disconnect, the disconnect command closes live sessions immediately and writes a durable disconnect record; the relay enforces that record on acceptance, cancels matching pending sends asynchronously, and MUST re-check it inside the release transaction so a fenced send never releases. An owner here is the owner stored with the send ([Acceptance checks](#acceptance-checks)).
 
 A cancelled send stays cancelled: lifting a ban or restoring access MUST NOT make it pending again. Deleting an account or a community removes its sends along with the other data, and the relay publishes no status for them.
 

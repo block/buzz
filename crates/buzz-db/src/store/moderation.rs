@@ -393,6 +393,14 @@ pub async fn ban_member(
     .execute(tx.conn())
     .await?;
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community, pubkey).await?;
+    // The ban ends the pending scheduled sends of this key and of its agents.
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Pubkey(pubkey),
+        "banned",
+        Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
