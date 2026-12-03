@@ -478,8 +478,13 @@ pub(crate) fn desired_state_schema_dir() -> std::path::PathBuf {
 /// A single-connection pool whose session carries `application_name`, so
 /// [`wait_for_lock_wait`] can tell when its statement is blocked.
 pub(crate) async fn named_pool(application_name: &str) -> sqlx::PgPool {
+    named_pool_on(&database_url(), application_name).await
+}
+
+/// [`named_pool`] for the database at `database_url`, such as a scratch one.
+pub(crate) async fn named_pool_on(database_url: &str, application_name: &str) -> sqlx::PgPool {
     use std::str::FromStr as _;
-    let options = sqlx::postgres::PgConnectOptions::from_str(&database_url())
+    let options = sqlx::postgres::PgConnectOptions::from_str(database_url)
         .expect("parse test database URL")
         .application_name(application_name);
     sqlx::postgres::PgPoolOptions::new()

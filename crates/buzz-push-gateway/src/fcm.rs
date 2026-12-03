@@ -213,7 +213,7 @@ impl FcmTransport {
                 ))
             }
         };
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(MINT_DEADLINE)
             .build()
             .map_err(|_| FcmError::Credential)?;

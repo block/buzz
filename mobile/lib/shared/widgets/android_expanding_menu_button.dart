@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 
@@ -10,6 +11,39 @@ import '../theme/theme.dart';
 import '../theme/buzz_icons.dart';
 import 'navigation_button_surface.dart';
 import 'agent_navigation_icon.dart';
+
+class MenuSnapshotBoundary extends RepaintBoundary {
+  const MenuSnapshotBoundary({super.key, required super.child});
+
+  @override
+  RenderRepaintBoundary createRenderObject(BuildContext context) =>
+      _MenuSnapshotLayer();
+}
+
+class _MenuSnapshotLayer extends RenderRepaintBoundary {
+  ui.Image captureBlurred() {
+    final source = toImageSync(pixelRatio: 1);
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawImage(
+      source,
+      Offset.zero,
+      Paint()
+        ..imageFilter = ui.ImageFilter.blur(
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: ui.TileMode.clamp,
+        ),
+    );
+    final picture = recorder.endRecording();
+    try {
+      return picture.toImageSync(source.width, source.height);
+    } finally {
+      source.dispose();
+      picture.dispose();
+    }
+  }
+}
 
 /// Expands an Android shortcut into a rounded, translucent action menu.
 class AndroidExpandingMenuButton extends HookWidget {
@@ -19,6 +53,7 @@ class AndroidExpandingMenuButton extends HookWidget {
     this.expansionBoundsContext,
     this.trigger,
     this.backgroundColor,
+    this.blurBackground = false,
     this.width = 112,
     this.height = 56,
     this.dividerBefore = const {},
@@ -31,6 +66,7 @@ class AndroidExpandingMenuButton extends HookWidget {
   final String label;
   final Widget? trigger;
   final Color? backgroundColor;
+  final bool blurBackground;
   final double width, height;
   final Set<int> dividerBefore;
   final Map<int, String> sectionTitles;
@@ -92,7 +128,18 @@ class AndroidExpandingMenuButton extends HookWidget {
                   unawaited(HapticFeedback.lightImpact());
                   open.value = true;
                   try {
-                    final index = await navigator.push<int>(route);
+                    final pushed = navigator.push<int>(route);
+                    if (blurBackground) {
+                      await WidgetsBinding.instance.endOfFrame;
+                      if (context.mounted && route.isActive) {
+                        route.snapshot.value = context
+                            .findAncestorRenderObjectOfType<
+                              _MenuSnapshotLayer
+                            >()
+                            ?.captureBlurred();
+                      }
+                    }
+                    final index = await pushed;
                     await route.completed;
                     if (!context.mounted) return;
                     open.value = false;
@@ -141,6 +188,14 @@ class _CreateMenuRoute extends PopupRoute<int> {
     required this.reducedMotion,
     required this.dismissLabel,
   });
+  final snapshot = ValueNotifier<ui.Image?>(null);
+  @override
+  void dispose() {
+    snapshot.value?.dispose();
+    snapshot.dispose();
+    super.dispose();
+  }
+
   final Rect anchor;
   final Rect? expansionBounds;
   final String label;
@@ -211,13 +266,24 @@ class _CreateMenuRoute extends PopupRoute<int> {
         : bottom - height;
     final destination = Rect.fromLTWH(left, top, width, height);
     return AnimatedBuilder(
-      animation: animation,
+      animation: Listenable.merge([animation, snapshot]),
       builder: (context, _) {
         final t = Curves.easeOutCubic.transform(animation.value);
+        final snapshot = this.snapshot.value;
         final rect = Rect.lerp(anchor, destination, t)!;
         final contentOpacity = ((t - .25) / .75).clamp(0.0, 1.0);
         return Stack(
           children: [
+            if (snapshot != null && t > 0)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: RawImage(
+                    image: snapshot,
+                    fit: BoxFit.fill,
+                    opacity: AlwaysStoppedAnimation(t),
+                  ),
+                ),
+              ),
             Positioned.fromRect(
               rect: rect,
               child: DecoratedBox(
@@ -234,8 +300,14 @@ class _CreateMenuRoute extends PopupRoute<int> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(Radii.navigationCapsule),
                   child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16 * t, sigmaY: 16 * t),
+                    filter: ui.ImageFilter.blur(sigmaX: 16 * t, sigmaY: 16 * t),
                     child: Material(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          Radii.navigationCapsule,
+                        ),
+                        side: context.navigationControlStroke,
+                      ),
                       color: backgroundColor.withValues(alpha: 1 - .12 * t),
                       child: Stack(
                         children: [

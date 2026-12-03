@@ -83,6 +83,7 @@ class ForumThreadPage extends HookConsumerWidget {
         false;
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       appBar: FrostedAppBar(
         title: const Text('Thread'),
         actions: [
@@ -148,7 +149,7 @@ class ForumThreadPage extends HookConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -156,7 +157,7 @@ class ForumThreadPage extends HookConsumerWidget {
                   },
                 ),
                 ListTile(
-                  leading: Icon(
+                  leading: AppListRowIcon(
                     BuzzIcons.trash2,
                     color: sheetContext.colors.error,
                   ),
@@ -320,6 +321,7 @@ class _ThreadContent extends HookConsumerWidget {
           ComposeBar(
             channelId: channelId,
             hintText: 'Reply to this post\u2026',
+            textStyle: messageBodyTextStyle,
             onSend:
                 (
                   content,
@@ -615,7 +617,7 @@ class _ReplyRow extends ConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -624,7 +626,7 @@ class _ReplyRow extends ConsumerWidget {
                 ),
                 if (isOwn)
                   ListTile(
-                    leading: Icon(
+                    leading: AppListRowIcon(
                       BuzzIcons.trash2,
                       color: sheetContext.colors.error,
                     ),

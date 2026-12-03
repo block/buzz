@@ -86,6 +86,20 @@ Future<void> _showNativeStatusEditor(
   final notifier = container.read(userStatusProvider.notifier);
   final sheetTheme = utilitySheetThemeData(Theme.of(context));
   final currentExpiration = currentStatus?.expirationDateTime;
+  Map<String, Object?> selection(String emoji) {
+    if (!emoji.startsWith(':')) return {'emoji': emoji};
+    final url = container
+        .read(customEmojiListProvider)
+        .where((entry) => ':${entry.shortcode}:' == emoji)
+        .firstOrNull
+        ?.url;
+    return {
+      'emoji': emoji,
+      if (url != null)
+        'iconBytes': container.read(customEmojiBytesCacheProvider).lookup(url),
+    };
+  }
+
   var draft = <String, dynamic>{
     'text': currentStatus?.text ?? '',
     'emoji': currentStatus?.emoji ?? '',
@@ -103,25 +117,31 @@ Future<void> _showNativeStatusEditor(
     if (call.method != 'chooseStatusEmoji' || !context.mounted) return null;
     // Resolve the palette before opening the picker: its Flutter loading
     // surface would otherwise sit underneath this native presentation.
-    await container.read(customEmojiPaletteProvider.future);
+    var unicodeOnly = false;
+    try {
+      await container.read(customEmojiPaletteProvider.future);
+    } catch (_) {
+      unicodeOnly = true;
+    }
     if (!context.mounted) return null;
-    final selection = Completer<String?>();
+    final result = Completer<Map<String, Object?>?>();
     showEmojiPicker(
       context: context,
+      nativeEmojiOnly: unicodeOnly,
       onSelect: (emoji) {
-        if (!selection.isCompleted) selection.complete(emoji);
+        if (!result.isCompleted) result.complete(selection(emoji));
       },
       onDismiss: () {
-        if (!selection.isCompleted) selection.complete(null);
+        if (!result.isCompleted) result.complete(null);
       },
     );
-    return selection.future;
+    return result.future;
   });
   try {
     while (context.mounted) {
       final value = await channel.invokeMapMethod<String, dynamic>(
         'presentStatus',
-        draft,
+        {...draft, ...selection(draft['emoji'] as String)},
       );
       if (value == null) return;
       final expiration = _nativeStatusExpiration(value['expiresAt']);
@@ -199,7 +219,10 @@ class _SetStatusSheet extends HookConsumerWidget {
       return () => textController.removeListener(listener);
     }, [textController]);
 
-    final hasContent = text.value.trim().isNotEmpty || emoji.value.isNotEmpty;
+    final effectiveEmoji = emoji.value.isEmpty && text.value.trim().isNotEmpty
+        ? '💬'
+        : emoji.value;
+    final hasContent = effectiveEmoji.isNotEmpty;
     final hasExistingStatus = currentStatus != null && !currentStatus!.isEmpty;
 
     DateTime expiresAt() => switch (duration.value) {
@@ -213,7 +236,7 @@ class _SetStatusSheet extends HookConsumerWidget {
       try {
         await ref
             .read(userStatusProvider.notifier)
-            .setStatus(text.value, emoji.value, expiresAt: expiresAt());
+            .setStatus(text.value, effectiveEmoji, expiresAt: expiresAt());
         if (context.mounted) Navigator.of(context).pop();
       } finally {
         isSaving.value = false;
@@ -301,17 +324,19 @@ class _SetStatusSheet extends HookConsumerWidget {
                 ),
                 child: _StatusInput(
                   controller: textController,
-                  emoji: emoji.value,
+                  emoji: effectiveEmoji,
                   enabled: !isSaving.value,
                   onChooseEmoji: () => showEmojiPicker(
                     context: context,
                     onSelect: (value) => emoji.value = value,
                   ),
-                  onRemoveEmoji: () => emoji.value = '',
+                  onRemoveEmoji: emoji.value.isEmpty
+                      ? null
+                      : () => emoji.value = '',
                   onSubmitted: handleSave,
                 ),
               ),
-              AppListCard(
+              AppListCard.sheet(
                 label: 'Duration',
                 children: [
                   AppListRow(
@@ -330,13 +355,13 @@ class _SetStatusSheet extends HookConsumerWidget {
                     ),
                 ],
               ),
-              AppListCard(
+              AppListCard.sheet(
                 label: 'Quick statuses',
                 children: [
                   for (final preset in _statusPresets)
                     AppListRowRaw(
                       leading: SizedBox(
-                        width: 22,
+                        width: Grid.md,
                         child: Center(
                           child: Text(
                             preset.emoji,
@@ -346,7 +371,9 @@ class _SetStatusSheet extends HookConsumerWidget {
                       ),
                       title: Text(
                         preset.text,
-                        style: context.textTheme.bodyLarge,
+                        style: sheetActionTextStyle.copyWith(
+                          color: context.colors.onSurface,
+                        ),
                       ),
                       onTap: () {
                         textController.text = preset.text;
@@ -356,7 +383,7 @@ class _SetStatusSheet extends HookConsumerWidget {
                 ],
               ),
               if (hasExistingStatus)
-                AppListCard(
+                AppListCard.sheet(
                   children: [
                     AppListRow(
                       icon: BuzzIcons.trash2,
@@ -388,7 +415,7 @@ class _StatusInput extends ConsumerWidget {
   final String emoji;
   final bool enabled;
   final VoidCallback onChooseEmoji;
-  final VoidCallback onRemoveEmoji;
+  final VoidCallback? onRemoveEmoji;
   final VoidCallback onSubmitted;
 
   @override
@@ -417,7 +444,7 @@ class _StatusInput extends ConsumerWidget {
                     child: Center(child: _StatusEmojiPreview(emoji: emoji)),
                   ),
                 ),
-                if (emoji.isNotEmpty)
+                if (onRemoveEmoji != null)
                   Positioned(
                     top: -Grid.half,
                     right: -Grid.half,
@@ -518,7 +545,7 @@ Future<_StatusDuration?> _showStatusDurationSheet(
     builder: (sheetContext) => SingleChildScrollView(
       child: SafeArea(
         top: false,
-        child: AppListCard(
+        child: AppListCard.sheet(
           children: [
             for (final option in _StatusDuration.values)
               AppListRow(

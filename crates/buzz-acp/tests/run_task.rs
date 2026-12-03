@@ -1,5 +1,8 @@
 //! Exercise the shipped entrypoint, not a second task runner in test code.
 #![cfg(unix)]
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use serde_json::{json, Value};
 use std::{
     fs,

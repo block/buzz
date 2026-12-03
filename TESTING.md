@@ -5,11 +5,17 @@
 ```bash
 just test-unit          # unit tests — no infrastructure needed
 just test               # unit + integration (starts Docker if needed)
+just test-search        # Postgres FTS + OpenSearch tests (auto-starts Postgres & OpenSearch)
+just test-postgres      # full PostgreSQL-backed lane (auto-starts Docker services)
 ```
 
 `just test` runs unit tests plus integration tests against Postgres and Redis
-(started automatically if not already running). Neither task runs the E2E suites in
-`buzz-test-client` — those are marked `#[ignore]` and require a running relay:
+(started automatically if not already running). `just test-search` and
+`just test-postgres` run the isolated per-test-database PostgreSQL lane
+(requiring `cargo-nextest` and `psql`/`createdb`/`dropdb`; on macOS,
+`brew install libpq` is detected automatically). Neither `just test-unit` nor
+`just test` runs the E2E suites in `buzz-test-client` — those are marked
+`#[ignore]` and require a running relay:
 
 ```bash
 # Start a relay first (see below), then:

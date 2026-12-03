@@ -219,58 +219,13 @@ class _MessageImageStack extends HookConsumerWidget {
             }
           }
 
-          // Keep the next hidden card underneath the third slot throughout
-          // the handoff. It emerges as that slot advances, without a mid-swipe swap.
-
-          final offsets = <int, double>{};
-          for (var n = 0; n <= 3; n++) {
-            final absolute = value.floor() + n;
-            final i = absolute % items.length;
-            final delta = absolute - value;
-            if (!offsets.containsKey(i) || delta.abs() < offsets[i]!.abs()) {
-              offsets[i] = delta;
-            }
-          }
-          final departing = value.floor() % items.length;
-          final arriving = (value.floor() + 1) % items.length;
-          final fraction = value - value.floor();
-          offsets[departing] = -fraction;
-          if (fraction > 0) offsets[arriving] = 1 - fraction;
-          // Use integer slots, not animated distances: equal-depth cards must
-          // not trade layers as floating-point values cross during a drag.
-          final order = offsets.keys.toList()
-            ..sort((a, b) {
-              final aSlot = (offsets[a]! + fraction).round();
-              final bSlot = (offsets[b]! + fraction).round();
-              final depth = bSlot.abs().compareTo(aSlot.abs());
-              return depth != 0 ? depth : bSlot.compareTo(aSlot);
-            });
           final radius = BorderRadius.circular(Radii.container + Grid.xxs);
-          final poses = {
-            for (final i in order)
-              i: _StackCardPose(
-                offsets[i]!,
-                items.length,
-                cardWidth,
-                mirrored,
-                fraction,
-                adjustments: _stackTuningEnabled ? tuning : null,
-              ),
-          };
-          // Keep the front pair ordered even arbitrarily close to an integer.
-          // A transition epsilon briefly put the old photo back on top during
-          // the spring's last frames, flashing it before the new index settled.
-          order.remove(departing);
-          order.remove(arriving);
-          if (fraction >= .5) {
-            order.insert(0, departing);
-            order.add(arriving);
-          } else {
-            order.addAll(
-              fraction < .5 ? [arriving, departing] : [departing, arriving],
-            );
-          }
-          Widget card(int i) {
+          Widget card(
+            int i,
+            Matrix4 transform,
+            double shadow, {
+            Offset? offset,
+          }) {
             final item = items[i];
             Widget photo = item.isVideo && item.posterUrl == null
                 ? ColoredBox(color: context.colors.surfaceContainerHigh)
@@ -278,7 +233,9 @@ class _MessageImageStack extends HookConsumerWidget {
                     url: item.isVideo ? item.posterUrl! : item.url,
                     decodeWidth: decodeWidth,
                     fit: BoxFit.cover,
-                    semanticLabel: items[i].semanticLabel,
+                    semanticLabel: items.length == 1
+                        ? null
+                        : item.semanticLabel,
                     frameBuilder: (context, child, frame, synchronous) =>
                         frame != null || synchronous
                         ? child
@@ -313,18 +270,25 @@ class _MessageImageStack extends HookConsumerWidget {
                 ],
               );
             }
+            final darkSingle =
+                items.length == 1 &&
+                context.colors.brightness == Brightness.dark;
             return _StackPhotoCard(
               key: ValueKey('stack-card:$i'),
-              pose: poses[i]!,
-              mirrored: mirrored,
+              transform: transform,
+              offset:
+                  offset ??
+                  Offset(
+                    mirrored ? -(Grid.xs + Grid.twelve) : Grid.xs + Grid.twelve,
+                    -Grid.half,
+                  ),
               width: cardWidth,
               height: cardHeight,
               radius: radius,
-              shadow: items.length <= 3
-                  ? 1.0
-                  : offsets[i]! < 0
-                  ? (1 + offsets[i]!).clamp(0.0, 1.0)
-                  : (3 - offsets[i]!).clamp(0.0, 1.0),
+              frameColor: darkSingle
+                  ? context.colors.surfaceContainer
+                  : context.colors.surface,
+              shadow: darkSingle ? 0 : shadow,
               child: RepaintBoundary(
                 key: sourceKeys[i],
                 child: item.isVideo
@@ -334,6 +298,110 @@ class _MessageImageStack extends HookConsumerWidget {
             );
           }
 
+          if (items.length == 1) {
+            const tilts = [1.0, 3.0, 5.58];
+            final degrees = tilts[items.single.url.hashCode % tilts.length];
+            final angle = degrees * math.pi / 180;
+            final extent = cardWidth * (math.cos(angle) + math.sin(angle));
+            final alignment = mirrored
+                ? Alignment.centerRight
+                : Alignment.centerLeft;
+            return Align(
+              alignment: alignment,
+              child: MessageLongPressTarget(
+                child: Semantics(
+                  button: true,
+                  liveRegion: true,
+                  label: items.single.semanticLabel,
+                  child: InkWell(
+                    key: ValueKey(
+                      'message-media-image-preview:${items.single.url}',
+                    ),
+                    onTap: () => openImageViewer(
+                      context,
+                      imageUrl: items.single.url,
+                      heroTag: tags.single,
+                      semanticLabel: items.single.semanticLabel,
+                      previewDecodeWidth: decodeWidth,
+                      aspectRatio: items.single.aspectRatio,
+                      onReply: onReply,
+                      onMore: onMore,
+                    ),
+                    child: SizedBox(
+                      width: extent,
+                      height: extent + Grid.xxs,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        alignment: alignment,
+                        children: [
+                          card(
+                            0,
+                            Matrix4.rotationZ(mirrored ? angle : -angle),
+                            1,
+                            offset: Offset(
+                              (mirrored ? -1 : 1) * (extent - cardWidth) / 2,
+                              Grid.quarter,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          // Keep the next hidden card underneath the third slot throughout
+          // the handoff. It emerges as that slot advances, without a mid-swipe swap.
+
+          final offsets = <int, double>{};
+          for (var n = 0; n <= 3; n++) {
+            final absolute = value.floor() + n;
+            final i = absolute % items.length;
+            final delta = absolute - value;
+            if (!offsets.containsKey(i) || delta.abs() < offsets[i]!.abs()) {
+              offsets[i] = delta;
+            }
+          }
+          final departing = value.floor() % items.length;
+          final arriving = (value.floor() + 1) % items.length;
+          final fraction = value - value.floor();
+          offsets[departing] = -fraction;
+          if (fraction > 0) offsets[arriving] = 1 - fraction;
+          // Use integer slots, not animated distances: equal-depth cards must
+          // not trade layers as floating-point values cross during a drag.
+          final order = offsets.keys.toList()
+            ..sort((a, b) {
+              final aSlot = (offsets[a]! + fraction).round();
+              final bSlot = (offsets[b]! + fraction).round();
+              final depth = bSlot.abs().compareTo(aSlot.abs());
+              return depth != 0 ? depth : bSlot.compareTo(aSlot);
+            });
+          final poses = {
+            for (final i in order)
+              i: _StackCardPose(
+                offsets[i]!,
+                items.length,
+                cardWidth,
+                mirrored,
+                fraction,
+                adjustments: _stackTuningEnabled ? tuning : null,
+              ),
+          };
+          // Keep the front pair ordered even arbitrarily close to an integer.
+          // A transition epsilon briefly put the old photo back on top during
+          // the spring's last frames, flashing it before the new index settled.
+          order.remove(departing);
+          order.remove(arriving);
+          if (fraction >= .5) {
+            order.insert(0, departing);
+            order.add(arriving);
+          } else {
+            order.addAll(
+              fraction < .5 ? [arriving, departing] : [departing, arriving],
+            );
+          }
           return Align(
             alignment: mirrored ? Alignment.centerRight : Alignment.centerLeft,
             child: Semantics(
@@ -425,7 +493,16 @@ class _MessageImageStack extends HookConsumerWidget {
                             ? Alignment.centerRight
                             : Alignment.centerLeft,
                         children: [
-                          for (final i in order) card(i),
+                          for (final i in order)
+                            card(
+                              i,
+                              poses[i]!.matrix,
+                              items.length <= 3
+                                  ? 1.0
+                                  : offsets[i]! < 0
+                                  ? (1 + offsets[i]!).clamp(0.0, 1.0)
+                                  : (3 - offsets[i]!).clamp(0.0, 1.0),
+                            ),
                           if (_stackTuningEnabled && showTuningControl)
                             Positioned(
                               left: 0,
@@ -567,36 +644,35 @@ class _StackCardPose {
 class _StackPhotoCard extends StatelessWidget {
   const _StackPhotoCard({
     super.key,
-    required this.pose,
-    required this.mirrored,
+    required this.transform,
+    required this.offset,
     required this.width,
     required this.height,
     required this.radius,
     required this.shadow,
+    required this.frameColor,
     required this.child,
   });
-  final _StackCardPose pose;
-  final bool mirrored;
+  final Matrix4 transform;
+  final Offset offset;
   final double shadow;
+  final Color frameColor;
   final double width, height;
   final BorderRadius radius;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Transform.translate(
-    offset: Offset(
-      mirrored ? -(Grid.xs + Grid.twelve) : Grid.xs + Grid.twelve,
-      -Grid.half,
-    ),
+    offset: offset,
     child: Transform(
       alignment: Alignment.center,
-      transform: pose.matrix,
+      transform: transform,
       child: SizedBox(
         width: width,
         height: height,
         child: DecoratedBox(
           decoration: ShapeDecoration(
-            color: context.colors.surface,
+            color: frameColor,
             shape: RoundedSuperellipseBorder(borderRadius: radius),
             shadows: shadow > 0
                 ? [

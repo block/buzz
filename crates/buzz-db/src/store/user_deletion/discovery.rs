@@ -1,4 +1,4 @@
-//! Read-only discovery of a public key's current community memberships.
+//! Shared read-only discovery of current community memberships.
 
 use super::{UserDeletionStore, MAX_COMMUNITIES};
 use crate::{DbError, Result};
@@ -21,50 +21,19 @@ fn invalid_pubkey() -> DbError {
     DbError::DeletionSafety("expected a 64-character hex public key or an npub".into())
 }
 
-// Identity resolution belongs to intake, never approval or workflow recovery.
-pub(super) fn normalize_target(input: &str) -> Result<String> {
-    if let Some(slug) = input.strip_prefix("demo:") {
-        if slug.is_empty()
-            || slug.len() > 64
-            || !slug.as_bytes()[0].is_ascii_alphanumeric()
-            || !slug
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        {
-            return Err(DbError::DeletionSafety("invalid demo target label".into()));
-        }
-        return Ok(input.to_owned());
-    }
-    normalize_user_deletion_pubkey(input)
-}
-
-fn demo_inventory() -> serde_json::Value {
-    serde_json::json!({
-        "communities": [
-            {
-                "community_id": "00000000-0000-0000-0000-00000000000b",
-                "label": "demo:community-b",
-                "relationship": "participant"
-            },
-            {
-                "community_id": "00000000-0000-0000-0000-00000000000c",
-                "label": "demo:community-c",
-                "relationship": "former_participant"
-            }
-        ]
-    })
-}
-
 #[derive(sqlx::FromRow)]
 struct Membership {
     community_id: Uuid,
     host: String,
-    role: Option<String>,
+    owned: bool,
+    via_agent: bool,
+    via_human: bool,
+    other_owners: i64,
+    other_members: i64,
 }
 
 impl UserDeletionStore {
-    /// Generate only community identities and relationships for demo or real input.
-    /// `demo` selects the existing fixture; other inputs accept hex or npub.
+    /// List current memberships and communities owned by the subject or a direct agent.
     pub async fn generate_inventory(&self, pubkey: &str) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION READ ONLY")
@@ -81,32 +50,38 @@ pub(super) async fn generate_inventory_on(
     conn: &mut sqlx::PgConnection,
     pubkey: &str,
 ) -> Result<Value> {
-    if pubkey == "demo" {
-        return Ok(demo_inventory());
-    }
-    let pubkey = normalize_target(pubkey)?;
-    if pubkey.starts_with("demo:") {
-        return Ok(demo_inventory());
-    }
+    let pubkey = normalize_user_deletion_pubkey(pubkey)?;
     sqlx::query("SET LOCAL statement_timeout = '30s'")
         .execute(&mut *conn)
         .await?;
     // Operator-global discovery: deliberately do not apply the product's
     // active-community filters. One statement gives one membership snapshot.
-    let rows = sqlx::query_as::<_, Membership>(
-        "WITH current_channels AS ( \
-                 SELECT DISTINCT community_id FROM channel_members \
-                 WHERE pubkey = decode($1, 'hex') AND removed_at IS NULL \
-             ), matched_communities AS ( \
-                 SELECT community_id FROM relay_members WHERE pubkey = $1 \
-                 UNION SELECT community_id FROM current_channels \
-             ) \
-             SELECT c.id AS community_id, c.host, m.role \
-             FROM matched_communities matched \
-             JOIN communities c ON c.id = matched.community_id \
-             LEFT JOIN relay_members m ON m.community_id = c.id AND m.pubkey = $1 \
-             ORDER BY c.id LIMIT $2",
-    )
+    let rows = sqlx::query_as::<_, Membership>(concat!(
+        "WITH owners AS (",
+        include_str!("community_owners.sql"),
+        "),
+             matches AS (
+                 SELECT community_id FROM owners
+                 UNION SELECT community_id FROM relay_members WHERE pubkey = $1
+                 UNION SELECT community_id FROM channel_members WHERE pubkey = decode($1, 'hex') AND removed_at IS NULL
+             )
+             SELECT c.id AS community_id, c.host,
+                    COALESCE(o.other_owners = 0, false) AS owned,
+                    COALESCE(o.via_agent, false) AS via_agent,
+                    COALESCE(o.via_human, false) AS via_human,
+                    COALESCE(o.other_owners, 0) AS other_owners,
+                    CASE WHEN o.community_id IS NULL THEN 0 ELSE (
+                        SELECT count(*) FROM (
+                            SELECT pubkey FROM relay_members WHERE community_id=c.id
+                            UNION SELECT encode(pubkey,'hex') FROM channel_members
+                                  WHERE community_id=c.id AND removed_at IS NULL
+                        ) AS members WHERE members.pubkey <> $1 AND NOT EXISTS (
+                            SELECT 1 FROM users a WHERE a.community_id=c.id
+                            AND a.agent_owner_pubkey=decode($1,'hex') AND encode(a.pubkey,'hex')=members.pubkey)
+                    ) END AS other_members
+             FROM matches m JOIN communities c ON c.id = m.community_id
+             LEFT JOIN owners o ON o.community_id = c.id ORDER BY c.id LIMIT $2"
+    ))
     .bind(&pubkey)
     .bind((MAX_COMMUNITIES + 1) as i64)
     .fetch_all(&mut *conn)
@@ -119,24 +94,25 @@ pub(super) async fn generate_inventory_on(
     let communities = rows
         .into_iter()
         .map(|row| {
-            let relationship = match row.role.as_deref() {
-                Some("owner") => "owner",
-                Some("admin" | "member") | None => "participant",
-                _ => {
-                    return Err(DbError::DeletionSafety(
-                        "unsupported membership role".into(),
-                    ))
-                }
-            };
-            Ok(json!({
+            let mut entry = json!({
                 "community_id": row.community_id,
                 "label": row.host,
-                "relationship": relationship,
-            }))
+                "relationship": if row.owned { "owner" } else { "participant" },
+            });
+            if row.via_agent || row.via_human {
+                entry["owned_by_human"] = row.via_human.into();
+                entry["other_owner_count"] = row.other_owners.into();
+                entry["other_member_count"] = row.other_members.into();
+            }
+            if row.via_agent {
+                entry["owned_by_agent"] = true.into();
+            }
+            entry
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     Ok(json!({
         "communities": communities,
+        "workflow_version": 2,
     }))
 }
 

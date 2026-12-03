@@ -295,6 +295,36 @@ void main() {
     }
 
     testWidgets(
+      'a loaded avatar keeps its picture while a new size or picture loads',
+      (tester) async {
+        await mount(tester);
+        bool showsPicture() =>
+            find.text('M').evaluate().isEmpty &&
+            tester.widget<RawImage>(find.byType(RawImage)).image != null;
+        Widget avatar(String url, double radius) => AvatarImage(
+          imageUrl: url,
+          radius: radius,
+          fallback: const Text('M'),
+        );
+        // Off-relay pictures, so no thumbnail fallback swaps the image.
+        const first = 'https://elsewhere.example/first.png';
+        await show(tester, avatar(first, 20));
+        expect(showsPicture(), isTrue);
+
+        // Later loads hang, so the next size and the next picture stay
+        // pending while the old picture is checked.
+        final pending = Completer<http.Response>();
+        respond = (_) => pending.future;
+        await show(tester, avatar(first, 32));
+        expect(showsPicture(), isTrue, reason: 'new size');
+        await show(tester, avatar('https://elsewhere.example/next.png', 32));
+        expect(showsPicture(), isTrue, reason: 'new picture');
+        pending.complete(http.Response('', 404));
+        await show(tester, const SizedBox());
+      },
+    );
+
+    testWidgets(
       'an avatar that left before its thumbnail 404 later shows its fallback',
       (tester) async {
         final original = '$relay/media/${'12' * 32}.png';

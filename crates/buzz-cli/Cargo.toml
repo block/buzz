@@ -44,7 +44,7 @@ httpdate = { workspace = true }
 
 # Typed event builders for all write operations
 buzz-sdk = { workspace = true }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 
 # Base64 encoding — NIP-98 event serialization for Authorization header
 base64 = "0.22"
