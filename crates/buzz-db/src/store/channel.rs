@@ -3853,7 +3853,7 @@ mod postgres_tests {
             .expect("sign kind:0");
         assert!(
             Db::from_pool(pool.clone())
-                .replace_addressable_event(Scope::Home(community), &profile)
+                .replace_addressable_event(crate::Scope::Home(community), &profile)
                 .await
                 .expect("store kind:0")
                 .1

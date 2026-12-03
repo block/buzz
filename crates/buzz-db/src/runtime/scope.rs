@@ -119,15 +119,6 @@ impl Scope {
         }
     }
 
-    /// The community of a [`Scope::Community`]: a call that reads or writes
-    /// rows in any channel of the community.
-    pub(crate) fn whole_community_key(&self) -> Result<CommunityId> {
-        match self {
-            Self::Community(community) => Ok(*community),
-            _ => Err(self.wrong("a whole-community")),
-        }
-    }
-
     /// The community and channel list of a [`Scope::Channels`].
     pub(crate) fn channels_key(&self) -> Result<(CommunityId, &[Uuid])> {
         match self {
@@ -266,7 +257,6 @@ mod tests {
         assert_eq!(user.user_key().unwrap(), (community, pubkey));
         assert_eq!(home.home_key().unwrap(), community);
         assert_eq!(list.channels_key().unwrap(), (community, &[channel][..]));
-        assert_eq!(whole.whole_community_key().unwrap(), community);
         assert!(Scope::Fleet.fleet_key().is_ok());
         for scope in [&ch, &user, &home, &list, &whole] {
             assert_eq!(scope.community_key().unwrap(), community);
@@ -278,7 +268,6 @@ mod tests {
         wrong(ch.user_key().map(drop));
         wrong(ch.home_key().map(drop));
         wrong(whole.home_key().map(drop));
-        wrong(home.whole_community_key().map(drop));
         wrong(whole.channel_or_home_key().map(drop));
         wrong(ch.channels_key().map(drop));
         wrong(home.fleet_key());
