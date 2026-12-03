@@ -3151,16 +3151,15 @@ impl Db {
             // takes them: target and thread rows, the pin list, then the
             // channel's TTL lock and the row the commit-time refresh updates,
             // and the membership list last, as roster writers and settings
-            // edits do. The row lock matches the refresh's own predicate, so a
-            // permanent channel's row is never locked, as before; commit then
-            // updates a row already held.
+            // edits do. Lock archived expiring rows too, since an unarchive
+            // can make the row eligible for refresh before commit. Permanent
+            // channels never need a row lock while the shared TTL lock is held.
             if let Some(channel_id) = channel_id {
                 crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
                     .await?;
                 sqlx::query(
                     "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
-                     AND ttl_seconds IS NOT NULL AND archived_at IS NULL \
-                     AND deleted_at IS NULL FOR NO KEY UPDATE",
+                     AND ttl_seconds IS NOT NULL AND deleted_at IS NULL FOR NO KEY UPDATE",
                 )
                 .bind(community_id.as_uuid())
                 .bind(channel_id)
