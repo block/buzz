@@ -14,6 +14,7 @@ mod help_tree;
 mod links;
 mod validate;
 
+use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use client::BuzzClient;
 use error::CliError;
@@ -49,6 +50,11 @@ where
     let cli = match parse_args(args) {
         Ok(cli) => cli,
         Err(e) => {
+            // A bare `buzz` or `buzz <group>`: show its help as text, still exit 1
+            if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                let _ = e.print();
+                return 1;
+            }
             if e.use_stderr() {
                 error::print_error(&CliError::Usage(e.to_string()));
                 return 1;
