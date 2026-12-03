@@ -489,11 +489,14 @@ async fn upload_blob_result(
     let strictness = auth.strictness;
     let attribution = upload_attribution(&state, &auth, &headers).await;
 
-    let serving_write =
-        buzz_deletion::acquire_serving_write(&state.db, auth.tenant.community(), "media_upload")
-            .await
-            .map_err(serving_write_error)
-            .map_err(|e| media_denial(e, strictness))?;
+    let serving_write = buzz_deletion::acquire_media_upload(
+        &state.db,
+        auth.tenant.community(),
+        &auth.auth_event.pubkey,
+    )
+    .await
+    .map_err(serving_write_error)
+    .map_err(|e| media_denial(e, strictness))?;
 
     if auth.route_mode == UploadRouteMode::LegacyMedia {
         metrics::counter!("buzz_media_legacy_upload_route_total").increment(1);
@@ -1776,7 +1779,7 @@ mod tests {
             serving_write_error(fenced),
             MediaError::CommunityWriteFenced
         ));
-        let backend = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let backend = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(matches!(
             serving_write_error(backend),
             MediaError::ServiceUnavailable
@@ -2224,9 +2227,10 @@ mod tests {
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -2309,9 +2313,10 @@ mod tests {
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4636,9 +4641,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),

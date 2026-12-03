@@ -157,14 +157,6 @@ impl Write for BatchOutput<'_> {
 }
 
 impl super::worker::HandlerOptions<'_> {
-    pub(super) fn mode(&self) -> ExecutionMode {
-        if self.delete {
-            ExecutionMode::Delete
-        } else {
-            ExecutionMode::ReadOnly
-        }
-    }
-
     pub(super) fn ids<'a>(&'a self, stage: &'a EntityStage) -> Option<RowIds<'a>> {
         self.report
             .as_ref()

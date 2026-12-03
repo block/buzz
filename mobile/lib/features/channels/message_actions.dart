@@ -741,7 +741,7 @@ class _MessageQuickActionsRow extends ConsumerWidget {
       if (!ownMessage &&
           ref.watch(readStateProvider.select((state) => state.isReady)))
         _MarkReadUnreadTile(message: message, channelId: channelId),
-      if (!ownMessage && messages != null && startsThreads)
+      if (messages != null && startsThreads)
         _MessageQuickActionTile(
           icon: BuzzIcons.messageSquareReply,
           label: 'Reply',

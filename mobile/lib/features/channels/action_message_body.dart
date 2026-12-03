@@ -123,11 +123,3 @@ class ActionMessageBody extends StatelessWidget {
     );
   }
 }
-
-/// Add a literal profile label to the displayed Markdown, never the saved body.
-String actionMessageMarkdown(String displayName, String action) {
-  final name = displayName
-      .replaceAll(RegExp(r'[\r\n]+'), ' ')
-      .replaceAllMapped(RegExp(r'[!-/:-@\[-`{-~]'), (m) => '\\${m[0]}');
-  return '$name $action';
-}

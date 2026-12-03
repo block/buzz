@@ -1,103 +1,82 @@
 # Narrated message actions
 
-Typing `/me passes out` sends a normal chat message whose signed content is
-exactly `/me passes out`. Supporting clients display a compact action row with
-the sender's avatar and an italicized sentence, such as *Alex passes out*.
-The sender's name comes from the event author's identity in the current
-community, never from a name embedded in the message.
+`/me passes out` authors an ordinary kind:9 message with readable content
+`Alex passes out` and exactly one signed `["treatment", "action"]` tag.
+The relay, database, search, unread counts, moderation and notifications keep
+handling ordinary messages. No new kind, capability negotiation, migration,
+backfill, cache reset or event rewrite is required.
 
-## Recognition
+## Authoring and reading
 
-Only the exact lowercase prefix `/me ` at the start of a message, followed by a
-non-whitespace body, is an action. Trim surrounding whitespace from the displayed
-action body without changing the saved content. `/me`, `/me   `, `/meeting`,
-`/ME waves`, a quoted command, a code block, and `\/me waves` remain ordinary
-messages. Actions may span multiple lines.
+Only a newly composed, leading lowercase `/me ` followed by non-whitespace
+text expands. `/me`, `/meeting`, `/ME waves`, code, quoted commands and escaped
+commands remain literal. Preserve explicit mentions, reference-only mentions,
+attachments, chips and reply targets; never resolve delivery recipients from
+the inserted author's name. Capture the display name at send time, flatten its
+newlines and escape Markdown punctuation so it reads literally.
 
-This is a presentation convention for existing messages, not a new event type.
-Keep the existing message kind, channel and thread tags, mentions, attachments,
-and delivery flow. There is deliberately no new kind: older clients retain a
-readable `/me …` fallback, and search, unread counts, notifications, moderation,
-edits, deletion, reactions, and replies retain normal message behavior.
+The tag is an advisory presentation hint, never identity or authorization.
+Supporting readers require one exact two-field tag with value `action`.
+Missing, duplicate, malformed and unknown treatments display ordinary text.
+**Never recognize actions by parsing received text**, including historical
+`/me` messages. Never remove a name from the authored body or prepend a current
+profile name. A rename does not rewrite authored prose. Someone can write
+another person's name in prose just as in any ordinary message: the avatar,
+profile control, signed author and all permissions still identify the signer.
+Keep verified agent ownership and execution metadata available.
 
-## Presentation
+Text edits retain the original event's treatment. An old editor may omit it;
+readers still use the original tag. An edit's tag cannot turn an ordinary
+message into an action or remove narration. The edit UI edits the complete
+fallback sentence. Deletion, reactions and replies use the original message
+ID as usual. A sent-to-channel copy carries the original treatment. A forward
+is a quotation with its normal attribution, not a newly authored action.
 
-Actions are authored messages, visually distinct from both speech bubbles and
-relay-generated system notices. Show the author's avatar and name on every
-action, including consecutive actions, the viewer's own messages, and DMs.
-Use a small avatar and normal-size italic action text with readable contrast;
-put clock time above the narration. Align the small avatar's leading edge with
-ordinary message avatars and center it vertically on the narration's first line.
-Keep the text to its right, with wrapped lines, reactions, and reply controls
-aligned under the narration. Keep edit
-markers available. Profile labels render literally.
-Consecutive actions within the same minute share one visible timestamp, while
-each action retains its own avatar, name, and accessible time.
-Keep links, mentions, emoji, and attachments usable inside the action body.
+## Presentation and packaging
 
-Do not group an action with neighboring speech bubbles. Keep the usual message
-menu, reply, reaction, copy, edit, and delete affordances. Editing into or out of
-the `/me ` prefix changes presentation based on the latest effective content;
-the edit composer and copied message retain the original authored prefix.
+Use a small avatar flush with ordinary avatars, with time above. Italic text
+sits to its right and centers its first line on the avatar; wrapped text,
+reactions and reply controls align under the narration. Every action keeps an
+avatar, including the viewer's messages. Consecutive actions in the same minute
+share one visible timestamp and retain individually accessible times. Keep
+normal profile, copy, reply, reaction, edit and delete controls, links, emoji,
+mentions and attachments. This records narration, not presence or profile status.
 
-This does not change presence or profile status. It records something someone
-narrated at a particular moment in a conversation.
+Desktop/web supplies generic synchronous slash-command expansion and an optional
+compact presentation for message renderer contributions. An unbundled example
+plugin implements `/me` and matches the action treatment; it is not enabled by
+default. Plugin removal or failure restores ordinary readable messages and the
+host's author byline. The host retains delivery, identity and controls.
+The native mobile prototype implements the same wire contract directly because
+it has no conversation plugin runtime. Default mobile rollout remains a product
+review decision; it does not require a plugin runtime or a relay feature.
 
-## Integration decision
+## Compatibility and persistence
 
-This is a proposed cross-client presentation contract. Compatibility with
-existing events does not by itself establish that the feature belongs in core.
-Resolve the packaging through UX contribution review before release.
-
-The desktop/web project prefers plugins. Its current `registerMessage` contract
-replaces the message body, while the host owns the avatar, byline, grouping,
-selection, and message controls. A body plugin can offer italic narration in the
-ordinary row today. The full presentation above also changes those host-owned
-parts. A plugin can own a whole conversation page, but would then take on that
-page's conversation experience. It must not reach into host DOM or override
-private host CSS to simulate a row extension.
-
-| Approach | Tradeoff to review |
+| Path | Result |
 | --- | --- |
-| Existing body plugin | Small, optional experiment with ordinary host avatar and byline placement; does not implement the full proposed row. |
-| Plugin plus a generic host presentation extension | Can retain host-owned identity, selection, and controls while making interpretation optional; needs an agreed extension contract and fallback on hosts that lack it. |
-| Built-in client presentation | Consistent behavior without plugin installation, but changes default conversation UI and historical presentation for everyone who upgrades. Requires a product decision. |
+| New writer → old reader or plugin disabled | Readable “Alex passes out”; unfamiliar tag ignored. |
+| Old writer → new reader | Ordinary text, including literal `/me waves`. |
+| Cached history after upgrade | Existing signed events are unchanged; untagged messages keep their appearance. |
+| Text edit from either client version | New reader keeps original treatment; old reader displays the complete edited body. |
+| Rename or different profile label | Authored name remains unchanged; profile controls resolve the real author. |
+| Unknown or malformed treatment | Ordinary message; no effect on routing, permissions or delivery. |
+| Rollback or uninstall | Ordinary fallback text; no reverse migration. |
+| Unsigned draft restored on an older client | Draft text remains usable. A draft not yet expanded may send as literal `/me …`. |
+| Signed offline send or retry | Preserve the exact signed event, tag, ID and signature. Do not expand again or create a second event. |
+| Desktop saved follow-up opened on an old build | Additive optional treatment field; existing natural body and other fields remain readable. An old writer may omit formatting when it publishes. |
+| Held desktop send | Gate receives expanded text and treatment together; `conversation.publish` preserves both. |
+| Search, notification, export, CLI | Complete ordinary body; no action decoder needed. |
 
-The Flutter client currently has no equivalent conversation plugin runtime.
-That difference calls for an explicit mobile rollout decision; it does not
-justify bypassing the desktop project's plugin policy. None of these approaches
-requires a relay change for the prefix convention described here.
+No persistent store version changes. Desktop's queued payload adds only an
+optional string field; an older reader may ignore it without losing text,
+recipients or attachments. New clients must accept older payloads without that
+field. Signed outbox records already retain arbitrary tags. Mobile retains its
+existing draft, queue and signed-event journal formats; retries publish the
+journaled signature, even if the display name changes while offline.
 
-## Compatibility and migration
-
-The proposed convention is deliberately read-time and reversible. It requires
-no relay upgrade, database migration, event rewrite, cache reset, or backfill.
-Never change a stored event's content, tags, ID, or signature to format an action.
-The trimmed body is a display value only; editing and message-copy controls use
-the authored content, including `/me `.
-
-| Situation | Result under this convention |
-| --- | --- |
-| Supporting writer, older reader | The existing message kind contains literal `/me waves`; readers that already support that kind can display it as ordinary text. |
-| Older writer, supporting reader | A literal `/me waves` is displayed as narration, even without an action-specific tag. |
-| Upgrade with existing history or cached messages | Historical messages beginning with `/me ` also become narration. Their signed bytes stay unchanged. |
-| Downgrade or remove the presentation | The same events return to literal `/me …` messages. No reverse migration is required. |
-| Edit from an older or newer client | Latest authorized effective content determines presentation. Adding the prefix creates narration; removing it restores speech. Event identity, thread targets, and original send time stay the same. |
-| Offline draft, pending send, or retry | Preserve the original text and existing delivery record. Formatting must not sign, republish, or create a second event. Existing delivery guarantees and limitations still apply. |
-| Search, notification, CLI, or export without narration support | Ordinary message content remains available, including the prefix. These surfaces do not automatically gain narrated formatting. |
-
-The historical interpretation is a product choice, not a data migration. It also
-means the reader cannot distinguish an intentional action from someone who
-previously typed the same text literally. Code, quoted commands, and escaped
-commands remain ordinary text under the recognition rules above. If preserving
-all historical presentation is required, this convention must change before
-release; a signed opt-in marker would need a separate send/edit contract and
-mixed-version tests. Do not use a client-specific cutoff date.
-
-Roll out readers independently; senders require no capability negotiation.
-The compatibility claim is limited to clients that already understand the
-underlying message and edit kinds, not every historical Buzz release. Before
-shipping, exercise an older supported client with a newly authored action and
-an edit in each direction, alongside the current clients. Signing/folding tests
-cover ordinary Nostr decoding and historical edit behavior; they do not replace
-running an older client.
+Before release, verify Stable → Beta and Beta → Stable using the supported
+Stable release, including ordinary writes, saved follow-ups, restart and
+signed outbox retries. Signed-event tests, deterministic queue tests and local
+sample previews supplement that check; they do not establish that a released
+older app was run. Record the actual versions and evidence in the PR.

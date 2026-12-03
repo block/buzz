@@ -1,51 +1,13 @@
-# Run and verify a read-only user deletion
+# Verify a user-deletion preview against source records
 
-**Never stop or restart a relay for user deletion, including rehearsals and production.**
+Start with the [operator runbook](operator-user-deletion.md) to submit, run and inspect the preview. Use these checks at step 3 with the same private output directory.
 
-Use this procedure to preview one user's deletion across their communities. It saves the request, approval, and stage history in PostgreSQL. User data and storage versions stay in place. For an owned community the preview records `would_submit` and its community ID. It creates zero child deletion requests.
+If the preview paused at `wait_for_draining` with exit code 3, wait for the blocking upload ticket to clear. Resume with the **preview ID** and the same row report, then inspect that preview again before verifying the rows.
 
-## 1. Select the target and review the inventory
-
-Use Bash with `buzz-admin` and `jq` on your path. Load the operator environment for the intended database and media store, including `DATABASE_URL`, `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET`, and the usual storage credentials. Set `USER_PUBKEY` to the user's public key, and `REQUESTED_BY` and `APPROVED_BY` to the respective operator identities. Run the blocks in the same shell. The output includes sensitive identifiers.
+For a completed single-invocation preview, check every line against the saved stage history and print counts grouped by stage, community, and proposed action. For a resumed preview, pass the row files in invocation order in place of `"$OUT/preview.ndjson"`. Files from failed attempts can contain repeated proposals.
 
 ```bash
-set -euo pipefail
-umask 077
-OUT=$(mktemp -d "${TMPDIR:-/tmp}/user-deletion.XXXXXXXX")
-echo "Preview files: $OUT"
-user_deletion() { buzz-admin user-deletions "$@"; }
-
-user_deletion inventory --pubkey "$USER_PUBKEY" \
-  > "$OUT/inventory.json"
-user_deletion submit --read-only --pubkey "$USER_PUBKEY" \
-  --requested-by "$REQUESTED_BY" > "$OUT/request.json"
-REQUEST_ID=$(jq -er '.id' "$OUT/request.json")
-user_deletion inspect "$REQUEST_ID" > "$OUT/before.json"
-jq '{id, target, status, inventory_digest, communities: .inventory_manifest.communities}' "$OUT/before.json"
-```
-
-Review the target, communities, and ownership labels in the **saved** inventory before approving. A fresh request has status `inventoried`. Identical submissions can return an existing request. For a completed request, inspect its saved results. To repeat a test from the beginning, use the disposable fixture procedure below.
-
-## 2. Approve and run the full preview
-
-```bash
-DIGEST=$(jq -er 'select(.status == "inventoried") | .inventory_digest' "$OUT/before.json")
-user_deletion approve "$REQUEST_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
-user_deletion run "$REQUEST_ID" --read-only --write-row-ids "$OUT/rows.ndjson" \
-  > "$OUT/run.json"
-user_deletion inspect "$REQUEST_ID" > "$OUT/inspect.json"
-jq '{id, status, execution, stages: [.stage_history[] | {stage, target_community_id, status}]}' "$OUT/inspect.json"
-```
-
-The report starts each invocation with an `attempt` record. Each selected row has its stage name and ID. A stage with zero selected rows still appears in `inspect`. To resume or use `--next-step`, pass the same path. Each invocation runs up to 100 handlers.
-
-
-## 3. Verify the output
-
-For a completed single-invocation preview, check every line against the saved stage history and print counts grouped by stage, community, and proposed action. For a resumed preview, pass the row files in invocation order in place of `"$OUT/rows.ndjson"`. Files from failed attempts can contain repeated proposals.
-
-```bash
-jq -en --slurpfile inspection "$OUT/inspect.json" '
+jq -en --slurpfile inspection "$OUT/preview.json" '
   $inspection[0] as $i |
   ($i.stage_history | INDEX(.id)) as $stages |
   $i.status == "completed" and all($i.stage_history[]; .status == "completed") and
@@ -55,10 +17,10 @@ jq -en --slurpfile inspection "$OUT/inspect.json" '
     (if $r.stage == "delete_owned_community" then
        $r.action == "would_submit" and $r.community_id == $s.metadata_json.result.community_id
        and ($r | has("child_request_id") | not)
-     else true end))' "$OUT/rows.ndjson"
+     else true end))' "$OUT/preview.ndjson"
 
-jq -r 'select(.record != "attempt") | [.stage, (.community // "global"), .action] | @tsv' "$OUT/rows.ndjson" | sort | uniq -c
-jq '.stage_history[] | {stage, target_community_id, result: .metadata_json.result}' "$OUT/inspect.json"
+jq -r 'select(.record != "attempt") | [.stage, (.community // "global"), .action] | @tsv' "$OUT/preview.ndjson" | sort | uniq -c
+jq '.stage_history[] | {stage, target_community_id, result: .metadata_json.result}' "$OUT/preview.json"
 ```
 
 Reconcile the counts with each handler's result. Content and account report selected items. A profile archive snapshot replacement occupies one line and counts as two writes. For media, count file decisions separately from version entries. Check selected hashes, object keys, and version IDs against the versioned bucket. In a seeded test, compare the selected keys and actions with the fixture expectations to catch missing or extra records.
@@ -67,30 +29,58 @@ If you have a verified reference file from the same fixture and bucket, set `EXP
 
 ```bash
 jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$EXPECTED_ROWS" | LC_ALL=C sort > "$OUT/expected.sorted"
-jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$OUT/rows.ndjson" | LC_ALL=C sort > "$OUT/actual.sorted"
+jq -cS 'select(.record != "attempt") | del(.request_id, .stage_id)' "$OUT/preview.ndjson" | LC_ALL=C sort > "$OUT/actual.sorted"
 diff -u "$OUT/expected.sorted" "$OUT/actual.sorted"
 ```
 
-For example, to spot-check a content event with `psql`, use the full key and community from the file. For a fixture containing a selected event, this should return `1`.
+## Check ownership and expected survivors
+
+Choose examples from the requester’s case or another independent source before looking them up in the completed report. In a community expected to survive, pick an ordinary message by the target user or their directly owned agent and an unrelated message by another user. For each, set `COMMUNITY_ID` and `EVENT_ID` (hex) from that source. Run the SQL in the deployment’s authorized read-only database session. The examples use [psql](https://www.postgresql.org/docs/current/app-psql.html) with the read-only connection in `READONLY_DATABASE_URL`.
 
 ```bash
-event=$(jq -cn 'first(inputs | select(.stage == "purge_content" and .table == "events"))' "$OUT/rows.ndjson")
-if [[ -n "$event" ]]; then
-  psql "$DATABASE_URL" -XAt -v ON_ERROR_STOP=1 \
-    -v community="$(jq -r '.community' <<< "$event")" \
-    -v event_id="$(jq -r '.key.id' <<< "$event")" \
-    -v created_at="$(jq -r '.key.created_at' <<< "$event")" <<'SQL'
-SELECT count(*) FROM events
-WHERE community_id = :'community'::uuid AND id = decode(:'event_id', 'hex')
-  AND created_at = :'created_at'::timestamptz;
+psql "$READONLY_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v community="$COMMUNITY_ID" -v event_id="$EVENT_ID" <<'SQL'
+SELECT e.created_at, e.kind, encode(e.pubkey, 'hex') AS author_hex,
+       encode(u.agent_owner_pubkey, 'hex') AS owner_in_community_hex
+FROM events AS e
+LEFT JOIN users AS u ON u.community_id = e.community_id AND u.pubkey = e.pubkey
+WHERE e.community_id = :'community'::uuid AND e.id = decode(:'event_id', 'hex');
 SQL
-fi
+
+jq -c --arg community "$COMMUNITY_ID" --arg id "$EVENT_ID" '
+  select(.stage == "purge_content" and .community == $community and
+         .table == "events" and .key.id == $id) | {action, key}' "$OUT/preview.ndjson"
 ```
 
-To spot-check a storage version, configure the AWS CLI for the same bucket, credentials, and region as the preview. This lookup covers both object versions and delete markers. A match prints `true`.
+Confirm both messages exist and their authors match the expected keys. For an agent, compare the owner in that community with the target’s verified hex key. The target message should have a `would_delete` or `would_scrub` entry with the same timestamp as the database row. The [content rules](operator-user-deletion-executor.md#content-batches) explain when an event becomes a tombstone to preserve replies or reactions. The unrelated message should return a database row and no matching report entry. Investigate a missing target or an unexpected selection.
+
+For a shared upload, set `FILE_HASH` to a SHA-256 known to have been uploaded by both the target and someone outside the deletion scope. Query claims across communities and compare them with the file-level decision.
 
 ```bash
-version=$(jq -cn 'first(inputs | select(.stage == "purge_media" and .version != null) | .version)' "$OUT/rows.ndjson")
+psql "$READONLY_DATABASE_URL" -X -v ON_ERROR_STOP=1 -v hash="$FILE_HASH" <<'SQL'
+WITH claims AS (
+    SELECT community_id, pubkey, 'uploader row' AS source
+    FROM media_uploaders WHERE sha256 = :'hash'
+    UNION
+    SELECT community_id, actor_pubkey, 'upload audit' AS source
+    FROM audit_log WHERE action = 'media_uploaded' AND object_id = :'hash'
+)
+SELECT c.source, c.community_id, encode(c.pubkey, 'hex') AS uploader_hex,
+       encode(u.agent_owner_pubkey, 'hex') AS owner_in_community_hex
+FROM claims AS c
+LEFT JOIN users AS u ON u.community_id = c.community_id AND u.pubkey = c.pubkey;
+SQL
+
+jq -c --arg hash "$FILE_HASH" '
+  select(.stage == "purge_media" and .file_hash == $hash and .version == null) |
+  {file_hash, action, uploader_action}' "$OUT/preview.ndjson"
+```
+
+An independently confirmed outside uploader protects the shared file. Expect `keep` for the file and `remove_target_claims` for the target’s uploader rows. If the SQL does not explain the decision, check the storage upload claims described in the [media discovery rules](operator-user-deletion-executor.md#media-discovery-and-remaining-limits). Record unresolved ownership or a missing example in the case.
+
+To verify one of that file’s versions, use the deployment’s read-only storage role and the preview’s bucket, endpoint and region. The [AWS CLI version lookup](https://docs.aws.amazon.com/cli/latest/reference/s3api/list-object-versions.html) covers object versions and delete markers. A match prints `true`. If the report has no version for this hash, record that the version check was unavailable.
+
+```bash
+version=$(jq -cn --arg hash "$FILE_HASH" 'first(inputs | select(.stage == "purge_media" and .file_hash == $hash and .version != null) | .version)' "$OUT/preview.ndjson")
 if [[ -n "$version" ]]; then
   aws --endpoint-url "$BUZZ_S3_ENDPOINT" s3api list-object-versions \
     --bucket "$BUZZ_S3_BUCKET" --prefix "$(jq -r '.key' <<< "$version")" --output json |
@@ -117,7 +107,7 @@ pg_restore --exit-on-error --no-owner --no-acl --dbname="$PREVIEW_DB" "$dump_dir
 export DATABASE_URL="postgresql:///$PREVIEW_DB"
 ```
 
-Run steps 1–3 against the copy. In an isolated fixture you can also verify that the preview left the child request table empty, even when the user owns communities.
+Run steps 1–3 of the [operator runbook](operator-user-deletion.md) against the copy. In an isolated fixture you can also verify that the preview left the child request table empty, even when the user owns communities.
 
 ```bash
 psql "$DATABASE_URL" -XAt -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM community_deletion_requests'

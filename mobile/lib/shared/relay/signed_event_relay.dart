@@ -76,6 +76,25 @@ class SignedEventRelay {
   }
 }
 
+extension PublishExistingEvent on SignedEventRelay {
+  Future<bool> containsEvent(NostrEvent event) async {
+    final result = await _session.queryRelay([
+      NostrFilter(kinds: [event.kind], ids: [event.id]),
+    ]);
+    return result.any((candidate) => candidate.id == event.id);
+  }
+
+  Future<NostrEvent> publishExisting(
+    NostrEvent event, {
+    Future<bool> Function()? mayPublish,
+  }) {
+    if (event.pubkey != pubkey) {
+      throw StateError('Queued message belongs to another author.');
+    }
+    return _session.publish(event, mayPublish: mayPublish);
+  }
+}
+
 /// The EVENT went out on the socket but the relay's OK never came back, so the
 /// relay may or may not have stored it.
 class SignedEventUnacknowledged implements Exception {
@@ -106,6 +125,8 @@ Future<NostrEvent> submitSignedEventOnce({
   int? createdAt,
   Duration timeout = const Duration(seconds: 12),
   DateTime? deadline,
+  bool Function()? mayPublish,
+  RelaySocketFactory socketFactory = RelaySocket.new,
   Map<String, String> headers = const {},
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
 }) async {
@@ -137,7 +158,7 @@ Future<NostrEvent> submitSignedEventOnce({
   }
 
   late final RelaySocket socket;
-  socket = RelaySocket(
+  socket = socketFactory(
     wsUrl: wsUrl,
     nsec: nsec,
     onMessage: (message) {
@@ -174,6 +195,10 @@ Future<NostrEvent> submitSignedEventOnce({
     },
     onConnected: () {
       if (expired || result.isCompleted) return;
+      if (mayPublish?.call() == false) {
+        fail(StateError('Workspace change expired.'));
+        return;
+      }
       sent = true;
       socket.send(['EVENT', event.toJson()]);
     },

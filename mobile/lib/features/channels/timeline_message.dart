@@ -223,7 +223,7 @@ class TimelineMessage {
   }) : createdAtMs = createdAtMs ?? createdAt * 1000;
 
   /// Narration from the latest effective content, never a system notice.
-  String? get action => isSystem ? null : messageAction(content);
+  String? get action => isSystem ? null : messageAction(content, tags);
 
   /// Attachment messages stay visually distinct from surrounding messages,
   /// even when several are sent by the same author in quick succession.
@@ -514,7 +514,16 @@ List<TimelineMessage> formatTimeline(
         event.kind == EventKind.streamMessageV2 ||
         event.kind == EventKind.streamMessageDiff) {
       final edit = edits[event.id.toLowerCase()];
-      final effectiveTags = edit?.tags ?? event.tags;
+      // Presentation belongs to the original message. Old text editors omit
+      // unfamiliar metadata, and an edit must not turn historical prose into
+      // an action. Other editable tags retain their normal edit semantics.
+      final effectiveTags = [
+        for (final tag in edit?.tags ?? event.tags)
+          if (tag.isEmpty || tag[0] != messageTreatmentTag) tag,
+        if (event.kind == EventKind.streamMessage)
+          for (final tag in event.tags)
+            if (tag.isNotEmpty && tag[0] == messageTreatmentTag) tag,
+      ];
       // Include both notify (`p`) and reference-only (`mention`) tags —
       // mirrors desktop's resolveMentionNames, so names in messages sent
       // "without inviting" still render as mentions.

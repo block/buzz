@@ -371,12 +371,7 @@ class _ThreadMessage extends HookConsumerWidget {
                                           ),
                                         ),
                                         child: MessageContent(
-                                          content: action == null
-                                              ? message.content
-                                              : actionMessageMarkdown(
-                                                  displayName,
-                                                  action,
-                                                ),
+                                          content: message.content,
                                           edited: message.edited,
                                           bubble: action == null,
                                           additionalTextWidth:

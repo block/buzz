@@ -3,6 +3,7 @@ import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/frosted_scaffold.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
 import 'package:flutter/material.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Border? _appBarBorder(WidgetTester tester) {
@@ -13,6 +14,50 @@ Border? _appBarBorder(WidgetTester tester) {
 }
 
 void main() {
+  testWidgets('header uses the keyboard and available height of its own page', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 224);
+    addTearDown(tester.view.reset);
+    Future<void> page(Size size, double keyboard, {bool mayHide = true}) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: size,
+                viewInsets: EdgeInsets.only(bottom: keyboard),
+              ),
+              child: FrostedScaffold(
+                yieldHeaderToLandscapeKeyboard: mayHide,
+                appBar: const FrostedAppBar(
+                  title: Text('Header'),
+                  useNativeNavigation: false,
+                ),
+                body: const SizedBox(),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const phone = Size(844, 390);
+    final header = find.byType(FrostedAppBar);
+    await page(phone, 0); // A covering route owns the window keyboard.
+    expect(header, findsOneWidget);
+    final originalHeader = tester.element(header);
+    await page(phone, 224);
+    expect(header, findsNothing);
+    await page(phone, 224, mayHide: false); // The header has a required picker.
+    expect(header, findsOneWidget);
+    expect(tester.element(header), same(originalHeader));
+    await page(const Size(1194, 834), 273);
+    expect(header, findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('unbounded reversed scroll depth stays finite for native bar', (
     tester,
   ) async {

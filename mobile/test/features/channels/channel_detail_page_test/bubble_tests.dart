@@ -32,7 +32,10 @@ void bubbleLayoutTests() {
               _textMsg(
                 id: threadIdRoot,
                 pubkey: 'alice',
-                content: '/me goes off to fix that bug right now',
+                content: 'Alice goes off to fix that bug right now',
+                extraTags: [
+                  ['treatment', 'action'],
+                ],
               ),
               _reaction(id: 'root-action-reaction', targetId: threadIdRoot),
               _reaction(id: 'own-action-reaction', targetId: 'own-action'),
@@ -40,19 +43,26 @@ void bubbleLayoutTests() {
               _textMsg(
                 id: 'own-action',
                 pubkey: 'self',
-                content: '/me eats a drumstick',
+                content: r'Alex \*literal\* eats a drumstick',
+                extraTags: [
+                  ['treatment', 'action'],
+                ],
               ),
               _textMsg(
                 id: 'channel-action',
                 pubkey: 'alice',
-                content: '/me checks #engineering',
+                content: 'Alice checks #engineering',
+                extraTags: [
+                  ['treatment', 'action'],
+                ],
               ),
               _textMsg(id: 'after', pubkey: 'alice', content: 'After'),
               _textMsg(
                 id: threadIdR1,
                 pubkey: 'alice',
-                content: '/me grabs a blowtorch',
+                content: 'Alice grabs a blowtorch',
                 extraTags: [
+                  ['treatment', 'action'],
                   ['e', threadIdRoot, '', 'reply'],
                 ],
               ),
@@ -192,7 +202,7 @@ void bubbleLayoutTests() {
           await tester.longPress(target);
           await tester.pumpAndSettle();
           expect(find.text('Copy text'), findsOneWidget);
-          expect(find.text('Reply'), own ? findsNothing : findsOneWidget);
+          expect(find.text('Reply'), findsOneWidget);
           if (own) {
             expect(find.text('Edit message'), findsOneWidget);
             expect(find.text('Delete message'), findsOneWidget);

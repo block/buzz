@@ -20,7 +20,11 @@ void main() {
       'Try /me waves': null,
     };
     for (final entry in cases.entries) {
-      expect(messageAction(entry.key), entry.value, reason: entry.key);
+      expect(
+        expandMessageAction(entry.key, 'Alex'),
+        entry.value == null ? null : 'Alex ${entry.value}',
+        reason: entry.key,
+      );
     }
   });
 }

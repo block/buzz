@@ -414,8 +414,11 @@ impl PkceOAuthTokenSource {
         opener: Arc<dyn BrowserOpener>,
         http_timeout: Duration,
     ) -> Result<Arc<Self>, AgentError> {
-        let http = Client::builder()
+        // Legacy PKCE OAuth supports redirected discovery/token endpoints;
+        // strict `DatabricksConnection` overrides with `Policy::none()`.
+        let http = crate::http_client_builder()
             .timeout(http_timeout)
+            .redirect(reqwest::redirect::Policy::default())
             .build()
             .map_err(|_| AgentError::Llm("oauth http client construction failed".into()))?;
         Self::from_parts(cfg, opener, http, None)

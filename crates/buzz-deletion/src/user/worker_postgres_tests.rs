@@ -47,6 +47,23 @@ async fn deletion_visits_only_memberships_saved_at_submission() {
         .await
         .unwrap();
     let deletion = users.submit(&subject, "operator", None).await.unwrap();
+    let error = run(
+        &fixture.store,
+        deletion.id,
+        "worker",
+        &fixture.options(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("unapproved"));
+    assert!(fixture
+        .store
+        .inspect(deletion.id)
+        .await
+        .unwrap()
+        .stage_history
+        .is_empty());
     for request in [&read_only, &deletion] {
         assert_eq!(request.inventory_manifest.as_ref(), Some(&preview));
         users
@@ -156,10 +173,10 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
     assert_eq!(paused.request.status, "running");
     assert!(paused.execution.lease_owner.is_none());
     assert_eq!(paused.stage_history.len(), 2);
-    assert_eq!(paused.stage_history[1].stage, "purge_media");
+    assert_eq!(paused.stage_history[1].stage, "wait_for_draining");
     assert_eq!(paused.stage_history[1].status, "pending");
     let gate = serde_json::to_value(&paused.stage_history[0]).unwrap();
-    for completed_handlers in 2..=9 {
+    for completed_handlers in 2..=10 {
         run(store, id, "worker-b", &one, &CancellationToken::new())
             .await
             .unwrap();
@@ -173,13 +190,13 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 .count(),
             completed_handlers
         );
-        if completed_handlers < 9 {
+        if completed_handlers < 10 {
             assert_eq!(after.stage_history.len(), completed_handlers + 1);
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
             assert!(current.started_at.is_none());
         } else {
-            assert_eq!(after.stage_history.len(), 9);
+            assert_eq!(after.stage_history.len(), 10);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }
@@ -198,23 +215,27 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let db = Db::from_pool(f.pool.clone());
     let preview = db
         .user_deletion_store()
-        .submit_for_mode(&ordinary.target, "reader", None, true)
+        .create_preview(ordinary.id)
         .await
         .unwrap();
     assert_ne!(preview.id, ordinary.id);
     assert_eq!(preview.inventory_manifest, ordinary.inventory_manifest);
-    f.store
-        .approve(
-            preview.id,
-            "reviewer",
-            preview.inventory_digest.as_deref().unwrap(),
-        )
-        .await
-        .unwrap();
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options();
     options.delete = false;
     options.row_ids = Some(path.clone());
+    options.next_step = true;
+    run(
+        &f.store,
+        preview.id,
+        "reader",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.store.get(preview.id).await.unwrap().status, "running");
+    options.next_step = false;
     run(
         &f.store,
         preview.id,
@@ -226,6 +247,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     .unwrap();
     let done = f.store.inspect(preview.id).await.unwrap();
     assert_eq!(done.request.status, "completed");
+    assert!(done.approvals.is_empty());
     let rows = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let rows: Vec<serde_json::Value> = rows
@@ -336,4 +358,65 @@ async fn participant_cleanup_resumes_after_an_independently_deleted_community() 
         .any(|row| row.target_community_id == Some(b)
             && row.stage == "purge_profile"
             && row.status == "completed"));
+}
+
+// An unapproved preview must never run destructively, even before its first stage.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_fresh_preview_never_runs_destructively() {
+    let f = media_fixture::fixture_with_roles(&["member", "member", "owner"]).await;
+    let preview = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .create_preview(f.id)
+        .await
+        .unwrap();
+    let uploaders = f.uploader_count().await;
+    let options = f.options();
+    assert!(options.delete);
+    let result = run(
+        &f.store,
+        preview.id,
+        "deleter",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await;
+    let after = f.store.inspect(preview.id).await.unwrap();
+    assert!(result.is_err());
+    assert!(after.stage_history.is_empty());
+    assert!(!f.deleted.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(f.uploader_count().await, uploaders);
+}
+
+// An unapproved preview that meets a quiescing community waits instead of failing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_unapproved_preview_waits_on_a_quiescing_community() {
+    let f = media_fixture::fixture_with_roles(&["member", "member", "owner"]).await;
+    let preview = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .create_preview(f.id)
+        .await
+        .unwrap();
+    mark_community(&f.pool, Uuid::from_u128(11), "quiescing").await;
+    let mut options = f.options();
+    options.delete = false;
+    let code = run(
+        &f.store,
+        preview.id,
+        "reader",
+        &options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 3);
+    let after = f.store.inspect(preview.id).await.unwrap();
+    assert!(after.approvals.is_empty());
+    let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
+    assert_eq!(current.target_community_id, Some(Uuid::from_u128(11)));
+    assert_eq!(
+        current.metadata_json["waiting"]["community_state"],
+        "quiescing"
+    );
 }

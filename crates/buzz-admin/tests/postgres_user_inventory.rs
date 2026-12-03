@@ -245,7 +245,24 @@ async fn inventory_submission_and_approval_use_the_saved_public_key_scope() {
     )
     .await;
     assert!(approved["stage_history"].as_array().unwrap().is_empty());
-    let done = step_real_workflow_past_gate(&url, id).await;
+    step_real_workflow_past_gate(&url, id).await;
+    let signer = nostr::Keys::generate().public_key().to_hex();
+    let done = workflow_cli(
+        &url,
+        &[
+            "run",
+            id,
+            "--delete",
+            "--next-step",
+            "--relay-pubkey",
+            &signer,
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(done["stage_history"][1]["status"], "completed");
+    assert_eq!(done["stage_history"][2]["stage"], "purge_media");
+    assert_eq!(done["stage_history"][2]["is_current"], true);
     let inspected = workflow_cli(&url, &["inspect", id], true).await;
     assert_eq!(inspected, done);
     // Hex and npub converge on the same saved request without rediscovery.

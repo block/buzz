@@ -8,6 +8,62 @@ void bubbleContentTests() {
           'message-text-bubble-',
         ),
   );
+  testWidgets('sent and received GIF Markdown paints animated inline frames', (
+    tester,
+  ) async {
+    const url = 'https://cdn.example/full%28cat%29.gif';
+    final gif = base64Decode(
+      'R0lGODlhAQABAIAAAAAAAP8AACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAACAkQBACH5BAAKAAAALAAAAAABAAEAAAICTAEAOw==',
+    );
+    for (final own in [true, false]) {
+      await tester.pumpWidget(
+        _testable(
+          MessageContent(
+            content: '![Cat]($url)',
+            bubble: true,
+            ownMessage: own,
+            channelNames: const {},
+          ),
+          overrides: [
+            mediaHttpClientProvider.overrideWithValue(
+              MockClient((request) async {
+                expect(request.url.toString(), url);
+                return http.Response.bytes(gif, 200);
+              }),
+            ),
+            mediaGetAuthServiceProvider.overrideWithValue(
+              MediaGetAuthService(baseUrl: 'https://relay.example', nsec: null),
+            ),
+          ],
+        ),
+      );
+      final preview = find.byWidgetPredicate(
+        (widget) => widget is MediaImage && widget.url == url,
+      );
+      expect(preview, findsOneWidget);
+      final raw = find.descendant(of: preview, matching: find.byType(RawImage));
+      final colors = <int>{};
+      for (var tick = 0; tick < 30 && colors.length < 2; tick++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        if (raw.evaluate().isNotEmpty) {
+          final image = tester.widget<RawImage>(raw).image;
+          if (image != null) {
+            final bytes = await tester.runAsync(() => image.toByteData());
+            if (bytes != null) colors.add(bytes.getUint32(0));
+          }
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      expect(
+        colors.length,
+        2,
+        reason: 'Animated inline frames for ownMessage=$own',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
   testWidgets('message shapes remain inside their bounds without tails', (
     tester,
   ) async {
@@ -164,19 +220,25 @@ void bubbleContentTests() {
           ),
         );
         await tester.pumpAndSettle();
-        final frame = tester.widget<Container>(
-          find.byKey(
-            const ValueKey(
-              'message-media-image-preview:https://example.com/photo.png',
-            ),
-          ),
+        final frame = tester.widget<DecoratedBox>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('stack-card:0')),
+                matching: find.byWidgetPredicate(
+                  (widget) =>
+                      widget is DecoratedBox &&
+                      widget.decoration is ShapeDecoration,
+                ),
+              )
+              .first,
         );
-        final corners =
-            (frame.decoration! as BoxDecoration).borderRadius! as BorderRadius;
-        expect(corners.topLeft.x, Radii.container);
-        expect(corners.bottomLeft.x, Radii.container);
-        expect(corners.topRight.x, Radii.container);
-        expect(corners.bottomRight.x, Radii.container);
+        final shape =
+            (frame.decoration as ShapeDecoration).shape
+                as RoundedSuperellipseBorder;
+        expect(
+          shape.borderRadius,
+          BorderRadius.circular(Radii.container + Grid.xxs),
+        );
       }
     },
   );

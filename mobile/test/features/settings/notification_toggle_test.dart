@@ -24,6 +24,7 @@ import 'package:buzz/shared/theme/theme.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -70,7 +71,7 @@ void main() {
       );
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
-      final secure = FakeSecureStorage();
+      final secure = _FailableSecureStorage();
       final storage = CommunityStorage(secure: secure);
       final subscriptions = [
         BuzzPushSubscription(
@@ -365,6 +366,17 @@ void main() {
       showingSettings.value = true;
       await tester.pumpAndSettle();
       expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNotNull);
+      // Turning on fails to save: the switch stays off and says so, and the
+      // next tap retries.
+      secure.failWrites = true;
+      await tester.tap(find.text('Notifications'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Couldn’t turn on notifications. Try again.'),
+        findsOneWidget,
+      );
+      expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+      secure.failWrites = false;
       await tester.tap(find.text('Notifications'));
       await tester.pumpAndSettle();
       expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
@@ -499,3 +511,24 @@ final _descriptor = BuzzPushLeaseDescriptor(
   maxEndpointLength: 2048,
   maxStringLength: 512,
 );
+
+/// Secure storage whose writes fail while [failWrites] is set, as on a full
+/// disk.
+class _FailableSecureStorage extends FakeSecureStorage {
+  bool failWrites = false;
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) {
+    if (failWrites) throw Exception('No space left on device');
+    return super.write(key: key, value: value);
+  }
+}

@@ -62,6 +62,32 @@ final class NativeEmojiPickerCoordinator: NSObject,
     }
   }
 
+  @MainActor
+  static func searchGifs(_ query: String) async throws -> [[String: String]] {
+    guard let channel = activeCoordinator?.channel else { throw NativeEmojiMediaBytesError() }
+    nextMediaRequestID += 1
+    let id = nextMediaRequestID
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await withCheckedThrowingContinuation { continuation in
+        channel.invokeMethod("gifSearch", arguments: ["id": id, "query": query]) { result in
+          if let rows = result as? [[String: String]] { continuation.resume(returning: rows) }
+          else { continuation.resume(throwing: NativeEmojiMediaBytesError()) }
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in channel.invokeMethod("cancelGifSearch", arguments: id) }
+    }
+  }
+
+  @MainActor
+  static func stageGif(_ slug: String) async -> Bool {
+    guard let channel = activeCoordinator?.channel else { return false }
+    return await withCheckedContinuation { continuation in
+      channel.invokeMethod("selectGif", arguments: slug) { continuation.resume(returning: $0 as? Bool == true) }
+    }
+  }
+
   private func handle(
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
@@ -106,6 +132,7 @@ final class NativeEmojiPickerCoordinator: NSObject,
     let content = NativeEmojiPickerView(
       data: data,
       appearance: appearance,
+      showGifs: arguments["showGifs"] as? Bool ?? false,
       largeEmoji: arguments["largeEmoji"] as? Bool ?? false,
       initialSkinTone: (arguments["skinTone"] as? NSNumber)?.intValue ?? 0,
       onSelect: { [weak self] emoji in self?.select(emoji) },
@@ -116,10 +143,20 @@ final class NativeEmojiPickerCoordinator: NSObject,
     )
     let controller = UIHostingController(rootView: content)
     controller.view.backgroundColor = appearance.surface
-    controller.modalPresentationStyle = .pageSheet
+    // A full-width bottom sheet stretches the grid across an iPad; a regular
+    // width window gets a centered card sized like the phone sheet instead.
+    let regularWidth = presenter.traitCollection.horizontalSizeClass == .regular
+      && presenter.traitCollection.userInterfaceIdiom != .phone
+    controller.modalPresentationStyle = regularWidth ? .formSheet : .pageSheet
     controller.overrideUserInterfaceStyle = appearance.isDark ? .dark : .light
 
-    if let sheet = controller.sheetPresentationController {
+    if regularWidth {
+      controller.preferredContentSize = CGSize(
+        width: 420,
+        height: min(560, max(320, presenter.view.bounds.height - 96))
+      )
+      controller.sheetPresentationController?.prefersGrabberVisible = false
+    } else if let sheet = controller.sheetPresentationController {
       let compactID = UISheetPresentationController.Detent.Identifier(
         "buzz.emoji.compact"
       )

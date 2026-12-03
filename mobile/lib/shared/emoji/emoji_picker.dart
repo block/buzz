@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:uuid/uuid.dart';
+import 'emoji_picker/gif_session.dart';
+export 'emoji_picker/gif_session.dart' show ComposerGif;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,6 +20,7 @@ import '../emoji/emoji_data_provider.dart';
 import '../emoji/emoji_search.dart';
 import '../emoji/native_emoji_glyph.dart';
 import '../relay/relay.dart';
+import '../relay/gif_capability.dart';
 import '../theme/theme.dart';
 import '../widgets/buzz_sheet_header.dart';
 import '../widgets/modal_presentation.dart';
@@ -42,6 +47,7 @@ void showEmojiPicker({
   required void Function(String emoji) onSelect,
   VoidCallback? onDismiss,
   bool nativeEmojiOnly = false,
+  bool Function(ComposerGif)? onGifSelected,
 }) {
   // A caller can open the picker from a context that outlived its widget, such
   // as the message row behind the actions sheet after the timeline rebuilt it.
@@ -58,6 +64,7 @@ void showEmojiPicker({
         onSelect: onSelect,
         onDismiss: onDismiss,
         nativeEmojiOnly: nativeEmojiOnly,
+        onGifSelected: onGifSelected,
       ),
     );
     return;

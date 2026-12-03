@@ -10,34 +10,48 @@ class _SlowDraftPhotoLibrary extends _FakePhotoLibrary {
 }
 
 void soloDraftTests() {
-  testWidgets('Solo draft stays busy while selected photos resolve', (
-    tester,
-  ) async {
-    final library = _SlowDraftPhotoLibrary();
-    var busy = false;
-    await tester.pumpWidget(
-      _buildComposeBar(
-        uploadService: _testUploadService(nostr.Keys.generate().nsec),
-        draftMembers: const [],
-        photoLibrary: library,
-        onSendingChanged: (value) => busy = value,
-        onSend:
-            (content, mentions, {mediaTags = const <List<String>>[]}) async {},
-      ),
+  for (final solo in [true, false]) {
+    testWidgets(
+      'blocks caption send while selected photos resolve (solo=$solo)',
+      (tester) async {
+        final library = _SlowDraftPhotoLibrary();
+        var busy = false;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _testUploadService(nostr.Keys.generate().nsec),
+            draftMembers: solo ? const [] : null,
+            photoLibrary: library,
+            onSendingChanged: (value) => busy = value,
+            onSend:
+                (
+                  content,
+                  mentions, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
+          ),
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'Caption');
+        await tester.pumpAndSettle();
+        await _openAttachmentMenu(tester);
+        await tester.tap(find.text('Photos'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('recent-photo-one')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add 1 photo'));
+        await tester.pump();
+        if (solo) expect(busy, isTrue);
+        final send = find.byWidgetPredicate(
+          (w) => w is IconButton && w.tooltip == 'Send',
+        );
+        expect(tester.widget<IconButton>(send).onPressed, isNull);
+        library.result.completeError(Exception('Photo unavailable'));
+        await tester.pumpAndSettle();
+        expect(busy, isFalse);
+        expect(find.text('Couldn’t prepare photos'), findsOneWidget);
+      },
     );
-    await _openAttachmentMenu(tester);
-    await tester.tap(find.text('Photos'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('recent-photo-one')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Add 1 photo'));
-    await tester.pump();
-    expect(busy, isTrue);
-    library.result.completeError(Exception('Photo unavailable'));
-    await tester.pumpAndSettle();
-    expect(busy, isFalse);
-    expect(find.text('Couldn’t prepare photos'), findsOneWidget);
-  });
+  }
 
   testWidgets(
     'Solo draft freezes editing during first send and restores on failure',

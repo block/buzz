@@ -31,8 +31,17 @@ const RULES: &[Rule] = &[
     Rule {
         name: "gate_user",
         community_scope: false,
+        allowed: &[Decision::Stage("wait_for_draining")],
+        decide: |_| Ok(Decision::Stage("wait_for_draining")),
+    },
+    Rule {
+        name: "wait_for_draining",
+        community_scope: false,
         allowed: &[Decision::Stage("purge_media")],
-        decide: |_| Ok(Decision::Stage("purge_media")),
+        decide: |result| match result["drained"].as_bool() {
+            Some(true) => Ok(Decision::Stage("purge_media")),
+            _ => Err(invalid("missing successful media drain observation")),
+        },
     },
     Rule {
         name: "purge_media",
@@ -190,7 +199,17 @@ impl Progress {
             {
                 return Err(invalid("non-current stage is not completed"));
             }
-            let outcome = decision(row)?;
+            // Older workers committed gate -> media directly. Replay only an
+            // already committed edge; new transitions always enter the drain stage.
+            let legacy = Decision::Stage("purge_media");
+            let outcome = if row.stage == INITIAL_STAGE
+                && row.metadata_json.get("result").is_some()
+                && row.metadata_json["transition"] == serde_json::to_value(legacy)?
+            {
+                legacy
+            } else {
+                decision(row)?
+            };
             if row.metadata_json["transition"] != serde_json::to_value(outcome)? {
                 return Err(invalid("saved transition disagrees with handler result"));
             }
@@ -292,7 +311,7 @@ mod tests {
         assert!(!gate.community_scope);
         assert_eq!(
             (gate.decide)(&serde_json::json!({})).unwrap(),
-            Decision::Stage("purge_media")
+            Decision::Stage("wait_for_draining")
         );
         let media = rule("purge_media").unwrap();
         assert!(!media.community_scope);

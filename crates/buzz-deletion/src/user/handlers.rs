@@ -73,6 +73,11 @@ async fn execute_and_save(
         }
     }
     let mut result = execute(store, lease, row, options).await?;
+    if row.stage == "wait_for_draining" && result["drained"] == false {
+        eprintln!("Waiting for media uploads to finish. Rerun this request to check again.");
+        store.save_stage_waiting(lease, row.id, result).await?;
+        return Ok(HandlerProgress::Waiting);
+    }
     if row.stage == "global_cleanup" {
         let summary = super::summary::final_review(store, lease, row, options, &result).await?;
         let waiting = !summary.remaining.is_empty();
@@ -108,11 +113,20 @@ async fn execute(
     let target = row.metadata_json["inputs"]["target"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing target input"))?;
-    let subject = target.strip_prefix("read-only:").unwrap_or(target);
+    // Older preview targets contain just the subject after the prefix.
+    let preview = target.strip_prefix("read-only:");
+    let subject = preview
+        .map(|value| value.splitn(3, '/').nth(2).unwrap_or(value))
+        .unwrap_or(target);
     ensure!(
-        options.delete == (target == subject),
+        options.delete == preview.is_none(),
         "execution mode differs from request"
     );
+    if row.stage == "wait_for_draining" {
+        return Ok(serde_json::to_value(
+            super::wait_for_draining::observe(&options.db, subject).await?,
+        )?);
+    }
     if row.stage == "purge_media" {
         return purge_media(row, options, subject).await;
     }
