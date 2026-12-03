@@ -573,7 +573,11 @@ async fn deliver_one(
 ) {
     let outcome = match state
         .db
-        .revalidate_push_wake(Scope::Community(claimed.community), claimed.id, claimed.claim_id)
+        .revalidate_push_wake(
+            Scope::Community(claimed.community),
+            claimed.id,
+            claimed.claim_id,
+        )
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
@@ -630,7 +634,11 @@ async fn deliver_one(
     // fence as the final database operation before transport.
     let outcome = match state
         .db
-        .revalidate_push_wake(Scope::Community(outcome.community), outcome.id, outcome.claim_id)
+        .revalidate_push_wake(
+            Scope::Community(outcome.community),
+            outcome.id,
+            outcome.claim_id,
+        )
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
