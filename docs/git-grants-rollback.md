@@ -56,13 +56,14 @@ read-order fixes, are not grant commits and must stay. A squash merge does
 not put them on `main`, so revert each one's patch rather than the squash
 commit, which also carries the rest of #9873. They remain reachable from
 `refs/pull/9873/head`, and `git rev-list` lists them newest first, the order
-to revert them in.
+to revert them in. The block stops at the first failed step, so a failed
+check reverts nothing.
 
 ```sh
-base=$(git rev-parse HEAD)
-git fetch origin refs/pull/9873/head
-git merge-base --is-ancestor 2d8893be8 FETCH_HEAD
-test "$(git rev-list --first-parent --no-merges --count f47c34b49..2d8893be8)" = 15
+base=$(git rev-parse HEAD) &&
+git fetch origin refs/pull/9873/head &&
+git merge-base --is-ancestor 2d8893be8 FETCH_HEAD &&
+test "$(git rev-list --first-parent --no-merges --count f47c34b49..2d8893be8)" = 15 &&
 git revert --no-commit \
   $(git rev-list --first-parent --no-merges f47c34b49..2d8893be8)
 ```
