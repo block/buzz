@@ -16,7 +16,7 @@ name = "buzz-relay"
 path = "src/main.rs"
 
 [dependencies]
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
 buzz-git-gate = { path = "../buzz-git-gate" }
 buzz-db = { workspace = true }

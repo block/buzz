@@ -159,8 +159,9 @@ chmod +x "$fixture/bin/docker"
   git config user.name ci
   git config commit.gpgsign false
   git config core.hooksPath /dev/null
-  mkdir -p crates/buzz-push-gateway/src crates/buzz-relay/src
+  mkdir -p crates/buzz-push-gateway/src crates/buzz-core/src crates/buzz-relay/src
   echo 'fn main() {}' >crates/buzz-push-gateway/src/main.rs
+  echo 'pub fn builder() {}' >crates/buzz-core/src/http.rs
   echo 'fn main() {}' >crates/buzz-relay/src/main.rs
   echo '[workspace]' >Cargo.toml
   echo 'channel = "1.0.0"' >rust-toolchain.toml
@@ -191,6 +192,10 @@ chmod +x "$fixture/bin/docker"
   echo 'channel = "1.0.1"' >rust-toolchain.toml
   git commit -qam toolchain
   expect true true "$(multi_arch "$published")" "a toolchain-only change"
+  git reset -q --hard HEAD~1
+  echo '// core http policy' >>crates/buzz-core/src/http.rs
+  git commit -qam buzz-core
+  expect true true "$(multi_arch "$published")" "a buzz-core change"
   git reset -q --hard HEAD~1
   echo '// gateway' >>crates/buzz-push-gateway/src/main.rs
   git commit -qam gateway

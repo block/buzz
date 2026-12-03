@@ -25,6 +25,9 @@ pub mod filter;
 pub mod git_perms;
 /// Signed governance command and document contract.
 pub mod governance;
+/// Shared outbound HTTP client builder with safe defaults (`http-client` feature).
+#[cfg(feature = "http-client")]
+pub mod http;
 /// Shared invite-link contract constants.
 pub mod invite;
 /// Buzz kind number registry — custom event type constants.

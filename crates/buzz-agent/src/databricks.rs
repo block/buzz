@@ -44,7 +44,7 @@ impl DatabricksConnection {
         cache_root: &Path,
         opener: Arc<dyn BrowserOpener>,
     ) -> Result<Self, AgentError> {
-        Self::build(workspace, cache_root, opener, Client::builder())
+        Self::build(workspace, cache_root, opener, crate::http_client_builder())
     }
 
     fn build(
