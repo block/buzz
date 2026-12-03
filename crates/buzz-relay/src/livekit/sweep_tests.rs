@@ -459,6 +459,44 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         assert_eq!(deferred, expected.is_empty(), "{case}: deferral");
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
+    // When the side re-read succeeds and main's fails, the fallback judges
+    // the fresh side row, not the listing it superseded.
+    for (listed, current, expected, case) in [
+        (
+            lapsed.clone(),
+            owner_side.clone(),
+            vec![],
+            "listed lapsed, fresh renewed, main re-read fails",
+        ),
+        (
+            owner_side.clone(),
+            overgranted.clone(),
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "listed valid, fresh over-granted, main re-read fails",
+        ),
+    ] {
+        *mock.rooms.lock().unwrap() = HashMap::from([
+            (main_name.clone(), baseline[&main_name].clone()),
+            (side_name.clone(), vec![current, agent_side.clone()]),
+        ]);
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(side_name.clone(), vec![listed, agent_side.clone()]);
+        // The main room lists once for the pass, then fails its re-read.
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(main_name.clone(), unjoined.clone());
+        mock.fail_lists.lock().unwrap().insert(main_name.clone());
+        mock.control.trace_steps.lock().unwrap().clear();
+        let result = mock.control.sweep(&state).await;
+        mock.fail_lists.lock().unwrap().clear();
+        assert_eq!(removals(&mock), expected, "{case}");
+        assert_eq!(result.is_err(), expected.is_empty(), "{case}");
+        let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    }
     // A seat kept on its fresh row is traced with that row's permission.
     let mut unpermitted = owner_side.clone();
     unpermitted.permission = None;
