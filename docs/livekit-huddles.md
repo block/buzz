@@ -452,6 +452,18 @@ Seeded design errors and the property each must break:
 | `no-deadline`: the sweep ignores `buzz.deadline` | `Retirement` |
 | `side-agent-unbound`: a side seat outlives the agent admission | `Retirement` |
 | `renew-unchecked`: renew without `decide` | `Eviction` |
+| `sweep-no-main-reread`: remove using an older main listing | `NoRenewalSkewRemoval`, `NoMissingMainRemoval` |
+
+The focused sweep model samples main and side presence separately.
+The configuration supplies two communities, two human keys and one agent,
+but holds the authority state fixed. The check varies one side seat and
+one exact main dependency in a single community. The other main dependency
+stays valid.
+`NoStaleMainDenial` checks that a fresh main read prevents a denial based
+only on a stale main deadline or a missing main row. The two seeded runs
+(`livekit-sweep-stale-renew` and `livekit-sweep-stale-join`) show both errors
+through removal. The initial authority model above uses atomic reads and
+covers a different set of guarantees.
 
 ## Implementation correspondence
 
@@ -473,4 +485,16 @@ Seeded design errors and the property each must break:
   by T1). LiveKit closes established media only on removal.
 - A LiveKit server whose clock is more than 60 s off the relay's: every
   removal then fails loudly, and the sweep keeps retrying.
+- RoomService removal cannot fence its deciding read. An exact main seat
+  can reconnect between revalidation and the removal RPC
+  (`livekit-sweep-unfenced`). A side renewal already in flight can also
+  extend a sampled deadline before a removal takes effect
+  (`livekit-sweep-stale-expiry`). Both are expected TLC counterexamples.
+  The removal uses a 30 s future revocation cutoff. After the cutoff, a
+  freshly minted token can rejoin if both main admissions remain valid.
+  `livekit-sweep-recovery` checks eventual recovery given fair retries.
+  Mobile requests new side grants after a side disconnect and backs off
+  from 1 s to 30 s on retryable failures. A terminal grant refusal ends
+  retries. The cutoff does not bound the total interruption.
+  [Mobile retry path](../mobile/lib/shared/huddle/huddle_session.dart#L448)
 - Desktop (block/buzz-app) client work, in its own PR.
