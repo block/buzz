@@ -342,6 +342,7 @@ Widget _buildTestable({
   String? canvasContent,
   List<Override> extraOverrides = const [],
   String? initialMessageId,
+  NostrEvent? initialMessage,
   String? initialThreadRootId,
   InitialThreadRouteBehavior initialThreadRouteBehavior =
       InitialThreadRouteBehavior.push,
@@ -642,6 +643,7 @@ Widget _buildTestable({
             personalChat: personalChat,
             placement: placement,
             initialMessageId: initialMessageId,
+            initialMessage: initialMessage,
             initialThreadRootId: initialThreadRootId,
             initialThreadRouteBehavior: initialThreadRouteBehavior,
           ),
@@ -9420,8 +9422,8 @@ void main() {
     );
 
     testWidgets(
-      'keeps a deep-linked message in view when its page arrives after a '
-      'small scroll near the latest message',
+      'a small scroll before a deep-linked message\'s page arrives keeps '
+      'the reader where they are',
       (tester) async {
         tester.view.physicalSize = const Size(400, 800);
         tester.view.devicePixelRatio = 1;
@@ -9478,9 +9480,9 @@ void main() {
         ]);
         await tester.pumpAndSettle();
 
-        // The deep-link jump must stick rather than snapping back to newest.
-        expect(findRichText('Message 3'), findsOneWidget);
-        expect(findRichText('Message 59'), findsNothing);
+        // The scroll took over, so the late target doesn't pull the reader.
+        expect(findRichText('Message 3'), findsNothing);
+        expect(findRichText('Message 59'), findsOneWidget);
       },
     );
 
@@ -9571,6 +9573,109 @@ void main() {
               tester.getRect(target).top < anchoredTop - 100,
           isTrue,
         );
+      },
+    );
+
+    testWidgets(
+      'an older deep-linked message above unloaded history does not page '
+      'history in below it until the user scrolls',
+      (tester) async {
+        tester.view.physicalSize = const Size(400, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        NostrEvent message(int i) => _textMsg(
+          id: 'msg$i',
+          pubkey: 'alice',
+          content: i == 10 ? 'Target message' : 'Message $i',
+          createdAt: 1000 + i * 1000,
+        );
+        // Search held the target; the history between it and the newest
+        // page has not loaded.
+        final messagesNotifier = _FakeMessagesNotifier(
+          [message(10), for (var i = 60; i < 90; i++) message(i)],
+          olderPages: [
+            for (var page = 11; page > 3; page--)
+              [for (var i = page * 5; i < page * 5 + 5; i++) message(i)],
+          ],
+        )..detachedTargets = {'msg10'};
+
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: const [],
+            messagesNotifier: messagesNotifier,
+            initialMessageId: 'msg10',
+            initialMessage: message(10),
+            users: const {
+              'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(messagesNotifier.knownEventIds, {'msg10'});
+
+        // Pages would land below the target, so it isn't short history.
+        expect(findRichText('Target message'), findsOneWidget);
+        expect(messagesNotifier.fetchOlderCalls, 0);
+        expect(find.text('Load earlier messages'), findsNothing);
+
+        // Scrolling up to it still loads the history below it.
+        await tester.drag(
+          find.byKey(const ValueKey('channel-message-list')),
+          const Offset(0, 300),
+        );
+        await tester.pumpAndSettle();
+        expect(messagesNotifier.fetchOlderCalls, greaterThan(0));
+      },
+    );
+
+    testWidgets(
+      'a send before a deep-linked message arrives cancels the jump',
+      (tester) async {
+        tester.view.physicalSize = const Size(400, 600);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        NostrEvent message(int i) => _textMsg(
+          id: 'msg$i',
+          pubkey: 'alice',
+          content: i == 10 ? 'Target message' : 'Message $i',
+          createdAt: 1000 + i,
+        );
+        final newest = [for (var i = 20; i < 60; i++) message(i)];
+        final messagesNotifier = _FakeMessagesNotifier(newest);
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: const [],
+            messagesNotifier: messagesNotifier,
+            initialMessageId: 'msg10',
+            users: const {
+              'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+              'self': UserProfile(pubkey: 'self', displayName: 'Self'),
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final localSend = _textMsg(
+          id: 'local',
+          pubkey: 'self',
+          content: 'My reply',
+          createdAt: 2000,
+        );
+        ProviderScope.containerOf(
+              tester.element(find.byType(ChannelDetailPage)),
+            )
+            .read(localMessageSendAnimationProvider(_channelId).notifier)
+            .mark(localSend.id);
+        messagesNotifier.setMessages([...newest, localSend]);
+        await tester.pumpAndSettle();
+
+        // The target's read lands after the reader has sent.
+        messagesNotifier.setMessages([message(10), ...newest, localSend]);
+        await tester.pumpAndSettle();
+        expect(findRichText('Target message'), findsNothing);
+        expect(findRichText('My reply'), findsOneWidget);
       },
     );
 
@@ -23194,13 +23299,25 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   bool throwOlderFetch = false;
   final Map<String, ChannelWindowThreadSummary> summaries;
   final loadedEventIds = <String>{};
+  final knownEventIds = <String>{};
   @override
-  Future<void> loadEventsById(Iterable<String> eventIds) async {
+  Future<void> loadEventsById(
+    Iterable<String> eventIds, {
+    Iterable<NostrEvent> known = const [],
+  }) async {
     loadedEventIds.addAll(eventIds);
-    await super.loadEventsById(eventIds);
+    knownEventIds.addAll(known.map((event) => event.id));
+    await super.loadEventsById(eventIds, known: known);
   }
 
   int fetchOlderCalls = 0;
+
+  /// Deep-link targets above unloaded history while older pages remain.
+  Set<String> detachedTargets = {};
+
+  @override
+  bool isDetachedTarget(String eventId) =>
+      _olderPages.isNotEmpty && detachedTargets.contains(eventId);
 
   _FakeMessagesNotifier(
     this._messages, {

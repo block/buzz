@@ -1598,6 +1598,75 @@ void main() {
   );
 
   test(
+    'takes a deep-link target the caller holds without reading it',
+    () async {
+      final relaySession = _RecordingRelaySessionNotifier();
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await relaySession.subscribed;
+      final notifier = container.read(provider.notifier);
+
+      // Search already holds the hit, so opening at it reads nothing by ID,
+      // even before the initial window settles.
+      await notifier.loadEventsById(
+        const ['hit'],
+        known: [_event(id: 'hit', createdAt: 10)],
+      );
+      expect(relaySession.historyFilters.where((f) => f.ids != null), isEmpty);
+
+      relaySession.completeHistory([_event(id: 'newer', createdAt: 20)]);
+      await _pumpEventQueue();
+      expect(container.read(provider).value?.map((event) => event.id), [
+        'hit',
+        'newer',
+      ]);
+    },
+  );
+
+  test('reports a deep-link target above unloaded history', () async {
+    const id = _paddedId;
+    String cursorKey(int createdAt, String eventId) =>
+        '${_channelId.toLowerCase()}:$createdAt:$eventId';
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [
+        [
+          _event(id: id('a100'), createdAt: 100),
+          _event(id: id('a50'), createdAt: 50),
+          _bounds(hasMore: true, cursorCreatedAt: 50, cursorId: id('a50')),
+        ],
+        [
+          _event(id: id('a30'), createdAt: 30),
+          _bounds(dTag: cursorKey(50, id('a50'))),
+        ],
+      ],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+
+    await notifier.loadEventsById(
+      [id('a10'), id('a100')],
+      known: [
+        _event(id: id('a10'), createdAt: 10),
+        _event(id: id('a100'), createdAt: 100),
+      ],
+    );
+    expect(notifier.isDetachedTarget(id('a10')), isTrue);
+    expect(notifier.isDetachedTarget(id('a100')), isFalse);
+    expect(notifier.isDetachedTarget(id('a50')), isFalse);
+
+    // Once history reaches the channel's start, nothing is above a gap.
+    expect(await notifier.fetchOlder(), isTrue);
+    expect(notifier.isDetachedTarget(id('a10')), isFalse);
+  });
+
+  test(
     'keeps a deep-link target whose lookup was held until connect',
     () async {
       final relaySession = _RecordingRelaySessionNotifier();

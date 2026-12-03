@@ -1176,8 +1176,12 @@ void main() {
       null,
     ),
   ]) {
-    for (final wide in [false, true]) {
-      testWidgets('opens $name (wide: $wide)', (tester) async {
+    for (final (wide, member) in [
+      (false, true),
+      (true, true),
+      (false, false),
+    ]) {
+      testWidgets('opens $name (wide: $wide, member: $member)', (tester) async {
         if (wide) {
           tester.view.devicePixelRatio = 1;
           tester.view.physicalSize = const Size(951, 669);
@@ -1192,7 +1196,19 @@ void main() {
           createdBy: 'test',
           createdAt: DateTime(2025),
           memberCount: 1,
-          isMember: true,
+          isMember: member,
+        );
+        final event = NostrEvent(
+          id: 'hit-1',
+          pubkey: 'alice',
+          createdAt: 1,
+          kind: kind,
+          tags: [
+            ['h', 'ops'],
+            ...tags,
+          ],
+          content: 'Deploy is done',
+          sig: 'sig',
         );
         SharedPreferences.setMockInitialValues({});
         final prefs = await SharedPreferences.getInstance();
@@ -1214,6 +1230,7 @@ void main() {
                         createdAt: 1,
                         score: 1,
                         tags: tags,
+                        event: event,
                       ),
                     ],
                   ),
@@ -1249,10 +1266,14 @@ void main() {
         );
         expect(page.channel.id, 'ops');
         expect(page.initialMessageId, messageId);
+        // The channel takes the hit's event rather than reading it again.
+        expect(page.initialMessage, messageId == null ? null : same(event));
         expect(page.initialThreadRootId, threadRootId);
+        // On a phone the thread replaces the channel, except for a
+        // non-member, whose channel keeps Join beneath the thread.
         expect(
           page.initialThreadRouteBehavior,
-          wide
+          wide || !member
               ? InitialThreadRouteBehavior.push
               : InitialThreadRouteBehavior.replaceCurrentRoute,
         );

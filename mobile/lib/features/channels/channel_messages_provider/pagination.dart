@@ -28,6 +28,42 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     },
   );
 
+  /// Reads deep-link targets [ids] by ID, except those the caller already
+  /// holds in [known], which it takes from [ids].
+  Future<List<NostrEvent>> _targetEvents(
+    Set<String> ids,
+    Iterable<NostrEvent> known,
+  ) async {
+    final held = [
+      for (final event in known)
+        if (EventKind.channelTimelineContentKinds.contains(event.kind) &&
+            ids.remove(event.id))
+          event,
+    ];
+    if (ids.isEmpty) return held;
+    return [
+      ...held,
+      ...await _summarySession.fetchHistory(
+        NostrFilter(
+          kinds: EventKind.channelTimelineContentKinds,
+          ids: ids.toList(),
+          limit: ids.length,
+        ),
+      ),
+    ];
+  }
+
+  bool _isDetachedTarget(String eventId) {
+    final event = _deepLinkEvents[eventId];
+    final floor = _usingChannelWindow
+        ? channelWindowFloor(_windowStore)
+        : _legacyHistoryCursor;
+    return event != null &&
+        floor != null &&
+        !_reachedOldest &&
+        isOlderThanChannelCursor(event, floor);
+  }
+
   Future<bool> _fetchOlder() async {
     if (_reachedOldest || _initInFlight || _accessDenial != null) return false;
     final initVersion = _initVersion;

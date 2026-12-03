@@ -103,8 +103,7 @@ class _MessageList extends HookConsumerWidget {
     final previousLatestEntryId = useRef<String?>(null);
     final observedLocalSendIds = useRef(localSendAnimations.keys.toSet());
     final didJumpToInitialMessage = useRef(false);
-    // The target's index when last placed, kept until a scroll, navigation
-    // or local send releases it.
+    // The target's index when last placed, until a scroll, jump or send.
     final initialMessageAnchor = useRef<int?>(null);
     final initialMessagePlacement = useRef(0);
     final isUnreadNavigationDismissed = useState(false);
@@ -414,9 +413,15 @@ class _MessageList extends HookConsumerWidget {
       }
     }
 
+    // Also ends a pending first jump, so a late target can't pull away.
+    void releaseInitialMessage() {
+      didJumpToInitialMessage.value = true;
+      initialMessageAnchor.value = null;
+    }
+
     void scrollToLatest({String? targetMessageId}) {
       if (!itemScrollController.isAttached || isAutoScrolling.value) return;
-      initialMessageAnchor.value = null;
+      releaseInitialMessage();
       isAutoScrolling.value = true;
       followsLatest.value = true;
       hasUserScrolled.value = false;
@@ -443,7 +448,7 @@ class _MessageList extends HookConsumerWidget {
         return;
       }
       isUnreadNavigationDismissed.value = true;
-      initialMessageAnchor.value = null;
+      releaseInitialMessage();
       followsLatest.value = false;
       hasUserScrolled.value = false;
       isAtLatest.value = false;
@@ -561,7 +566,7 @@ class _MessageList extends HookConsumerWidget {
               .map((position) => position.index)
               .reduce((a, b) => a > b ? a : b);
           final (:fills, :offerLoadEarlier) = _viewportFill(
-            fits: _oldestRowFits(positions, displayEntries.length),
+            fits: _historyFits(positions, displayEntries, notifier),
             scrolled: hasUserScrolled.value,
             busy: boundaryFetchInFlight.value || isLoadingOlder.value,
             pages: viewportFillPages.value,
@@ -793,7 +798,7 @@ class _MessageList extends HookConsumerWidget {
         return null;
       }
       if (localSendId != null) {
-        initialMessageAnchor.value = null;
+        releaseInitialMessage();
         followsLatest.value = true;
         hasUserScrolled.value = false;
       }
@@ -828,7 +833,7 @@ class _MessageList extends HookConsumerWidget {
       olderFetchPaused: olderFetchPaused,
       oldestNavigationGeneration: oldestNavigationGeneration,
       onStart: () {
-        initialMessageAnchor.value = null;
+        releaseInitialMessage();
         followsLatest.value = false;
         hasUserScrolled.value = true;
         isAtLatest.value = false;
@@ -927,7 +932,7 @@ class _MessageList extends HookConsumerWidget {
             if (notification is UserScrollNotification &&
                 notification.direction != ScrollDirection.idle) {
               navigatingOldest.value = false;
-              initialMessageAnchor.value = null;
+              releaseInitialMessage();
               oldestNavigationGeneration.value++;
               olderFetchPaused.value = false;
               viewportFillPages.value = 0;

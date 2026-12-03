@@ -1116,8 +1116,15 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
 
   bool get reachedOldest => _reachedOldest;
 
+  /// Whether deep-link target [eventId] sits above unloaded history.
+  bool isDetachedTarget(String eventId) => _isDetachedTarget(eventId);
+
   /// Loads specific deep-link targets that may fall outside the newest window.
-  Future<void> loadEventsById(Iterable<String> eventIds) async {
+  /// Targets the caller already holds in [known] are not read again.
+  Future<void> loadEventsById(
+    Iterable<String> eventIds, {
+    Iterable<NostrEvent> known = const [],
+  }) async {
     if (_accessDenial != null) return;
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
     if (ids.isEmpty) return;
@@ -1130,15 +1137,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     ids.removeAll(_deepLinkEvents.keys);
     if (ids.isEmpty) return;
 
-    final events = await ref
-        .read(relaySessionProvider.notifier)
-        .fetchHistory(
-          NostrFilter(
-            kinds: EventKind.channelTimelineContentKinds,
-            ids: ids.toList(),
-            limit: ids.length,
-          ),
-        );
+    final events = await _targetEvents(ids, known);
     // The session holds a lookup sent while disconnected and answers it after
     // authentication, past the connect's re-init. Only a denial retires it.
     if (!ref.mounted || _accessDenial != null) return;
