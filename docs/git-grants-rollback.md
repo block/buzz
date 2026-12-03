@@ -16,8 +16,9 @@ community's grants behind. So follow the rollout order in
    pinned to its own image, or suspend them and wait until no run is in
    flight.
 3. Then deploy the relays that accept grants (kind:9062).
-4. Check it: issue one grant, delete that community with an upgraded
-   executor, and confirm its `git_grants` rows are gone.
+4. Check it on a disposable community made for the test: issue one grant
+   there, delete that community with an upgraded executor, and confirm its
+   `git_grants` rows are gone.
 
 The rollback below keeps `git_grants` in the deletion catalogs, so every
 executor after it still purges the table.
