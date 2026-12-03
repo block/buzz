@@ -11,6 +11,7 @@ fn put(integration_id: Uuid, revision: i64) -> Operation {
         integration_id,
         revision,
         mutation: Mutation::PutIntegration {
+            create: revision == 1,
             registration: None,
             community_host: "acme.communities.example.org".into(),
             provider: Provider::Github,
@@ -55,7 +56,7 @@ async fn operations_apply_once_and_replay_the_stored_response() {
     other_integration.operation_id = op.operation_id;
     assert_eq!(
         store.apply(other_integration, at(7)).await.unwrap(),
-        ApplyOutcome::Conflict
+        ApplyOutcome::Replayed(applied.clone())
     );
     assert_eq!(
         store.applied_operation(applied.operation_id).await.unwrap(),
@@ -71,6 +72,7 @@ async fn stale_revisions_and_missing_integrations_are_reported() {
         store.apply(secret(id, 1, 0), at(0)).await.unwrap(),
         ApplyOutcome::NotFound
     );
+    store.apply(put(id, 1), at(0)).await.unwrap();
     store.apply(put(id, 3), at(0)).await.unwrap();
     assert_eq!(
         store.apply(put(id, 3), at(1)).await.unwrap(),
@@ -124,6 +126,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
                 integration_id,
                 revision: 1,
                 mutation: Mutation::PutIntegration {
+                    create: true,
                     registration: None,
                     community_host: "acme.communities.example.org".into(),
                     provider: Provider::Github,
@@ -191,6 +194,8 @@ async fn deliveries_dedupe_per_integration_and_page_newest_first() {
     let store = MemoryStore::default();
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
+    store.apply(put(a, 1), at(0)).await.unwrap();
+    store.apply(put(b, 1), at(0)).await.unwrap();
     let new = |integration_id, delivery_id: &str, secs| NewDelivery {
         integration_id,
         delivery_id: delivery_id.into(),
