@@ -4,7 +4,7 @@
 
 Anyone who can prompt an agent can try to steer it, so someone who can't read a private channel can ask an agent that can. We're not trying to solve prompt injection. We want to control agents' ability to expose private information to an audience that isn't intended to have it.
 
-Buzz already knows who can read every channel, so we build on that rather than a second access-control system like the [broker design](docs/practical-information-flow-for-buzz-agents.md). Where membership isn't enough, we add **classifications** on channels and **clearances** on people and agents.
+Buzz already knows who can read every channel, so we build on that rather than a second access-control system. Where membership isn't enough, we add **classifications** on channels and **clearances** on people and agents.
 
 *This is directional and not yet implemented. See [Status](#status).*
 

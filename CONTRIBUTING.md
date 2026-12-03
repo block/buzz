@@ -508,7 +508,7 @@ to existing clients.
 ## Ecosystem
 
 Buzz is developed across multiple repositories. This repo (`block/buzz`)
-is the open-source home for the relay, mobile app, CLI, and agent harness.
+is the open-source home for the relay, mobile app, and CLI.
 It also holds `desktop/`, the deprecated Buzz 0.X desktop app. The Buzz 1.0
 desktop and web app lives in [block/buzz-app](https://github.com/block/buzz-app),
 and all new desktop feature work goes there. Internal repositories handle
