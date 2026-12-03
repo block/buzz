@@ -316,12 +316,9 @@ final class HuddleSessionNotifier extends Notifier<HuddleSessionState> {
       return;
     }
     state = state.copyWith(isMuted: muted);
-    // Each Room serializes its own publication changes. Calling both in the
-    // same turn prevents one Room's network operation delaying the other.
-    // Side rooms stay live while main reconnects; main applies on resume.
     try {
       await Future.wait([
-        if (!reconnecting) call.main!.setMuted(muted),
+        call.main!.setMuted(muted),
         for (final side in call.sides.values)
           if (side.ready) side.room.setMuted(muted),
       ]);

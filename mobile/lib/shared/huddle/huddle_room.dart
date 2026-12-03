@@ -106,6 +106,8 @@ final class LiveKitHuddleRoom implements HuddleRoom {
   final _changes = StreamController<HuddleRoomChange>.broadcast();
   Future<void>? _closing;
   bool _joined = false;
+  lk.LocalAudioTrack? _microphone;
+  Future<void> _muteChange = Future.value();
 
   @override
   Stream<HuddleRoomChange> get changes => _changes.stream;
@@ -160,15 +162,31 @@ final class LiveKitHuddleRoom implements HuddleRoom {
   }
 
   @override
-  Future<void> setMuted(bool muted) async {
+  Future<void> setMuted(bool muted) =>
+      _muteChange = _muteChange.then((_) => _applyMute(muted));
+
+  Future<void> _applyMute(bool muted) async {
+    if (_closing != null) return;
+    // Full reconnect clears the publication map and republishes the same
+    // track. Mute its local sender even while the SDK publish queue is busy.
+    final track = _microphone;
+    if (track != null && track.isActive) {
+      if (muted) {
+        await track.mute(stopOnMute: false);
+      } else {
+        await track.unmute(stopOnMute: false);
+      }
+      return;
+    }
     final participant = _room.localParticipant;
     if (participant == null) throw StateError('Huddle room is disconnected.');
-    await participant.setMicrophoneEnabled(
+    final publication = await participant.setMicrophoneEnabled(
       !muted,
       audioCaptureOptions: const lk.AudioCaptureOptions(
         stopAudioCaptureOnMute: false,
       ),
     );
+    _microphone = publication?.track as lk.LocalAudioTrack?;
   }
 
   @override
