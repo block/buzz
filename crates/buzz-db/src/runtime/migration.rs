@@ -1200,10 +1200,19 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 112);
-        assert_eq!(migrations[111].version, 112);
-        assert!(strip_sql_comments(migrations[111].sql.as_str())
+        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations[112].version, 113);
+        assert!(strip_sql_comments(migrations[112].sql.as_str())
             .contains("ADD COLUMN admin_adds BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert_eq!(migrations[111].version, 112);
+        assert!(migrations[111]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE relay_invites ALTER COLUMN expires_at DROP NOT NULL"));
+        assert!(migrations[111]
+            .sql
+            .as_str()
+            .contains("IF to_regclass('public.relay_invites_revoked_at_idx') IS NULL THEN"));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
@@ -3958,6 +3967,7 @@ mod postgres_tests {
             "audit_log",
             "media_publications",
             "relay_members",
+            "relay_invites",
             "relay_admin_actions",
             "relay_admin_outbox",
             "relay_operator_audit",
@@ -5082,6 +5092,38 @@ mod postgres_tests {
             .contains("migration 0111"));
         run_migrations_through(&pool, 111).await.unwrap();
         store.validate_serving_catalog().await.unwrap();
+    }
+
+    /// 0112 verifies a concurrently prebuilt revoked-invite index instead of
+    /// failing on it, and refuses one with the wrong definition.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_0112_verifies_a_prebuilt_revoked_invite_index() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 111).await.unwrap();
+        sqlx::query("CREATE INDEX relay_invites_revoked_at_idx ON relay_invites (revoked_at)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = run_migrations_through(&pool, 112).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid or wrong definition"),
+            "{error}"
+        );
+        sqlx::query("DROP INDEX relay_invites_revoked_at_idx")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE INDEX CONCURRENTLY relay_invites_revoked_at_idx ON relay_invites (revoked_at) WHERE revoked_at IS NOT NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations_through(&pool, 112)
+            .await
+            .expect("0112 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

@@ -143,10 +143,20 @@ final class NativeEmojiPickerCoordinator: NSObject,
     )
     let controller = UIHostingController(rootView: content)
     controller.view.backgroundColor = appearance.surface
-    controller.modalPresentationStyle = .pageSheet
+    // A full-width bottom sheet stretches the grid across an iPad; a regular
+    // width window gets a centered card sized like the phone sheet instead.
+    let regularWidth = presenter.traitCollection.horizontalSizeClass == .regular
+      && presenter.traitCollection.userInterfaceIdiom != .phone
+    controller.modalPresentationStyle = regularWidth ? .formSheet : .pageSheet
     controller.overrideUserInterfaceStyle = appearance.isDark ? .dark : .light
 
-    if let sheet = controller.sheetPresentationController {
+    if regularWidth {
+      controller.preferredContentSize = CGSize(
+        width: 420,
+        height: min(560, max(320, presenter.view.bounds.height - 96))
+      )
+      controller.sheetPresentationController?.prefersGrabberVisible = false
+    } else if let sheet = controller.sheetPresentationController {
       let compactID = UISheetPresentationController.Detent.Identifier(
         "buzz.emoji.compact"
       )

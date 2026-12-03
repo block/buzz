@@ -3270,6 +3270,54 @@ void main() {
         }
       }
 
+      testWidgets('desktop formatting chords wrap the selection', (
+        tester,
+      ) async {
+        final controller = await pumpComposer(tester);
+        for (final (keys, expected) in [
+          ([LogicalKeyboardKey.keyB], '**hi**'),
+          ([LogicalKeyboardKey.keyI], '_hi_'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyX], '~~hi~~'),
+          ([LogicalKeyboardKey.keyE], '`hi`'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyC], '`hi`'),
+          (
+            [LogicalKeyboardKey.altLeft, LogicalKeyboardKey.keyC],
+            '```\nhi\n```',
+          ),
+        ]) {
+          await tester.enterText(find.byType(TextField), 'hi');
+          controller.selection = const TextSelection(
+            baseOffset: 0,
+            extentOffset: 2,
+          );
+          await tester.pump();
+          // The test platform is Android, so Mod is Control.
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+          for (final key in keys.take(keys.length - 1)) {
+            await tester.sendKeyDownEvent(key);
+          }
+          await tester.sendKeyEvent(keys.last);
+          for (final key in keys.take(keys.length - 1).toList().reversed) {
+            await tester.sendKeyUpEvent(key);
+          }
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+          await tester.pump();
+          expect(controller.text, expected, reason: '$keys');
+        }
+        // Command is not Mod off Apple platforms; it leaves the draft alone.
+        await tester.enterText(find.byType(TextField), 'hi');
+        controller.selection = const TextSelection(
+          baseOffset: 0,
+          extentOffset: 2,
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+        expect(controller.text, 'hi');
+        expect(sent, isEmpty);
+      });
+
       testWidgets('Tab and Enter accept the top mention suggestion', (
         tester,
       ) async {
