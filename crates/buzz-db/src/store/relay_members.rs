@@ -601,9 +601,7 @@ pub(crate) async fn require_shared_creation_at_commit(
     {
         return Ok(());
     }
-    Err(DbError::AccessDenied(
-        crate::channel::SHARED_CREATION_REFUSAL.to_string(),
-    ))
+    Err(DbError::SharedChannelCreationRestricted)
 }
 
 /// The outcome of [`set_relay_member_grant`].

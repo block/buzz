@@ -4286,10 +4286,8 @@ async fn ingest_event_in_mode(
                 buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
-                buzz_db::DbError::AccessDenied(reason)
-                    if reason == buzz_db::channel::SHARED_CREATION_REFUSAL =>
-                {
-                    IngestError::Rejected(format!("restricted: {reason}"))
+                buzz_db::DbError::SharedChannelCreationRestricted => {
+                    IngestError::Rejected(format!("restricted: {e}"))
                 }
                 // A setting the create may not have (for example
                 // `admin_adds` on a starter channel) is the client's error.
@@ -4358,6 +4356,9 @@ async fn ingest_event_in_mode(
         )
         .await
         .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+            Some(buzz_db::DbError::SharedChannelCreationRestricted) => {
+                IngestError::Rejected(format!("restricted: {e}"))
+            }
             Some(buzz_db::DbError::AccessDenied(reason)) => {
                 IngestError::Rejected(format!("invalid: {reason}"))
             }
@@ -4390,6 +4391,9 @@ async fn ingest_event_in_mode(
         crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+                Some(buzz_db::DbError::SharedChannelCreationRestricted) => {
+                    IngestError::Rejected(format!("restricted: {e}"))
+                }
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
