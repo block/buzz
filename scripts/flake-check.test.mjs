@@ -1142,7 +1142,7 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   const ci = read("../.github/workflows/ci.yml");
   assert.match(
     ci,
-    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \.\/\.github\/workflows\/_ci-flake\.yml\n/m,
+    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \$\/\.github\/workflows\/_ci-flake\.yml\n/m,
   );
   assert.doesNotMatch(ci, /needs: \[[^\]]*flake/);
 });
