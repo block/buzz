@@ -11,12 +11,18 @@ pub struct EntityDeletionStore {
     pool: PgPool,
 }
 
+impl EntityDeletionStore {
+    /// Store over `pool`, for the stores in this crate that share the
+    /// writer pool.
+    pub(in crate::store) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
 impl Db {
     /// Use the writer pool for operator-global request intake and inspection.
     pub fn entity_deletion_store(&self) -> EntityDeletionStore {
-        EntityDeletionStore {
-            pool: self.pool().clone(),
-        }
+        EntityDeletionStore::new(self.pool.clone())
     }
 }
 

@@ -15,6 +15,7 @@ class _ChannelsBody extends StatelessWidget {
   final ScrollController scrollController;
   final Future<void> Function() onRefresh;
   final Future<void> Function(Channel channel) onSelectChannel;
+  final ConversationStepperSlot? stepper;
 
   const _ChannelsBody({
     this.soloSliver,
@@ -31,6 +32,7 @@ class _ChannelsBody extends StatelessWidget {
     required this.scrollController,
     required this.onRefresh,
     required this.onSelectChannel,
+    this.stepper,
   });
 
   @override
@@ -108,6 +110,7 @@ class _ChannelsBody extends StatelessWidget {
                   currentPubkey: currentPubkey,
                   onSelectChannel: onSelectChannel,
                   soloSliver: soloSliver,
+                  stepper: stepper,
                 ),
                 SliverToBoxAdapter(
                   child: SizedBox(height: MediaQuery.paddingOf(context).bottom),
@@ -153,6 +156,7 @@ class _SliverChannelsList extends HookConsumerWidget {
   /// Without it, Solo chats stay out of this list.
   final GlobalKey? optionsKey;
   final Widget? soloSliver;
+  final ConversationStepperSlot? stepper;
 
   final bool usesPinnedGradient;
   final double headerHeight;
@@ -167,6 +171,7 @@ class _SliverChannelsList extends HookConsumerWidget {
     required this.onSelectChannel,
     this.soloSliver,
     this.optionsKey,
+    this.stepper,
   });
 
   @override
@@ -628,6 +633,64 @@ class _SliverChannelsList extends HookConsumerWidget {
         _ => layout.section(key.substring(6))!.name,
       };
     }
+    // Option+Arrow steps through the rows each section shows, in order, as
+    // desktop's sidebar does. Pins and Solo chats keep their own surfaces.
+    List<Channel> shownRows(String key) {
+      if (key == 'solo' || !sectionExpanded(key)) return const [];
+      if (key.startsWith('group:') &&
+          layout.section(key.substring(6)) == null) {
+        return const [];
+      }
+      final group = sidebarGroupKey(key);
+      final mode = display.sortFor(sortState.store, group);
+      final rows = key == 'dms' && mode == ChannelSortMode.alpha
+          ? dmChannels
+          : sortChannelsForList(buckets[key] ?? const <Channel>[], mode);
+      final matching = rows.where((c) => visible(group, c));
+      return matching
+          .take(display.limitFor(filters?.store, group) ?? rows.length)
+          .toList();
+    }
+
+    bool step({required bool forward, required bool unreadOnly}) {
+      if (!context.mounted) return false;
+      final pane = ConversationPaneScope.maybeOf(context);
+      final rows = [
+        for (final key in resolveMobileSectionOrder(keys, saved))
+          ...shownRows(key),
+      ];
+      final selected = rows.indexWhere((c) => c.id == pane?.selectedId);
+      // Unread as the sidebar's Unread filter counts it.
+      bool eligible(Channel channel) =>
+          !unreadOnly ||
+          (isSoloRow(channel)
+              ? soloUnreadIds.contains(channel.id)
+              : rowUnreadChannelIds.contains(channel.id) ||
+                    attentionChannelIds.contains(channel.id));
+      for (var offset = 1; offset <= rows.length; offset++) {
+        final start = selected < 0 ? (forward ? -1 : rows.length) : selected;
+        final index = (start + (forward ? offset : -offset)) % rows.length;
+        final channel = rows[index];
+        if (channel.id == pane?.selectedId) return false;
+        if (eligible(channel)) {
+          openChat(channel);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    stepper?.step = step;
+    final lastStep = useRef<ConversationStep?>(null)..value = step;
+    // A key pressed after the list goes away steps nowhere and stays with the
+    // focused widget.
+    useEffect(
+      () => () {
+        final slot = stepper;
+        if (slot != null && slot.step == lastStep.value) slot.step = null;
+      },
+      [stepper],
+    );
     final empty = sectionKeyOf.isEmpty && layout.sections.isEmpty;
     // Align the start of the flat list with the bottom of the expanded
     // native title. The first section spacer then sits below the title.

@@ -293,7 +293,18 @@ void main() {
         ),
         findsOneWidget,
       );
+      final scrolled = tester
+          .state<ScrollableState>(scrollable)
+          .position
+          .pixels;
       tester.view.physicalSize = const Size(466, 678);
+      await tester.pumpAndSettle();
+      // Folding keeps the list mounted, so it stays where it was scrolled.
+      expect(
+        tester.state<ScrollableState>(scrollable).position.pixels,
+        scrolled,
+      );
+      await tester.drag(scrollable, const Offset(0, 400));
       await tester.pumpAndSettle();
       expect(tester.widget<FrostedAppBar>(bar).nativeLargeTitle, isTrue);
       expect(
