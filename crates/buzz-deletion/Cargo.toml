@@ -39,4 +39,5 @@ buzz-db = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
 reqwest = { workspace = true }
 sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
 url = { workspace = true }

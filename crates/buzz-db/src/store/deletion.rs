@@ -6,6 +6,8 @@
 
 mod media_uploads;
 pub use media_uploads::MediaUploadActivity;
+mod search_index;
+pub use search_index::SEARCH_INDEX_RESWEEP_UNIT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1932,7 +1934,8 @@ impl DeletionStore {
         Ok(())
     }
 
-    /// Renew an owned claim and persist executor liveness.
+    /// Renew an owned claim, or a search-index re-sweep lease on a
+    /// `retention_pending` request, and persist executor liveness.
     pub async fn heartbeat(
         &self,
         token: &LeaseToken,
@@ -1949,7 +1952,8 @@ impl DeletionStore {
                AND request.lease_generation = $3 AND request.lease_until >= now() \
                AND request.blocked_at IS NULL \
                AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed', \
-                                      'postgres_purged', 'cache_purged', 'logically_verified') \
+                                      'postgres_purged', 'cache_purged', 'logically_verified', \
+                                      'retention_pending') \
                AND EXISTS (SELECT 1 FROM community_deletion_approvals approval \
                    WHERE approval.request_id = request.id \
                      AND approval.community_id = request.community_id \
@@ -2712,7 +2716,15 @@ impl DeletionStore {
             if changed > 0 {
                 reset_retry_streak_tx(&mut tx, token).await?;
             }
-            checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
+            checkpoint_purge_progress_tx(
+                &mut tx,
+                token,
+                DeletionStage::BindingsRemoved,
+                checkpoint,
+                changed,
+                done,
+            )
+            .await?;
             tx.commit().await?;
             tracing::info!(
                 request_id = %token.request_id,
@@ -4459,13 +4471,14 @@ async fn reset_retry_streak_tx(
     Ok(())
 }
 
-/// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
-/// until `done`. A batch that changed rows also records the lease generation
-/// as `progress_generation`, so [`DeletionStore::record_retry`] does not count
-/// that attempt's failure toward the retry block.
+/// Add `rows` to a `stage` purge unit's checkpoint. The checkpoint stays
+/// `started` until `done`. A batch that changed rows also records the lease
+/// generation as `progress_generation`, so [`DeletionStore::record_retry`]
+/// does not count that attempt's failure toward the retry block.
 async fn checkpoint_purge_progress_tx(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,
+    stage: DeletionStage,
     unit_key: &str,
     rows: u64,
     done: bool,
@@ -4491,7 +4504,7 @@ async fn checkpoint_purge_progress_tx(
         "#,
     )
     .bind(token.request_id)
-    .bind(DeletionStage::BindingsRemoved.to_string())
+    .bind(stage.to_string())
     .bind(unit_key)
     .bind(token.generation)
     .bind(i64::try_from(rows).unwrap_or(i64::MAX))
