@@ -96,9 +96,10 @@ fn refused_with(result: Result<(), String>, reason: &str) {
 /// A group is created open and listed with `admin_adds` on, whatever the
 /// create leaves out, and neither a create nor an edit can make it private
 /// or unlisted, give it a `ttl`, or turn `admin_adds` off. Other edits still
-/// work.
+/// work, and so does asking for `admin_adds` by tag, at create or by edit.
 /// Mutation: drop `create_admin_adds` from ingest, or `tag_error` from the
-/// kind:9002 validation → RED.
+/// kind:9002 validation, or drop `Group` from the store's
+/// `ADMIN_ADDS_CHANNEL_TYPES` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_group_is_always_open_and_admin_adds() {
@@ -119,6 +120,17 @@ async fn a_group_is_always_open_and_admin_adds() {
         .find(|tag| tag[0] == "t")
         .map(|tag| tag[1].as_str());
     assert_eq!(first_t, Some("group"), "{tags:?}");
+
+    // Groups are among the types the store lets keep `admin_adds` on, so
+    // asking for it, at create or by edit, is accepted.
+    let (asked, created) =
+        try_create_group(&state, &tenant, &creator, &[&["admin_adds", "true"]]).await;
+    created.expect("create a group that asks for admin_adds");
+    let tags = group_state_tags(&state, &tenant, asked, 39000).await;
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+    edit_channel(&state, &tenant, &creator, asked, &[&["admin_adds", "true"]])
+        .await
+        .expect("re-assert admin_adds on a group");
 
     refused_with(
         try_create_group(&state, &tenant, &creator, &[&["visibility", "private"]])
