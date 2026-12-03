@@ -482,8 +482,12 @@ void main() {
         container.read(meMessagesProvider(_channelId)).value!.first.id,
         'older',
       );
+      // The flat timeline reads legacy history: the target sits above the
+      // unloaded pages until paging reaches it.
+      expect(notifier.isDetachedTarget('older'), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
+      expect(notifier.isDetachedTarget('older'), isFalse);
       expect(await notifier.fetchOlder(), isFalse);
       expect(container.read(meMessagesProvider(_channelId)).value!.length, 351);
     },

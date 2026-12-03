@@ -265,6 +265,13 @@ class _MessageList extends HookConsumerWidget {
           : displayEntries.length - 1 - chronologicalIndex;
     }
 
+    final heldTarget = _useHeldTarget(
+      context,
+      reversedIndexOf,
+      itemPositionsListener,
+      itemScrollController,
+    );
+
     double latestAlignment() {
       final viewportHeight = timelineViewportHeight.value;
       return viewportHeight > 0
@@ -341,9 +348,7 @@ class _MessageList extends HookConsumerWidget {
       final activeHeaderPosition = positions
           .where((position) => position.index == activeDayStartIndex)
           .firstOrNull;
-      final oldestVisibleIndex = positions
-          .map((position) => position.index)
-          .reduce((a, b) => a > b ? a : b);
+      final oldestVisibleIndex = positions.map((p) => p.index).reduce(max);
       final activeHeaderHasCrossed = activeHeaderPosition != null
           ? physicalTop(activeHeaderPosition) <= stickyTop
           : activeDayStartIndex > oldestVisibleIndex;
@@ -413,7 +418,7 @@ class _MessageList extends HookConsumerWidget {
       }
     }
 
-    // Also ends a pending first jump, so a late target can't pull away.
+    // Ends a pending first jump too, so a late target can't pull away.
     void releaseInitialMessage() {
       didJumpToInitialMessage.value = true;
       initialMessageAnchor.value = null;
@@ -562,9 +567,7 @@ class _MessageList extends HookConsumerWidget {
             isAtLatest.value = false;
           }
           if (!relayHistoryReady) return;
-          final oldestVisible = positions
-              .map((position) => position.index)
-              .reduce((a, b) => a > b ? a : b);
+          final oldestVisible = positions.map((p) => p.index).reduce(max);
           final (:fills, :offerLoadEarlier) = _viewportFill(
             fits: _historyFits(positions, displayEntries, notifier),
             scrolled: hasUserScrolled.value,
@@ -586,6 +589,7 @@ class _MessageList extends HookConsumerWidget {
           }
           if (notifier.reachedOldest) return;
           viewportFillPages.value++;
+          heldTarget.value = _heldTarget(positions, displayEntries, notifier);
           _fetchOlderPage(
             context,
             notifier,
@@ -593,6 +597,7 @@ class _MessageList extends HookConsumerWidget {
             olderFetchPaused,
             // Re-check: a page of hidden notices adds no entry to re-run this.
             onDone: () => WidgetsBinding.instance.addPostFrameCallback((_) {
+              heldTarget.value = null;
               if (!disposed && context.mounted) onPositionsChanged();
             }),
           );
@@ -741,9 +746,7 @@ class _MessageList extends HookConsumerWidget {
 
     _useInitialThreadRoute(context, ref);
 
-    // Older pages and live posts both move the target's index, and the list
-    // keeps its numeric position, so re-place the target whenever its index
-    // changes until the anchor is released.
+    // Pages and live posts move the target's index; re-place it until released.
     final initialMessageIndex = reversedIndexOf(initialMessageId);
     useEffect(() {
       final targetIndex = initialMessageIndex;

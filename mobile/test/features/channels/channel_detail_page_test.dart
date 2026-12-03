@@ -9626,6 +9626,43 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(messagesNotifier.fetchOlderCalls, greaterThan(0));
+        expect(findRichText('Target message'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'short history waits for a reconnect re-read before paging older',
+      (tester) async {
+        NostrEvent message(int i) => _textMsg(
+          id: 'msg$i',
+          pubkey: 'alice',
+          content: 'Message $i',
+          createdAt: 1000 + i,
+        );
+        final messagesNotifier = _FakeMessagesNotifier(
+          [for (var i = 20; i < 23; i++) message(i)],
+          olderPages: [
+            [for (var i = 10; i < 13; i++) message(i)],
+          ],
+        )..catchingUp = true;
+
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: const [],
+            messagesNotifier: messagesNotifier,
+            users: const {
+              'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(messagesNotifier.fetchOlderCalls, 0);
+        expect(find.text('Load earlier messages'), findsNothing);
+
+        messagesNotifier.finishCatchingUp();
+        await tester.pumpAndSettle();
+        expect(messagesNotifier.fetchOlderCalls, greaterThan(0));
+        expect(findRichText('Message 10'), findsOneWidget);
       },
     );
 
@@ -23318,6 +23355,17 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   @override
   bool isDetachedTarget(String eventId) =>
       _olderPages.isNotEmpty && detachedTargets.contains(eventId);
+
+  /// Stands in for a reconnect's re-read that has not landed yet.
+  bool catchingUp = false;
+
+  @override
+  bool get isCatchingUp => catchingUp;
+
+  void finishCatchingUp() {
+    catchingUp = false;
+    state = AsyncData([..._messages]);
+  }
 
   _FakeMessagesNotifier(
     this._messages, {
