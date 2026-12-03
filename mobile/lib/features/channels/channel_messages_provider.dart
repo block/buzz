@@ -44,7 +44,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _historyRefreshFailed = false;
   AsyncError<List<NostrEvent>>? _accessDenial;
   Future<bool>? _olderInFlight;
-  Completer<void>? _initSettled;
+  Completer<void> _initSettled = Completer<void>(); // Next load's end.
   bool _usingChannelWindow = false;
   ChannelPageCursor? _legacyHistoryCursor;
   bool _initialWindowQueryInFlight = false;
@@ -87,10 +87,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       <String, ({Set<String> candidates, int version})>{};
   late final _deletionOwnerQueue = _DeletionOwnerQueue(
     onCapacity: _drainDeferredDeletionOwners,
-    canRun: () =>
-        ref.mounted &&
-        _hasListeners &&
-        ref.read(relaySessionProvider).status == SessionStatus.connected,
+    canRun: () => ref.mounted && _hasListeners && _sessionConnected,
   );
   bool _hasListeners = true;
   ChannelOpenTimer? _openTimer;
@@ -100,10 +97,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _liveDetached = false;
   late final _summaryRefreshes = ThreadSummaryRefreshQueue(
     refresh: _refreshOverflowSummary,
-    canRun: () =>
-        ref.mounted &&
-        _hasListeners &&
-        ref.read(relaySessionProvider).status == SessionStatus.connected,
+    canRun: () => ref.mounted && _hasListeners && _sessionConnected,
     onSettled: () {
       final events = _lastKnownMessages;
       if (events != null) state = AsyncData(events.toList());
@@ -113,6 +107,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   ChannelMessagesNotifier(this.channelId, {this.flatTimeline = false});
 
   bool get _summaryMounted => ref.mounted;
+  bool get _sessionConnected =>
+      ref.read(relaySessionProvider).status == SessionStatus.connected;
   RelaySessionNotifier get _summarySession =>
       ref.read(relaySessionProvider.notifier);
 
@@ -190,9 +186,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _liveDetachTimer = null;
       if (_liveDetached) {
         // Keep the cached timeline on screen while a rebuild resubscribes
-        // and catches up, as it does after a reconnect. Life-cycle callbacks
-        // can't use ref, so rebuild just after.
-        _liveDetached = false;
+        // and catches up, as after a reconnect. Callbacks can't use ref.
         Future.microtask(() {
           if (ref.mounted) ref.invalidateSelf();
         });
@@ -207,6 +201,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _deletionOwnerQueue.pause();
       _summaryRefreshes.pause();
       _clearSubscription();
+      // Riverpod rebuilds later, if at all; until then a refresh is due.
+      _liveDetached = true;
+      _settleInit();
     });
 
     if (sessionState.status != SessionStatus.connected) {
@@ -250,7 +247,6 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
 
   Future<void> _init() async {
     final initVersion = ++_initVersion;
-    final settled = _initSettled = Completer<void>();
     _initInFlight = true;
     _historyRefreshFailed = false;
     _clearSubscription();
@@ -407,8 +403,13 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
         _initInFlight = false;
         _deletionOwnerQueue.resume();
       }
-      settled.complete();
+      _settleInit();
     }
+  }
+
+  void _settleInit() {
+    if (!_initSettled.isCompleted) _initSettled.complete();
+    _initSettled = Completer<void>();
   }
 
   bool get isAccessDenied => _accessDenial != null;
@@ -450,6 +451,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     final denial = AsyncError<List<NostrEvent>>(error, stackTrace);
     _accessDenial = denial;
     state = denial;
+    _settleInit();
   }
 
   Future<(List<NostrEvent>, List<NostrEvent>)> _fetchNewestHistory(
@@ -1152,9 +1154,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     }
 
     // Let the initial history load publish the complete timeline once it
-    // finishes. Publishing a target-only list here would make the UI consume
-    // its one-shot jump against a provisional ordering.
-    if (_initInFlight) return;
+    // finishes, and keep a failed one's Retry. A target-only list here would
+    // spend the UI's one-shot jump on a provisional ordering.
+    if (_initInFlight || state.hasError) return;
     final merged = _withDeepLinkEvents(
       state.value ?? _lastKnownMessages ?? const [],
     );

@@ -37,13 +37,11 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
   ) async {
     final window = <NostrEvent>[];
     if (hints.any((event) => ids.contains(event.id))) {
-      for (
-        var settled = _initSettled;
-        _initInFlight && settled != null && !settled.isCompleted;
-        settled = _initSettled
-      ) {
-        await settled.future;
+      while (_summaryMounted && _accessDenial == null && _windowRefreshDue) {
+        await _initSettled.future;
       }
+      if (!_summaryMounted || _accessDenial != null) return const [];
+      ids.retainAll(_retainedDeepLinkEventIds);
       for (final event in _historyState.value ?? const <NostrEvent>[]) {
         if (ids.remove(event.id)) window.add(event);
       }
@@ -60,6 +58,10 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
       ),
     ];
   }
+
+  /// Whether a newest-window read is running or about to start.
+  bool get _windowRefreshDue =>
+      _initInFlight || _liveDetached || !_sessionConnected;
 
   bool _isDetachedTarget(String eventId) {
     final event = _deepLinkEvents[eventId];

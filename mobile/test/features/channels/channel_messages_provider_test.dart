@@ -1644,6 +1644,70 @@ void main() {
     });
   }
 
+  test('a failed first load keeps its error past a hinted lookup', () async {
+    final relaySession = _RecordingRelaySessionNotifier();
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    final load = container
+        .read(provider.notifier)
+        .loadEventsById(
+          const ['hit'],
+          hints: [_event(id: 'hit', createdAt: 10)],
+        );
+    await _pumpEventQueue();
+    relaySession.failHistory(Exception('history failed'));
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([_event(id: 'hit', createdAt: 10)]);
+    await load;
+    await _pumpEventQueue();
+
+    // A target-only list would replace "Failed to load messages" and Retry.
+    expect(container.read(provider).hasError, isTrue);
+  });
+
+  for (final stale in ['disconnected', 'detached']) {
+    test('a hinted lookup waits for a due window refresh ($stale)', () async {
+      final relaySession = _RecordingRelaySessionNotifier(
+        historyResults: [
+          [_event(id: 'old', createdAt: 5)],
+          [_event(id: 'old', createdAt: 5), _event(id: 'hit', createdAt: 10)],
+        ],
+      );
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      var subscription = container.listen(provider, (_, _) {});
+      await relaySession.subscribed;
+      await _pumpEventQueue();
+      if (stale == 'disconnected') {
+        relaySession.setConnected(false);
+      } else {
+        subscription.close();
+        await Future<void>.delayed(const Duration(seconds: 31));
+        subscription = container.listen(provider, (_, _) {});
+      }
+      final load = container
+          .read(provider.notifier)
+          .loadEventsById(
+            const ['hit'],
+            hints: [_event(id: 'hit', createdAt: 10)],
+          );
+      if (stale == 'disconnected') relaySession.setConnected(true);
+      await load;
+      await _pumpEventQueue();
+
+      // The refresh returns the hit, so reading it by ID too would be waste.
+      expect(relaySession.historyFilters.where((f) => f.ids != null), isEmpty);
+      expect(container.read(provider).value?.map((event) => event.id), [
+        'old',
+        'hit',
+      ]);
+    });
+  }
+
   test('reports a deep-link target above unloaded history', () async {
     const id = _paddedId;
     String cursorKey(int createdAt, String eventId) =>
