@@ -271,6 +271,57 @@ impl Fixture {
         }
     }
 
+    /// Move every stamp a `since` read compares back an hour. Rows stamped
+    /// inside the commit-skew window are sent again: at least once, never
+    /// missed. Age them out to see the quiet case.
+    async fn age(&self) {
+        for table in ["channel_heads", "thread_heads"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET updated_at = updated_at - interval '1 hour' \
+                 WHERE community_id = $1"
+            )))
+            .bind(self.community.as_uuid())
+            .execute(&self.pool)
+            .await
+            .expect("age rows");
+        }
+        sqlx::query(
+            "UPDATE personal_read_frontiers SET \
+                through_timestamp = through_timestamp - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age read positions");
+        // The account ages with them, so an aged mention is still newer
+        // than the account's start.
+        sqlx::query(
+            "UPDATE personal_read_accounts SET started_at = started_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age account");
+        sqlx::query(
+            "UPDATE event_mentions SET received_at = received_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age mentions");
+        sqlx::query(
+            "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age memberships");
+    }
+
     async fn delete(&self, event: &Event) {
         assert!(self
             .db
@@ -650,56 +701,7 @@ async fn activity_since_returns_changes_and_removals() {
         select: Select::Since(marker),
         ..all()
     };
-    // Rows stamped inside the commit-skew window are sent again: at least
-    // once, never missed. Age them out to see the quiet case.
-    let age = || async {
-        for table in ["channel_heads", "thread_heads"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE {table} SET updated_at = updated_at - interval '1 hour' \
-                 WHERE community_id = $1"
-            )))
-            .bind(f.community.as_uuid())
-            .execute(&f.pool)
-            .await
-            .expect("age rows");
-        }
-        sqlx::query(
-            "UPDATE personal_read_frontiers SET \
-                through_timestamp = through_timestamp - interval '1 hour' \
-             WHERE community_id = $1",
-        )
-        .bind(f.community.as_uuid())
-        .execute(&f.pool)
-        .await
-        .expect("age read positions");
-        // The account ages with them, so an aged mention is still newer
-        // than the account's start.
-        sqlx::query(
-            "UPDATE personal_read_accounts SET started_at = started_at - interval '1 hour' \
-             WHERE community_id = $1",
-        )
-        .bind(f.community.as_uuid())
-        .execute(&f.pool)
-        .await
-        .expect("age account");
-        sqlx::query(
-            "UPDATE event_mentions SET received_at = received_at - interval '1 hour' \
-             WHERE community_id = $1",
-        )
-        .bind(f.community.as_uuid())
-        .execute(&f.pool)
-        .await
-        .expect("age mentions");
-        sqlx::query(
-            "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
-             WHERE community_id = $1",
-        )
-        .bind(f.community.as_uuid())
-        .execute(&f.pool)
-        .await
-        .expect("age memberships");
-    };
-    age().await;
+    f.age().await;
     let page = f.read(&since(marker)).await;
     assert!(page.rows.is_empty() && page.removed.is_empty() && !page.reset);
     // Nothing changed, so nothing is counted again.
@@ -715,19 +717,19 @@ async fn activity_since_returns_changes_and_removals() {
     let marker = page.marker.expect("marker");
 
     // A personal change: my own read intent, found by counter.
-    age().await;
+    f.age().await;
     assert_eq!(f.mark_through(None, &first).await, IntentOutcome::Applied);
     let page = f.read(&since(marker)).await;
     let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids, [f.channel.to_string().as_str()]);
     let marker = page.marker.expect("marker");
-    age().await;
+    f.age().await;
     assert_eq!(f.read(&since(marker)).await.rows.len(), 0);
 
     // My own post for agents only moves my read position past "second"
     // without a counter or a new preview; the conversation is still reported,
     // now read.
-    age().await;
+    f.age().await;
     let aside = f.event(
         &f.me,
         9,
@@ -746,7 +748,7 @@ async fn activity_since_returns_changes_and_removals() {
     // A reply inside a thread changes the thread's row, not the channel's.
     let root = f.post(&f.me, "my question", 30).await;
     let marker = f.read(&since(marker)).await.marker.expect("marker");
-    age().await;
+    f.age().await;
     f.reply(&f.other, &root, "an answer", 40).await;
     let page = f.read(&since(marker)).await;
     let ids: Vec<String> = page.rows.iter().map(|row| row.id.clone()).collect();
@@ -756,7 +758,7 @@ async fn activity_since_returns_changes_and_removals() {
     // A mention is not a row of the list. One that changes no row (it is
     // for agents only, so it is not the conversation's preview) still
     // refreshes the totals.
-    age().await;
+    f.age().await;
     let ping = f.event(
         &f.other,
         9,
@@ -769,7 +771,7 @@ async fn activity_since_returns_changes_and_removals() {
     assert!(page.rows.is_empty());
     assert_eq!(page.totals.expect("totals").mention, 1);
     let marker = page.marker.expect("marker");
-    age().await;
+    f.age().await;
     assert!(f.read(&since(marker)).await.totals.is_none());
     // A tag in a private channel I'm not in changes no total of mine, so
     // nothing is counted again.
@@ -822,7 +824,7 @@ async fn activity_since_returns_changes_and_removals() {
     let page = f.read(&since(marker)).await;
     assert!(page.rows.is_empty() && page.removed.is_empty());
     assert!(page.totals.is_none(), "a tag in an unlisted channel type");
-    age().await;
+    f.age().await;
     // Marking the channel read reads the mention; the channel's row reports
     // it and the totals follow.
     assert_eq!(f.mark_through(None, &ping).await, IntentOutcome::Applied);
@@ -833,7 +835,7 @@ async fn activity_since_returns_changes_and_removals() {
 
     // Joining a channel returns its row, however old its last message is,
     // rebuilt from history when it has no shared row.
-    age().await;
+    f.age().await;
     let joined = f.channel().await;
     let ancient = f.event(&f.other, 9, "long ago", 5, vec![]);
     f.store(&ancient, joined, None).await;
@@ -857,7 +859,7 @@ async fn activity_since_returns_changes_and_removals() {
     assert_eq!(page.rows[0].channel_id, joined);
     assert_eq!(preview_text(&page.rows[0]), Some("long ago"));
     let marker = page.marker.expect("marker");
-    age().await;
+    f.age().await;
 
     // Leaving a channel removes its row.
     f.db.remove_member(
@@ -885,7 +887,7 @@ async fn activity_since_returns_changes_and_removals() {
     // Rejoining a channel returns its thread rows too: the client dropped
     // them when I left, and nothing else about them changed.
     let marker = f.read(&since(marker)).await.marker.expect("marker");
-    age().await;
+    f.age().await;
     f.db.remove_member(
         crate::Scope::Channel(f.community, f.channel),
         &f.me.public_key().to_bytes(),
@@ -899,7 +901,7 @@ async fn activity_since_returns_changes_and_removals() {
         .iter()
         .any(|gone| gone.id == f.channel.to_string()));
     let marker = page.marker.expect("marker");
-    age().await;
+    f.age().await;
     sqlx::query(
         "UPDATE channel_members SET removed_at = NULL, sync_modified_at = clock_timestamp() \
          WHERE community_id = $1 AND channel_id = $2",
@@ -919,7 +921,7 @@ async fn activity_since_returns_changes_and_removals() {
 
     // Deleting a channel removes its row for its members only: I left
     // `quiet` long ago and was told then.
-    age().await;
+    f.age().await;
     sqlx::query(
         "UPDATE channels SET deleted_at = clock_timestamp() \
          WHERE community_id = $1 AND id = ANY($2)",
@@ -1681,4 +1683,72 @@ async fn activity_read_leaves_a_deleted_channels_threads_alone() {
             .await
             .expect("count rows");
     assert_eq!(rebuilt, 0);
+}
+
+/// A `since` read says nothing more about a conversation the person left, or
+/// one that was deleted, or its threads: that was reported once, and its
+/// threads went with it. A new reply or post there is not a change to count,
+/// and deleting its replies is not a thread to remove.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_skips_threads_of_left_and_deleted_channels() {
+    let mut f = fixture().await;
+    for (leave, at) in [(true, 10), (false, 50)] {
+        f.channel = f.channel().await;
+        let root = f.post(&f.me, "my question", at).await;
+        let first = f.reply(&f.other, &root, "an answer", at + 10).await;
+        assert_eq!(f.row(&root.id.to_hex()).await.kind, RowKind::Thread);
+        if leave {
+            f.db.remove_member(
+                crate::Scope::Channel(f.community, f.channel),
+                &f.me.public_key().to_bytes(),
+                &f.me.public_key().to_bytes(),
+            )
+            .await
+            .expect("leave");
+        } else {
+            sqlx::query(
+                "UPDATE channels SET deleted_at = now() - interval '1 hour' \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(f.community.as_uuid())
+            .bind(f.channel)
+            .execute(&f.pool)
+            .await
+            .expect("delete the channel");
+        }
+        let since = |marker: Marker| Query {
+            select: Select::Since(marker),
+            ..all()
+        };
+        let marker = f.list().await.marker.expect("marker");
+        f.age().await;
+
+        let second = f.reply(&f.other, &root, "another answer", at + 20).await;
+        f.post(&f.other, "a new post", at + 25).await;
+        let page = f.read(&since(marker)).await;
+        assert!(page.rows.is_empty() && page.removed.is_empty(), "{page:?}");
+        assert!(
+            page.totals.is_none(),
+            "a reply or post in a channel I'm not in"
+        );
+        let marker = page.marker.expect("marker");
+
+        f.age().await;
+        f.delete(&first).await;
+        f.delete(&second).await;
+        // Someone still in the conversation reads it, which clears the
+        // thread's last activity.
+        f.db.repair_activity(
+            f.community,
+            &super::fill::Wanting {
+                threads: vec![(f.channel, root.id.as_bytes().to_vec())],
+                ..Default::default()
+            },
+        )
+        .await;
+        let page = f.read(&since(marker)).await;
+        assert!(page.rows.is_empty() && page.removed.is_empty(), "{page:?}");
+        assert!(page.totals.is_none(), "a deletion in a channel I'm not in");
+    }
 }
