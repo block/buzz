@@ -255,7 +255,7 @@ const scenarios = [
   [
     "clients workflow",
     [".github/workflows/_ci-clients.yml"],
-    ["mobile", "mobile-native", "rust"],
+    ["mobile", "mobile-native", "rust", "web"],
   ],
   [
     "mobile release source helper",
@@ -271,19 +271,20 @@ const scenarios = [
   ["desktop", ["desktop/src/main.tsx"], ["desktop"]],
   ["Tauri", ["desktop/src-tauri/src/main.rs"], ["desktop", "desktop-rust"]],
   ["relay", ["crates/buzz-relay/src/main.rs"], ["rust"]],
+  ["SQLx boundary guard", ["scripts/check-sqlx-boundary.py"], ["rust"]],
   ["migration", ["migrations/123.sql"], ["rust"]],
   [
     "shared workflow",
     [".github/workflows/ci.yml"],
-    ["desktop", "mobile", "mobile-native", "rust"],
+    ["desktop", "mobile", "mobile-native", "rust", "web"],
   ],
   [
     "desktop workflow",
     [".github/workflows/_ci-desktop.yml"],
     ["desktop", "mobile", "rust"],
   ],
-  ["Justfile", ["Justfile"], ["desktop", "mobile", "rust"]],
-  ["CI apt retry", ["scripts/ci-apt-retry.sh"], ["desktop", "rust"]],
+  ["Justfile", ["Justfile"], ["desktop", "mobile", "rust", "web"]],
+  ["CI apt retry", ["scripts/ci-apt-retry.sh"], ["desktop", "rust", "web"]],
   ["CI Hermit retry", ["scripts/ci-hermit-retry.sh"], ["mobile", "rust"]],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
@@ -349,6 +350,33 @@ for (const [name, paths, expected] of scenarios) {
     );
   });
 }
+
+// Each workspace member's manifest and source must select the Rust lane, so
+// its tests, clippy and the SQLx boundary check run when it changes. A
+// manifest-only edit is the one the SQLx check exists to catch. The members
+// come from the root Cargo.toml, and the real paths-filter does the matching:
+// its `*` stops at `/`, unlike a shell-style glob.
+test("real paths-filter: every workspace member selects rust", async () => {
+  const manifest = readFileSync(
+    new URL("../Cargo.toml", import.meta.url),
+    "utf8",
+  );
+  const members = [
+    ...manifest.match(/^members = \[([^\]]*)\]/m)[1].matchAll(/"([^"]+)"/g),
+  ].map(([, member]) => member);
+  assert.ok(members.includes("examples/countdown-bot"));
+  for (const member of members) {
+    assert.ok(!/[*?[]/.test(member), `expand the member glob ${member}`);
+  }
+  await Promise.all(
+    members
+      .flatMap((member) => [`${member}/Cargo.toml`, `${member}/src/lib.rs`])
+      .map(async (path) => {
+        const outputs = await select([path]);
+        assert.equal(outputs.rust, "true", `${path} does not select rust`);
+      }),
+  );
+});
 
 for (const [name, paths, expected] of [
   [

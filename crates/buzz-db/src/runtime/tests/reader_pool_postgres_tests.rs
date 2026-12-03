@@ -486,7 +486,8 @@ async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
             .count_events_routed(query.scope(), "stalled_reader_probe", &query)
             .await
         {
-            Ok(_) | Err(crate::error::DbError::Sqlx(sqlx::Error::PoolTimedOut)) => {}
+            Ok(_) => {}
+            Err(e) if matches!(e.driver(), Some(sqlx::Error::PoolTimedOut)) => {}
             Err(e) => panic!("routed read answers or is rejected as retryable: {e:?}"),
         }
         for (key, n) in drain_counters(&snapshotter) {

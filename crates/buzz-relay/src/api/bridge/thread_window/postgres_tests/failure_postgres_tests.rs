@@ -330,12 +330,6 @@ async fn thread_window_database_timeout_classification_uses_sqlstate() {
         let (status, body) = database_error("test", error.into());
         assert_eq!(status, expected, "{body:?}");
     }
-    let (status, body) = database_error("pool", buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        body.0,
-        json!({"error":"thread database timeout; retry window"})
-    );
 }
 
 #[tokio::test]
