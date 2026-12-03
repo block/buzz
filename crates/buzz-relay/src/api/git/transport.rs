@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -3867,7 +3868,6 @@ mod track_c_tests {
 #[cfg(test)]
 mod sec005_postgres_tests {
     use super::*;
-    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     // ── Pure decision helpers ────────────────────────────────────────────
