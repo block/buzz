@@ -419,9 +419,10 @@ class _MessageList extends HookConsumerWidget {
     }
 
     // Ends a pending first jump too, so a late target can't pull away.
-    void releaseInitialMessage() {
+    void releaseInitialMessage({bool navigating = true}) {
       didJumpToInitialMessage.value = true;
       initialMessageAnchor.value = null;
+      if (navigating) heldTarget.value = null;
     }
 
     void scrollToLatest({String? targetMessageId}) {
@@ -935,7 +936,7 @@ class _MessageList extends HookConsumerWidget {
             if (notification is UserScrollNotification &&
                 notification.direction != ScrollDirection.idle) {
               navigatingOldest.value = false;
-              releaseInitialMessage();
+              releaseInitialMessage(navigating: false);
               oldestNavigationGeneration.value++;
               olderFetchPaused.value = false;
               viewportFillPages.value = 0;

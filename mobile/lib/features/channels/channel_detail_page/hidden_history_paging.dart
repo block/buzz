@@ -110,6 +110,7 @@ bool _historyFits(
   List<List<MainTimelineEntry>> rows,
   ChannelMessagesNotifier notifier,
 ) {
+  if (rows.isEmpty) return null;
   final id = rows.first.first.message.id;
   final index = rows.length - 1;
   return notifier.isDetachedTarget(id) &&
@@ -135,7 +136,8 @@ ObjectRef<({String id, int index})?> _useHeldTarget(
     if (held == null || heldIndex == null || heldIndex == held.index) {
       return null;
     }
-    heldTarget.value = null;
+    // A live post moves it too; keep holding until the page lands.
+    heldTarget.value = (id: held.id, index: heldIndex);
     // Positions still describe the last layout, so this is where the reader
     // has the target now, after any drag while the page loaded.
     final edge = itemPositionsListener.itemPositions.value

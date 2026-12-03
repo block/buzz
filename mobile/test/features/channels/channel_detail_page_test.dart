@@ -9630,6 +9630,84 @@ void main() {
       },
     );
 
+    for (final jump in [false, true]) {
+      testWidgets(
+        jump
+            ? 'jump to latest wins over a page landing below a held '
+                  'deep-linked message'
+            : 'a live post while a page loads below a held deep-linked '
+                  'message keeps holding it',
+        (tester) async {
+          tester.view.physicalSize = const Size(400, 800);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+
+          NostrEvent message(int i) => _textMsg(
+            id: 'msg$i',
+            pubkey: 'alice',
+            content: i == 10 ? 'Target message' : 'Message $i',
+            createdAt: 1000 + i * 1000,
+          );
+          final messagesNotifier = _FakeMessagesNotifier(
+            [message(10), for (var i = 60; i < 90; i++) message(i)],
+            olderPages: [
+              for (var page = 11; page > 3; page--)
+                [for (var i = page * 5; i < page * 5 + 5; i++) message(i)],
+            ],
+          )..detachedTargets = {'msg10'};
+
+          await tester.pumpWidget(
+            _buildTestable(
+              messages: const [],
+              messagesNotifier: messagesNotifier,
+              initialMessageId: 'msg10',
+              initialMessage: message(10),
+              users: const {
+                'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+              },
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final gate = messagesNotifier.olderGate = Completer<void>();
+          await tester.drag(
+            find.byKey(const ValueKey('channel-message-list')),
+            const Offset(0, 300),
+          );
+          // The pending page keeps the loading row spinning.
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(messagesNotifier.fetchOlderCalls, 1);
+
+          messagesNotifier.olderGate = null;
+          if (jump) {
+            await tester.tap(
+              find.byKey(const ValueKey('channel-jump-to-latest')),
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 50));
+          } else {
+            messagesNotifier.setMessages([
+              message(10),
+              for (var i = 60; i < 91; i++) message(i),
+            ]);
+            await tester.pump();
+            await tester.pump();
+          }
+          gate.complete();
+          await tester.pumpAndSettle();
+
+          expect(
+            findRichText('Message 89'),
+            jump ? findsOneWidget : findsNothing,
+          );
+          expect(
+            findRichText('Target message'),
+            jump ? findsNothing : findsOneWidget,
+          );
+        },
+      );
+    }
+
     testWidgets(
       'short history waits for a reconnect re-read before paging older',
       (tester) async {
@@ -23400,9 +23478,13 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   @override
   bool get reachedOldest => _olderPages.isEmpty && !failOlderFetch;
 
+  /// Holds each older page until completed, when set.
+  Completer<void>? olderGate;
+
   @override
   Future<bool> fetchOlder() async {
     fetchOlderCalls += 1;
+    await olderGate?.future;
     if (throwOlderFetch) throw StateError('offline');
     if (failOlderFetch || _olderPages.isEmpty) return false;
     _messages = [..._olderPages.removeAt(0), ..._messages]
