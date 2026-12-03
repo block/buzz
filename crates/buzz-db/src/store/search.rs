@@ -187,8 +187,8 @@ pub enum SearchMode {
     /// the newest 1000 matches. It does not change the access boundary. A
     /// trailing token that yields a lexeme shorter than three characters
     /// returns no hits unless the query is kind:0-only (see `PREFIX_MIN_CHARS`).
-    /// These limits are Postgres's: OpenSearch completes a trailing token of
-    /// two characters or more and ranks every match.
+    /// These limits are Postgres's: OpenSearch matches whole words, stems and
+    /// typos without prefix expansion, and ranks every match.
     Prefix,
 }
 
