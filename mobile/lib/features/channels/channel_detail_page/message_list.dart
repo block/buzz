@@ -473,9 +473,8 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // In this reversed list, item 0's leading edge is the visible bottom
-      // boundary above the composer. Being merely visible is not enough: a
-      // user who has pulled a tall newest row away from that boundary must not
+      // Item 0's leading edge is the bottom boundary above the composer. Being
+      // visible isn't enough: a tall newest row pulled away from it must not
       // snap back on live updates.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
