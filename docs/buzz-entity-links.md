@@ -136,9 +136,11 @@ for a tap on the button, since their browsers show an error for a scheme no
 app handles. It forwards only the navigation forms `message`, `channel`,
 `repo`, `pr` and `issue`; invite, authorization and install links get "This
 link doesn't work", and so do links missing a required field, such as a
-`message` link without its `id`. Buzz mobile opens only `message` and
-`buzz://channel/<id>` links, so on a phone the other forms ask the visitor to
-open the link on a computer. For example,
+`message` link without its `id`. On a phone the button appears only for
+links Buzz mobile opens: `buzz://channel/<uuid>` with no query, and `message`
+links with no path, only the keys `channel`, `id` and `thread` (each once),
+a UUID `channel` and 64-character hex `id` and `thread`. Other links ask the
+visitor to open the link on a computer. For example,
 `https://relay.example/open/message?channel=<uuid>&id=<event>` opens
 `buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
 link, it opens in the community selected in the app. The page doesn't pass on
