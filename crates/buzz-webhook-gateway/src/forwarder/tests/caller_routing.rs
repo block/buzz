@@ -59,10 +59,21 @@ async fn exercise(store: Arc<dyn Store>) {
     let unbound_id = unbound.integration_id;
     assert!(matches!(
         store.apply(unbound, t0()).await.unwrap(),
+        ApplyOutcome::SourceAgentRequired
+    ));
+    assert!(store.integration(unbound_id).await.unwrap().is_none());
+    let mut relay_edit = op.clone();
+    relay_edit.operation_id = Uuid::new_v4();
+    relay_edit.revision = 2;
+    if let Mutation::PutIntegration { registration, .. } = &mut relay_edit.mutation {
+        *registration = None;
+    }
+    assert!(matches!(
+        store.apply(op, t0()).await.unwrap(),
         ApplyOutcome::Applied(_)
     ));
     assert!(matches!(
-        store.apply(op, t0()).await.unwrap(),
+        store.apply(relay_edit, t0()).await.unwrap(),
         ApplyOutcome::Applied(_)
     ));
     let subscriptions =
@@ -156,23 +167,6 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(sender.run_once().await.unwrap(), 1);
     assert_eq!(relay.seen.lock().unwrap().len(), 2);
     assert!(relay.asked.lock().unwrap().is_empty());
-    let mut unbound_delivery = delivery("unbound", payload(first));
-    unbound_delivery.integration_id = unbound_id;
-    store.insert_delivery(unbound_delivery).await.unwrap();
-    assert_eq!(fanout.run_once().await.unwrap(), 1);
-    assert_eq!(sender.run_once().await.unwrap(), 0);
-    let unbound_rows = store
-        .list_deliveries(
-            unbound_id,
-            DeliveryPage {
-                limit: 1,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(unbound_rows[0].state, DeliveryState::Failed);
-    assert_eq!(unbound_rows[0].messages, MessageCounts::default());
     let timeline = store
         .list_deliveries(
             integration_id,

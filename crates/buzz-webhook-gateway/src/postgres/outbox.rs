@@ -374,7 +374,11 @@ mod postgres_tests {
                 integration_id: id,
                 revision: 1,
                 mutation: Mutation::PutIntegration {
-                    registration: None,
+                    registration: (id == other_integration).then(|| crate::store::Registration {
+                        owner: Keys::generate().public_key(),
+                        agent: Keys::generate().public_key(),
+                        secret: Some(("test".into(), vec![1])),
+                    }),
                     community_host: "acme.communities.example.org".to_owned(),
                     provider: Provider::Github,
                     config,

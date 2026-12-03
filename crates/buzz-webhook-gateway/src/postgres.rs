@@ -364,17 +364,21 @@ impl Store for PostgresStore {
                 ApplyOutcome::Conflict
             });
         }
-        let integration = sqlx::query(
+        let integration_row = sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, enabled, disabled_at,
-                    created_at, updated_at
+                    created_at, updated_at,
+                    EXISTS (SELECT 1 FROM webhook_gateway_agent_bindings WHERE integration_id = $1) AS has_binding
              FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE",
         )
         .bind(operation.integration_id)
         .fetch_optional(&mut *tx)
-        .await?
-        .map(integration_from_row)
-        .transpose()?;
+        .await?;
+        let has_binding = match &integration_row {
+            Some(row) => row.try_get("has_binding")?,
+            None => false,
+        };
+        let integration = integration_row.map(integration_from_row).transpose()?;
         if let Mutation::PutIntegration {
             registration: Some(r),
             ..
@@ -395,7 +399,7 @@ impl Store for PostgresStore {
         }
         let mut secrets = load_verifying_secrets(&mut tx, operation.integration_id, now).await?;
         let before: Vec<Uuid> = secrets.iter().map(|s| s.id).collect();
-        let next = match transition(integration, &mut secrets, &operation, now) {
+        let next = match transition(integration, has_binding, &mut secrets, &operation, now) {
             Ok(next) => next,
             Err(outcome) => {
                 tx.rollback().await?;

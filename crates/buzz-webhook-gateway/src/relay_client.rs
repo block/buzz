@@ -17,6 +17,9 @@
 //!
 //! Every answer the relay can give maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
+mod profiles;
+pub use profiles::{ProfileReader, RelayProfiles};
+
 use crate::signer::Identity;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -196,8 +199,8 @@ impl RelayClient for NetworkRelayClient {
         match author {
             Identity::Local(signer) => {
                 let body = event.as_json().into_bytes();
-                match self.post(url, body, signer, RESPONSE_LIMIT_BYTES).await {
-                    Ok((status, text)) => classify(status, &text),
+                match self.post(url, body, signer, RESPONSE_LIMIT_BYTES + 1).await {
+                    Ok((status, text)) => classify(status, &text, &event.id.to_hex()),
                     Err(PostError::Signing(e)) => SubmitResult::Rejected(e),
                     Err(PostError::Transport(e)) => SubmitResult::Retry(e),
                 }
@@ -273,12 +276,11 @@ pub fn classify_lookup(status: StatusCode, body: &str, ids: &[String]) -> Lookup
                 LookupResult::Found(id.to_owned())
             });
     }
-    match classify(status, body) {
-        SubmitResult::Retry(message) => LookupResult::Retry(message),
-        SubmitResult::Rejected(message) => LookupResult::Rejected(message),
-        SubmitResult::Accepted => {
-            LookupResult::Rejected(format!("relay answered the query with {}", status.as_u16()))
-        }
+    let message = http_error(status, body);
+    if retryable_status(status) {
+        LookupResult::Retry(message)
+    } else {
+        LookupResult::Rejected(message)
     }
 }
 
@@ -319,36 +321,47 @@ pub(crate) async fn bounded_body(
 
 #[derive(Deserialize)]
 struct SubmitResponse {
-    accepted: Option<bool>,
-    message: Option<String>,
-    error: Option<String>,
+    event_id: String,
+    accepted: bool,
+    message: String,
 }
 
-/// Map a relay response onto a forwarder outcome. Success statuses still carry
-/// an `accepted` flag because the relay reports a stored duplicate as not
-/// accepted; a duplicate means an earlier attempt already landed.
-pub fn classify(status: StatusCode, body: &str) -> SubmitResult {
-    let parsed: Option<SubmitResponse> = serde_json::from_str(body).ok();
-    let message = parsed
-        .as_ref()
-        .and_then(|p| p.message.clone().or_else(|| p.error.clone()))
-        .unwrap_or_else(|| format!("relay returned {}", status.as_u16()));
-    match status {
-        StatusCode::OK | StatusCode::ACCEPTED => match parsed.as_ref().and_then(|p| p.accepted) {
-            Some(false) if !message.to_ascii_lowercase().contains("duplicate") => {
-                SubmitResult::Rejected(message)
-            }
-            _ => SubmitResult::Accepted,
-        },
-        StatusCode::CONFLICT => SubmitResult::Accepted,
-        StatusCode::BAD_REQUEST
-        | StatusCode::UNAUTHORIZED
-        | StatusCode::FORBIDDEN
-        | StatusCode::NOT_FOUND => SubmitResult::Rejected(message),
-        s if s == StatusCode::TOO_MANY_REQUESTS || s.is_server_error() => {
-            SubmitResult::Retry(message)
+fn retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn http_error(status: StatusCode, body: &str) -> String {
+    #[derive(Deserialize)]
+    struct ErrorResponse {
+        message: Option<String>,
+        error: Option<String>,
+    }
+    serde_json::from_str::<ErrorResponse>(body)
+        .ok()
+        .and_then(|response| response.message.or(response.error))
+        .unwrap_or_else(|| format!("relay returned {}", status.as_u16()))
+}
+
+/// Classify the HTTP acknowledgement for the submitted event. Ambiguous success
+/// responses leave the message queued so the forwarder can retry the same event.
+pub fn classify(status: StatusCode, body: &str, expected_id: &str) -> SubmitResult {
+    let ack = serde_json::from_str::<SubmitResponse>(body)
+        .ok()
+        .filter(|ack| body.len() <= RESPONSE_LIMIT_BYTES && ack.event_id == expected_id);
+    match (status, ack) {
+        (StatusCode::OK | StatusCode::ACCEPTED, Some(ack)) => {
+            classify_ok(ack.accepted, ack.message)
         }
-        _ => SubmitResult::Rejected(message),
+        (StatusCode::CONFLICT, Some(ack))
+            if !ack.accepted && ack.message.starts_with("duplicate:") =>
+        {
+            SubmitResult::Accepted
+        }
+        (status, _) if status.is_success() => {
+            SubmitResult::Retry("relay did not acknowledge the submitted event".into())
+        }
+        (status, _) if retryable_status(status) => SubmitResult::Retry(http_error(status, body)),
+        (status, _) => SubmitResult::Rejected(http_error(status, body)),
     }
 }
 
@@ -366,32 +379,67 @@ mod tests {
         let dup =
             r#"{"event_id":"ab","accepted":false,"message":"duplicate: already have this event"}"#;
         let bad = r#"{"event_id":"ab","accepted":false,"message":"invalid: bad tag"}"#;
-        assert_eq!(classify(StatusCode::OK, ok), SubmitResult::Accepted);
-        assert_eq!(classify(StatusCode::OK, dup), SubmitResult::Accepted);
-        assert_eq!(classify(StatusCode::OK, ""), SubmitResult::Accepted);
+        let submit = |status, body: &str| classify(status, body, "ab");
+        assert_eq!(submit(StatusCode::OK, ok), SubmitResult::Accepted);
+        assert_eq!(submit(StatusCode::OK, dup), SubmitResult::Accepted);
+        for body in [
+            "",
+            "<html>ok</html>",
+            "{}",
+            r#"{"event_id":"ab","message":""}"#,
+            r#"{"event_id":"other","accepted":true,"message":""}"#,
+        ] {
+            assert!(matches!(
+                submit(StatusCode::OK, body),
+                SubmitResult::Retry(_)
+            ));
+        }
+        assert!(matches!(
+            submit(StatusCode::ACCEPTED, ""),
+            SubmitResult::Retry(_)
+        ));
+        assert!(matches!(
+            submit(StatusCode::CONFLICT, &dup.replace("ab", "cd")),
+            SubmitResult::Rejected(_)
+        ));
+        assert!(matches!(
+            submit(
+                StatusCode::OK,
+                &bad.replace("invalid: bad tag", "invalid: duplicate tag")
+            ),
+            SubmitResult::Rejected(_)
+        ));
+        assert_eq!(submit(StatusCode::CONFLICT, dup), SubmitResult::Accepted);
+        assert!(matches!(
+            submit(StatusCode::CONFLICT, ok),
+            SubmitResult::Rejected(_)
+        ));
         assert_eq!(
-            classify(StatusCode::OK, bad),
+            submit(StatusCode::OK, bad),
             SubmitResult::Rejected("invalid: bad tag".to_owned())
         );
-        assert_eq!(classify(StatusCode::CONFLICT, ""), SubmitResult::Accepted);
+        assert!(matches!(
+            submit(StatusCode::CONFLICT, ""),
+            SubmitResult::Rejected(_)
+        ));
         assert_eq!(
-            classify(StatusCode::BAD_REQUEST, r#"{"error":"rejected"}"#),
+            submit(StatusCode::BAD_REQUEST, r#"{"error":"rejected"}"#),
             SubmitResult::Rejected("rejected".to_owned())
         );
         assert!(matches!(
-            classify(StatusCode::FORBIDDEN, "nope"),
+            submit(StatusCode::FORBIDDEN, "nope"),
             SubmitResult::Rejected(m) if m == "relay returned 403"
         ));
         assert!(matches!(
-            classify(StatusCode::TOO_MANY_REQUESTS, ""),
+            submit(StatusCode::TOO_MANY_REQUESTS, ""),
             SubmitResult::Retry(_)
         ));
         assert!(matches!(
-            classify(StatusCode::BAD_GATEWAY, ""),
+            submit(StatusCode::BAD_GATEWAY, ""),
             SubmitResult::Retry(_)
         ));
         assert!(matches!(
-            classify(StatusCode::IM_A_TEAPOT, ""),
+            submit(StatusCode::IM_A_TEAPOT, ""),
             SubmitResult::Rejected(_)
         ));
 
@@ -440,7 +488,9 @@ mod tests {
         body: axum::body::Bytes,
     ) -> Json<serde_json::Value> {
         seen.requests.lock().unwrap().push((headers, body.to_vec()));
-        Json(serde_json::json!({"event_id": "x", "accepted": true, "message": ""}))
+        Json(
+            serde_json::json!({"event_id": Event::from_json(&body).unwrap().id, "accepted": true, "message": ""}),
+        )
     }
 
     #[tokio::test]

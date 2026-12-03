@@ -6,7 +6,7 @@ use buzz_webhook_gateway::{
     http::IntakeLimits,
     intake::RateLimiter,
     postgres::PostgresStore,
-    relay_client::NetworkRelayClient,
+    relay_client::{NetworkRelayClient, RelayProfiles},
     router_with_metrics,
     secrets::SecretKeyring,
     signer::{GatewayKeySigner, MessageSigner},
@@ -96,10 +96,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retry_max_age,
     );
     let fanout = tokio::spawn(fanout.run());
+    let relay = Arc::new(NetworkRelayClient::new()?);
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
-            client: Arc::new(NetworkRelayClient::new()?),
+            client: relay.clone(),
             signer: Arc::clone(&signer),
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
@@ -115,9 +116,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use buzz_webhook_gateway::management::user::UserManagement;
         Some(Arc::new(UserManagement::new(
             c.management_origins,
-            c.relay_scheme,
-            signer,
-        )?))
+            Arc::new(RelayProfiles::new(relay, c.relay_scheme, signer)),
+        )))
     };
     let (public, private) = router_with_metrics(
         AppState {

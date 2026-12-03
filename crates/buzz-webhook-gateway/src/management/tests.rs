@@ -109,6 +109,14 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     let path = format!("/v1/integrations/{id}");
     let op = Uuid::new_v4();
 
+    let mut directed = put_body(op, 1);
+    directed["delivery_mode"] = "caller_selects_channel".into();
+    directed["channel_expr"] = "payload.channel_id".into();
+    let (status, refused) = call(&fx, &fx.relay, "PUT", &path, &path, Some(directed)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"], "source_agent_required");
+    assert!(fx.store.applied_operation(op).await.unwrap().is_none());
+
     let (status, body) = call(&fx, &fx.relay, "PUT", &path, &path, Some(put_body(op, 1))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["revision"], 1);

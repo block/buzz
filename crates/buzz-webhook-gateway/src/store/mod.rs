@@ -208,6 +208,8 @@ pub enum ApplyOutcome {
     DeliveryModeChanged,
     /// This integration or agent is already bound to another registration.
     BindingConflict,
+    /// Caller-selected delivery requires a registered posting agent.
+    SourceAgentRequired,
     /// A new registration for a shared-secret provider requires its secret.
     MissingSecret,
 }
@@ -462,6 +464,7 @@ pub trait Store: OutboxStore + Send + Sync {
 /// implementation's tests, so both agree on revision and secret semantics.
 pub fn transition(
     integration: Option<Integration>,
+    has_existing_binding: bool,
     secrets: &mut Vec<IntegrationSecret>,
     operation: &Operation,
     now: DateTime<Utc>,
@@ -487,6 +490,16 @@ pub fn transition(
         }
         if current.config.delivery_mode != config.delivery_mode {
             return Err(ApplyOutcome::DeliveryModeChanged);
+        }
+    }
+    if let Mutation::PutIntegration {
+        registration: None,
+        config,
+        ..
+    } = &operation.mutation
+    {
+        if config.delivery_mode == DeliveryMode::CallerSelectsChannel && !has_existing_binding {
+            return Err(ApplyOutcome::SourceAgentRequired);
         }
     }
     let replacement = match &operation.mutation {

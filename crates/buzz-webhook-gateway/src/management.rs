@@ -300,6 +300,9 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
         Ok(ApplyOutcome::DeliveryModeChanged) => {
             error(StatusCode::CONFLICT, "delivery_mode_immutable")
         }
+        Ok(ApplyOutcome::SourceAgentRequired) => {
+            error(StatusCode::CONFLICT, "source_agent_required")
+        }
         Ok(ApplyOutcome::MissingSecret) => error(StatusCode::BAD_REQUEST, "secret_required"),
         Ok(ApplyOutcome::CommunityChanged) => {
             error(StatusCode::CONFLICT, "community_host_immutable")

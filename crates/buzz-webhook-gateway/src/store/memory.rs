@@ -211,7 +211,8 @@ impl Store for MemoryStore {
             }
             _ => None,
         };
-        let next = match transition(integration, &mut secrets, &operation, now) {
+        let has_binding = s.source_agent(operation.integration_id).is_some();
+        let next = match transition(integration, has_binding, &mut secrets, &operation, now) {
             Ok(next) => next,
             Err(outcome) => return Ok(outcome),
         };

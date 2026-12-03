@@ -1,5 +1,9 @@
+use super::registration::individual_owner;
 use super::*;
+use crate::config::RelayScheme;
+use crate::relay_client::{NetworkRelayClient, RelayProfiles};
 use crate::signer::GatewayKeySigner;
+use crate::store::{IntegrationConfig, Mutation, Operation, Provider};
 use crate::{
     http::IntakeLimits,
     intake::RateLimiter,
@@ -12,7 +16,7 @@ use axum::{
     http::Request,
 };
 use axum::{routing::post, Json};
-use nostr::{EventBuilder, Keys};
+use nostr::{EventBuilder, Keys, Kind, PublicKey};
 use std::sync::{atomic::AtomicBool, RwLock};
 use tower::ServiceExt;
 
@@ -111,14 +115,14 @@ async fn exercise(store: Arc<dyn Store>) {
         secrets: Arc::new(
             SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
         ),
-        user_management: Some(Arc::new(
-            UserManagement::new(
-                HashMap::from([(origin.into(), address.clone())]),
+        user_management: Some(Arc::new(UserManagement::new(
+            HashMap::from([(origin.into(), address.clone())]),
+            Arc::new(RelayProfiles::new(
+                Arc::new(NetworkRelayClient::new().unwrap()),
                 RelayScheme::Http,
                 Arc::new(GatewayKeySigner::new(reader)),
-            )
-            .unwrap(),
-        )),
+            )),
+        ))),
         relay_pubkeys: Arc::new(vec![]),
         intake: IntakeLimits {
             max_body_bytes: 1024,
@@ -353,12 +357,20 @@ struct Harness {
     store: Arc<MemoryStore>,
     owner: Keys,
     agent: Keys,
-    relay: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.relay.abort();
+struct FixedProfile(Event);
+
+#[async_trait::async_trait]
+impl ProfileReader for FixedProfile {
+    async fn current_profile(
+        &self,
+        community: &str,
+        agent: PublicKey,
+    ) -> Result<Option<Event>, String> {
+        assert_eq!(community, "relay.example.org");
+        assert_eq!(agent, self.0.pubkey);
+        Ok(Some(self.0.clone()))
     }
 }
 
@@ -367,32 +379,16 @@ impl Harness {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
-        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = relay.local_addr().unwrap().to_string();
-        let relay = tokio::spawn(async move {
-            let router = Router::new().route(
-                "/query",
-                post(move || {
-                    let profile = profile.clone();
-                    async move { Json(vec![profile]) }
-                }),
-            );
-            axum::serve(relay, router).await.unwrap();
-        });
         let store = Arc::new(MemoryStore::default());
         let state = AppState {
             store: store.clone(),
             secrets: Arc::new(
                 SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
             ),
-            user_management: Some(Arc::new(
-                UserManagement::new(
-                    HashMap::from([(ORIGIN.into(), address)]),
-                    RelayScheme::Http,
-                    Arc::new(GatewayKeySigner::new(Keys::generate())),
-                )
-                .unwrap(),
-            )),
+            user_management: Some(Arc::new(UserManagement::new(
+                HashMap::from([(ORIGIN.into(), "relay.example.org".into())]),
+                Arc::new(FixedProfile(profile)),
+            ))),
             relay_pubkeys: Arc::new(vec![]),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
@@ -409,7 +405,6 @@ impl Harness {
             store,
             owner,
             agent,
-            relay,
         }
     }
 

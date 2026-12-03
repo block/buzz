@@ -236,7 +236,7 @@ this mode. A missing value, non-string, malformed UUID or nil UUID fails the
 delivery and records the error in its timeline. The relay checks posting
 permission when the gateway submits the message.
 
-Caller-selected routing requires a source-agent registration. In both routing modes,
+Caller-selected routing requires a source-agent registration. A private PUT for an unbound integration returns 409 `source_agent_required` when requesting this mode. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
 owns the agent authorizes registration. Their key grants no signing authority
 for channel posts. A future channel-owned agent can use the same routing and
