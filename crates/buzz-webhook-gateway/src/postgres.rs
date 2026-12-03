@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 9] = [
+const GATEWAY_TABLES: [&str; 8] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -24,7 +24,6 @@ const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
     "webhook_gateway_agent_bindings",
-    "webhook_gateway_deleted_integrations",
 ];
 
 pub struct PostgresStore {
@@ -331,27 +330,13 @@ impl Store for PostgresStore {
         .await?
         .rows_affected();
         if removed == 0 {
-            return Ok(sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM webhook_gateway_deleted_integrations
-                                WHERE id = $1 AND community_host = $2 AND owner_pubkey = $3)",
-            )
-            .bind(id)
-            .bind(community)
-            .bind(&owner)
-            .fetch_one(&mut *tx)
-            .await?);
+            return Ok(false);
         }
-        sqlx::query("INSERT INTO webhook_gateway_deleted_integrations (id, community_host, owner_pubkey) VALUES ($1, $2, $3)")
-            .bind(id).bind(community).bind(&owner).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM webhook_gateway_integration_secrets WHERE integration_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM webhook_gateway_agent_bindings WHERE integration_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM webhook_gateway_applied_operations WHERE integration_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -427,7 +412,9 @@ impl Store for PostgresStore {
         operation_id: Uuid,
     ) -> Result<Option<AppliedOperation>, StoreError> {
         sqlx::query("SELECT operation_id, integration_id, revision, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
-             WHERE operation_id = $1")
+             WHERE operation_id = $1 AND EXISTS (
+                 SELECT 1 FROM webhook_gateway_integrations WHERE id = webhook_gateway_applied_operations.integration_id
+             )")
         .bind(operation_id)
         .fetch_optional(&self.pool)
         .await?
@@ -441,33 +428,38 @@ impl Store for PostgresStore {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
-        // Serialize concurrent operations on one integration: the row lock (or
-        // the advisory lock when the row does not exist yet) makes the
-        // idempotency check and the revision check a single linearizable step.
-        lock_integration(&mut tx, operation.integration_id).await?;
-        let deleted: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM webhook_gateway_deleted_integrations WHERE id = $1)",
+        // Create retries can carry different generated IDs. Lock the operation
+        // first so the journal and creation commit together under one key.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('webhook_gateway_applied_operations'), hashtext($1::text))",
         )
-        .bind(operation.integration_id)
-        .fetch_one(&mut *tx)
+        .bind(operation.operation_id)
+        .execute(&mut *tx)
         .await?;
-        if deleted {
-            return Ok(ApplyOutcome::NotFound);
-        }
         if let Some(row) = sqlx::query("SELECT operation_id, integration_id, revision, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
              WHERE operation_id = $1")
         .bind(operation.operation_id)
         .fetch_optional(&mut *tx)
         .await?
         {
-            tx.commit().await?;
             let applied = operation_from_row(row)?;
-            return Ok(if applied.matches(&operation) {
+            if !applied.matches(&operation) {
+                return Ok(ApplyOutcome::Conflict);
+            }
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM webhook_gateway_integrations WHERE id = $1)",
+            )
+            .bind(applied.integration_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            return Ok(if exists {
                 ApplyOutcome::Replayed(applied)
             } else {
-                ApplyOutcome::Conflict
+                ApplyOutcome::NotFound
             });
         }
+
+        lock_integration(&mut tx, operation.integration_id).await?;
         let integration = sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, enabled, disabled_at,
@@ -479,6 +471,9 @@ impl Store for PostgresStore {
         .await?
         .map(integration_from_row)
         .transpose()?;
+        if let Err(outcome) = operation.check_target(integration.is_some()) {
+            return Ok(outcome);
+        }
         if let Mutation::PutIntegration {
             registration: Some(r),
             ..

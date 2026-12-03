@@ -137,11 +137,13 @@ async fn exercise(store: Arc<dyn Store>) {
     };
     let (first, _) = crate::router(state.clone());
     let (second, _) = crate::router(state);
-    let id = Uuid::new_v4();
-    let path = format!("/v1/integrations/{id}");
+    let create = "/v1/integrations";
     let mut config = serde_json::json!({"operation_id":Uuid::new_v4(),"revision":1,"source_agent":agent.public_key(),"delivery_mode":"channel_subscriptions","provider":"github","message_expr":"payload.message","secret":"example-test-secret"});
+    let method = |path: &str| if path == create { "POST" } else { "PUT" };
     let send = |app: Router, route: String, header: String, body: Vec<u8>| async move {
-        let req = Request::put(route)
+        let req = Request::builder()
+            .method(method(&route))
+            .uri(route)
             .header("host", "gateway.example.org")
             .header(AUTHORIZATION, header)
             .body(Body::from(body))
@@ -155,7 +157,12 @@ async fn exercise(store: Arc<dyn Store>) {
         )
     };
     let auth = |key, path: &str, body: &[u8]| {
-        super::super::tests::signed_header(key, "PUT", &format!("{origin}{path}"), Some(body))
+        super::super::tests::signed_header(
+            key,
+            method(path),
+            &format!("{origin}{path}"),
+            Some(body),
+        )
     };
     let body = serde_json::to_vec(&config).unwrap();
     // A public owner cannot adopt a registration created by a trusted relay.
@@ -165,6 +172,7 @@ async fn exercise(store: Arc<dyn Store>) {
         integration_id: legacy_id,
         revision: 1,
         mutation: Mutation::PutIntegration {
+            create: true,
             registration: None,
             provider: Provider::Github,
             config: IntegrationConfig::default(),
@@ -193,21 +201,21 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(
         send(
             first.clone(),
-            path.clone(),
-            auth(&owner, &path, &incomplete),
+            create.to_owned(),
+            auth(&owner, create, &incomplete),
             incomplete
         )
         .await
         .0,
         StatusCode::BAD_REQUEST
     );
-    assert!(store.integration(id).await.unwrap().is_none());
-    let proof = auth(&owner, &path, &body);
+
+    let proof = auth(&owner, create, &body);
     assert_eq!(
         send(
             first.clone(),
-            path.clone(),
-            auth(&stranger, &path, &body),
+            create.to_owned(),
+            auth(&stranger, create, &body),
             body.clone()
         )
         .await
@@ -216,28 +224,45 @@ async fn exercise(store: Arc<dyn Store>) {
     );
     let wrong_origin = super::super::tests::signed_header(
         &owner,
-        "PUT",
-        &format!("https://other.example.org{path}"),
+        "POST",
+        &format!("https://other.example.org{create}"),
         Some(&body),
     );
     assert_eq!(
-        send(first.clone(), path.clone(), wrong_origin, body.clone())
+        send(first.clone(), create.to_owned(), wrong_origin, body.clone())
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send(first.clone(), path.clone(), proof.clone(), b"{}".to_vec())
-            .await
-            .0,
+        send(
+            first.clone(),
+            create.to_owned(),
+            proof.clone(),
+            b"{}".to_vec()
+        )
+        .await
+        .0,
         StatusCode::UNAUTHORIZED
     );
-    let (status, created) = send(first.clone(), path.clone(), proof.clone(), body.clone()).await;
+    let ((status, created), (retry_status, retry)) = tokio::join!(
+        send(first.clone(), create.into(), proof.clone(), body.clone()),
+        send(
+            second.clone(),
+            create.into(),
+            auth(&owner, create, &body),
+            body.clone()
+        )
+    );
+    assert_eq!(retry_status, StatusCode::OK);
+    assert_eq!(retry, created);
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let path = format!("{create}/{id}");
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["has_secret"], true);
     assert!(!created.to_string().contains("example-test-secret"));
     assert_eq!(
-        send(second.clone(), path.clone(), proof, body.clone())
+        send(second.clone(), create.to_owned(), proof, body.clone())
             .await
             .0,
         StatusCode::UNAUTHORIZED
@@ -245,14 +270,15 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(
         send(
             second.clone(),
-            path.clone(),
-            auth(&owner, &path, &body),
+            create.to_owned(),
+            auth(&owner, create, &body),
             body.clone()
         )
         .await
         .1,
         created
     );
+    let create_body = body.clone();
     // Old profiles can still carry a mode tag. The registration owns routing.
     profile.write().unwrap()[0] = profile_builder(&owner, &agent, "")
         .tag(nostr::Tag::hashtag("buzz:integration-source"))
@@ -262,8 +288,8 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(
         send(
             second.clone(),
-            path.clone(),
-            auth(&owner, &path, &body),
+            create.to_owned(),
+            auth(&owner, create, &body),
             body.clone()
         )
         .await
@@ -293,12 +319,21 @@ async fn exercise(store: Arc<dyn Store>) {
             first.clone(),
             other.clone(),
             auth(&owner, &other, &body),
-            body
+            body.clone()
         )
         .await
         .0,
-        StatusCode::CONFLICT
+        StatusCode::NOT_FOUND
     );
+    let (status, duplicate) = send(
+        first.clone(),
+        create.into(),
+        auth(&owner, create, &body),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(duplicate["error"], "registration_conflict");
     config["revision"] = 2.into();
     config.as_object_mut().unwrap().remove("secret");
     config["message_expr"] = "payload.updated".into();
@@ -409,12 +444,16 @@ async fn exercise(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .is_empty());
-    for app in [first.clone(), second.clone()] {
-        assert_eq!(
-            management(app, &owner, host, "POST", &delete_path).await,
-            (StatusCode::OK, serde_json::json!({"deleted": true}))
-        );
-    }
+    assert_eq!(
+        management(first.clone(), &owner, host, "POST", &delete_path).await,
+        (StatusCode::OK, serde_json::json!({"deleted": true}))
+    );
+    assert_eq!(
+        management(second.clone(), &owner, host, "POST", &delete_path)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     assert!(store.integration(id).await.unwrap().is_none());
     assert!(store
         .verifying_secrets(id, chrono::Utc::now())
@@ -432,6 +471,19 @@ async fn exercise(store: Arc<dyn Store>) {
         .unwrap()
         .push(super::tests::profile(&owner, &agent, ""));
     assert_eq!(
+        send(
+            second.clone(),
+            create.into(),
+            auth(&owner, create, &create_body),
+            create_body
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    config["operation_id"] = Uuid::new_v4().to_string().into();
+    let body = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
         send(second, path.clone(), auth(&owner, &path, &body), body)
             .await
             .0,
@@ -441,13 +493,13 @@ async fn exercise(store: Arc<dyn Store>) {
 }
 
 #[tokio::test]
-async fn public_put_checks_ownership_and_replay() {
+async fn public_management_checks_ownership_and_replay() {
     exercise(Arc::new(MemoryStore::default())).await;
 }
 
 #[tokio::test]
 #[ignore = "requires BUZZ_TEST_DATABASE_URL pointing to a scratch database"]
-async fn public_put_postgres() {
+async fn public_management_postgres() {
     let pool = sqlx::PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -522,15 +574,26 @@ impl Harness {
         }
     }
 
-    async fn put(&self, id: Uuid, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+    async fn save(
+        &self,
+        id: Option<Uuid>,
+        body: &serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let method = if id.is_some() { "PUT" } else { "POST" };
+        let path = id.map_or_else(
+            || "/v1/integrations".into(),
+            |id| format!("/v1/integrations/{id}"),
+        );
         let body = serde_json::to_vec(body).unwrap();
         let header = super::super::tests::signed_header(
             &self.owner,
-            "PUT",
-            &format!("{ORIGIN}/v1/integrations/{id}"),
+            method,
+            &format!("{ORIGIN}{path}"),
             Some(&body),
         );
-        let request = Request::put(format!("/v1/integrations/{id}"))
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
             .header("host", "gateway.example.org")
             .header(AUTHORIZATION, header)
             .body(Body::from(body))
@@ -556,8 +619,8 @@ impl Harness {
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
     let h = Harness::new().await;
-    let id = Uuid::new_v4();
-    let (status, created) = h.put(id, &h.configure("pagerduty", 1)).await;
+    let (status, created) = h.save(None, &h.configure("pagerduty", 1)).await;
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["has_secret"], false);
     assert_eq!(
@@ -575,7 +638,7 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
 
     let mut with_secret = h.configure("pagerduty", 2);
     with_secret["secret"] = "provider-generated-secret".into();
-    let (status, updated) = h.put(id, &with_secret).await;
+    let (status, updated) = h.save(Some(id), &with_secret).await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["has_secret"], true);
     assert_eq!(updated["revision"], 2);
@@ -594,9 +657,10 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
     let h = Harness::new().await;
-    let id = Uuid::new_v4();
-    let (status, body) = h.put(id, &h.configure("github", 1)).await;
+    let config = h.configure("github", 1);
+    let (status, body) = h.save(None, &config).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "secret_required");
-    assert!(h.store.integration(id).await.unwrap().is_none());
+    let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
+    assert!(h.store.applied_operation(op).await.unwrap().is_none());
 }

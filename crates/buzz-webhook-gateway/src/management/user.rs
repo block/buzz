@@ -74,7 +74,7 @@ impl UserManagement {
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/integrations", get(list))
+        .route("/v1/integrations", get(list).post(create))
         .route("/v1/integrations/{id}", put(configure))
         .route("/v1/integrations/{id}/delete", post(delete))
         .layer(RequestBodyLimitLayer::new(MAX_MANAGEMENT_BODY_BYTES))
@@ -286,6 +286,15 @@ async fn delete(
     }
 }
 
+async fn create(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    save(&state, None, &uri, &headers, &body).await
+}
+
 async fn configure(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -293,21 +302,37 @@ async fn configure(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    save(&state, Some(id), &uri, &headers, &body).await
+}
+
+async fn save(
+    state: &AppState,
+    id: Option<Uuid>,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response {
+    let method = if id.is_none() {
+        HttpMethod::POST
+    } else {
+        HttpMethod::PUT
+    };
     let UserRequest {
         management,
         community,
         owner,
         timestamp,
         ..
-    } = match authorize(&state, &uri, &headers, HttpMethod::PUT, &body).await {
+    } = match authorize(state, uri, headers, method, body).await {
         Ok(request) => request,
         Err(rejection) => return rejection.into_response(),
     };
-    let request: Configure = match parse_body(&body) {
+    let request: Configure = match parse_body(body) {
         Ok(request) => request,
         Err(err) => return err.into_response(),
     };
     if request.revision <= 0
+        || (id.is_none() && request.revision != 1)
         || (request.group_key_action.is_some() && request.group_key_expr.is_none())
     {
         return invalid();
@@ -355,12 +380,13 @@ async fn configure(
         None => None,
     };
     apply(
-        &state,
+        state,
         Operation {
             operation_id: request.operation_id,
-            integration_id: id,
+            integration_id: id.unwrap_or_else(Uuid::new_v4),
             revision: request.revision,
             mutation: Mutation::PutIntegration {
+                create: id.is_none(),
                 community_host: community.to_owned(),
                 provider: request.provider,
                 config,

@@ -1,7 +1,7 @@
 //! Private management API called by relays over NIP-98 signed HTTP.
 //!
 //! ```text
-//! relay ──PUT /v1/integrations/{id}──▶ Relay / RelayJson (NIP-98, relay allowlist)
+//! relay ──POST /v1/integrations──▶ RelayJson (NIP-98, relay allowlist)
 //!        Authorization: Nostr …              │
 //!                                            ▼
 //!                               Store::apply(operation_id, revision, mutation)
@@ -58,6 +58,7 @@ const MAX_DELIVERY_PAGE: usize = 200;
 /// Management routes, mounted on the private router only.
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/v1/integrations", post(create_integration))
         .route(
             "/v1/integrations/{id}",
             put(put_integration).get(get_integration),
@@ -285,7 +286,7 @@ fn stored_integration_json(
 /// The one path every mutation takes to the store. An integration's
 /// expressions are checked here, so no caller can store a config unchecked.
 async fn apply(state: &AppState, operation: Operation) -> Response {
-    if operation.revision <= 0 {
+    if operation.revision <= 0 || (operation.creates_integration() && operation.revision != 1) {
         return invalid();
     }
     if let Mutation::PutIntegration { config, .. } = &operation.mutation {
@@ -319,10 +320,25 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
     }
 }
 
+async fn create_integration(
+    State(state): State<AppState>,
+    RelayJson(request): RelayJson<PutIntegrationBody>,
+) -> Response {
+    save_integration(&state, None, request).await
+}
+
 async fn put_integration(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     RelayJson(request): RelayJson<PutIntegrationBody>,
+) -> Response {
+    save_integration(&state, Some(id), request).await
+}
+
+async fn save_integration(
+    state: &AppState,
+    id: Option<Uuid>,
+    request: PutIntegrationBody,
 ) -> Response {
     if !valid_community_host(&request.community_host) {
         return invalid();
@@ -336,12 +352,13 @@ async fn put_integration(
         group_key_action: request.group_key_action,
     };
     apply(
-        &state,
+        state,
         Operation {
             operation_id: request.operation_id,
-            integration_id: id,
+            integration_id: id.unwrap_or_else(Uuid::new_v4),
             revision: request.revision,
             mutation: Mutation::PutIntegration {
+                create: id.is_none(),
                 registration: None,
                 community_host: request.community_host,
                 provider: request.provider,

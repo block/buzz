@@ -101,9 +101,9 @@ pub struct Registration {
 /// and the integration revision it produces; the store applies it at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
-    /// Create or replace. The config's expressions are checked by the
-    /// caller before this.
+    /// Create at a gateway-assigned ID or update an existing integration.
     PutIntegration {
+        create: bool,
         registration: Option<Registration>,
         community_host: String,
         provider: Provider,
@@ -128,6 +128,21 @@ pub struct Operation {
 }
 
 impl Operation {
+    pub(crate) fn creates_integration(&self) -> bool {
+        matches!(
+            &self.mutation,
+            Mutation::PutIntegration { create: true, .. }
+        )
+    }
+
+    pub(crate) fn check_target(&self, exists: bool) -> Result<(), ApplyOutcome> {
+        match (self.creates_integration(), exists) {
+            (true, true) => Err(ApplyOutcome::Conflict),
+            (false, false) => Err(ApplyOutcome::NotFound),
+            _ => Ok(()),
+        }
+    }
+
     /// Hex SHA-256 of everything that identifies this request except secret
     /// material. A replayed `operation_id` must carry the same fingerprint to
     /// receive the stored response. The sealed secret is excluded because
@@ -135,7 +150,11 @@ impl Operation {
     /// table never holds anything derived from a provider secret.
     pub fn fingerprint(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.integration_id.as_bytes());
+        if self.creates_integration() {
+            hasher.update(b"create_integration\0");
+        } else {
+            hasher.update(self.integration_id.as_bytes());
+        }
         hasher.update(self.revision.to_be_bytes());
         match &self.mutation {
             Mutation::PutIntegration {
@@ -143,6 +162,7 @@ impl Operation {
                 provider,
                 config,
                 registration,
+                ..
             } => {
                 if let Some(r) = registration {
                     hasher.update(b"user_registration\0");
@@ -183,7 +203,7 @@ impl AppliedOperation {
     /// Whether `operation` is a retry of this applied operation rather than a
     /// different request reusing its `operation_id`.
     pub fn matches(&self, operation: &Operation) -> bool {
-        self.integration_id == operation.integration_id
+        (operation.creates_integration() || self.integration_id == operation.integration_id)
             && self.fingerprint == operation.fingerprint()
     }
 }

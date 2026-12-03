@@ -35,6 +35,7 @@ async fn exercise(store: Arc<dyn Store>) {
         revision: 1,
         integration_id,
         mutation: Mutation::PutIntegration {
+            create: true,
             registration: Some(Registration {
                 agent: agent.public_key(),
                 owner: Keys::generate().public_key(),
