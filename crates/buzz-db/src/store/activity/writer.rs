@@ -649,31 +649,63 @@ pub(crate) async fn flush() {
     flush_pending(std::time::Duration::from_secs(10)).await;
 }
 
-/// Write one message's channel head as the writer does, on its own, for a
-/// test that orders it after a later edit's upsert.
+/// A write the writer applies after the fact: another relay's head, an edit
+/// of it, or a thread's newest reply, still queued or retrying after a later
+/// write or an erasure. Each message comes with its arrival time.
 #[cfg(test)]
-pub(super) async fn install_head_for_test(
+#[derive(Default)]
+pub(super) struct LateWrite<'a> {
+    pub(super) head: Option<(&'a Event, DateTime<Utc>)>,
+    /// The edit and the message it edits.
+    pub(super) edit: Option<(&'a Event, Id)>,
+    /// The thread root and its newest reply.
+    pub(super) reply: Option<(Id, &'a Event, DateTime<Utc>)>,
+}
+
+/// Apply a [`LateWrite`] to one channel's rows as the writer does.
+#[cfg(test)]
+pub(super) async fn write_late_for_test(
     pool: &sqlx::PgPool,
     community: CommunityId,
     channel: Uuid,
-    event: &Event,
-    received_at: DateTime<Utc>,
+    late: LateWrite<'_>,
 ) {
+    let at = |event: &Event| {
+        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+    };
+    let message = |event: &Event, received_at| Message {
+        id: *event.id.as_bytes(),
+        created_at: at(event),
+        received_at,
+        pubkey: event.pubkey.to_bytes(),
+        text: preview_text(&event.content),
+    };
     let staged = Staged {
-        head: Some(Message {
-            id: *event.id.as_bytes(),
-            created_at: DateTime::from_timestamp(event.created_at.as_secs() as i64, 0)
-                .expect("timestamp"),
-            received_at,
-            pubkey: event.pubkey.to_bytes(),
-            text: preview_text(&event.content),
-        }),
+        head: late.head.map(|(event, received)| message(event, received)),
+        edits: late
+            .edit
+            .map(|(edit, target)| StagedEdit {
+                target,
+                id: *edit.id.as_bytes(),
+                at: at(edit),
+                text: preview_text(&edit.content),
+            })
+            .into_iter()
+            .collect(),
+        threads: late
+            .reply
+            .map(|(root, reply, received)| {
+                let newest = Some(message(reply, received));
+                (root, StagedThread { seen: None, newest })
+            })
+            .into_iter()
+            .collect(),
         ..Staged::default()
     };
     let mut conn = pool.acquire().await.expect("acquire connection");
     apply_one(&mut conn, community, channel, &staged)
         .await
-        .expect("install head");
+        .expect("write late");
 }
 
 /// Write a coalesced contribution whose last edit, `edit` of `target`, came
@@ -1061,6 +1093,16 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
     )
 }
 
+/// The staged head (`$3` at `$4`) is a live message.
+const LIVE: &str = "WHERE community_id = $1 AND created_at = $4 AND id = $3 \
+    AND deleted_at IS NULL";
+/// The staged edit (`$6` at `$5`) is a live message.
+const EDIT_LIVE: &str = "WHERE community_id = $1 AND created_at = $5 AND id = $6 \
+    AND deleted_at IS NULL";
+/// The thread's staged newest reply (`$5` at `$6`) is a live message.
+const REPLY_LIVE: &str = "WHERE community_id = $1 AND created_at = $6 AND id = $5 \
+    AND deleted_at IS NULL";
+
 async fn apply_one(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -1072,19 +1114,30 @@ async fn apply_one(
         // written that edit while this head was still on its way, and its
         // upsert found no head to apply it to. One probe of the edit-target
         // index.
+        //
+        // Only while the head is still live: a user deletion clears the
+        // previews of the messages it erases, and a write that arrives after
+        // it must not bring them back. A head that is gone is no head, so
+        // only `seen` moves.
         let sql = format!(
             "INSERT INTO channel_heads AS h (community_id, channel_id, head_id, \
                 head_created_at, head_received_at, head_pubkey, head_text, head_edit_at, \
                 head_edit_id, seen_at, updated_at) \
-             SELECT $1, $2, $3, $4, $5, $6, COALESCE(left(edit.content, $9), $7), \
+             SELECT $1, $2, live.id, live.created_at, live.received_at, live.pubkey, \
+                CASE WHEN live.id IS NOT NULL THEN COALESCE(left(edit.content, $9), $7) END, \
                 edit.created_at, edit.id, NULL, clock_timestamp() \
              FROM (SELECT) one \
+             LEFT JOIN LATERAL ( \
+                SELECT $3::bytea AS id, $4::timestamptz AS created_at, \
+                    $5::timestamptz AS received_at, $6::bytea AS pubkey \
+                FROM events {LIVE} \
+             ) live ON true \
              LEFT JOIN LATERAL ( \
                 SELECT content, created_at, id FROM events \
                 WHERE community_id = $1 AND channel_id = $2 AND kind = 40003 \
                     AND deleted_at IS NULL AND {target} = $3::bytea \
                 ORDER BY created_at DESC, id DESC LIMIT 1 \
-             ) edit ON $3::bytea IS NOT NULL {merge}",
+             ) edit ON live.id IS NOT NULL {merge}",
             merge = channel_merge_sql(&not_future("$8::timestamptz"), "NULL::timestamptz"),
             target = crate::store::media::MEDIA_EDIT_TARGET_SQL,
         );
@@ -1105,16 +1158,18 @@ async fn apply_one(
     for edit in &staged.edits {
         // An upsert, not an UPDATE: it waits for a fill that holds the row,
         // so an edit stored while a fill runs is never lost. Within one
-        // second the higher edit id wins, as in the timeline.
-        sqlx::query(
+        // second the higher edit id wins, as in the timeline. An edit that
+        // was deleted or erased since is not applied.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO channel_heads AS h (community_id, channel_id, updated_at) \
              VALUES ($1, $2, clock_timestamp()) \
              ON CONFLICT (community_id, channel_id) DO UPDATE SET \
                 head_text = $4, head_edit_at = $5, head_edit_id = $6, \
                 updated_at = clock_timestamp() \
              WHERE h.head_id = $3 AND ($5, $6::bytea) > \
-                (COALESCE(h.head_edit_at, '-infinity'), COALESCE(h.head_edit_id, '\\x'))",
-        )
+                (COALESCE(h.head_edit_at, '-infinity'), COALESCE(h.head_edit_id, '\\x')) \
+                AND EXISTS (SELECT 1 FROM events {EDIT_LIVE})"
+        )))
         .bind(community.as_uuid())
         .bind(channel)
         .bind(edit.target.as_slice())
@@ -1125,11 +1180,19 @@ async fn apply_one(
         .await?;
     }
     for (root, thread) in &staged.threads {
+        // The newest reply only while it is still live, as for a head.
         let sql = format!(
             "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
                 activity_id, activity_created_at, activity_pubkey, activity_text, \
                 seen_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, clock_timestamp()) {merge}",
+             SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
+                NULL, clock_timestamp() \
+             FROM (SELECT) one \
+             LEFT JOIN LATERAL ( \
+                SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
+                    $7::bytea AS pubkey, $8::text AS text \
+                FROM events {REPLY_LIVE} \
+             ) live ON true {merge}",
             merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
         );
         let newest = thread.newest.as_ref();
