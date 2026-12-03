@@ -358,6 +358,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(AgentTypingBubble), findsOneWidget);
     expect(tester.binding.transientCallbackCount, 0);
+    expect(debugTypingDotsClockRunning, isFalse);
     await tester.pumpWidget(surface(typing: false, reduced: true));
     await tester.pumpAndSettle();
     expect(find.byType(AvatarImage), findsNothing);
@@ -372,5 +373,6 @@ void main() {
     expect(find.byKey(const ValueKey('agent-typing-dot-2')), findsOneWidget);
     expect(find.byType(ShaderMask), findsNothing);
     expect(tester.binding.hasScheduledFrame, isFalse);
+    expect(debugTypingDotsClockRunning, isFalse);
   });
 }
