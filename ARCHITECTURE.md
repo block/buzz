@@ -923,7 +923,7 @@ HTTP permits key substitution and issuer impersonation.
 ### Webhook Security
 
 - Workflow webhooks: constant-time XOR comparison of stored UUID secret (not HMAC — compares the secret directly, not a body MAC)
-- Outbound webhooks (CallWebhook): SSRF protection + redirects disabled + 1 MiB response cap
+- Outbound `call_webhook` actions require a public HTTPS URL and reject workflow-supplied `Host` and `:authority` headers. The sender checks for private addresses, disables redirects, and limits responses to 1 MiB.
 
 ---
 
