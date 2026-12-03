@@ -101,7 +101,7 @@ impl World {
         assert!(self
             .db
             .soft_delete_event_and_update_thread(
-                Scope::Home(self.community),
+                Scope::Community(self.community),
                 event.id.as_bytes(),
                 None,
                 None

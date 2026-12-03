@@ -59,7 +59,7 @@ pub async fn handle_report_event(
         ParsedReportTarget::Event { event_id, .. } => {
             let stored = state
                 .db
-                .get_event_by_id(Scope::Home(tenant.community()), &event_id)
+                .get_event_by_id(Scope::Community(tenant.community()), &event_id)
                 .await
                 .map_err(|e| format!("error: database error resolving report target: {e}"))?;
             // A target the reporter cannot read is rejected exactly like a

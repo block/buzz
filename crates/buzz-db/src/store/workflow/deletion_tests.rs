@@ -62,7 +62,7 @@ async fn seed(
 
 async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
     assert_eq!(
-        db.query_events(Scope::Home(query.community_id), query)
+        db.query_events(query.scope(), query)
             .await
             .expect("fresh definition query")
             .len(),
@@ -73,7 +73,7 @@ async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
 
 async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
     assert!(db
-        .query_events(Scope::Home(query.community_id), query)
+        .query_events(query.scope(), query)
         .await
         .expect("fresh definition query")
         .is_empty());
@@ -189,7 +189,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
         .await
         .expect("legacy deletion");
     assert_eq!(
-        db.query_events(Scope::Home(query.community_id), &query)
+        db.query_events(query.scope(), &query)
             .await
             .expect("orphan definition")
             .len(),
@@ -206,7 +206,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let legacy_id = Uuid::new_v4();
     let legacy = seed(&db, community, &keys, legacy_id, "legacy-name", now).await;
     db.soft_delete_by_coordinate(
-        Scope::Home(community),
+        Scope::Community(community),
         KIND_WORKFLOW_DEF as i32,
         &owner,
         "legacy-name",
@@ -678,7 +678,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
 /// [`delete_workflow_with_children`] and commits.
 async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> CommunityTx {
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin delete");
     sqlx::query("SELECT id FROM workflows WHERE community_id = $1 AND id = $2 FOR UPDATE")

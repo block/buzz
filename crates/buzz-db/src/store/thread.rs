@@ -1377,7 +1377,7 @@ mod postgres_tests {
             }
         }
         db.soft_delete_event_and_update_thread(
-            Scope::Home(communities[0]),
+            Scope::Community(communities[0]),
             reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),
@@ -2843,7 +2843,7 @@ mod postgres_tests {
         let latest_reply = reply_at(&latest, window + 1);
         insert_reply(&pool, community, channel.id, &root, &latest_reply, false).await;
         db.soft_delete_event_and_update_thread(
-            Scope::Home(community),
+            Scope::Community(community),
             deleted_reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),

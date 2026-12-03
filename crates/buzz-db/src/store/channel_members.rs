@@ -579,7 +579,7 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -874,7 +874,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::Scope::Home(community_id),
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2597,7 +2597,7 @@ impl Db {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Home(community),
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2758,7 +2758,7 @@ impl Db {
                 .await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::Scope::Home(community_id),
+            crate::WriteScope::Community(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;

@@ -1392,7 +1392,7 @@ mod postgres_tests {
             let stored = state
                 .db
                 .get_event_by_id(
-                    Scope::Home(community),
+                    Scope::Community(community),
                     nostr::EventId::from_hex(&event_id).unwrap().as_bytes(),
                 )
                 .await
@@ -1433,7 +1433,7 @@ mod postgres_tests {
         let owner_mentions = state
             .db
             .query_events(
-                Scope::Home(community),
+                Scope::Community(community),
                 &buzz_db::EventQuery {
                     kinds: Some(vec![9]),
                     p_tag_hex: Some(owner.public_key().to_hex()),
@@ -1531,7 +1531,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(Scope::Home(community), id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1670,7 +1670,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(Scope::Home(community), id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");

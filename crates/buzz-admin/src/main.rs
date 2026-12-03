@@ -844,7 +844,7 @@ async fn reconcile_channels(
         // Check if kind:39000 already exists
         let existing = db
             .query_events(
-                Scope::Home(tenant.community()),
+                Scope::Community(tenant.community()),
                 &EventQuery {
                     kinds: Some(vec![39000]),
                     d_tag: Some(channel_id_str.clone()),

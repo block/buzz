@@ -88,7 +88,7 @@ async fn insert_auto_membership_rejects_missing_channel_without_foreign_key() {
 
     for missing in [Uuid::new_v4(), elsewhere] {
         let mut tx = db
-            .begin_event_write_transaction(Scope::Home(community))
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("begin join");
         let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[missing])
@@ -110,7 +110,7 @@ async fn insert_auto_membership_rejects_missing_channel_without_foreign_key() {
     let channel = new_channel(&db, community).await;
     for _ in 0..2 {
         let mut tx = db
-            .begin_event_write_transaction(Scope::Home(community))
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("begin join");
         let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[channel])
@@ -151,7 +151,7 @@ async fn lock_channel_archived_at_distinguishes_missing_from_not_archived() {
     let elsewhere = new_channel(&db, other).await;
 
     let mut tx = db
-        .begin_event_write_transaction(Scope::Home(community))
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin");
     assert_eq!(

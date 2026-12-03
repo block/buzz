@@ -340,7 +340,7 @@ async fn thread_window_predicates_corruption_and_legacy() {
         .unwrap();
     assert!(page.rows.is_empty() && !page.has_more && !page.root_in_channel);
     let legacy = db
-        .get_thread_replies(Scope::Home(cid), &root.id.to_bytes(), None, 100, None)
+        .get_thread_replies(Scope::Community(cid), &root.id.to_bytes(), None, 100, None)
         .await
         .unwrap();
     assert!(legacy

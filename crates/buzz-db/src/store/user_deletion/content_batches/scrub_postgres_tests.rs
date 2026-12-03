@@ -216,12 +216,12 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
             .iter()
             .all(|t| t[0] == "e" && t.as_array().unwrap().len() <= 4));
         assert!(db
-            .get_event_by_id_including_deleted(Scope::Home(c), e.id.as_bytes())
+            .get_event_by_id_including_deleted(Scope::Community(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_none());
         assert!(db
-            .get_thread_metadata_by_event(Scope::Home(c), e.id.as_bytes())
+            .get_thread_metadata_by_event(Scope::Community(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_some());
@@ -236,14 +236,14 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     assert!(!exists);
     assert_eq!(row(&db, c, &survivor).await, before);
     let meta = db
-        .get_thread_metadata_by_event(Scope::Home(c), root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(meta.reply_count, 0);
     assert_eq!(meta.descendant_count, 1);
     let reply_meta = db
-        .get_thread_metadata_by_event(Scope::Home(c), b.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), b.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -265,7 +265,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     let leaf2 = message(&db, c, ch, &alice, "manual leaf", Some((&root2, &root2, 1))).await;
     for (e, parent) in [(&a2, &root2), (&b2, &a2), (&leaf2, &root2)] {
         db.soft_delete_event_and_update_thread(
-            Scope::Home(c),
+            Scope::Community(c),
             e.id.as_bytes(),
             Some(parent.id.as_bytes()),
             Some(root2.id.as_bytes()),
@@ -274,7 +274,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
         .unwrap();
     }
     let manual = db
-        .get_thread_metadata_by_event(Scope::Home(c), root2.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root2.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -320,7 +320,7 @@ async fn stale_resolved_reply_cannot_commit_after_parent_erasure() {
         .to_string()
         .contains("reply parent disappeared"));
     assert!(db
-        .get_event_by_id(Scope::Home(c), reply.id.as_bytes())
+        .get_event_by_id(Scope::Community(c), reply.id.as_bytes())
         .await
         .unwrap()
         .is_none());
@@ -387,7 +387,7 @@ async fn interruption_retries_without_losing_ancestry_or_decrementing_twice() {
         assert!(!row(&db, c, e).await["deleted_at"].is_null());
     }
     let meta = db
-        .get_thread_metadata_by_event(Scope::Home(c), root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -508,7 +508,7 @@ pub(super) async fn legacy_reference(
     event.verify().unwrap();
     db.insert_event(Scope::Home(c), &event).await.unwrap();
     assert!(db
-        .get_thread_metadata_by_event(Scope::Home(c), event.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), event.id.as_bytes())
         .await
         .unwrap()
         .is_none());

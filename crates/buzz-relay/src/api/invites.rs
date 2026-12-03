@@ -1348,7 +1348,7 @@ mod postgres_tests {
         state
             .db
             .query_events(
-                Scope::Home(community),
+                Scope::Channel(community, channel_id),
                 &buzz_db::EventQuery {
                     kinds: Some(vec![40099]),
                     channel_id: Some(channel_id),

@@ -191,8 +191,7 @@ impl Db {
     /// the query snapshot.
     ///
     /// Scope: any community scope. A query with `h` channels passes
-    /// [`Scope::Channels`]; one without passes [`Scope::Home`], a remaining
-    /// cross-scope read.
+    /// [`Scope::Channels`]; one without passes [`Scope::Community`].
     pub async fn query_artifacts(
         &self,
         scope: Scope,

@@ -103,7 +103,7 @@ async fn create_adds_its_p_tags_as_members() {
     let notices = state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
                 channel_id: Some(channel_id),
@@ -239,7 +239,7 @@ async fn resending_a_create_confirms_it() {
     let notices = state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
                 channel_id: Some(channel_id),

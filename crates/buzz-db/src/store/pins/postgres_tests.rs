@@ -597,7 +597,7 @@ async fn a_message_delete_locks_only_the_months_it_reads() {
         for round in 0..10 {
             let mut tx = crate::begin_community_event_write_transaction(
                 &f.db.pool,
-                crate::Scope::Home(f.community),
+                crate::WriteScope::Community(f.community),
                 crate::observability::WriterOperation::EventWrite,
             )
             .await

@@ -35,7 +35,7 @@ impl Db {
         deletion_created_at_secs: i64,
     ) -> Result<WorkflowDeletionOutcome> {
         let mut tx = self
-            .begin_event_write_transaction(Scope::Home(community_id))
+            .begin_event_write_transaction(crate::WriteScope::Community(community_id))
             .await?;
         let outcome =
             delete_workflow_in_transaction(&mut tx, owner_pubkey, d_tag, deletion_created_at_secs)
@@ -58,7 +58,7 @@ impl Db {
         d_tag: &str,
     ) -> Result<(StoredEvent, bool, Option<Uuid>)> {
         let mut tx = self
-            .begin_event_write_transaction(Scope::Home(community_id))
+            .begin_event_write_transaction(crate::WriteScope::Community(community_id))
             .await?;
         let (stored, inserted) =
             crate::event::insert_event_in_transaction(&mut tx, event, None).await?;

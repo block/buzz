@@ -74,7 +74,7 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
         ([0xff; 32], JAN),
     ];
     let found = db
-        .get_events_by_ids_at_routed(Scope::Home(a), "req_search_hydrate", &hits)
+        .get_events_by_ids_at_routed(Scope::Community(a), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert_eq!(found.len(), 3, "duplicate inputs must not multiply rows");
@@ -90,7 +90,7 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     assert_eq!(
         ids(&db
             .get_events_by_ids_at_routed(
-                Scope::Home(b),
+                Scope::Community(b),
                 "profile_search_hydrate",
                 &[key(&deleted), key(&foreign), key(&jan)]
             )
@@ -103,13 +103,13 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     // fails if the production predicate becomes independent id/time IN lists.
     let crossed = [(jan.id.to_bytes(), MAR), (march.id.to_bytes(), JAN)];
     assert!(db
-        .get_events_by_ids_at_routed(Scope::Home(a), "bridge_search_hydrate", &crossed)
+        .get_events_by_ids_at_routed(Scope::Community(a), "bridge_search_hydrate", &crossed)
         .await
         .unwrap()
         .is_empty());
     assert!(db
         .get_events_by_ids_at_routed(
-            Scope::Home(a),
+            Scope::Community(a),
             "req_search_hydrate",
             &[(jan.id.to_bytes(), JAN + 1)]
         )
@@ -137,13 +137,13 @@ async fn hydration_rejects_invalid_or_oversized_batches_before_checkout() {
     db.pool.close().await;
     for seconds in [-1, i64::MIN, i64::MAX] {
         assert!(
-            matches!(db.get_events_by_ids_at_routed(Scope::Home(community), "req_search_hydrate", &[([0; 32], seconds)]).await,
+            matches!(db.get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &[([0; 32], seconds)]).await,
             Err(DbError::InvalidTimestamp(value)) if value == seconds)
         );
     }
     assert!(matches!(
         db.get_events_by_ids_at_routed(
-            Scope::Home(community),
+            Scope::Community(community),
             "req_search_hydrate",
             &vec![([0; 32], JAN); MAX_BATCH + 1]
         )
@@ -151,7 +151,7 @@ async fn hydration_rejects_invalid_or_oversized_batches_before_checkout() {
         Err(DbError::InvalidData(_))
     ));
     assert!(db
-        .get_events_by_ids_at_routed(Scope::Home(community), "req_search_hydrate", &[])
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &[])
         .await
         .unwrap()
         .is_empty());
@@ -167,7 +167,7 @@ async fn hydration_accepts_full_bounded_batch_and_deduplicates() {
         .unwrap();
     let found = db
         .get_events_by_ids_at_routed(
-            Scope::Home(community),
+            Scope::Community(community),
             "req_search_hydrate",
             &vec![key(&event); MAX_BATCH],
         )
@@ -185,7 +185,7 @@ async fn hydration_accepts_full_bounded_batch_and_deduplicates() {
     }
     distinct.push(key(&event));
     let found = db
-        .get_events_by_ids_at_routed(Scope::Home(community), "req_search_hydrate", &distinct)
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &distinct)
         .await
         .unwrap();
     assert_eq!(found.len(), 1);

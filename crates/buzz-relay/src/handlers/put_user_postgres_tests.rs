@@ -88,7 +88,7 @@ async fn joined_notices(
     state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
                 channel_id: Some(channel_id),
@@ -555,7 +555,7 @@ async fn put_user_events(state: &AppState, tenant: &TenantContext, channel_id: U
     state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Channel(tenant.community(), channel_id),
             &EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_NIP29_PUT_USER as i32]),
                 channel_id: Some(channel_id),

@@ -208,7 +208,7 @@ pub async fn accept_lease_event(
     let author = event.pubkey.as_bytes();
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        crate::Scope::Home(community),
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;

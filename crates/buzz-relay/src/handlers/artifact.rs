@@ -22,7 +22,7 @@ pub(crate) async fn accept(
     let source = if env.op == ArtifactOp::Move {
         let source = state
             .db
-            .artifact_home(Scope::Home(tenant.community()), env.id)
+            .artifact_home(Scope::Community(tenant.community()), env.id)
             .await
             .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
             .ok_or_else(head_unavailable)?;

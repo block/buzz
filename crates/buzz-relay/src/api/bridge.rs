@@ -1013,10 +1013,7 @@ impl AuxReader<'_> {
     ) -> buzz_db::Result<Vec<buzz_core::StoredEvent>> {
         match self {
             AuxReader::Session(session) => session.query_events(query).await,
-            AuxReader::Routed(db, path) => {
-                db.query_events_routed(crate::handlers::req::event_query_scope(query), path, query)
-                    .await
-            }
+            AuxReader::Routed(db, path) => db.query_events_routed(path.scope(), path, query).await,
             #[cfg(test)]
             AuxReader::Fake(fetch) => Ok(fetch(query)),
         }
@@ -2292,28 +2289,17 @@ async fn query_member_events(
                 // identical concurrent ones; phase 3 still scopes them per
                 // request.
                 let result = match read_route {
-                    ReadRoute::Writer => db
-                        .query_events(crate::handlers::req::event_query_scope(&query), &query)
-                        .await
-                        .map(Arc::new),
+                    ReadRoute::Writer => db.query_events(query.scope(), &query).await.map(Arc::new),
                     ReadRoute::Routed => match crate::shared_lookups::lookup_key(&query) {
                         Some(key) => {
                             lookups
                                 .read(key, || {
-                                    db.query_events_routed(
-                                        crate::handlers::req::event_query_scope(&query),
-                                        "bridge_query",
-                                        &query,
-                                    )
+                                    db.query_events_routed(query.scope(), "bridge_query", &query)
                                 })
                                 .await
                         }
                         None => db
-                            .query_events_routed(
-                                crate::handlers::req::event_query_scope(&query),
-                                "bridge_query",
-                                &query,
-                            )
+                            .query_events_routed(query.scope(), "bridge_query", &query)
                             .await
                             .map(Arc::new),
                     },
@@ -2662,11 +2648,7 @@ async fn count_member_events(
             {
                 match state
                     .db
-                    .count_events_routed(
-                        crate::handlers::req::event_query_scope(&query),
-                        "bridge_count",
-                        &query,
-                    )
+                    .count_events_routed(query.scope(), "bridge_count", &query)
                     .await
                 {
                     Ok(n) => total += n as u64,
@@ -2680,11 +2662,7 @@ async fn count_member_events(
                 crate::handlers::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded(
-                        crate::handlers::req::event_query_scope(&q),
-                        "bridge_count_fallback",
-                        &q,
-                    )
+                    .query_events_routed_bounded(q.scope(), "bridge_count_fallback", &q)
                     .await
                 {
                     Ok(stored_events) => {
@@ -2748,11 +2726,7 @@ async fn count_member_events(
                 query.limit = None;
                 match state
                     .db
-                    .count_events_routed(
-                        crate::handlers::req::event_query_scope(&query),
-                        "bridge_count",
-                        &query,
-                    )
+                    .count_events_routed(query.scope(), "bridge_count", &query)
                     .await
                 {
                     Ok(n) => total += n as u64,
@@ -2765,11 +2739,7 @@ async fn count_member_events(
                 crate::handlers::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded(
-                        crate::handlers::req::event_query_scope(&query),
-                        "bridge_count_fallback",
-                        &query,
-                    )
+                    .query_events_routed_bounded(query.scope(), "bridge_count_fallback", &query)
                     .await
                 {
                     Ok(stored_events) => {
@@ -2961,7 +2931,7 @@ async fn handle_bridge_search(
         let stored_events = state
             .db
             .get_events_by_ids_at_routed(
-                Scope::Home(tenant.community()),
+                Scope::Community(tenant.community()),
                 "bridge_search_hydrate",
                 &hit_keys,
             )

@@ -50,7 +50,7 @@ async fn notice_count(state: &AppState, tenant: &TenantContext, channel_id: Uuid
     state
         .db
         .query_events(
-            Scope::Home(tenant.community()),
+            Scope::Community(tenant.community()),
             &EventQuery {
                 kinds: Some(vec![
                     KIND_SYSTEM_MESSAGE as i32,
@@ -135,7 +135,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         assert!(result.accepted, "{}", result.message);
         assert!(state
             .db
-            .get_event_by_id(Scope::Home(tenant.community()), command_id.as_bytes())
+            .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
             .await
             .expect("stored command")
             .is_some());
@@ -189,7 +189,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         );
         assert!(state
             .db
-            .get_event_by_id(Scope::Home(tenant.community()), command.id.as_bytes())
+            .get_event_by_id(Scope::Community(tenant.community()), command.id.as_bytes())
             .await
             .expect("query declined command")
             .is_none());
@@ -243,7 +243,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         .any(|tag| tag[0] == "p" && tag[1] == removed_key));
     assert!(state
         .db
-        .get_event_by_id(Scope::Home(tenant.community()), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query declined command")
         .is_none());
@@ -279,7 +279,7 @@ async fn solo_role_change_is_refused_on_an_open_channel() {
     );
     assert!(state
         .db
-        .get_event_by_id(Scope::Home(tenant.community()), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query declined command")
         .is_none());
@@ -342,7 +342,7 @@ async fn solo_role_change_rolls_back_if_signed_roster_write_fails() {
     );
     assert!(state
         .db
-        .get_event_by_id(Scope::Home(tenant.community()), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query failed command")
         .is_none());

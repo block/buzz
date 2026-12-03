@@ -253,11 +253,7 @@ pub async fn handle_count(
             {
                 match state
                     .db
-                    .count_events_routed(
-                        crate::handlers::req::event_query_scope(&query),
-                        "count_req",
-                        &query,
-                    )
+                    .count_events_routed(query.scope(), "count_req", &query)
                     .await
                 {
                     Ok(n) => total += n as u64,
@@ -276,11 +272,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded(
-                        crate::handlers::req::event_query_scope(&q),
-                        "count_req_fallback",
-                        &q,
-                    )
+                    .query_events_routed_bounded(q.scope(), "count_req_fallback", &q)
                     .await
                 {
                     Ok(stored_events) => {
@@ -355,11 +347,7 @@ pub async fn handle_count(
                 query.limit = None; // COUNT doesn't need a row limit
                 match state
                     .db
-                    .count_events_routed(
-                        crate::handlers::req::event_query_scope(&query),
-                        "count_req",
-                        &query,
-                    )
+                    .count_events_routed(query.scope(), "count_req", &query)
                     .await
                 {
                     Ok(n) => total += n as u64,
@@ -377,11 +365,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded(
-                        crate::handlers::req::event_query_scope(&query),
-                        "count_req_fallback",
-                        &query,
-                    )
+                    .query_events_routed_bounded(query.scope(), "count_req_fallback", &query)
                     .await
                 {
                     Ok(stored_events) => {
