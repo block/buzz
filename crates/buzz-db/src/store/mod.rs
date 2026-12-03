@@ -8,6 +8,8 @@ pub mod allowlist;
 pub mod api_token;
 /// Relay-scoped archived identity persistence (NIP-IA).
 pub mod archived_identities;
+/// Per-community hash-chain audit log storage.
+pub mod audit_log;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -50,6 +52,8 @@ mod event_floor_postgres_tests;
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
 pub mod git_repo;
+/// Channels missing their relay-signed discovery events (kinds 39000–39002).
+pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
 /// Compact viewer membership projections.
@@ -84,6 +88,8 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// Postgres full-text message and profile search.
+pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
 /// The durable queue between event admission and the search index.

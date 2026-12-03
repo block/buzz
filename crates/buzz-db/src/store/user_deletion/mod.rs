@@ -37,7 +37,7 @@ impl Db {
     /// Access user-specific deletion request preparation using the writer pool.
     pub fn user_deletion_store(&self) -> UserDeletionStore {
         UserDeletionStore {
-            pool: self.pool().clone(),
+            pool: self.pool.clone(),
             account_snapshot_signer: None,
         }
     }

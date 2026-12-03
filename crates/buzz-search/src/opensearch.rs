@@ -34,11 +34,11 @@ use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
 use crate::aws_credentials::{default_chain, CachedCredentials};
-use crate::query::{normalized_search_text, page_bounds, PageBounds};
 use crate::{
-    ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit, SearchQuery,
-    SearchResult, SearchSort,
+    AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
+    SearchQuery, SearchResult, SearchSort,
 };
+use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 
 /// Mapping version this code writes and searches. Bump it, with a reindex,
 /// whenever the mapping or analysis changes. Until reindexing exists, a
@@ -47,7 +47,9 @@ use crate::{
 /// backfills it (see `docs/opensearch-search-deployment.md`).
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
-pub const MAPPING_VERSION: u32 = 2;
+/// 3: the agent owner of each message's author (`author_owner`).
+/// 4: drop the `content.prefix` edge n-gram subfield.
+pub const MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -110,6 +112,9 @@ pub struct BulkOutcome {
     pub throttled: bool,
     /// The first failure's error type: a fixed description, never content.
     pub reason: Option<String>,
+    /// The first rejected item's error type (matching `rejected[0]`): a fixed
+    /// description, never content.
+    pub rejected_reason: Option<String>,
 }
 
 /// OpenSearch's default `index.max_result_window`: `from + size` beyond it is
@@ -594,6 +599,7 @@ impl SearchIndex {
                     BulkOutcome {
                         rejected,
                         reason: Some(format!("HTTP {PAYLOAD_TOO_LARGE}")),
+                        rejected_reason: Some(format!("HTTP {PAYLOAD_TOO_LARGE}")),
                         ..BulkOutcome::default()
                     }
                 }
@@ -621,6 +627,9 @@ impl SearchIndex {
             outcome.throttled |= part.throttled;
             if outcome.reason.is_none() {
                 outcome.reason = part.reason;
+            }
+            if outcome.rejected_reason.is_none() {
+                outcome.rejected_reason = part.rejected_reason;
             }
         }
         Ok(outcome)
@@ -705,6 +714,7 @@ impl SearchIndex {
                     conflicts: 0,
                     throttled: true,
                     reason: Some(format!("HTTP {THROTTLED}")),
+                    rejected_reason: None,
                 }));
             }
             BulkResponse::PayloadTooLarge => return Ok(RequestResult::PayloadTooLarge),
@@ -732,15 +742,17 @@ impl SearchIndex {
                 outcome.conflicts += 1;
             }
             outcome.throttled |= status == u64::from(THROTTLED);
+            let item_reason = result["error"]["type"]
+                .as_str()
+                .map(classify_opensearch_error_type)
+                .unwrap_or("unknown");
             if outcome.reason.is_none() {
-                outcome.reason = Some(
-                    result["error"]["type"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                );
+                outcome.reason = Some(item_reason.to_string());
             }
             if rejects(status) {
+                if outcome.rejected_reason.is_none() {
+                    outcome.rejected_reason = Some(item_reason.to_string());
+                }
                 outcome.rejected.push(event);
             } else {
                 outcome.failed.push(event);
@@ -776,9 +788,9 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
-            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
-        }) else {
+        let Some(text) = normalized_search_text(&query.q)
+            .and_then(|text| relevance::text_query(&text, query.sort == SearchSort::Relevance))
+        else {
             return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
@@ -950,6 +962,7 @@ fn index_definition(alias: &str) -> Value {
                 "channel": { "type": "keyword" },
                 "channel_type": { "type": "keyword" },
                 "author_is_agent": { "type": "boolean" },
+                "author_owner": { "type": "keyword" },
                 "thread_root": { "type": "keyword" },
                 "mentions": { "type": "keyword" },
                 "created_at": { "type": "date", "format": "epoch_second" },
@@ -1010,7 +1023,8 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
         "author": hex::encode(document.pubkey),
         "channel": document.channel_id.map(|id| id.to_string()),
         "channel_type": document.channel_type,
-        "author_is_agent": document.author_is_agent,
+        "author_is_agent": document.author_owner.is_some(),
+        "author_owner": document.author_owner.map(hex::encode),
         "thread_root": document.thread_root.map(hex::encode),
         "mentions": document.mentions,
         "created_at": document.created_at.timestamp(),
@@ -1048,6 +1062,16 @@ fn search_body(
     if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
         let authors: Vec<String> = authors.iter().map(hex::encode).collect();
         filter.push(json!({ "terms": { "author": authors } }));
+    }
+    if let Some(from) = query.from {
+        let agent = [
+            json!({ "term": { "author_is_agent": true } }),
+            json!({ "term": { "author": hex::encode(from.relay) } }),
+        ];
+        filter.push(match from.kind {
+            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
+            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
+        });
     }
     let mut range = serde_json::Map::new();
     if let Some(since) = query.since {
@@ -1113,12 +1137,105 @@ fn rejects(status: u64) -> bool {
     matches!(status, 400 | 413)
 }
 
-/// The response body, or an error naming the status.
+/// Map recognized OpenSearch `error.type` values to fixed static strings so
+/// arbitrary upstream text — even short identifier-shaped strings — can never
+/// pass through into `SearchError` or logs.
+fn classify_opensearch_error_type(raw: &str) -> &'static str {
+    match raw {
+        "index_not_found_exception" => "index_not_found_exception",
+        "resource_already_exists_exception" => "resource_already_exists_exception",
+        "search_phase_execution_exception" => "search_phase_execution_exception",
+        "query_shard_exception" => "query_shard_exception",
+        "parsing_exception" => "parsing_exception",
+        "illegal_argument_exception" => "illegal_argument_exception",
+        "mapper_parsing_exception" => "mapper_parsing_exception",
+        "strict_dynamic_mapping_exception" => "strict_dynamic_mapping_exception",
+        "document_parsing_exception" => "document_parsing_exception",
+        "version_conflict_engine_exception" => "version_conflict_engine_exception",
+        "too_many_clauses" => "too_many_clauses",
+        "es_rejected_execution_exception" => "es_rejected_execution_exception",
+        "circuit_breaking_exception" => "circuit_breaking_exception",
+        "cluster_block_exception" => "cluster_block_exception",
+        "unavailable_shards_exception" => "unavailable_shards_exception",
+        "no_shard_available_action_exception" => "no_shard_available_action_exception",
+        "timeout_exception" => "timeout_exception",
+        "security_exception" => "security_exception",
+        "authorization_exception" => "authorization_exception",
+        "authentication_exception" => "authentication_exception",
+        "status_exception" => "status_exception",
+        "content_too_long_exception" => "content_too_long_exception",
+        _ => "unknown",
+    }
+}
+
+/// Extract a recognized OpenSearch `error.type` (or first `root_cause` type)
+/// as a fixed static string. Unrecognized values map to `"unknown"` so no
+/// upstream-supplied text can pass through into `SearchError` or logs.
+fn extract_error_type(body: &Value) -> Option<&'static str> {
+    let top = body["error"]["type"].as_str();
+    let root = body["error"]["root_cause"][0]["type"].as_str();
+    if let Some(raw) = top {
+        let classified = classify_opensearch_error_type(raw);
+        if classified != "unknown" {
+            return Some(classified);
+        }
+    }
+    if let Some(raw) = root {
+        let classified = classify_opensearch_error_type(raw);
+        if classified != "unknown" {
+            return Some(classified);
+        }
+    }
+    if top.is_some() || root.is_some() {
+        Some("unknown")
+    } else {
+        None
+    }
+}
+
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
+
+/// Extract an optional safe OpenSearch error type from a non-2xx response
+/// without letting a stalled or oversized error body block the caller.
+async fn read_error_type(response: Response) -> Option<&'static str> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ERROR_BODY_BYTES)
+    {
+        return None;
+    }
+    if let Some(content_type) = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+    {
+        if !content_type.to_ascii_lowercase().contains("json") {
+            return None;
+        }
+    }
+    let bytes = tokio::time::timeout(ERROR_BODY_TIMEOUT, response.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    extract_error_type(&body)
+}
+
+/// The response body, or an error naming the status and safe OpenSearch error type.
 async fn checked(response: Response) -> Result<Value, SearchError> {
     let status = response.status_code();
     if !status.is_success() {
-        let description = format!("HTTP {}", status.as_u16());
-        return Err(if rejects(u64::from(status.as_u16())) {
+        let code = status.as_u16();
+        let error_type = read_error_type(response).await;
+        let description = match error_type {
+            Some(kind) => format!("HTTP {code}: {kind}"),
+            None => format!("HTTP {code}"),
+        };
+        return Err(if rejects(u64::from(code)) {
             SearchError::Rejected(description)
         } else {
             SearchError::Engine(description)
@@ -1129,9 +1246,118 @@ async fn checked(response: Response) -> Result<Value, SearchError> {
 
 fn transport_error(error: opensearch::Error) -> SearchError {
     if error.is_timeout() {
-        SearchError::Timeout("request timed out")
+        return SearchError::Timeout("request timed out");
+    }
+    if error.is_json() {
+        return SearchError::Engine("invalid JSON response".into());
+    }
+    if let Some(status) = error.status_code() {
+        return SearchError::Engine(format!("HTTP {}", status.as_u16()));
+    }
+    match classify_transport_error(&error) {
+        TransportCategory::Timeout => SearchError::Timeout("request timed out"),
+        TransportCategory::Engine(category) => SearchError::Engine(category.into()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TransportCategory {
+    Timeout,
+    Engine(&'static str),
+}
+
+/// Classify a transport error by walking its `std::error::Error::source()`
+/// chain and inspecting typed `std::io::Error` causes rather than matching
+/// against the outer `reqwest::Error` display text (which includes the URL
+/// and hostname).
+fn classify_transport_error(error: &opensearch::Error) -> TransportCategory {
+    use std::error::Error as _;
+
+    // `opensearch::Error::Kind::Lib` has no `source()` and carries fixed
+    // library messages such as AWS SigV4 signing errors.
+    let Some(first_source) = error.source() else {
+        let msg = error.to_string();
+        if msg.starts_with("AWSV4 Signing Failed")
+            || msg.contains("credentials_provider")
+            || msg.starts_with("SdkConfig ")
+        {
+            return TransportCategory::Engine("signing failed");
+        }
+        return TransportCategory::Engine("request failed");
+    };
+
+    // Walk the source chain. Skip text inspection on `first_source` itself
+    // (which is typically `reqwest::Error` and embeds the request URL/host)
+    // unless it downcasts directly to `std::io::Error`.
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first_source);
+    let mut depth = 0usize;
+    let mut fallback_category: Option<&'static str> = None;
+    while let Some(cause) = current {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::TimedOut => return TransportCategory::Timeout,
+                std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::BrokenPipe => {
+                    return TransportCategory::Engine("connect failed");
+                }
+                _ => {
+                    if let Some(cat) = classify_cause_message(&io_err.to_string()) {
+                        return TransportCategory::Engine(cat);
+                    }
+                }
+            }
+        } else if depth > 0 {
+            if let Some(cat) = classify_cause_message(&cause.to_string()) {
+                // Keep walking in case a deeper typed `std::io::Error` is
+                // more specific (e.g., DNS vs connect).
+                fallback_category.get_or_insert(cat);
+            }
+        }
+        current = cause.source();
+        depth += 1;
+    }
+
+    TransportCategory::Engine(fallback_category.unwrap_or("request failed"))
+}
+
+/// Map an inner (non-URL-bearing) cause display string to a fixed static
+/// category.
+fn classify_cause_message(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("nodename")
+        || lower.contains("name or service not known")
+    {
+        Some("dns lookup failed")
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("rustls")
+    {
+        Some("tls error")
+    } else if lower.contains("tcp connect")
+        || lower.contains("connect error")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("channel closed")
+    {
+        Some("connect failed")
+    } else if lower.contains("error reading a body")
+        || lower.contains("error decoding")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+    {
+        Some("response decode failed")
     } else {
-        SearchError::Engine("request failed".into())
+        None
     }
 }
 
@@ -1150,7 +1376,7 @@ mod tests {
             created_at: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
             content: "x".repeat(MAX_BULK_BYTES * 5 / 8),
             channel_type: None,
-            author_is_agent: false,
+            author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
         }
@@ -1233,6 +1459,198 @@ mod tests {
         assert_eq!(
             request_ranges([4, 4, 4, 9, 1].into_iter(), 8),
             [0..2, 2..3, 3..4, 4..5]
+        );
+    }
+
+    #[test]
+    fn extract_error_type_maps_only_recognized_types_to_static_strings() {
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "too_many_clauses" } })),
+            Some("too_many_clauses")
+        );
+        assert_eq!(
+            extract_error_type(&json!({
+                "error": { "root_cause": [{ "type": "index_not_found_exception" }] }
+            })),
+            Some("index_not_found_exception")
+        );
+        // Short, identifier-shaped upstream sentinels must never pass through.
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "tenant_secret_token_42" } })),
+            Some("unknown")
+        );
+        assert_eq!(
+            extract_error_type(&json!({ "error": { "type": "bad query: secret text" } })),
+            Some("unknown")
+        );
+        assert_eq!(extract_error_type(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn closed_loopback_port_classifies_as_connect_failed() {
+        // Bind an ephemeral loopback port and immediately drop the listener so
+        // TCP connect is refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+        let err = index.preflight().await.expect_err("connection refused");
+        assert_eq!(err.kind(), "opensearch: connect failed", "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
+        let sentinel = "upstream_sentinel_xyz";
+        let app = axum::Router::new()
+            .route(
+                "/_bulk",
+                axum::routing::post(move || async move {
+                    axum::Json(json!({
+                        "errors": true,
+                        "items": [{
+                            "index": {
+                                "status": 400,
+                                "error": { "type": sentinel, "reason": "secret doc text" }
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .fallback(move || async move {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({
+                        "error": { "type": sentinel, "reason": "secret query text" }
+                    })),
+                )
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+
+        // HTTP error path: sentinel is replaced with fixed "unknown".
+        let err = index.preflight().await.expect_err("400");
+        assert_eq!(err.kind(), "opensearch rejected: HTTP 400: unknown");
+        assert!(!err.kind().contains(sentinel));
+
+        // Bulk item error path: sentinel is replaced with fixed "unknown".
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &[large_document(1)],
+                &[],
+                1,
+            )
+            .await
+            .expect("bulk response");
+        server.abort();
+        assert_eq!(outcome.reason.as_deref(), Some("unknown"));
+        assert!(!outcome.reason.unwrap_or_default().contains(sentinel));
+    }
+
+    #[tokio::test]
+    async fn stalled_error_body_falls_back_to_status_without_timing_out_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
+                )
+                .await;
+            // Hold the connection open so the body stalls.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+
+        let started = std::time::Instant::now();
+        let err = index.preflight().await.expect_err("503");
+        server.abort();
+        assert_eq!(err.kind(), "opensearch: HTTP 503");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled error body should not block until request timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_rejected_reason_matches_first_rejected_item_not_earlier_conflict() {
+        let app = axum::Router::new().route(
+            "/_bulk",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "errors": true,
+                    "items": [
+                        {"index": {"status": 409, "error": {"type": "version_conflict_engine_exception"}}},
+                        {"index": {"status": 400, "error": {"type": "mapper_parsing_exception"}}}
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+
+        let mut first = large_document(1);
+        first.content = "first".into();
+        let mut second = large_document(2);
+        second.content = "second".into();
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &[first.clone(), second.clone()],
+                &[],
+                1,
+            )
+            .await
+            .expect("bulk response");
+        server.abort();
+
+        assert_eq!(outcome.failed, vec![first.event_id]);
+        assert_eq!(outcome.rejected, vec![second.event_id]);
+        assert_eq!(
+            outcome.reason.as_deref(),
+            Some("version_conflict_engine_exception")
+        );
+        assert_eq!(
+            outcome.rejected_reason.as_deref(),
+            Some("mapper_parsing_exception")
         );
     }
 }

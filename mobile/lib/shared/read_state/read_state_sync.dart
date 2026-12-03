@@ -61,6 +61,7 @@ extension _ReadStateSync on ReadStateManager {
         _readCursor = fetched.cursor;
       }
       _followsLoaded = true;
+      _applySeedBaseline();
       _retryRefusedReadingClears();
       await _persistLocalState();
       _followsRecovered = true;
@@ -93,7 +94,7 @@ extension _ReadStateSync on ReadStateManager {
         _snapshotError = error;
       }
       debugPrint('[ReadStateManager] snapshot failed: $error');
-      _scheduleSnapshotRetry();
+      _retrySnapshotUnlessPermanent(error);
       _onChanged();
       return false;
     }

@@ -115,7 +115,7 @@ pub(crate) async fn refresh_channel_ttls(
                 )
                 .increment(1);
                 tracing::warn!(
-                    %error,
+                    error_kind = %error.kind(),
                     channel_id = %channel,
                     reason,
                     "channel TTL refresh failed; event committed without refreshing the deadline"
@@ -156,8 +156,8 @@ async fn refresh_channel_ttl(
 }
 
 fn sqlstate(error: &DbError) -> Option<String> {
-    match error {
-        DbError::Sqlx(sqlx::Error::Database(database_error)) => {
+    match error.driver() {
+        Some(sqlx::Error::Database(database_error)) => {
             database_error.code().map(|code| code.into_owned())
         }
         _ => None,

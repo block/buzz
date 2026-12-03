@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buzz_db::{search_backfill, search_outbox, Db, DbError};
+use buzz_db::{search_outbox, Db, DbError};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
@@ -219,7 +219,7 @@ impl Indexer {
     /// Call it only on the lease holder, as [`Indexer::run`] does, so a
     /// fleet queues each stored event once.
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
-        let pool = self.db.pool();
+        let outbox = self.db.search_outbox_store();
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
@@ -229,19 +229,11 @@ impl Indexer {
         } else {
             self.backfill_bound
         };
-        while search_backfill::outbox_below(pool, bound).await? {
-            let Some(step) = search_backfill::step(pool, self.batch_size, &[]).await? else {
+        while outbox.backfill_outbox_below(bound).await? {
+            let Some(step) = outbox.backfill_step(self.batch_size, &[]).await? else {
                 break;
             };
-            let community = step.community.to_string();
-            metrics::counter!("buzz_search_backfill_queued_total", "community" => community.clone())
-                .increment(step.queued);
-            if let Some(cursor) = step.cursor {
-                metrics::gauge!("buzz_search_backfill_cursor_timestamp_seconds", "community" => community.clone())
-                    .set(cursor.timestamp() as f64);
-            }
-            metrics::gauge!("buzz_search_backfill_complete", "community" => community)
-                .set(if step.completed { 1.0 } else { 0.0 });
+            metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
             if step.completed {
                 info!(community = %step.community, queued = step.total_queued, "search backfill complete");
             } else {
@@ -249,6 +241,10 @@ impl Indexer {
             }
             queued += step.queued;
         }
+        // Count every pass, so the exporter never drops the gauge as idle. A
+        // step that found nothing is not proof every backfill is complete: it
+        // also gives up after communities fenced while it chose them.
+        self.publish_backfill_progress().await;
         Ok(queued)
     }
 
@@ -341,13 +337,11 @@ impl Indexer {
     }
 
     async fn retry_parked_limit(&self, limit: i64) -> Result<DrainReport, IndexerError> {
-        let Some(batch) = search_outbox::claim_parked_batch(
-            self.db.pool(),
-            limit,
-            self.parked_retry_interval,
-            &[],
-        )
-        .await?
+        let Some(batch) = self
+            .db
+            .search_outbox_store()
+            .claim_parked_batch(limit, self.parked_retry_interval, &[])
+            .await?
         else {
             return Ok(DrainReport::default());
         };
@@ -376,13 +370,11 @@ impl Indexer {
                     break;
                 }
             }
-            let Some(batch) = search_outbox::claim_batch_share(
-                self.db.pool(),
-                self.batch_size,
-                &skipped,
-                self.workers,
-            )
-            .await?
+            let Some(batch) = self
+                .db
+                .search_outbox_store()
+                .claim_batch_share(self.batch_size, &skipped, self.workers)
+                .await?
             else {
                 break;
             };
@@ -409,7 +401,6 @@ impl Indexer {
         stop: Option<&AtomicBool>,
     ) -> Result<BatchOutcome, IndexerError> {
         let community = batch.community();
-        let label = community.to_string();
         let total_items = batch.documents.len() + batch.removed.len();
         let outcome = match self
             .index
@@ -429,8 +420,7 @@ impl Indexer {
                 // parked rows rotate to the back of the parked queue so they
                 // cannot starve other communities on retry.
                 warn!(%community, items = total_items, error = %error.kind(), "search index rejected a batch; its rows stay queued");
-                metrics::counter!("buzz_search_index_rejected_total", "community" => label)
-                    .increment(total_items as u64);
+                metrics::counter!("buzz_search_index_rejected_total").increment(total_items as u64);
                 if batch.is_parked() {
                     let all: Vec<[u8; 32]> = batch
                         .documents
@@ -460,9 +450,9 @@ impl Indexer {
         batch
             .complete_with(&outcome.failed, &outcome.rejected)
             .await?;
-        metrics::counter!("buzz_search_indexed_documents_total", "community" => label.clone(), "op" => "write")
+        metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
             .increment(written);
-        metrics::counter!("buzz_search_indexed_documents_total", "community" => label.clone(), "op" => "remove")
+        metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(removed);
         report.batches += 1;
         report.written += written;
@@ -472,8 +462,16 @@ impl Indexer {
 
         let reason = outcome.reason.as_deref().unwrap_or("unknown");
         if !outcome.rejected.is_empty() {
-            warn!(%community, items = outcome.rejected.len(), reason, "search index rejected documents; their rows were parked");
-            metrics::counter!("buzz_search_index_rejected_total", "community" => label.clone())
+            let rejected_reason = outcome.rejected_reason.as_deref().unwrap_or(reason);
+            let sample_event_id = hex::encode(outcome.rejected[0]);
+            warn!(
+                %community,
+                items = outcome.rejected.len(),
+                reason = rejected_reason,
+                sample_event_id,
+                "search index rejected documents; their rows were parked"
+            );
+            metrics::counter!("buzz_search_index_rejected_total")
                 .increment(outcome.rejected.len() as u64);
         }
         if outcome.conflicts > 0 {
@@ -483,7 +481,7 @@ impl Indexer {
             // an asynchronous replica. Keep the rows: the retry carries a later version
             // once the sequence passes the one held.
             error!(%community, items = outcome.conflicts, "search index holds a newer version than the batch writing it; the version sequence went back; its rows stay queued");
-            metrics::counter!("buzz_search_index_version_conflicts_total", "community" => label)
+            metrics::counter!("buzz_search_index_version_conflicts_total")
                 .increment(outcome.conflicts as u64);
         }
         if outcome.throttled {
@@ -505,7 +503,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match search_outbox::parked_counts(self.db.pool()).await {
+        match self.db.search_outbox_store().parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -541,17 +539,12 @@ impl Indexer {
         }
     }
 
-    /// Set `buzz_search_backfill_complete` for every community from stored
-    /// progress. A backfill step sets it only for the community it advanced,
-    /// so a relay that takes the lease after a backfill finished would never
-    /// report it.
+    /// Set `buzz_search_backfill_remaining_communities` from stored progress:
+    /// on taking the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        match search_backfill::progress(self.db.pool()).await {
-            Ok(progress) => {
-                for (community, completed) in progress {
-                    metrics::gauge!("buzz_search_backfill_complete", "community" => community.to_string())
-                        .set(if completed { 1.0 } else { 0.0 });
-                }
+        match self.db.search_outbox_store().backfill_remaining().await {
+            Ok(remaining) => {
+                metrics::gauge!("buzz_search_backfill_remaining_communities").set(remaining as f64)
             }
             Err(error) => warn!(%error, "could not read search backfill progress"),
         }
@@ -583,13 +576,13 @@ impl Indexer {
             // old one was deleted or lost): backfill every community. Clear
             // the progress before creating the index, so a crash between the
             // two leaves the index missing and the next pass clears again.
-            let reset = search_backfill::reset(self.db.pool()).await?;
+            let reset = self.db.search_outbox_store().backfill_reset().await?;
             info!(
                 communities = reset,
                 "search index missing; backfilling every community again"
             );
             // Also when no row was left to remove, as after a crash before
-            // the create, so no community still reports a complete backfill.
+            // the create, so the gauge does not still report a complete backfill.
             self.publish_backfill_progress().await;
             if !lease.is_live().await {
                 return Ok(PassOutcome::LeaseLost);

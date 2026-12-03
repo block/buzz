@@ -10,23 +10,23 @@
 //!   is split the same way, so part of an identifier (`snake_case` of
 //!   `snake_case_name`, `OutboxBatch` of `SearchOutboxBatch`) finds it. On
 //!   `content` the split parts are a phrase, so `foo_bar` ranks itself, then
-//!   `foo bar`. The stem and prefix fields keep no positions, so there the
-//!   parts match anywhere: a message holding `foo` and `bar` apart is still
-//!   found, last.
-//! - **Typos and missing words only rank.** A word matched only with a typo
-//!   scores a third of an exact match, and a message missing one of several
-//!   words scores less than one holding them all, so relevance order keeps
-//!   both below. Newest order has no such defence: for a short word most
+//!   `foo bar`. The stem field keeps no positions, so there the parts match
+//!   anywhere: a message holding `foo` and `bar` apart is still found, last.
+//! - **Typos and optional last word only rank.** A word matched only with a
+//!   typo scores a third of an exact match, and in a multi-word relevance
+//!   query every completed word is required while the last word is optional
+//!   (boosting hits that match it without dropping results during a mid-word
+//!   typing pause). Newest order has no such defence: for a short word most
 //!   matches are other words one letter away (`log` and `lag`), so it
-//!   matches no typos and needs every word. In prefix mode the unfinished
-//!   last word is always required, as it is what narrows the results, and
-//!   gets typos only from [`MIN_TYPO_PREFIX`] characters.
+//!   matches no typos and needs every word.
+//! - **No prefix index.** `SearchMode::Prefix` runs the same whole-word,
+//!   stem and typo query as `SearchMode::FullText`. An `edge_ngram` prefix
+//!   subfield roughly doubled the index size and cut bulk indexing speed to
+//!   a quarter, while stemming, identifier splitting and typo tolerance
+//!   already cover most of what Postgres's `'simple'` prefix search did.
 //! - **Web-search syntax stays on Postgres.** A full-text query with a
 //!   `"phrase"`, a `-word` or `or` is routed there (see `crate::backend`):
 //!   this query reads each of them as a word to match.
-//! - **Long tokens get no prefixes.** Tokens over [`LONG_TOKEN`] characters
-//!   (`nostr:` URIs, keys, hashes) are not typed a letter at a time, and
-//!   each would add dozens of prefixes.
 //! - **Phrase and proximity are a rescore.** They read the positions of
 //!   every message holding all the words. In the main query that cost 55 ms
 //!   for two common words on a million messages, against 22 ms over the top
@@ -37,38 +37,21 @@
 //!   match of a common word. The trade-off: recency cannot lift a weak match
 //!   from outside the window.
 //! - **Serverless.** Built-in analysis only (no ICU plugin), and no scripts
-//!   are used. `word_delimiter_graph`, `edge_ngram`, `length`, `truncate`,
-//!   the `light_english` stemmer and `rescore` with a `function_score`
-//!   decay were checked on a NextGen Serverless collection, where an inline
-//!   Painless `script_score` also ran.
+//!   are used. `word_delimiter_graph`, the `light_english` stemmer and
+//!   `rescore` with a `function_score` decay were checked on a NextGen
+//!   Serverless collection, where an inline Painless `script_score` also
+//!   ran.
 
 use serde_json::{json, Value};
 
-use crate::SearchMode;
-
-/// Shortest prefix indexed for prefix mode.
-const MIN_PREFIX: u32 = 2;
-/// Longest prefix indexed: a longer partial word matches through its first
-/// [`MAX_PREFIX`] characters. Ten characters rather than twenty makes the
-/// prefix field a quarter smaller (1.03 to 0.77 KB a message on a million
-/// messages, 2.7 times the whole-word field), at the same search speed.
-const MAX_PREFIX: u32 = 10;
-/// Tokens longer than this get no prefixes.
-const LONG_TOKEN: u32 = 24;
-
-/// How many of the query words a message must match when ranked by
-/// relevance: all of one or two, three quarters (rounded down) of more.
-/// Sorted by time, with no score to put a partial match below a full one, a
-/// message must match every word.
-const MIN_WORDS_MATCHED: &str = "2<75%";
 /// Query words past this many are ignored.
 const MAX_WORDS: usize = 32;
 /// The analyzers split a word into parts (`foo_bar`, `fooBar`, `a.b.c`), and
 /// each part is a clause of its own. The query keeps its words up to this
 /// many parts and cuts the rest, so a pasted line cannot pass OpenSearch's
 /// limit of 1,024 clauses: with the typo clause dropped, a part costs at
-/// most an exact, a stem and a prefix clause, plus one more for a split
-/// word's original form.
+/// most an exact and a stem clause, plus one more for a split word's
+/// original form.
 const MAX_PARTS: usize = 64;
 /// A query of more parts than this matches no typos. A typo clause expands
 /// to up to [`TYPO_EXPANSIONS`] words per part, and a typo in a long query
@@ -80,11 +63,6 @@ const TYPO_EXPANSIONS: u32 = 10;
 const STEM_WEIGHT: f64 = 0.4;
 /// Weight of a word matched only with a typo.
 const TYPO_WEIGHT: f64 = 0.3;
-/// Weight of a partial last word matched as a prefix.
-const PREFIX_WEIGHT: f64 = 0.5;
-/// Shortest unfinished last word that may match with a typo in prefix mode:
-/// a shorter one is a single edit from too many other words.
-const MIN_TYPO_PREFIX: usize = 4;
 /// Bonus weight of the query found as an exact phrase. An exact phrase is
 /// also within [`PROXIMITY_SLOP`], so it earns both bonuses.
 const PHRASE_WEIGHT: f64 = 2.0;
@@ -116,27 +94,11 @@ pub(super) fn analysis() -> Value {
                 "preserve_original": true,
                 "split_on_numerics": false
             },
-            // The prefix search drops the original: cut to the longest
-            // prefix, it would match alone (`authentication_failure` as
-            // `authentica`) instead of requiring every part.
-            "query_parts": {
-                "type": "word_delimiter_graph",
-                "split_on_numerics": false
-            },
-            "short_tokens": { "type": "length", "max": LONG_TOKEN },
-            "prefixes": { "type": "edge_ngram", "min_gram": MIN_PREFIX, "max_gram": MAX_PREFIX },
-            "longest_prefix": { "type": "truncate", "length": MAX_PREFIX },
             "light_stem": { "type": "stemmer", "language": "light_english" }
         },
         "analyzer": {
             "message": analyzer(&["word_parts", "lowercase", "asciifolding"]),
-            "message_stem": analyzer(&["word_parts", "lowercase", "asciifolding", "light_stem"]),
-            "message_prefix": analyzer(&[
-                "word_parts", "lowercase", "asciifolding", "short_tokens", "prefixes"
-            ]),
-            "message_prefix_search": analyzer(&[
-                "query_parts", "lowercase", "asciifolding", "longest_prefix"
-            ])
+            "message_stem": analyzer(&["word_parts", "lowercase", "asciifolding", "light_stem"])
         }
     })
 }
@@ -155,27 +117,9 @@ pub(super) fn content_mapping() -> Value {
                 "type": "text",
                 "analyzer": "message_stem",
                 "index_options": "freqs"
-            },
-            "prefix": prefix_mapping()
+            }
         }
     })
-}
-
-/// The prefix field: edge n-grams, searched with whole query tokens.
-fn prefix_mapping() -> Value {
-    json!({
-        "type": "text",
-        "analyzer": "message_prefix",
-        "search_analyzer": "message_prefix_search",
-        "index_options": "freqs"
-    })
-}
-
-/// `word` as a prefix of an indexed word.
-fn prefix_query(word: &str) -> Value {
-    json!({ "match": { "content.prefix": {
-        "query": word, "operator": "and", "boost": PREFIX_WEIGHT
-    } } })
 }
 
 /// `word` with up to `AUTO` edits (none for one or two characters, one up to
@@ -200,33 +144,27 @@ pub(super) struct TextQuery {
     bonus: Option<Value>,
 }
 
-/// The text query for `text` in `mode`, or `None` if it has no words.
+/// The text query for `text`, or `None` if it has no words.
 /// `ranked` says whether hits are ordered by score: only then may a word
-/// match with a typo, or be missing.
-pub(super) fn text_query(text: &str, mode: SearchMode, ranked: bool) -> Option<TextQuery> {
+/// match with a typo, and in a multi-word query every completed word is
+/// required while the last word is optional.
+pub(super) fn text_query(text: &str, ranked: bool) -> Option<TextQuery> {
     let (words, parts) = query_words(text);
-    let typos = ranked && parts <= MAX_TYPO_PARTS;
     let (last, completed) = words.split_last()?;
-    let mut clauses: Vec<Value> = completed
+    let typos = ranked && parts <= MAX_TYPO_PARTS;
+    let mut must: Vec<Value> = completed
         .iter()
         .map(|word| word_clause(word, typos))
         .collect();
-    // The word being typed is required: it is what narrows the results.
-    let mut required = Vec::new();
-    match mode {
-        SearchMode::FullText => clauses.push(word_clause(last, typos)),
-        SearchMode::Prefix => {
-            let mut queries = vec![exact_clause(last), stem_clause(last), prefix_query(last)];
-            if typos && last.chars().count() >= MIN_TYPO_PREFIX {
-                queries.push(typo_clause(last));
-            }
-            required.push(json!({ "dis_max": { "queries": queries } }));
-        }
+    let mut should = Vec::new();
+    if ranked && !completed.is_empty() {
+        should.push(word_clause(last, typos));
+    } else {
+        must.push(word_clause(last, typos));
     }
     let matched = json!({ "bool": {
-        "must": required,
-        "should": clauses,
-        "minimum_should_match": if ranked { MIN_WORDS_MATCHED } else { "100%" }
+        "must": must,
+        "should": should
     } });
     if words.len() < 2 {
         return Some(TextQuery {
@@ -235,11 +173,7 @@ pub(super) fn text_query(text: &str, mode: SearchMode, ranked: bool) -> Option<T
         });
     }
     let phrase = words.join(" ");
-    let phrase_query = match mode {
-        SearchMode::FullText => "match_phrase",
-        SearchMode::Prefix => "match_phrase_prefix",
-    };
-    let bonus = |slop: u32, boost: f64| json!({ phrase_query: { "content": { "query": phrase, "slop": slop, "boost": boost } } });
+    let bonus = |slop: u32, boost: f64| json!({ "match_phrase": { "content": { "query": phrase, "slop": slop, "boost": boost } } });
     Some(TextQuery {
         matched,
         bonus: Some(json!({ "bool": {
@@ -396,7 +330,7 @@ mod tests {
 
     #[test]
     fn punctuation_only_queries_have_no_words() {
-        assert!(text_query(" ' : & | ", SearchMode::FullText, true).is_none());
-        assert!(text_query("alpha ' bet", SearchMode::Prefix, true).is_some());
+        assert!(text_query(" ' : & | ", true).is_none());
+        assert!(text_query("alpha ' bet", true).is_some());
     }
 }

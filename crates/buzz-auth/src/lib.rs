@@ -15,6 +15,9 @@
 //! - All paths produce an [`AuthContext`] bound to the connection.
 //! - No JWT validation, no token management, no IdP runtime dependency.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Channel access checking trait and helpers.
 pub mod access;
 /// Authentication error types.

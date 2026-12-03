@@ -21,6 +21,9 @@
 //! Existing crate-root modules, records, and [`Db`] methods remain the public
 //! API. The internal `runtime` and `store` namespaces are not public APIs.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
 /// index entries. Mention-index reads (`#p` filters and feeds) never return a
@@ -47,6 +50,9 @@ macro_rules! superseded_with_mentions_sql {
     };
 }
 
+// `#[datastore_span]` names `::buzz_db::datastore_span`, including inside this crate.
+extern crate self as buzz_db;
+
 mod runtime;
 mod store;
 
@@ -56,13 +62,15 @@ pub mod concurrency_gate;
 /// Database error types.
 pub mod error;
 
+#[doc(hidden)]
+pub mod datastore_span;
+
 #[cfg(test)]
 mod test_support;
 
 pub use runtime::{
-    insert_mentions, migration, replica_fence, AdmittedTx, ColdStartError, Db, DbConfig,
-    DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
-    ReadSession,
+    migration, replica_fence, AdmittedTx, ColdStartError, Db, DbConfig, DbConnectionOutcome,
+    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, SessionIdentity,
 };
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
@@ -94,17 +102,18 @@ pub(crate) use runtime::{
     sweep_admitted_communities, ReadSessionInner, RouteDecision, RoutePredicate,
 };
 pub use store::{
-    admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync, channel,
-    channel_members, community, community_auth, deletion, dm, entity_deletion, event, feed,
-    git_repo, leader_lock, media, membership_snapshot, moderation, nip_fi_binding,
-    operator_listener, partition, personal_read, pins, product_feedback, push, reaction,
-    read_state, relay_admin_actions, relay_invite, relay_members, relay_operators, reminder,
-    replaceable, search_backfill, search_outbox, storage_accounting, thread, thread_window, user,
-    user_deletion, user_deletion_fences, workflow,
+    admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
+    audit_log, channel, channel_members, community, community_auth, deletion, dm, entity_deletion,
+    event, feed, git_repo, group_discovery, leader_lock, media, membership_snapshot, moderation,
+    nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
+    reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
+    reminder, replaceable, search, search_backfill, search_outbox, storage_accounting, thread,
+    thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
 pub use api_token::{ApiTokenRecord, TokenSummary};
+pub use audit_log::{AuditAppendError, AuditLog, AuditLogHead, AuditLogRow};
 pub use community::{
     ArchivedCommunityRecord, CommunityRecord, CreateCommunityWithOwnerResult,
     CreatedCommunityRecord, EnsuredCommunityRecord, OwnedCommunityRecord, UnarchiveCommunityResult,
@@ -118,6 +127,7 @@ pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
+pub use search::SearchStore;
 pub use store::{ArtifactSnapshot, SnapshotDenied};
 
 /// A value read from the database, with when its reading connection was

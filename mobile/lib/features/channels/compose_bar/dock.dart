@@ -1,5 +1,10 @@
 part of '../compose_bar.dart';
 
+bool _androidMediaPickerOpen(_AttachmentSurface surface) =>
+    defaultTargetPlatform == TargetPlatform.android &&
+    (surface == _AttachmentSurface.camera ||
+        surface == _AttachmentSurface.photos);
+
 /// Height of the conversation fade behind the composer with the keyboard up.
 const _keyboardUpBackdropHeight = 100.0;
 
@@ -97,6 +102,7 @@ class _ComposerDockFrame extends HookWidget {
             bottom: MediaQuery.viewPaddingOf(context).bottom + Grid.xxs,
           ),
           child: Align(
+            heightFactor: 1,
             alignment: Alignment.bottomCenter,
             child: AnimatedBuilder(
               animation: Listenable.merge([
@@ -127,7 +133,10 @@ class _ComposerDockFrame extends HookWidget {
                           ? recordingGutterDelta * compactPositionProgress
                           : hasDraft
                           ? 0
-                          : closedComposerExtraInset * (1 - widthProgress),
+                          : closedComposerExtraInset *
+                                (defaultTargetPlatform == TargetPlatform.android
+                                    ? 1 - widthProgress
+                                    : compactPositionProgress),
                     ),
                     child: FractionallySizedBox(
                       key: const ValueKey('composer-width-transition'),

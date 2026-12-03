@@ -486,6 +486,10 @@ pub(crate) fn describe_db_pool_metrics() {
         "buzz_db_pool_configured",
         "Whether a physical Postgres pool role is configured, where 1 is configured and 0 is not configured"
     );
+    metrics::describe_counter!(
+        "buzz_db_pool_lifetime_retired_total",
+        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit)"
+    );
 }
 
 /// Named utilization snapshots for every physical Postgres pool role.

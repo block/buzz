@@ -123,8 +123,8 @@ async fn event_write_transaction_preserves_legacy_acquisition_metrics() {
         .begin_event_write_transaction(CommunityId::from_uuid(Uuid::new_v4()))
         .await;
     assert!(matches!(
-        result,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        result.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
 
     let counters = snapshotter
@@ -206,8 +206,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
     )
     .await;
     assert!(matches!(
-        direct,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        direct.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -217,8 +217,8 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
 
     let legacy = db.begin_event_write_transaction(community).await;
     assert!(matches!(
-        legacy,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        legacy.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -973,11 +973,42 @@ async fn connect_read_pool_is_lazy_and_independently_sized() {
 fn reader_min_connections_is_a_fifth_of_max_with_a_floor_of_one() {
     for (max, min) in [(1, 1), (4, 1), (5, 1), (9, 1), (10, 2), (50, 10), (100, 20)] {
         assert_eq!(
-            Db::reader_min_connections(max),
+            Db::reader_min_connections(max, None),
             min,
             "max_connections={max}"
         );
     }
+}
+
+/// A configured reader floor replaces the fifth, never zero, and never
+/// above the ceiling.
+#[test]
+fn configured_reader_min_connections_is_capped_at_the_ceiling() {
+    for (max, configured, min) in [(40, 30, 30), (40, 40, 40), (40, 90, 40), (40, 0, 1)] {
+        assert_eq!(
+            Db::reader_min_connections(max, Some(configured)),
+            min,
+            "max_connections={max} configured={configured}"
+        );
+    }
+}
+
+/// The relay's reader pool applies the configured floor and lifetime
+/// ceiling (the production `connect_read_pool` seam, not a helper).
+#[tokio::test]
+async fn read_pool_applies_configured_floor_and_lifetime() {
+    let config = DbConfig {
+        read_min_connections: Some(12),
+        max_lifetime_secs: 900,
+        ..DbConfig::default()
+    };
+    let pool = Db::connect_read_pool(&config, "postgres://u@127.0.0.1:1/db", 40)
+        .expect("lazy reader pool");
+    assert_eq!(pool.options().get_min_connections(), 12);
+    assert_eq!(
+        pool.options().get_max_lifetime(),
+        Some(std::time::Duration::from_secs(900))
+    );
 }
 
 /// Channel window: head fetch (no cursor) reads the WRITER; cursor pages
@@ -1355,7 +1386,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     .err()
     .expect("a full gate must reject the history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -1409,7 +1440,7 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
         .err()
         .expect("a lowered cap must reject the next history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "a lowered cap sheds as retryable; got {rejected:?}"
     );
     assert_eq!(db.history_read_gate().set_limit(cap), cap);
@@ -1994,7 +2025,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let elapsed = start.elapsed();
 
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -3294,7 +3325,7 @@ async fn e_tag_fixture(prefix: &str) -> EtagFixture {
             .sign_with_keys(&author)
             .expect("sign reply");
         insert_top_level(pool, community, channel, &reply).await;
-        crate::insert_mentions(
+        insert_mentions(
             pool,
             CommunityId::from_uuid(community),
             &reply,
@@ -3613,6 +3644,65 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
     drop(db);
 }
 
+/// An auxiliary scan on a proved replica session that is dropped while it
+/// waits on the replica names the reader on its span. The route is set
+/// before the scan awaits; set after it, a cancelled scan would export the
+/// macro's `writer` default.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn cancelled_thread_window_aux_names_the_replica_session() {
+    use crate::thread_window::{AuxQuery, ScanBudget};
+    let fx = e_tag_fixture("twaxd").await;
+    let db = fx.routed_db().await;
+    let reader_tx = db
+        .read_pool
+        .as_ref()
+        .expect("reader pool")
+        .begin()
+        .await
+        .expect("begin reader tx");
+    let mut session = ReadSession {
+        inner: ReadSessionInner::Replica {
+            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            writer: fx.writer.clone(),
+        },
+    };
+    let mut locker = fx.replica.begin().await.expect("begin locker");
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .expect("lock replica events");
+    let targets = [fx.root_hex.clone()];
+    let accessible = [fx.channel];
+    let aux = AuxQuery {
+        community: fx.cid,
+        targets: &targets,
+        kinds: &[7],
+        accessible: &accessible,
+        cursor: None,
+        since: None,
+    };
+    let mut budget = ScanBudget::default();
+    let (outcome, fields) = super::span_route_tests::named_records(tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        session.thread_window_aux(&aux, &mut budget),
+    ))
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the scan must still be waiting on the lock"
+    );
+    let span = "thread_window_aux";
+    assert_eq!(fields.once(span, "db.pool.role"), Some("reader"));
+    assert_eq!(fields.once(span, "db.route.decision"), Some("replica"));
+    assert_eq!(fields.once(span, "db.route.reason"), Some("session"));
+    assert_eq!(fields.once(span, "error.type"), None);
+
+    locker.rollback().await.expect("unlock");
+    drop(session);
+    drop(db);
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn replica_non_cancel_failure_still_falls_back_to_writer() {
@@ -3869,3 +3959,69 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
 #[path = "tests/pool_release_postgres_tests.rs"]
 mod pool_release_postgres_tests;
+
+/// `Db::session_identity` reports the session's real read-only state, so
+/// `buzz-admin partition-audit` can refuse a session that could write.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn session_identity_reports_database_and_read_only_state() {
+    let database_url = crate::test_support::database_url();
+    let config = |read_only: bool| DbConfig {
+        database_url: database_url.clone(),
+        max_connections: 1,
+        min_connections: 0,
+        default_transaction_read_only: read_only,
+        ..DbConfig::default()
+    };
+
+    let read_only = Db::new(&config(true)).await.expect("connect read-only Db");
+    let identity = read_only
+        .session_identity()
+        .await
+        .expect("read-only session identity");
+    let database = database_url
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.split('?').next())
+        .expect("test url names its database");
+    assert_eq!(identity.database, database);
+    assert_eq!(identity.schema, "public");
+    assert!(!identity.user.is_empty());
+    assert!(identity.default_transaction_read_only);
+    assert!(identity.transaction_read_only);
+    assert!(identity.is_read_only());
+    read_only.pool.close().await;
+
+    let writer = Db::new(&config(false)).await.expect("connect writer Db");
+    let identity = writer
+        .session_identity()
+        .await
+        .expect("writer session identity");
+    assert!(!identity.default_transaction_read_only);
+    assert!(!identity.transaction_read_only);
+    assert!(!identity.is_read_only());
+    writer.pool.close().await;
+}
+
+#[test]
+fn session_identity_is_read_only_only_when_both_settings_are_on() {
+    for (default_transaction_read_only, transaction_read_only, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let identity = SessionIdentity {
+            database: "buzz".to_owned(),
+            user: "buzz".to_owned(),
+            schema: "public".to_owned(),
+            default_transaction_read_only,
+            transaction_read_only,
+        };
+        assert_eq!(
+            identity.is_read_only(),
+            expected,
+            "default={default_transaction_read_only} current={transaction_read_only}"
+        );
+    }
+}

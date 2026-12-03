@@ -56,20 +56,18 @@ pub async fn outbox_below(pool: &PgPool, bound: i64) -> Result<bool> {
     Ok(depth < bound)
 }
 
-/// Every active community and whether its backfill has queued all of its
-/// stored events.
-pub async fn progress(pool: &PgPool) -> Result<Vec<(CommunityId, bool)>> {
-    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT c.id, b.completed_at IS NOT NULL FROM communities c \
+/// How many active communities have stored events left to queue: those
+/// whose backfill has not completed, including those not yet started.
+pub async fn remaining(pool: &PgPool) -> Result<u64> {
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM communities c \
          LEFT JOIN search_backfill b ON b.community_id = c.id \
-         WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL",
+         WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
+           AND b.completed_at IS NULL",
     )
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, completed)| (CommunityId::from_uuid(id), completed))
-        .collect())
+    Ok(u64::try_from(remaining).unwrap_or_default())
 }
 
 /// Forget every community's backfill progress, so each is backfilled again

@@ -53,6 +53,30 @@ pub(crate) async fn is_relay_member_on(
     Ok(row.is_some())
 }
 
+/// `pubkey`'s role in `community`, read `FOR SHARE` on `conn` so a
+/// concurrent demotion, removal or ownership transfer either lands first or
+/// waits for the caller's commit. Callers take their community and admission
+/// locks first; this takes no other lock.
+pub(crate) async fn lock_member_role(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT role FROM relay_members \
+         WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Whether a role from [`lock_member_role`] is owner or admin.
+pub(crate) fn is_admin(role: Option<String>) -> bool {
+    matches!(role.as_deref(), Some("owner" | "admin"))
+}
+
 /// Returns `true` if any member of `community` holds the `admin` or `owner`
 /// role. Open relays don't *enforce* the roster, but startup
 /// (`bootstrap_owner`) and operator provisioning still populate it — this is
@@ -319,6 +343,7 @@ async fn delete_member_with_acceptances(
         .bind(&removed)
         .execute(tx.conn())
         .await?;
+    crate::relay_invite::revoke_former_admin_invites(tx.conn(), community, &removed).await?;
     Ok(true)
 }
 
@@ -338,6 +363,7 @@ pub async fn remove_relay_member(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -383,6 +409,7 @@ pub async fn remove_relay_member_if_role(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -428,6 +455,7 @@ pub async fn update_relay_member_role(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
         "UPDATE relay_members SET role = $1, updated_at = now() \
          WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
@@ -438,6 +466,14 @@ pub async fn update_relay_member_role(
     .execute(tx.conn())
     .await?;
     let updated = result.rows_affected() > 0;
+    if updated && !is_admin(Some(new_role.to_owned())) {
+        crate::relay_invite::revoke_former_admin_invites(
+            tx.conn(),
+            community,
+            &[pubkey.to_owned()],
+        )
+        .await?;
+    }
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
@@ -506,6 +542,7 @@ async fn lock_owner_mutation_admission(
     mode: OwnerMutationMode,
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
+    crate::relay_invite::lock_admission(tx, community).await?;
     // `FOR NO KEY UPDATE` still serializes with archive (`FOR NO KEY UPDATE`),
     // unarchive and deletion admission (`FOR UPDATE`), but not with the
     // `FOR KEY SHARE` that reference checks take. A membership
@@ -935,15 +972,16 @@ pub async fn transfer_ownership(
     .execute(&mut *tx)
     .await?;
 
-    // 6. Demote all other owners to member (not admin).
-    sqlx::query(
+    // 6. Demote all other owners to member (not admin), revoking their invites.
+    let demoted: Vec<String> = sqlx::query_scalar(
         "UPDATE relay_members SET role = 'member', updated_at = now() \
-         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2",
+         WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2 RETURNING pubkey",
     )
     .bind(community.as_uuid())
     .bind(&pubkey)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::relay_invite::revoke_former_admin_invites(&mut tx, community, &demoted).await?;
 
     let tx = crate::AdmittedTx::admit(
         tx,
@@ -1292,7 +1330,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         pending_default_channel_join(&self.pool, community, pubkey).await
                     }
@@ -1363,7 +1401,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         is_relay_member(&self.pool, community, pubkey).await
                     }
@@ -3267,9 +3305,15 @@ mod postgres_tests {
         let _ = claim_relay_membership(&pool, community, &member, "member", Some(&first), &keys)
             .await
             .expect("add member");
-        let invite = crate::relay_invite::mint_relay_invite(&pool, community, &owner, 3600, None)
-            .await
-            .expect("mint invite");
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &owner,
+            crate::relay_invite::InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .expect("mint invite");
         let hash = buzz_core::invite::hash_v2_code(&invite.code);
 
         let mut removal = crate::begin_community_write_transaction(
@@ -3338,9 +3382,15 @@ mod postgres_tests {
         let (community, owner) = owned_community(&pool).await;
         let member = test_pubkey();
         let keys = nostr::Keys::generate();
-        let invite = crate::relay_invite::mint_relay_invite(&pool, community, &owner, 3600, None)
-            .await
-            .expect("mint invite");
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &owner,
+            crate::relay_invite::InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .expect("mint invite");
         let hash = buzz_core::invite::hash_v2_code(&invite.code);
         let uses = |pool: PgPool| async move {
             sqlx::query_scalar::<_, i32>(

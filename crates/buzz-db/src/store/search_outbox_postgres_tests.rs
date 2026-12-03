@@ -134,7 +134,7 @@ async fn claim_reads_the_current_state_of_queued_events() {
     assert_eq!(doc.created_at, reply_created);
     assert_eq!(doc.content, "reply mentioning someone");
     assert_eq!(doc.channel_type.as_deref(), Some("dm"));
-    assert!(doc.author_is_agent);
+    assert_eq!(doc.author_owner, Some(owner.public_key().to_bytes()));
     assert_eq!(doc.thread_root, Some(*root.id.as_bytes()));
     assert_eq!(doc.mentions, vec![mentioned.public_key().to_hex()]);
     batch.complete().await.expect("complete");
@@ -147,6 +147,104 @@ async fn claim_reads_the_current_state_of_queued_events() {
 
 /// A claimed event that was deleted after it was queued comes back as
 /// removed, not as a document.
+/// Linking an owner queues the author's live messages again, so their
+/// documents gain the owner; a second link queues nothing. Each row is one
+/// writer that links owners.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn linking_an_owner_queues_the_authors_messages() {
+    type Link = for<'a> fn(
+        &'a Db,
+        CommunityId,
+        &'a Keys,
+        &'a Keys,
+    ) -> futures_util::future::BoxFuture<'a, ()>;
+    let links: [(&str, Link); 2] = [
+        ("authentication", |db, community, agent, owner| {
+            Box::pin(async move {
+                db.set_agent_owner_for_authorization(
+                    community,
+                    &agent.public_key().to_bytes(),
+                    &owner.public_key().to_bytes(),
+                )
+                .await
+                .expect("link owner");
+            })
+        }),
+        ("invite claim", |db, community, agent, owner| {
+            Box::pin(async move {
+                // The membership snapshot it returns is not under test.
+                drop(
+                    db.claim_relay_membership_with_owner(
+                        community,
+                        &agent.public_key().to_hex(),
+                        "member",
+                        None,
+                        Some(&owner.public_key().to_hex()),
+                        &Keys::generate(),
+                    )
+                    .await
+                    .expect("claim with owner"),
+                );
+            })
+        }),
+    ];
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    for (path, link) in links {
+        let community = create_community(pool).await;
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        for keys in [&agent, &owner] {
+            db.ensure_user(community, &keys.public_key().to_bytes())
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_dm(pool, community, &agent).await;
+        let live = signed(&agent, 9, "before the link", vec![]);
+        let deleted = signed(&agent, 9, "deleted before the link", vec![]);
+        let reaction = signed(&agent, 7, "+", vec![]);
+        for event in [&live, &deleted, &reaction] {
+            db.insert_event(community, event, Some(channel))
+                .await
+                .expect("insert event");
+        }
+        sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(deleted.id.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .expect("delete event");
+        let batch = search_outbox::claim_batch(pool, 10, &[])
+            .await
+            .expect("claim")
+            .expect("a batch");
+        assert_eq!(batch.documents[0].author_owner, None, "{path}");
+        batch.complete().await.expect("complete");
+
+        link(&db, community, &agent, &owner).await;
+        assert_eq!(queued(pool, community).await, 1, "{path}");
+        let batch = search_outbox::claim_batch(pool, 10, &[])
+            .await
+            .expect("claim")
+            .expect("a batch");
+        let [doc] = batch.documents.as_slice() else {
+            panic!("{path}: one document, got {:?}", batch.documents);
+        };
+        assert_eq!(doc.event_id, *live.id.as_bytes(), "{path}");
+        assert_eq!(
+            doc.author_owner,
+            Some(owner.public_key().to_bytes()),
+            "{path}"
+        );
+        batch.complete().await.expect("complete");
+
+        link(&db, community, &agent, &owner).await;
+        assert_eq!(queued(pool, community).await, 0, "{path}: already linked");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn claim_reports_deleted_events_as_removed() {

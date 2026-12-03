@@ -107,7 +107,7 @@ impl ApnsTransport {
     ) -> Result<Self, ApnsError> {
         let identity =
             reqwest::Identity::from_pem(identity_pem).map_err(|_| ApnsError::Credential)?;
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             // APNs requires HTTP/2. This no-op method reference is intentionally
             // feature-gated so removing reqwest's `http2` feature fails the build.
             .http2_keep_alive_while_idle(false)

@@ -1,9 +1,9 @@
 //! The search outbox: the durable queue between Postgres and the search
 //! index.
 //!
-//! When [`enable`] has been called (the relay does so when it is configured
-//! with an OpenSearch address; account deletion calls [`enable_if_indexed`]
-//! instead), every write that changes what search should return queues a
+//! When [`crate::Db::enable_search_outbox`] has been called (the relay does
+//! so when it is configured with an OpenSearch address; account deletion
+//! calls [`enable_if_indexed`] instead), every write that changes what search should return queues a
 //! `search_outbox` row in the same transaction, so a change always has its
 //! index update queued and a rolled-back write never does. The write makes
 //! no call to the search engine.
@@ -72,7 +72,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Fails, leaving the outbox off, if migrations have not created the table
 /// and the version sequence: enabled without the table, every searchable
 /// insert would fail, and without the sequence, every batch.
-pub async fn enable(pool: &PgPool) -> Result<()> {
+pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
                     SELECT 1 FROM information_schema.columns \
@@ -115,7 +115,7 @@ pub async fn enable_if_indexed(conn: &mut sqlx::PgConnection) -> Result<bool> {
     Ok(maintained)
 }
 
-/// Whether an indexing relay has ever run against this database: [`enable`]
+/// Whether an indexing relay has ever run against this database: `enable`
 /// took a value from the version sequence, or (for a relay older than that)
 /// the outbox or the backfill holds rows. The sequence keeps its state while
 /// both tables are empty, as they are before the first backfill and after an
@@ -232,6 +232,36 @@ pub(crate) async fn enqueue_events_in_transaction(
     Ok(())
 }
 
+/// Queue every live searchable event `author` wrote in `community`, in the
+/// transaction that links the author to an agent owner: the index stores the
+/// owner on each of the author's documents.
+///
+/// The scan reads each `events` partition through
+/// `idx_events_community_pubkey_kind_created` while the caller holds the
+/// admission lock. That is cheap because an owner is linked once per
+/// identity, and an identity has usually written little or nothing before.
+pub(crate) async fn enqueue_author_in_transaction(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    author: &[u8],
+) -> Result<()> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
+         SELECT community_id, id, created_at FROM events \
+         WHERE community_id = $1 AND pubkey = $2 AND kind = ANY($3) \
+           AND deleted_at IS NULL",
+    )
+    .bind(community.as_uuid())
+    .bind(author)
+    .bind(SEARCHABLE_KINDS.as_slice())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The current state of a queued event, as the index should hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDocument {
@@ -249,8 +279,11 @@ pub struct SearchDocument {
     pub content: String,
     /// The channel's type (`stream`, `forum`, `dm`, ...), when it has one.
     pub channel_type: Option<String>,
-    /// Whether the author is an agent with an owner.
-    pub author_is_agent: bool,
+    /// The owner of the author, when the author is an agent. An owner is
+    /// set once and never changes, so it stays true of every document the
+    /// author wrote; [`enqueue_author_in_transaction`] queues them when it
+    /// is set.
+    pub author_owner: Option<[u8; 32]>,
     /// Root of the thread the event replies in, if it is a reply.
     pub thread_root: Option<[u8; 32]>,
     /// Hex public keys the event mentions.
@@ -624,7 +657,7 @@ async fn read_documents(
         "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, \
                 COALESCE(edit.content, e.content) AS content, \
                 c.channel_type::text AS channel_type, \
-                (u.agent_owner_pubkey IS NOT NULL) AS author_is_agent, \
+                u.agent_owner_pubkey AS author_owner, \
                 t.root_event_id, \
                 ARRAY(SELECT m.pubkey_hex::text FROM event_mentions m \
                       WHERE m.community_id = e.community_id AND m.event_id = e.id \
@@ -664,7 +697,10 @@ async fn read_documents(
             created_at: row.try_get("created_at")?,
             content: row.try_get("content")?,
             channel_type: row.try_get("channel_type")?,
-            author_is_agent: row.try_get("author_is_agent")?,
+            author_owner: row
+                .try_get::<Option<Vec<u8>>, _>("author_owner")?
+                .map(bytes32)
+                .transpose()?,
             thread_root: row
                 .try_get::<Option<Vec<u8>>, _>("root_event_id")?
                 .map(bytes32)
@@ -715,6 +751,101 @@ pub async fn parked_counts(pool: &PgPool) -> Result<Vec<(CommunityId, u64)>> {
             )
         })
         .collect())
+}
+
+/// One reading of the active (unparked) queue, from
+/// [`SearchOutboxStore::stats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutboxStats {
+    /// Queued rows, at most the cap passed to [`SearchOutboxStore::stats`].
+    pub depth: i64,
+    /// Age of the oldest queued row; zero when the queue is empty.
+    pub lag: std::time::Duration,
+}
+
+/// The search indexer's handle to the queue and its backfill, over the
+/// writer pool. Clone is cheap.
+#[derive(Debug, Clone)]
+pub struct SearchOutboxStore {
+    pool: PgPool,
+}
+
+impl crate::Db {
+    /// The search outbox and backfill, for the search indexer.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl SearchOutboxStore {
+    /// See [`claim_batch_share`].
+    pub async fn claim_batch_share(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+        workers: usize,
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_batch_share(&self.pool, limit, skip, workers).await
+    }
+
+    /// See [`claim_parked_batch`].
+    pub async fn claim_parked_batch(
+        &self,
+        limit: i64,
+        cooldown: std::time::Duration,
+        skip: &[CommunityId],
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+    }
+
+    /// See [`parked_counts`].
+    pub async fn parked_counts(&self) -> Result<Vec<(CommunityId, u64)>> {
+        parked_counts(&self.pool).await
+    }
+
+    /// The active queue's depth, counted up to `depth_cap` rows so a long
+    /// outage cannot make the count itself slow, and the age of its oldest
+    /// row, read through the queue's `created_at` index.
+    pub async fn stats(&self, depth_cap: i64) -> Result<OutboxStats> {
+        let (depth, lag_seconds): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT \
+                 (SELECT count(*) FROM (SELECT 1 FROM search_outbox WHERE parked_at IS NULL LIMIT $1) AS capped), \
+                 (SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM search_outbox WHERE parked_at IS NULL)",
+        )
+        .bind(depth_cap)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(OutboxStats {
+            depth,
+            lag: std::time::Duration::from_secs_f64(lag_seconds.unwrap_or(0.0).max(0.0)),
+        })
+    }
+
+    /// See [`crate::search_backfill::outbox_below`].
+    pub async fn backfill_outbox_below(&self, bound: i64) -> Result<bool> {
+        crate::search_backfill::outbox_below(&self.pool, bound).await
+    }
+
+    /// See [`crate::search_backfill::step`].
+    pub async fn backfill_step(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+    ) -> Result<Option<crate::search_backfill::BackfillStep>> {
+        crate::search_backfill::step(&self.pool, limit, skip).await
+    }
+
+    /// See [`crate::search_backfill::remaining`].
+    pub async fn backfill_remaining(&self) -> Result<u64> {
+        crate::search_backfill::remaining(&self.pool).await
+    }
+
+    /// See [`crate::search_backfill::reset`].
+    pub async fn backfill_reset(&self) -> Result<u64> {
+        crate::search_backfill::reset(&self.pool).await
+    }
 }
 
 fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {

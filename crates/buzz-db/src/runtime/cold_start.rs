@@ -10,8 +10,8 @@
 //! acquire deadline, so such failures surface here as timeouts and are
 //! retried within the same bounded budget.
 //!
-//! Startup attempts are reported as JSON lines on stderr because these
-//! command-line workers do not install a tracing subscriber.
+//! Startup attempts are reported as JSON lines written directly to stderr,
+//! so they appear whether or not the worker installs a tracing subscriber.
 
 use std::future::Future;
 use std::io::ErrorKind;
@@ -131,12 +131,12 @@ where
                         "attempt_elapsed_ms": attempt_started.elapsed().as_millis(),
                         "elapsed_ms": started.elapsed().as_millis(),
                         "error_class": class,
-                        "io_kind": match &error {
-                            DbError::Sqlx(sqlx::Error::Io(error)) => Some(format!("{:?}", error.kind())),
+                        "io_kind": match error.driver() {
+                            Some(sqlx::Error::Io(error)) => Some(format!("{:?}", error.kind())),
                             _ => None,
                         },
-                        "sqlstate": match &error {
-                            DbError::Sqlx(sqlx::Error::Database(error)) => error.code(),
+                        "sqlstate": match error.driver() {
+                            Some(sqlx::Error::Database(error)) => error.code(),
                             _ => None,
                         },
                         "retry_in_ms": delay.map(|value| value.as_millis()),
@@ -161,13 +161,13 @@ where
 }
 
 fn retryable(error: &DbError) -> bool {
-    match error {
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => true,
+    match error.driver() {
+        Some(sqlx::Error::PoolTimedOut) => true,
         // SQLx already backs off on connection refusal and transient server
         // errors. Other transport/resolver failures may also be transient;
         // allow only the bounded startup retries, excluding local input and
         // permission errors. Unknown resolver errors are not labeled as DNS.
-        DbError::Sqlx(sqlx::Error::Io(error)) => !matches!(
+        Some(sqlx::Error::Io(error)) => !matches!(
             error.kind(),
             ErrorKind::InvalidInput
                 | ErrorKind::InvalidData
@@ -183,19 +183,19 @@ fn retryable(error: &DbError) -> bool {
 }
 
 fn error_class(error: &DbError) -> &'static str {
-    match error {
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => "timeout",
-        DbError::Sqlx(sqlx::Error::Io(_)) => "io",
-        DbError::Sqlx(sqlx::Error::Tls(_)) => "tls",
-        DbError::Sqlx(sqlx::Error::Configuration(_)) => "configuration",
-        DbError::Sqlx(sqlx::Error::Database(error)) => {
+    match error.driver() {
+        Some(sqlx::Error::PoolTimedOut) => "timeout",
+        Some(sqlx::Error::Io(_)) => "io",
+        Some(sqlx::Error::Tls(_)) => "tls",
+        Some(sqlx::Error::Configuration(_)) => "configuration",
+        Some(sqlx::Error::Database(error)) => {
             if error.code().is_some_and(|code| code.starts_with("28")) {
                 "authentication"
             } else {
                 "database"
             }
         }
-        DbError::Sqlx(sqlx::Error::Protocol(_)) => "protocol",
+        Some(sqlx::Error::Protocol(_)) => "protocol",
         _ => "other",
     }
 }
