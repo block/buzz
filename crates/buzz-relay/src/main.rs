@@ -14,7 +14,7 @@ use buzz_audit::AuditService;
 use buzz_auth::AuthService;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -2529,7 +2529,11 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        match state.db.reap_expired_pin_command_records().await {
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
             Ok(removed) if removed > 0 => {
                 info!(removed, "reaped expired pin command records");
             }

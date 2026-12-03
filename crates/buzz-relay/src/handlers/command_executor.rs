@@ -23,7 +23,7 @@ use buzz_core::tenant::{CommunityId, TenantContext};
 use buzz_datastore_tracing::datastore_span;
 use buzz_db::dm::{DmGrowth, MAX_DM_PEOPLE};
 use buzz_db::workflow::{ApprovalStatus, RunStatus};
-use buzz_db::DbError;
+use buzz_db::{DbError, Scope};
 use buzz_workflow::executor::TriggerContext;
 
 use crate::state::AppState;
@@ -172,7 +172,10 @@ async fn persist_command_event_traced(
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel_id,
+        ))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -209,10 +212,10 @@ async fn persist_command_event_traced(
         };
         let result = db
             .replace_parameterized_event_in_transaction(
+                Scope::channel_or_home(tx.community(), channel_id),
                 &mut tx,
                 event,
                 d_tag,
-                channel_id,
                 precondition,
             )
             .await
@@ -1919,6 +1922,47 @@ mod postgres_tests {
         assert!(!exported.contains(SECRET_NAME), "{exported}");
     }
 
+    /// The open transaction a command write returns is admitted for the
+    /// channel the event is written to: the override, else its `h` tag, else
+    /// the community's home.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn command_persistence_admits_the_written_channel_scope() {
+        let (db, tenant) = persistence_test_context().await;
+        let community = tenant.community();
+        let keys = Keys::generate();
+        let now = Timestamp::now().as_secs();
+        let scope_of = |result: PersistResult| match result {
+            PersistResult::Inserted(tx) => buzz_db::Scope::from(tx.scope()),
+            PersistResult::Duplicate => panic!("command must insert"),
+        };
+
+        let tagged = workflow_event(&keys, Uuid::new_v4(), now, None, "tagged");
+        let tagged_channel = extract_channel_id(&tagged).expect("h tag");
+        let result = persist_command_event(&db, &tenant, &tagged, None)
+            .await
+            .expect("persist tagged");
+        assert_eq!(scope_of(result), Scope::Channel(community, tagged_channel));
+
+        let override_channel = Uuid::new_v4();
+        let overridden = workflow_event(&keys, Uuid::new_v4(), now, None, "override");
+        let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
+            .await
+            .expect("persist override");
+        assert_eq!(
+            scope_of(result),
+            Scope::Channel(community, override_channel)
+        );
+
+        let channel_less = EventBuilder::new(Kind::Custom(41010), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let result = persist_command_event(&db, &tenant, &channel_less, None)
+            .await
+            .expect("persist channel-less");
+        assert_eq!(scope_of(result), Scope::Home(community));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn workflow_persistence_preserves_replays_and_rejects_dominated_cas_updates() {
@@ -2047,7 +2091,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(

@@ -272,7 +272,7 @@ pub async fn hook_policy_check(
         limit: Some(1),
         ..EventQuery::for_community(community)
     };
-    let repo_event = match state.db.query_events(&query).await {
+    let repo_event = match state.db.query_events(query.scope(), &query).await {
         Ok(mut events) => {
             if let Some(event) = events.pop() {
                 event
@@ -474,6 +474,7 @@ pub fn generate_hook_hmac(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     fn make_request() -> HookCallbackRequest {
         HookCallbackRequest {
@@ -893,7 +894,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             .expect("sign 30617");
         state
             .db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert 30617");
 

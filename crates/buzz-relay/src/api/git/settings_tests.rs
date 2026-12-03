@@ -1140,6 +1140,7 @@ mod external_infra {
     };
     use base64::Engine;
     use buzz_core::channel::MemberRole;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
@@ -1276,7 +1277,7 @@ mod external_infra {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &announcement, None)
+                .insert_event(Scope::Home(community), &announcement)
                 .await
                 .unwrap();
             let f = Self {
@@ -1536,7 +1537,12 @@ mod external_infra {
             global_only: true,
             ..buzz_db::EventQuery::for_community(f.tenant.community())
         };
-        let events = f.state.db.query_events(&notification_query).await.unwrap();
+        let events = f
+            .state
+            .db
+            .query_events(notification_query.scope(), &notification_query)
+            .await
+            .unwrap();
         let event_ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
         assert!(
             events.iter().any(|e| e
@@ -1599,7 +1605,12 @@ mod external_infra {
                 after.digest,
                 "auth denial changed pointer"
             );
-            let denied_events = f.state.db.query_events(&notification_query).await.unwrap();
+            let denied_events = f
+                .state
+                .db
+                .query_events(notification_query.scope(), &notification_query)
+                .await
+                .unwrap();
             assert_eq!(
                 denied_events.iter().map(|e| e.event.id).collect::<Vec<_>>(),
                 event_ids,
