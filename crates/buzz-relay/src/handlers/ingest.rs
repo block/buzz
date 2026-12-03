@@ -7709,6 +7709,7 @@ mod postgres_tests {
                     label: "Example",
                     refresh_seconds: 3600,
                     membership_required: false,
+                    allowlist_required: false,
                 },
                 &f.state.relay_keypair,
             )

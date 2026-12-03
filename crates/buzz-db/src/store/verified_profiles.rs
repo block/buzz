@@ -54,6 +54,8 @@ pub struct ProfileVerification<'a> {
     /// Whether the relay requires an explicit `relay_members` row to connect.
     /// Open relays treat enforced NIP-FI admission as eligibility instead.
     pub membership_required: bool,
+    /// Whether the relay's pubkey allowlist is on; the key must then be listed.
+    pub allowlist_required: bool,
 }
 
 async fn lock_profile(tx: &mut AdmittedTx, pubkey: &str) -> Result<()> {
@@ -69,7 +71,7 @@ impl Db {
     /// Publish or refresh a verified profile in one admitted transaction.
     ///
     /// Skips banned keys, keys without a member row where the relay requires
-    /// one, assertions older than the issuer's last recorded one, ambiguous
+    /// one, keys missing from an enabled pubkey allowlist, assertions older than the issuer's last recorded one, ambiguous
     /// equal-issuance name changes, and
     /// verifications earlier than the published `verified_at`. Signs a new event
     /// only when the issuer, names or label changed or the refresh interval
@@ -102,7 +104,11 @@ impl Db {
                     SELECT 1 FROM community_bans
                     WHERE community_id = $1 AND pubkey = decode($2, 'hex')
                       AND banned AND (ban_expires_at IS NULL OR ban_expires_at > now())
-                ) AS banned
+                ) AS banned,
+                EXISTS (
+                    SELECT 1 FROM pubkey_allowlist
+                    WHERE community_id = $1 AND pubkey = decode($2, 'hex')
+                ) AS allowed
             "#,
         )
         .bind(input.community.as_uuid())
@@ -111,6 +117,7 @@ impl Db {
         .await?;
         if access.try_get::<bool, _>("banned")?
             || (input.membership_required && !access.try_get::<bool, _>("member")?)
+            || (input.allowlist_required && !access.try_get::<bool, _>("allowed")?)
         {
             return Ok(None);
         }

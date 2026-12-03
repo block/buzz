@@ -244,6 +244,37 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn verified_profile_delivery_requires_an_allowlisted_key_when_the_allowlist_is_on() {
+        let operator = Keys::generate();
+        let member = Keys::generate();
+        let (mut state, community) = fixture(&operator, &member).await;
+        Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).pubkey_allowlist_enabled =
+            true;
+        let valid = claims(
+            &member,
+            "Alice Example",
+            chrono::Utc::now().timestamp() - 10,
+        );
+        // A member the allowlist does not list could not connect, so it gets no name.
+        let (status, result) = post(&state, &operator, body(community, &valid)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["status"], "not_written");
+        assert!(stored(&state, community, 30382).await.is_empty());
+        let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pubkey_allowlist (community_id, pubkey) VALUES ($1, $2)")
+            .bind(community.as_uuid())
+            .bind(member.public_key().to_bytes().to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, result) = post(&state, &operator, body(community, &valid)).await;
+        assert_eq!(result["status"], "published");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn verified_profile_delivery_enforces_operator_issuer_tenant_and_existing_member_boundaries(
     ) {
         let operator = Keys::generate();
@@ -251,12 +282,9 @@ mod postgres_tests {
         let (mut state, community) = fixture(&operator, &member).await;
         let now = chrono::Utc::now().timestamp();
         let valid = claims(&member, "Alice Example", now - 10);
-        assert_eq!(
-            post(&state, &Keys::generate(), body(community, &valid))
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        let (status, result) = post(&state, &Keys::generate(), body(community, &valid)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(result["code"], "not_operator");
         for (field, value) in [
             ("aud", serde_json::json!("https://other.example")),
             ("iss", serde_json::json!("https://untrusted.example")),
@@ -399,7 +427,7 @@ mod postgres_tests {
                 TEST_ISSUER,
                 &member.public_key(),
                 chrono::Utc::now() + chrono::Duration::seconds(60),
-                chrono::Utc::now(),
+                chrono::Utc::now,
             );
         assert_eq!(
             post(&state, &operator, body(community, &valid)).await.0,

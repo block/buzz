@@ -66,6 +66,7 @@ pub(crate) fn admitted(
                     label,
                     refresh_seconds: policy.refresh_seconds,
                     membership_required: state.config.require_relay_membership,
+                    allowlist_required: state.config.pubkey_allowlist_enabled,
                 },
                 &state.relay_keypair,
             )

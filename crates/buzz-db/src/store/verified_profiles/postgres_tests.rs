@@ -66,6 +66,7 @@ fn input<'a>(
         label: "Example",
         refresh_seconds: 3600,
         membership_required: true,
+        allowlist_required: false,
     }
 }
 
@@ -383,6 +384,33 @@ async fn eligibility() {
         .unwrap()
         .is_some(),
         "an expired ban does not block"
+    );
+
+    // With the pubkey allowlist on, an unlisted key never publishes.
+    let allowlisted = |n, name| ProfileVerification {
+        allowlist_required: true,
+        display_name: name,
+        ..at(n, false)
+    };
+    assert!(
+        db.publish_verified_profile(allowlisted(6, "Unlisted Alice"), &keys)
+            .await
+            .unwrap()
+            .is_none(),
+        "keys missing from an enabled allowlist do not publish"
+    );
+    sqlx::query("INSERT INTO pubkey_allowlist (community_id, pubkey) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(hex::decode(&key).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        db.publish_verified_profile(allowlisted(7, "Listed Alice"), &keys)
+            .await
+            .unwrap()
+            .is_some(),
+        "listed keys publish while the allowlist is on"
     );
 }
 

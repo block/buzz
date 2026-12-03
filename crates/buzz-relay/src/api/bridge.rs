@@ -7742,6 +7742,7 @@ pub(crate) mod postgres_tests {
                     label: "Example",
                     refresh_seconds: 3600,
                     membership_required: false,
+                    allowlist_required: false,
                 },
                 &advertised.relay_keypair,
             ))

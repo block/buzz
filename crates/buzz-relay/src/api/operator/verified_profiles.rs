@@ -5,6 +5,9 @@
 //! the target and names. Neither an operator-supplied name nor a kind-0 is accepted.
 
 use super::*;
+use crate::access::AuthReason;
+use crate::nip_fi_core::{assertion_denied, AssertionRejection};
+use buzz_auth::DenialClass;
 use buzz_db::verified_profiles::ProfileVerification;
 
 pub(crate) const PATH: &str = "/operator/communities/verified-profile";
@@ -22,6 +25,24 @@ struct Request {
 
 fn refused(status: StatusCode, code: &'static str) -> Error {
     coded_api_error(status, code, code)
+}
+
+/// A refusal after operator authorization: the access line records why the
+/// delivery was refused instead of the operator's successful NIP-98.
+fn refuse(slot: &AccessSlot, result: AuthResult, status: StatusCode, code: &'static str) -> Error {
+    slot.finish(result);
+    refused(status, code)
+}
+
+/// A fail-closed 503 whose cause is logged, never returned.
+fn unavailable(slot: &AccessSlot, reason: AuthReason, error: impl std::fmt::Display) -> Error {
+    tracing::warn!(%error, reason = reason.as_str(), "verified profile delivery unavailable");
+    refuse(
+        slot,
+        AuthResult::Denied(reason),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "authorization_unavailable",
+    )
 }
 
 fn parse_request(body: &[u8]) -> Result<Request, Error> {
@@ -54,7 +75,14 @@ pub async fn publish_verified_profile(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, Error> {
-    authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body)).await?;
+    authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
+        .await
+        .map_err(|(status, Json(mut body))| {
+            if status == StatusCode::FORBIDDEN {
+                body["code"] = "not_operator".into();
+            }
+            (status, Json(body))
+        })?;
     let request = parse_request(&body)?;
     if state.config.relay_private_key.is_none() || !state.config.nip_fi.mode.enforces() {
         return Err(refused(
@@ -67,11 +95,16 @@ pub async fn publish_verified_profile(
         .db
         .lookup_community_host(community)
         .await
-        .map_err(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?
+        .map_err(|error| unavailable(&slot, AuthReason::AuthorizationUnavailable, error))?
         .filter(|host| host == &request.expected_host)
         .ok_or_else(|| refused(StatusCode::NOT_FOUND, "community_not_found"))?;
     if !crate::single_community::serves_host(&state.config, &host) {
-        return Err(refused(StatusCode::FORBIDDEN, "community_not_served"));
+        return Err(refuse(
+            &slot,
+            AuthResult::Denied(AuthReason::AdminHostMismatch),
+            StatusCode::FORBIDDEN,
+            "community_not_served",
+        ));
     }
     slot.in_community(community);
     // The signed body selects the target; never resolve the inbound management
@@ -86,51 +119,82 @@ pub async fn publish_verified_profile(
         .nip_fi_communities()
         .resolve(&target_headers)
         .await
-        .map_err(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?;
+        .map_err(|class| {
+            unavailable(
+                &slot,
+                AuthReason::AuthorizationUnavailable,
+                format_args!("community binding unresolved: {class:?}"),
+            )
+        })?;
     let verifier = state
         .nip_fi_verifier
         .as_deref()
-        .ok_or_else(|| refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?;
+        .ok_or_else(|| unavailable(&slot, AuthReason::VerifierUnavailable, "no NIP-FI verifier"))?;
     let assertion = verifier
         .verify_assertion(&request.assertion, &binding)
         .map_err(|error| {
-            if crate::nip_fi_core::AssertionRejection::Verifier(error).denial_class()
-                == buzz_auth::DenialClass::AuthorizationUnavailable
-            {
-                refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable")
+            let rejection = AssertionRejection::Verifier(error);
+            if rejection.denial_class() == DenialClass::AuthorizationUnavailable {
+                unavailable(&slot, AuthReason::VerifierUnavailable, rejection.code())
             } else {
-                refused(StatusCode::FORBIDDEN, "assertion_rejected")
+                refuse(
+                    &slot,
+                    rejection.auth_result(),
+                    StatusCode::FORBIDDEN,
+                    "assertion_rejected",
+                )
             }
         })?;
-    let deny_map = state
-        .nip_fi_deny_map
-        .as_deref()
-        .ok_or_else(|| refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?;
-    if crate::nip_fi_core::assertion_denied(deny_map, &assertion, chrono::Utc::now()) {
-        return Err(refused(StatusCode::FORBIDDEN, "assertion_rejected"));
+    let deny_map = state.nip_fi_deny_map.as_deref().ok_or_else(|| {
+        unavailable(
+            &slot,
+            AuthReason::AuthorizationUnavailable,
+            "no NIP-FI deny map",
+        )
+    })?;
+    if let Some(refusal) = assertion_denied(deny_map, &assertion, chrono::Utc::now()) {
+        return Err(match refusal.class {
+            DenialClass::AuthorizationUnavailable => unavailable(
+                &slot,
+                AuthReason::AuthorizationUnavailable,
+                "NIP-FI deny map restoring",
+            ),
+            _ => refuse(
+                &slot,
+                AuthResult::Denied(AuthReason::DenySet),
+                StatusCode::FORBIDDEN,
+                "assertion_rejected",
+            ),
+        });
     }
-    let key = assertion
-        .asserted_key()
-        .ok_or_else(|| refused(StatusCode::FORBIDDEN, "public_profile_required"))?;
-    let evidence = assertion
-        .profile_assertion()
-        .ok_or_else(|| refused(StatusCode::FORBIDDEN, "public_profile_required"))?;
-    let profile = evidence
-        .profile
-        .as_ref()
-        .filter(|_| assertion.owner().is_none())
-        .ok_or_else(|| refused(StatusCode::FORBIDDEN, "public_profile_required"))?;
-    let policy = crate::verified_profiles::enabled_policies(&state)
-        .find(|p| p.issuer == assertion.identity().issuer())
-        .ok_or_else(|| refused(StatusCode::FORBIDDEN, "issuer_publication_disabled"))?;
-    let label = policy
-        .label
-        .as_deref()
-        .ok_or_else(|| refused(StatusCode::FORBIDDEN, "issuer_publication_disabled"))?;
-    binding
-        .deadline()
-        .check()
-        .map_err(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?;
+    // The verifier attaches a profile only to a human assertion with a
+    // public-profile claim: agent (owner-bearing) assertions carry none.
+    let (Some(key), Some(evidence)) = (assertion.asserted_key(), assertion.profile_assertion())
+    else {
+        return Err(public_profile_required(&slot));
+    };
+    let Some(profile) = evidence.profile.as_ref() else {
+        return Err(public_profile_required(&slot));
+    };
+    // `enabled_policies` yields only labelled policies, so a match always has one.
+    let issuer = assertion.identity().issuer();
+    let Some((policy, label)) = crate::verified_profiles::enabled_policies(&state)
+        .find_map(|p| Some((p, p.label.as_deref()?)).filter(|(p, _)| p.issuer == issuer))
+    else {
+        return Err(refuse(
+            &slot,
+            AuthResult::Failed("issuer_publication_disabled"),
+            StatusCode::FORBIDDEN,
+            "issuer_publication_disabled",
+        ));
+    };
+    binding.deadline().check().map_err(|error| {
+        unavailable(
+            &slot,
+            AuthReason::AuthorizationUnavailable,
+            format_args!("binding freshness lost: {error:?}"),
+        )
+    })?;
     let tenant = TenantContext::resolved(community, &host);
     let pubkey = key.to_hex();
     let event = state
@@ -150,11 +214,17 @@ pub async fn publish_verified_profile(
                 // Unlike a WebSocket admission, delivery proves no device possession.
                 // It may label only an already-existing member, even on an open relay.
                 membership_required: true,
+                allowlist_required: state.config.pubkey_allowlist_enabled,
             },
             &state.relay_keypair,
         )
         .await
-        .map_err(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "publication_unavailable"))?;
+        .map_err(|error| {
+            tracing::warn!(%error, "verified profile publication failed");
+            metrics::counter!("buzz_verified_profile_total", "outcome" => "publication_failed")
+                .increment(1);
+            refused(StatusCode::SERVICE_UNAVAILABLE, "publication_unavailable")
+        })?;
     match event {
         Some(event) => {
             crate::verified_profiles::deliver(&state, &tenant, &event).await;
@@ -162,8 +232,22 @@ pub async fn publish_verified_profile(
                 serde_json::json!({"status": "published", "event": event}),
             ))
         }
-        None => Ok(Json(serde_json::json!({"status": "not_written"}))),
+        None => {
+            // Unchanged, ineligible, or superseded by a newer verification.
+            metrics::counter!("buzz_verified_profile_total", "outcome" => "not_written")
+                .increment(1);
+            Ok(Json(serde_json::json!({"status": "not_written"})))
+        }
     }
+}
+
+fn public_profile_required(slot: &AccessSlot) -> Error {
+    refuse(
+        slot,
+        AuthResult::Failed("public_profile_required"),
+        StatusCode::FORBIDDEN,
+        "public_profile_required",
+    )
 }
 
 #[cfg(test)]
