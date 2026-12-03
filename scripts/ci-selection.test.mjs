@@ -306,6 +306,11 @@ const scenarios = [
   ["crate Markdown", ["crates/buzz-cli/README.md"], ["rust"]],
   ["web Markdown", ["web/docs/design.md"], ["web"]],
   ["mobile Markdown", ["mobile/test/README.md"], ["mobile"]],
+  [
+    "shared test fixture read by mobile tests",
+    ["test-fixtures/hpke_nsec_backup_v1.json"],
+    ["mobile"],
+  ],
   ["schema Markdown", ["schema/README.md"], ["rust"]],
   ["migration Markdown", ["migrations/README.md"], ["rust"]],
   [
