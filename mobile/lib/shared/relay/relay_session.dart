@@ -507,7 +507,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     return () => _visibleChannelsByOwner.remove(owner);
   }
 
-  /// Whether a mounted page shows [channelId], so its timeline is listened to.
+  /// Whether a page on screen shows [channelId], so its timeline is listened to.
   bool showsChannel(String channelId) =>
       _visibleChannelsByOwner.containsValue(channelId);
 

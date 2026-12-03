@@ -569,10 +569,13 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       messagesState: relayMessagesState,
     );
 
+    // A page covered by another route is paused, so it isn't shown.
+    final shown = TickerMode.valuesOf(context).enabled;
     useEffect(() {
+      if (!shown) return null;
       final session = ref.read(relaySessionProvider.notifier);
       return session.registerVisibleChannel(channel.id);
-    }, [channel.id]);
+    }, [channel.id, shown]);
     useOpenChannelRoute(ref, channel.id);
     useEffect(() {
       if (!resolvedChannel.isForum && messagesNotifier.hasLoadedMessages) {

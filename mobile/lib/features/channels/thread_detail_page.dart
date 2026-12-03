@@ -141,10 +141,12 @@ class ThreadDetailPage extends HookConsumerWidget {
           ? appView.viewInsets.bottom / appView.devicePixelRatio
           : 0.0,
     );
+    final shown = TickerMode.valuesOf(context).enabled;
     useEffect(() {
+      if (!shown) return null;
       final session = ref.read(relaySessionProvider.notifier);
       return session.registerVisibleChannel(channelId);
-    }, [channelId]);
+    }, [channelId, shown]);
     final localSendAnimations = ref.watch(
       localMessageSendAnimationProvider(channelId),
     );

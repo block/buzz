@@ -1699,6 +1699,41 @@ void main() {
       expect(queued.single.$2, isEmpty);
     });
 
+    testWidgets('an offline image with a mention still asks about it', (
+      tester,
+    ) async {
+      final agent = 'e' * 64;
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: MediaUploadService(
+            baseUrl: 'https://relay.example',
+            nsec: nostr.Keys.generate().nsec,
+            pickGalleryImage: () async =>
+                XFile.fromData(_pngBytes, name: 'offline.png'),
+            pickGalleryVideo: () async => null,
+          ),
+          overrides: [
+            relaySessionProvider.overrideWith(
+              () => _ConnectedRelay(status: SessionStatus.disconnected),
+            ),
+          ],
+          relayAgents: [_testAgent(agent)],
+          channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
+          onSend: (_, _, {mediaTags = const []}) async {},
+          onQueueText: (_, _, _, _, _, {possiblySent}) async {
+            fail('An image is not queued.');
+          },
+        ),
+      );
+
+      await _openSystemPhotoPicker(tester);
+      await tester.pumpAndSettle();
+      await _selectAndSendAgentMention(tester);
+
+      // Only queued text skips the check; an image sends now.
+      expect(find.byType(AlertDialog), findsOneWidget);
+    });
+
     testWidgets('a failed send restores an untouched cleared draft', (
       tester,
     ) async {
