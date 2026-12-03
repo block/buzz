@@ -57,9 +57,11 @@ backfills that community again.
 ### Index generations
 
 Each index the relay creates is a numbered generation, recorded in the
-deployment-wide `search_index_generations` table: generation `N` is the
-index `buzz-messages-v3-gN`, written only through its own alias
-`buzz-messages-v3-gN-write`. Neither name is ever reused, so a cluster that
+deployment-wide `search_index_generations` table: generation `N` is an
+index `buzz-messages-v3-gN-<suffix>`, written only through its own alias
+`buzz-messages-v3-gN-<suffix>-write`. The suffix is random, so neither name
+is ever reused, not even when a Postgres restore hands out a generation
+number again while the cluster kept that generation's index. A cluster that
 still resolves a deleted index's name for a while (as OpenSearch Serverless
 can) never sends a write meant for the new index to the old one. The indexer
 clears a queued row only when the cluster answers that the document landed
@@ -72,7 +74,7 @@ generation backfills every community without clearing the old progress.
 The first relay with migration `0112` to hold the indexer lease records the
 index the alias `buzz-messages` points at (`buzz-messages-v3`, from before
 generations) as generation 1 and keeps its backfill progress. With no such
-index it records and creates `buzz-messages-v3-g1`. It also creates a
+index it records and creates `buzz-messages-v3-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
 missing, or present without its write alias (created again under its old
@@ -130,8 +132,10 @@ version refuses to write it.
    `"created": true` and `"backfill_remaining": 0`. Read it there, not from
    `buzz_search_backfill_remaining_communities`: until the indexer's next
    pass, that gauge and an empty outbox still describe the old generation.
-   Then wait until active `search_outbox` rows have emptied, and set
-   `buzz.relay.search.backend` back.
+   Then wait until active `search_outbox` rows have emptied and
+   `buzz_search_outbox_parked` is `0`, or any parked rows are understood:
+   a parked row's message is missing from the new index (see
+   [What to watch](#what-to-watch)). Then set `buzz.relay.search.backend` back.
 5. Retire the old generation: `buzz-admin search-index retire --generation
    <N>`. It deletes that index and marks the generation `retired` only once
    the cluster answers that the index is gone; if it still answers, run the
@@ -280,7 +284,7 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v3-g2`), and a
+The index name carries its mapping version (`buzz-messages-v3-g2-<suffix>`), and a
 relay never writes into or searches an index of another version: while the
 active generation has another version, every indexing pass fails, searches
 through OpenSearch fail, and the outbox grows. To move to a new version:

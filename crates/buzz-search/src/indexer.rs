@@ -789,7 +789,15 @@ impl Indexer {
             // An index of another mapping version is never written.
             Err(error) => return Err(unavailable(error)),
         };
-        match index.write_alias().await? {
+        let alias = index.write_alias_state().await?.map_err(|targets| {
+            unavailable(SearchError::Engine(format!(
+                "the write alias of search index {} points at {targets:?}; rows stay queued \
+                 until an operator points it back or runs \
+                 `buzz-admin search-index replace --active {}`",
+                generation.index_name, generation.generation
+            )))
+        })?;
+        match alias {
             WriteAlias::Attached => {}
             WriteAlias::Missing if generation.created_age.is_none() => {
                 // Recorded, not yet created (or the create's answer was
@@ -1023,7 +1031,7 @@ fn unavailable(error: impl Into<IndexerError>) -> IndexerError {
 }
 
 /// The mapping version an index name carries: `...messages-v{N}`, possibly
-/// followed by `-g{generation}`.
+/// followed by `-g{generation}-{suffix}`.
 fn mapping_version_of(index_name: &str) -> Option<i32> {
     let (_, rest) = index_name.rsplit_once("messages-v")?;
     let digits = rest.split('-').next()?;

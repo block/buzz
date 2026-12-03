@@ -1103,10 +1103,10 @@ async fn the_indexer_backfills_on_its_own() {
             (4, "active".into())
         ]
     );
-    assert_eq!(
-        active_index(&db, &index).await.index_name(),
-        format!("{prefix}messages-v{MAPPING_VERSION}-g4")
-    );
+    assert!(active_index(&db, &index)
+        .await
+        .index_name()
+        .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g4-")));
     for old in 1..=3 {
         assert_eq!(
             generations::retire(&db, &index, old).await.expect("retire"),
@@ -2699,11 +2699,52 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         Err(GenerationError::Refused(_))
     ));
     wait_until_found(&db, &index, &service, community, "remapword", 3).await;
+    let rewound = active_index(&db, &index).await;
+    assert!(rewound
+        .index_name()
+        .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g2-")));
+
+    // Postgres is restored from before generation 2 was recorded, while the
+    // cluster keeps generation 2's index, holding a message the restored
+    // database never had. Replacing again hands out the number 2 again, but
+    // new names: the index is built afresh, without that message.
+    let stale = message(&keys, "remapword stale");
+    db.insert_event(community, &stale, None)
+        .await
+        .expect("insert");
+    wait_until_found(&db, &index, &service, community, "remapword", 4).await;
+    for sql in [
+        "DELETE FROM events WHERE community_id = $1 AND id = $2",
+        "DELETE FROM search_outbox WHERE community_id = $1 AND event_id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(community.as_uuid())
+            .bind(stale.id.to_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .expect("rewind the message");
+    }
+    sqlx::query("DELETE FROM search_backfill WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("rewind backfill progress");
+    for sql in [
+        "DELETE FROM search_index_generations WHERE generation = 2",
+        "UPDATE search_index_generations SET state = 'active' WHERE generation = 1",
+    ] {
+        sqlx::query(sql)
+            .execute(db.pool())
+            .await
+            .expect("rewind the registry");
+    }
+    let replacement = generations::replace(&db, &index, 1).await.expect("replace");
+    assert_eq!(replacement.generation, 2);
+    assert_ne!(replacement.index_name, rewound.index_name());
+    wait_until_found(&db, &index, &service, community, "remapword", 3).await;
+    rewound.delete().await.expect("delete index");
     let active = active_index(&db, &index).await;
-    assert_eq!(
-        active.index_name(),
-        format!("{prefix}messages-v{MAPPING_VERSION}-g2")
-    );
+    assert_eq!(active.index_name(), replacement.index_name);
     assert_eq!(
         generation_states(&db).await,
         vec![(1, "retiring".into()), (2, "active".into())]
@@ -2808,6 +2849,50 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     let legacy = format!("{prefix}messages-v{MAPPING_VERSION}");
     assert_eq!(active_index(&db, &index).await.index_name(), legacy);
 
+    // Its write alias moved to another index: reported, and new writes stay
+    // queued until it points back.
+    let write_alias = format!("{legacy}-write");
+    let decoy = format!("{prefix}decoy-{}", Uuid::new_v4().simple());
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&decoy))
+        .send()
+        .await
+        .expect("create decoy");
+    assert!(response.status_code().is_success());
+    let move_alias = |from: String, to: String| {
+        let write_alias = write_alias.clone();
+        async move {
+            let response = raw_client()
+                .indices()
+                .update_aliases()
+                .body(serde_json::json!({ "actions": [
+                    { "remove": { "index": from, "alias": write_alias } },
+                    { "add": { "index": to, "alias": write_alias } }
+                ] }))
+                .send()
+                .await
+                .expect("move alias");
+            assert!(response.status_code().is_success());
+        }
+    };
+    move_alias(legacy.clone(), decoy.clone()).await;
+    db.insert_event(community, &message(&keys, "takeword moved"), None)
+        .await
+        .expect("insert");
+    gauge_reads("1").await;
+    assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
+    move_alias(decoy.clone(), legacy.clone()).await;
+    wait_until_found(&db, &index, &service, community, "takeword", 4).await;
+    gauge_reads("0").await;
+    let response = raw_client()
+        .indices()
+        .delete(opensearch::indices::IndicesDeleteParts::Index(&[&decoy]))
+        .send()
+        .await
+        .expect("delete decoy");
+    assert!(response.status_code().is_success());
+
     // Gone: reported, never recreated, and new writes stay queued.
     index.delete().await.expect("delete index");
     db.insert_event(community, &message(&keys, "takeword late"), None)
@@ -2835,13 +2920,12 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
 
     // The operator replaces it.
     generations::replace(&db, &index, 1).await.expect("replace");
-    wait_until_found(&db, &index, &service, community, "takeword", 4).await;
+    wait_until_found(&db, &index, &service, community, "takeword", 5).await;
     gauge_reads("0").await;
     let active = active_index(&db, &index).await;
-    assert_eq!(
-        active.index_name(),
-        format!("{prefix}messages-v{MAPPING_VERSION}-g2")
-    );
+    assert!(active
+        .index_name()
+        .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g2-")));
     // `{prefix}messages` now points at both indexes, which a relay from
     // before generations refuses.
     let refused = index

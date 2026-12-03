@@ -412,10 +412,18 @@ impl SearchIndex {
         )))
     }
 
-    /// The names of generation `generation` of this mapping version. The
-    /// number is never reused, so neither name ever meant another index.
+    /// New names for generation `generation` of this mapping version. A
+    /// random suffix keeps them new even when the number is handed out
+    /// again, as after Postgres is restored from before a replacement while
+    /// the cluster kept that replacement's index: neither name ever meant
+    /// another index.
     pub fn generation_names(&self, generation: i64) -> GenerationNames {
-        let index_name = format!("{}messages-v{MAPPING_VERSION}-g{generation}", self.prefix);
+        let mut suffix = uuid::Uuid::new_v4().simple().to_string();
+        suffix.truncate(12);
+        let index_name = format!(
+            "{}messages-v{MAPPING_VERSION}-g{generation}-{suffix}",
+            self.prefix
+        );
         GenerationNames {
             write_alias: format!("{index_name}-write"),
             index_name,
@@ -511,21 +519,32 @@ impl SearchIndex {
     /// Whether the write alias points at this index. An alias that points
     /// anywhere else is an error: nothing but this index ever carries it.
     pub async fn write_alias(&self) -> Result<WriteAlias, SearchError> {
+        self.write_alias_state().await?.map_err(|targets| {
+            SearchError::Engine(format!(
+                "alias {} points at {targets:?}, not {}",
+                self.write_alias, self.index
+            ))
+        })
+    }
+
+    /// Like [`SearchIndex::write_alias`], but an alias that points anywhere
+    /// else is the inner `Err`, carrying the indexes it points at, so the
+    /// indexer can tell it from a failed lookup.
+    pub(crate) async fn write_alias_state(
+        &self,
+    ) -> Result<Result<WriteAlias, Vec<String>>, SearchError> {
         let targets = self.alias_targets(&self.write_alias).await?;
         if targets.is_empty() {
-            return Ok(if self.exists(&self.index).await? {
+            return Ok(Ok(if self.exists(&self.index).await? {
                 WriteAlias::Detached
             } else {
                 WriteAlias::Missing
-            });
+            }));
         }
         if targets != [self.index.as_str()] {
-            return Err(SearchError::Engine(format!(
-                "alias {} points at {targets:?}, not {}",
-                self.write_alias, self.index
-            )));
+            return Ok(Err(targets));
         }
-        Ok(WriteAlias::Attached)
+        Ok(Ok(WriteAlias::Attached))
     }
 
     /// Point the write alias at this index, which exists without it, as when
@@ -1714,7 +1733,8 @@ mod tests {
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
         })
         .expect("client");
-        let names = client.generation_names(2);
+        // The name the canned response acknowledges.
+        let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
         let index = client.at(&IndexGeneration {
             generation: 2,
             index_name: names.index_name,
