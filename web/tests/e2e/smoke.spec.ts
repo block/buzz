@@ -590,10 +590,34 @@ async function trackLaunches(page: Page) {
   return launches;
 }
 
+const fixtureDownloadUrl =
+  "https://github.com/block/buzz-app/releases/download/v0.0.1/Buzz_0.0.1_x64_unsigned.exe";
+
+async function stubGitHubReleases(page: Page) {
+  await page.route("https://api.github.com/**", (route) =>
+    route.fulfill({
+      headers: { "Access-Control-Allow-Origin": "*" },
+      json: [
+        {
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: "Buzz_0.0.1_x64_unsigned.exe",
+              browser_download_url: fixtureDownloadUrl,
+            },
+          ],
+        },
+      ],
+    }),
+  );
+}
+
 const openQuery = `?channel=4f1c2a9e-0000-4000-8000-000000000001&id=${"ab".repeat(32)}`;
 
 test("open link hands the buzz:// link to the app", async ({ page }) => {
   const query = openQuery;
+  await stubGitHubReleases(page);
   const launches = await trackLaunches(page);
 
   await page.goto(`/open/message${query}`);
@@ -605,6 +629,9 @@ test("open link hands the buzz:// link to the app", async ({ page }) => {
     page.getByRole("link", { name: "Open in Buzz" }),
   ).toHaveAttribute("href", `buzz://message${query}`);
   await expect.poll(() => launches).toEqual([`buzz://message${query}`]);
+  await expect(
+    page.getByRole("link", { name: "Download Buzz" }),
+  ).toHaveAttribute("href", fixtureDownloadUrl);
 });
 
 const phones = [
@@ -641,9 +668,7 @@ async function openOnPhone(browser: Browser, phone: (typeof phones)[number]) {
     });
   }, phone);
   const page = await context.newPage();
-  await page.route("https://api.github.com/**", (route) =>
-    route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
-  );
+  await stubGitHubReleases(page);
   return { context, page, launches: await trackLaunches(page) };
 }
 
@@ -706,6 +731,7 @@ for (const phone of phones) {
 }
 
 test("open link forwards every navigation form", async ({ page }) => {
+  await stubGitHubReleases(page);
   const owner = "cd".repeat(32);
   const event = "ef".repeat(32);
   for (const rest of [
