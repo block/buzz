@@ -131,6 +131,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "reactions",
     "relay_invites",
     "relay_members",
+    "scheduled_sends",
     "scheduled_workflow_fires",
     "search_backfill",
     "search_outbox",
@@ -222,6 +223,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "search_backfill",
     "search_outbox",
     "join_policy_acceptances",
+    "scheduled_sends",
     "media_uploaders",
     "media_publications",
     "moderation_reports",
@@ -10525,6 +10527,105 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(fields["community_id"], request.community_id.to_string());
         assert_eq!(fields["stage"], "approved");
         assert_eq!(fields["blocked_reason"], reason.as_str());
+    }
+
+    /// A schedule cannot be stored once its community is fenced for deletion,
+    /// and the purge removes the schedules of that community and no others.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn scheduled_sends_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::scheduled_send::{ActiveSchedule, InstructionOutcome, ScheduleInstruction};
+
+        async fn schedule(db: &Db, community: CommunityId) -> Result<InstructionOutcome> {
+            let schedule_id = Uuid::new_v4().simple().to_string();
+            let event = nostr::EventBuilder::new(
+                nostr::Kind::Custom(buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as u16),
+                "ciphertext",
+            )
+            .tags([nostr::Tag::parse(["d", &schedule_id]).expect("tag")])
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("signed instruction");
+            let instruction = ScheduleInstruction {
+                event: &event,
+                schedule_id: &schedule_id,
+                generation: 1,
+                active: Some(ActiveSchedule {
+                    not_before: 1_900_000_000,
+                    channel_id: Uuid::nil(),
+                    owner: None,
+                }),
+                nip_fi: None,
+                disconnect_modes: &[crate::NipFiDisconnectMode::Enforce],
+                max_pending: 100,
+            };
+            db.store_schedule_instruction(community, &instruction, 0)
+                .await
+        }
+        async fn schedules(db: &Db, community: CommunityId) -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_sends WHERE community_id = $1")
+                .bind(community.as_uuid())
+                .fetch_one(&db.pool)
+                .await
+                .expect("count schedules")
+        }
+
+        let (_, scratch) = scratch_desired_state_database("deletion_schedules").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            max_connections: 5,
+            min_connections: 0,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id;
+        for owner in [community, bystander] {
+            assert_eq!(
+                schedule(&db, owner).await.expect("schedule"),
+                InstructionOutcome::Stored
+            );
+        }
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        schedule(&db, community)
+            .await
+            .expect_err("a fenced community admits no schedule");
+        assert_eq!(schedules(&db, community).await, 1);
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("scheduled_sends"), Some(&1));
+        assert_eq!(schedules(&db, community).await, 0);
+        assert_eq!(schedules(&db, bystander).await, 1);
     }
 
     /// Scratch desired-state database and a store on it.

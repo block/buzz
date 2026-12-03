@@ -428,6 +428,18 @@ pub async fn handle_side_effects(
 /// the target exists.
 pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or not deletable by you";
 
+/// Kinds that no NIP-09 `kind:5` deletion request may touch, whoever sends it.
+/// Denied with [`DELETION_TARGET_DENIED`] before any authority or privacy-tag
+/// diagnostic so callers cannot learn whether a target exists or what kind it
+/// has.
+fn undeletable_by_request(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_VERIFIED_PROFILE
+            | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+            | buzz_core::kind::KIND_SCHEDULE_STATUS
+    )
+}
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
 /// is its effective author or that author's owning human; `None` when the
 /// target is missing or `actor` has no authority over it.
@@ -444,8 +456,9 @@ pub(crate) async fn authorized_standard_deletion_target(
     else {
         return Ok(None);
     };
-    // The profile's p tag names its subject, not an author with deletion rights.
-    if event_kind_u32(&target.event) == KIND_VERIFIED_PROFILE {
+    // The profile's p tag names its subject, not an author with deletion rights;
+    // NIP-09 deletion requests never reach NIP-SL schedule instructions or statuses.
+    if undeletable_by_request(event_kind_u32(&target.event)) {
         return Ok(None);
     }
     let author = effective_message_author(&target.event, &state.relay_keypair.public_key());
@@ -521,7 +534,7 @@ pub async fn validate_standard_deletion_event(
             return Err(anyhow::anyhow!("invalid a-tag format"));
         }
         if let Ok(target_kind) = parts[0].parse() {
-            if target_kind == KIND_VERIFIED_PROFILE {
+            if undeletable_by_request(target_kind) {
                 anyhow::bail!(DELETION_TARGET_DENIED);
             }
             check_deletion_privacy_k_tag(event, target_kind)?;
@@ -2869,7 +2882,8 @@ async fn handle_delete_group(
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
     // Soft-delete the channel, capturing its members under the same lock so a
-    // concurrent join is either included or refused.
+    // concurrent join is either included or refused (and cancelling any pending
+    // NIP-SL scheduled sends for this channel).
     let deleted = state
         .db
         .soft_delete_channel_capturing_members(tenant.community(), channel_id)
@@ -2896,6 +2910,9 @@ async fn handle_delete_group(
     // Deleted channel: clear both membership and accessible-channels caches.
     // Stale is_member=true entries would bypass the DB's deleted_at guard.
     state.invalidate_channel_deleted(tenant);
+    if deleted.is_some() {
+        state.notify_scheduled_send_wake();
+    }
 
     // Notify every member only after the delete and discovery cleanup, so a
     // client that re-reads on the notice no longer sees the channel. The
@@ -3413,6 +3430,10 @@ async fn handle_a_tag_deletion(
         super::push_lease::KIND_PUSH_LEASE => {
             tracing::debug!(d_tag, "NIP-09 deletion ignored for push lease");
         }
+        // NIP-SL: kind:5 never deletes or modifies schedule instructions or statuses.
+        buzz_core::kind::KIND_SCHEDULE_INSTRUCTION | buzz_core::kind::KIND_SCHEDULE_STATUS => {
+            tracing::debug!(d_tag, kind = kind_num, "NIP-09 deletion ignored for NIP-SL");
+        }
         buzz_core::kind::KIND_WORKFLOW_DEF => {
             // Workflow deletion belongs to the atomic persistence path in ingest.
             return Err(anyhow::anyhow!(
@@ -3620,10 +3641,13 @@ async fn plan_standard_deletion_targets(
         else {
             continue;
         };
-        if u32::from(target.event.kind.as_u16()) == super::push_lease::KIND_PUSH_LEASE {
+        let target_kind = u32::from(target.event.kind.as_u16());
+        if target_kind == super::push_lease::KIND_PUSH_LEASE || undeletable_by_request(target_kind)
+        {
             tracing::debug!(
                 target_id = %hex::encode(&target_id),
-                "NIP-09 deletion ignored for push lease"
+                kind = target_kind,
+                "NIP-09 deletion ignored for protected kind"
             );
             continue;
         }
@@ -4728,23 +4752,38 @@ pub async fn persist_dm_message(
     channel_id: Uuid,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
-    let author = effective_message_author(event, &state.relay_keypair.public_key());
     let mut tx = state
         .db
         .begin_event_write_transaction(tenant.community())
         .await?;
+    let stored =
+        persist_dm_message_in_transaction(&mut tx, state, event, channel_id, thread_meta).await?;
+    tx.commit().await?;
+    Ok(stored)
+}
+
+/// The body of [`persist_dm_message`] on a caller-owned transaction, for a
+/// caller that commits related writes with the message. The caller owns
+/// commit or rollback.
+pub(crate) async fn persist_dm_message_in_transaction(
+    tx: &mut buzz_db::AdmittedTx,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel_id: Uuid,
+    thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
+) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
+    let author = effective_message_author(event, &state.relay_keypair.public_key());
     // Agent-only coordination (`audience: agents`) does not resurface a DM.
     let agents_only = event.tags.iter().any(|tag| {
         let tag = tag.as_slice();
         tag.first().map(String::as_str) == Some("audience")
             && tag.get(1).map(String::as_str) == Some("agents")
     });
-    let hidden =
-        !agents_only && buzz_db::dm::lock_dm_for_unhide(&mut tx, channel_id, &author).await?;
+    let hidden = !agents_only && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
     #[cfg(test)]
     notice_barrier::reached(channel_id, event.id.as_bytes()).await;
     let (stored, inserted) = buzz_db::event::insert_event_with_thread_metadata_in_transaction(
-        &mut tx,
+        tx,
         event,
         Some(channel_id),
         thread_meta,
@@ -4752,11 +4791,10 @@ pub async fn persist_dm_message(
     .await?;
     let mut snapshots = Vec::new();
     if hidden && inserted {
-        for viewer in buzz_db::dm::unhide_dm_for_recipients(&mut tx, channel_id, &author).await? {
-            snapshots.push(write_dm_visibility_snapshot(&mut tx, state, &viewer).await?);
+        for viewer in buzz_db::dm::unhide_dm_for_recipients(tx, channel_id, &author).await? {
+            snapshots.push(write_dm_visibility_snapshot(tx, state, &viewer).await?);
         }
     }
-    tx.commit().await?;
     Ok((stored, inserted, snapshots))
 }
 

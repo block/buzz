@@ -300,7 +300,11 @@ pub(crate) async fn publish_reliably(
     if publish_once(state, tenant, topic, &stored.event).await {
         return;
     }
-    if !LIVE_KINDS.contains(&stored.event.kind.as_u16()) {
+    let kind_u16 = stored.event.kind.as_u16();
+    let retry_kind = LIVE_KINDS.contains(&kind_u16)
+        || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+        || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_STATUS;
+    if !retry_kind {
         return;
     }
     metrics::counter!("buzz_artifact_sync_publish_retry_total").increment(1);

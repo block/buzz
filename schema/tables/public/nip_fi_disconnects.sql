@@ -25,3 +25,8 @@ CREATE INDEX idx_nip_fi_disconnects_target
     ON nip_fi_disconnects (mode, issuer, target_pubkey, id);
 CREATE INDEX idx_nip_fi_disconnects_retain_until
     ON nip_fi_disconnects (retain_until_secs, id);
+CREATE INDEX idx_nip_fi_disconnects_mode_issuer_retained
+    ON nip_fi_disconnects (mode, issuer, retain_until_secs)
+    WHERE NOT is_active;
+CREATE INDEX idx_nip_fi_disconnects_sweep_recorded
+    ON nip_fi_disconnects (mode, recorded_at_secs, recorded_at_nanos, id);

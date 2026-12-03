@@ -776,8 +776,10 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 .await
         {
             let (message, reason) = match e.into_legacy() {
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => (
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => (
                     "error: internal error checking restriction state".to_string(),
                     "error",
                 ),
@@ -918,8 +920,8 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                     IngestError::CanvasConflict(message) => (message, "invalid"),
                     IngestError::AuthFailed(message) => (message, "auth"),
                     IngestError::Internal(message) => (message, "error"),
-                    // `into_legacy` never returns `Ban`; it would fail closed here.
-                    IngestError::Ban { .. } => {
+                    // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                    IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
                         ("error: internal server error".to_string(), "error")
                     }
                 };
@@ -961,7 +963,39 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         }
     };
 
-    match super::ingest::ingest_event(&state, &conn.tenant, event, ingest_auth).await {
+    // Only `kind:30360` consumes `DeferredActionAdmission`; avoid locking
+    // `nip_fi_gate` / `auth_state` or allocating strings on ordinary live events.
+    let deferred = (u32::from(event.kind.as_u16()) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+        .then(|| super::ingest::DeferredActionAdmission {
+            nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
+                super::ingest::DeferredNipFi::from_assertion(
+                    a,
+                    conn.nip_fi_gate.admitted_at_mono,
+                    conn.nip_fi_gate.admitted_at_storage,
+                )
+            }),
+            nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
+            admitted_owner: conn
+                .nip_fi_assertion
+                .as_ref()
+                .and_then(|a| a.owner().map(|pk| pk.to_bytes()))
+                .or_else(|| match conn.auth_state_snapshot() {
+                    crate::connection::AuthState::Authenticated(ctx) => {
+                        ctx.agent_owner_pubkey.map(|pk| pk.to_bytes())
+                    }
+                    _ => None,
+                }),
+        });
+
+    match super::ingest::ingest_event_with_deferred_admission(
+        &state,
+        &conn.tenant,
+        event,
+        ingest_auth,
+        deferred,
+    )
+    .await
+    {
         Ok(result) => {
             if result.accepted {
                 // buzz_events_stored_total is emitted inside ingest_event()
@@ -990,8 +1024,10 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 IngestError::Rejected(m) => (m.clone(), "invalid"),
                 IngestError::CanvasConflict(m) => (m.clone(), "invalid"),
                 IngestError::AuthFailed(m) => (m.clone(), "auth"),
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => {
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => {
                     ("error: internal server error".to_string(), "error")
                 }
             };
@@ -1236,8 +1272,7 @@ async fn publish_channel_ephemeral(
         None,
         super::ingest::ChannelWrite::Post,
     )
-    .await
-    .map_err(IngestError::Rejected)?;
+    .await?;
 
     // Mark as local before Redis publish to prevent double-delivery when
     // the event comes back through the Redis subscriber loop.
