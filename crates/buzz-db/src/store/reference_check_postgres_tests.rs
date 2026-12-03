@@ -17,7 +17,7 @@ use crate::relay_admin_actions::{
     DirectActionInput, DirectClaim,
 };
 use crate::user::{ensure_user, set_agent_owner};
-use crate::{CommunityId, Db};
+use crate::{CommunityId, Db, Scope};
 
 async fn setup() -> (Db, CommunityId) {
     let pool = PgPool::connect(&crate::test_support::database_url())
