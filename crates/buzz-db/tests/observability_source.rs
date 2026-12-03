@@ -4283,7 +4283,7 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
@@ -4324,6 +4324,10 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
     (
         "store/workflow/deletion.rs: async fn delete_workflow_in_transaction(",
         "workflow definition kind",
+    ),
+    (
+        "store/workflow/deletion.rs: pub async fn retire_other_workflow_definition_spellings(",
+        "non-searchable workflow definition kind 30620 only",
     ),
     (
         "store/user_deletion/account_batches/memberships.rs: pub(super) async fn rebuild(",
