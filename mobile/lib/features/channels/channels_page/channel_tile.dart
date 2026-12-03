@@ -275,14 +275,17 @@ class _DmAvatar extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final normalizedCurrent = currentPubkey?.toLowerCase();
-    final otherPubkeys = [
-      for (final pk in channel.participantPubkeys)
-        if (pk.toLowerCase() != normalizedCurrent) pk.toLowerCase(),
-    ];
-    final visiblePubkeys = otherPubkeys.isNotEmpty
-        ? otherPubkeys
-        : channel.participantPubkeys.map((pk) => pk.toLowerCase()).toList();
+    // Who the row's name lists, so a person with agents shows that person.
+    final named = ref.watch(
+      identityNameSourcesProvider.select(
+        (names) => dmNamedPubkeys(
+          channel,
+          currentPubkey: currentPubkey,
+          participantNames: dmParticipantNames(channel, names),
+        ).join(' '),
+      ),
+    );
+    final visiblePubkeys = named.isEmpty ? const <String>[] : named.split(' ');
     final otherPubkey = visiblePubkeys.length == 1
         ? visiblePubkeys.first
         : null;
@@ -340,7 +343,11 @@ class _DmAvatar extends HookConsumerWidget {
     // identifies the same counterpart the label names.
     final initial =
         profile?.initial ??
-        dmAvatarInitial(channel, currentPubkey: currentPubkey);
+        dmAvatarInitial(
+          channel,
+          currentPubkey: currentPubkey,
+          face: otherPubkey,
+        );
     return SizedBox(
       width: _kDmAvatarSize,
       height: _kDmAvatarSize,

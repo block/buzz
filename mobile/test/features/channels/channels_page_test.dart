@@ -15,6 +15,7 @@ import 'package:buzz/shared/hosted/known_communities_provider.dart';
 import 'package:buzz/shared/hosted/organization_sign_in.dart';
 import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
+import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -1268,6 +1269,46 @@ void main() {
     await tester.tap(find.text('Team'));
     await tester.pumpAndSettle();
     expect(find.text('general'), findsOneWidget);
+  });
+
+  testWidgets('a DM with one person and an agent shows that person', (
+    tester,
+  ) async {
+    const a11ce =
+        'a11ce00000000000000000000000000000000000000000000000000000000000';
+    const bot =
+        'b070000000000000000000000000000000000000000000000000000000000000';
+    final dm = Channel(
+      id: 'dm-person-agent',
+      name: 'DM',
+      channelType: 'dm',
+      visibility: 'open',
+      description: 'Direct message',
+      createdBy: 'aabb',
+      createdAt: DateTime(2025),
+      memberCount: 3,
+      participants: const ['Scout', 'Alice', 'Test'],
+      participantPubkeys: const [bot, a11ce, 'aabb'],
+      isMember: true,
+    );
+    await tester.pumpWidget(
+      buildTestable(
+        overrides: [
+          channelsProvider.overrideWith(() => _FakeNotifier([dm])),
+          knownAgentPubkeysProvider.overrideWithValue(const {bot}),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Named for the person, and showing the person, not a count of two.
+    final tile = _dmTileFor('Alice');
+    expect(find.descendant(of: tile, matching: find.text('2')), findsNothing);
+    expect(
+      find.descendant(of: tile, matching: find.byType(AvatarImage)),
+      findsOneWidget,
+    );
+    expect(_dmTileAvatarInitial(tester, 'Alice'), 'A');
   });
 
   testWidgets('keys DM tile fallback avatars to the non-self counterpart', (

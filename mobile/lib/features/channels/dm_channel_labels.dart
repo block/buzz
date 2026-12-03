@@ -35,6 +35,26 @@ IdentityNames dmParticipantNames(Channel channel, IdentityNameSources names) =>
       },
     );
 
+/// Who a DM's name lists, by lowercase key: the others, its people only
+/// unless no other person is in it, or everyone in a self-DM. Its avatar
+/// shows the one it lists, or counts them. Without [participantNames],
+/// everyone counts as a person.
+List<String> dmNamedPubkeys(
+  Channel channel, {
+  String? currentPubkey,
+  IdentityNames? participantNames,
+}) {
+  final all = [for (final key in channel.participantPubkeys) key.toLowerCase()];
+  final current = currentPubkey?.toLowerCase();
+  final others = all.where((key) => key != current).toList();
+  // A profile not loaded yet counts as a person until it says otherwise.
+  final people = others
+      .where((key) => participantNames?.isAgent(key) != true)
+      .toList();
+  final named = people.isNotEmpty ? people : others;
+  return named.isNotEmpty ? named : all;
+}
+
 /// The DM's display label. With [names], participant labels follow the
 /// contextual identity-name policy, so namesakes stay distinguishable, and
 /// agents are left out unless no other person is in the DM. "+N more"
@@ -48,41 +68,27 @@ String resolveDmChannelDisplayLabel(
     return channel.name;
   }
 
-  final normalizedCurrent = currentPubkey?.toLowerCase();
   final participantNames = names == null
       ? null
       : dmParticipantNames(channel, names);
-  final participants = <({String label, String? pubkey})>[
-    for (var index = 0; index < channel.participantPubkeys.length; index++)
-      (
-        label:
-            participantNames?.labelFor(channel.participantPubkeys[index]) ??
-            (index < channel.participants.length
-                ? channel.participants[index]
-                : shortPubkey(channel.participantPubkeys[index])),
-        pubkey: channel.participantPubkeys[index].toLowerCase(),
-      ),
-  ];
-
-  final others = normalizedCurrent == null
-      ? participants
-      : participants
-            .where((participant) => participant.pubkey != normalizedCurrent)
-            .toList();
-  // The name lists people, never agents, unless no other person is in it.
-  // A profile not loaded yet counts as a person until it says otherwise.
-  final people = others
-      .where(
-        (participant) =>
-            participant.pubkey == null ||
-            participantNames?.isAgent(participant.pubkey!) != true,
-      )
-      .toList();
-  final displayParticipants = people.isNotEmpty ? people : others;
+  final labelOf = <String, String>{};
+  for (var index = 0; index < channel.participantPubkeys.length; index++) {
+    labelOf.putIfAbsent(
+      channel.participantPubkeys[index].toLowerCase(),
+      () =>
+          participantNames?.labelFor(channel.participantPubkeys[index]) ??
+          (index < channel.participants.length
+              ? channel.participants[index]
+              : shortPubkey(channel.participantPubkeys[index])),
+    );
+  }
   final labels = <String>{
-    for (final participant
-        in displayParticipants.isNotEmpty ? displayParticipants : participants)
-      participant.label,
+    for (final key in dmNamedPubkeys(
+      channel,
+      currentPubkey: currentPubkey,
+      participantNames: participantNames,
+    ))
+      labelOf[key]!,
   }.toList();
 
   return labels.isNotEmpty
@@ -104,10 +110,18 @@ String resolveDmChannelDisplayLabel(
 /// fell back to the compact npub form of the participant's key is keyed to
 /// the hex public key instead — the npub form starts with `npub1`, so every
 /// unnamed participant would otherwise render `N`.
-String dmAvatarInitial(Channel channel, {String? currentPubkey}) {
+///
+/// [face], one of [dmNamedPubkeys], picks that participant instead.
+String dmAvatarInitial(Channel channel, {String? currentPubkey, String? face}) {
   final normalizedCurrent = currentPubkey?.toLowerCase();
-  var index = 0;
-  while (normalizedCurrent != null &&
+  final picked = face == null
+      ? -1
+      : channel.participantPubkeys.indexWhere(
+          (key) => key.toLowerCase() == face.toLowerCase(),
+        );
+  var index = picked < 0 ? 0 : picked;
+  while (picked < 0 &&
+      normalizedCurrent != null &&
       index < channel.participantPubkeys.length &&
       channel.participantPubkeys[index].toLowerCase() == normalizedCurrent) {
     index++;
