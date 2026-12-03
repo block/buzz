@@ -3307,16 +3307,35 @@ mod external_infra {
                 .unwrap();
             let land = land_branch(&f, "after-read");
             tokio::pin!(land);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_secs(2), &mut land)
+            // A backend waits on a row lock held by another: the parked read.
+            let blocked = async {
+                loop {
+                    let n: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                         AND wait_event_type = 'Lock' AND wait_event IN ('transactionid', 'tuple') \
+                         AND cardinality(pg_blocking_pids(pid)) > 0",
+                    )
+                    .fetch_one(&f.pool)
                     .await
-                    .is_err(),
-                "{door}: the land waits for the read"
-            );
+                    .unwrap();
+                    if n > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                () = &mut land => panic!("{door}: the land passed the held read"),
+                r = tokio::time::timeout(std::time::Duration::from_secs(30), blocked) => {
+                    r.expect("the land waits on the read's share of the row")
+                }
+            }
             release.notify_one();
             let response = read.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{door}");
-            land.await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), land)
+                .await
+                .expect("the land finishes once the read commits");
             let rows: Vec<(String, Option<String>)> = sqlx::query_as(
                 "SELECT action, detail->>'manifest' FROM audit_log \
                  WHERE community_id=$1 AND action IN ('git_read','git_landed') ORDER BY seq",

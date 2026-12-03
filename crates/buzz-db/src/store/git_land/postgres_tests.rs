@@ -118,6 +118,24 @@ impl Fixture {
     }
 }
 
+/// Wait until another session is waiting on a lock `holder` holds.
+async fn wait_until_blocked_by(holder: &mut sqlx::PgConnection) {
+    for _ in 0..400 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .expect("blocked sessions");
+        if blocked > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no session waited on the held lock");
+}
+
 fn is_lock_timeout(result: Result<impl std::fmt::Debug>) -> bool {
     match result {
         Err(error) => error.is_lock_timeout(),
@@ -389,15 +407,21 @@ async fn a_swap_that_outwaits_its_deadline_does_not_swap() {
     .expect("reader holds the row");
     let mut land = f.tx().await;
     hold(&mut land, &f.repo).await.expect("hold");
-    let deadline = Utc::now() + chrono::Duration::milliseconds(300);
+    let deadline = Utc::now() + chrono::Duration::seconds(5);
     let repo = f.repo.clone();
     let racer = tokio::spawn(async move {
         let swapped = swap(&mut land, &repo, Some("m0"), "m1", Some(deadline)).await;
         land.commit().await.expect("commit");
         swapped
     });
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    assert!(!racer.is_finished(), "the swap waits on the reader");
+    wait_until_blocked_by(&mut reader).await;
+    assert!(
+        Utc::now() < deadline,
+        "the swap was waiting before its deadline"
+    );
+    tokio::time::sleep((deadline - Utc::now()).to_std().unwrap_or_default()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!racer.is_finished(), "the swap still waits on the reader");
     reader.rollback().await.expect("reader lets go");
     assert_eq!(racer.await.expect("join").expect("swap"), None);
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m0"));
