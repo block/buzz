@@ -161,7 +161,7 @@ void main() {
     expect(harness.state.phase, HuddleSessionPhase.idle);
   });
 
-  test('mute reaches a live side room while main reconnects', () async {
+  test('mute reaches main and side rooms while main reconnects', () async {
     final harness = _Harness();
     harness.admissions.side = _grant('side');
     await harness.controller.join(_parameters);
@@ -173,12 +173,12 @@ void main() {
     await harness.controller.setMuted(true);
     expect(harness.state.isMuted, isTrue);
     expect(harness.side.muteChanges, [false, true]);
-    expect(harness.main.muteChanges, [false], reason: 'main is resuming');
+    expect(harness.main.muteChanges, [false, true]);
 
     harness.main.emit(HuddleRoomChange.reconnected);
     await Future<void>.delayed(Duration.zero);
     expect(harness.state.phase, HuddleSessionPhase.connected);
-    expect(harness.main.muteChanges, [false, true]);
+    expect(harness.main.muteChanges, [false, true, true]);
     expect(harness.side.closed.isCompleted, isFalse);
   });
 

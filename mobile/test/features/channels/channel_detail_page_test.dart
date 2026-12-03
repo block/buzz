@@ -10061,11 +10061,11 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('huddle-mute-toggle')));
       await tester.pump();
       expect(side.muteChanges, [false, true]);
-      expect(main.muteChanges, [false], reason: 'main is still resuming');
+      expect(main.muteChanges, [false, true]);
 
       main.emit(HuddleRoomChange.reconnected);
       await tester.pumpAndSettle();
-      expect(main.muteChanges, [false, true]);
+      expect(main.muteChanges, [false, true, true]);
       expect(side.connected, isTrue);
     });
 
