@@ -214,28 +214,16 @@ pub(crate) fn stage(
     let kind = u32::from(event.kind.as_u16());
     let staged = tx.channel_activity(channel);
     if let Some(root) = root {
-        if staged.threads.len() < MAX_STAGED_THREADS || staged.threads.contains_key(&root) {
-            keep_later(
-                &mut staged.threads.entry(root).or_default().seen,
-                created_at,
-            );
-        } else {
-            metrics::counter!(SHARED_DROPPED).increment(1);
-        }
+        staged.seen(root, created_at);
     }
     if kind == KIND_STREAM_MESSAGE_EDIT {
         if let Some(target) = edit_target(event) {
-            if staged.edits.len() < MAX_STAGED_EDITS {
-                staged.edits.push(StagedEdit {
-                    target,
-                    id,
-                    at: created_at,
-                    text: preview_text(&event.content),
-                });
-            } else {
-                metrics::counter!(SHARED_DROPPED).increment(1);
-                staged.distrust = true;
-            }
+            staged.edit(StagedEdit {
+                target,
+                id,
+                at: created_at,
+                text: preview_text(&event.content),
+            });
         }
         return;
     }
@@ -280,6 +268,26 @@ pub(crate) fn stage(
 }
 
 impl Staged {
+    /// A message of the thread arrived, created at `at`.
+    fn seen(&mut self, root: Id, at: DateTime<Utc>) {
+        if self.threads.len() < MAX_STAGED_THREADS || self.threads.contains_key(&root) {
+            keep_later(&mut self.threads.entry(root).or_default().seen, at);
+        } else {
+            metrics::counter!(SHARED_DROPPED).increment(1);
+        }
+    }
+
+    /// An edit to apply after the channel's messages. Past the bound, the
+    /// channel's rows are left for the next read to rebuild.
+    fn edit(&mut self, edit: StagedEdit) {
+        if self.edits.len() < MAX_STAGED_EDITS {
+            self.edits.push(edit);
+        } else {
+            metrics::counter!(SHARED_DROPPED).increment(1);
+            self.distrust = true;
+        }
+    }
+
     fn engage(&mut self, key: (Id, Option<Id>), read: Option<(DateTime<Utc>, Id)>) {
         if self.people.len() >= MAX_STAGED_PEOPLE && !self.people.contains_key(&key) {
             metrics::counter!(PEOPLE_DROPPED).increment(1);
