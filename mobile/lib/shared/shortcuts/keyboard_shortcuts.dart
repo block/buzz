@@ -241,6 +241,14 @@ const _conversationSteps = {
   AppShortcut.nextUnreadConversation,
 };
 
+/// Shortcuts that open another conversation in place of the selected one.
+const _replacesConversation = {
+  ..._conversationSteps,
+  AppShortcut.newChat,
+  AppShortcut.previousCommunity,
+  AppShortcut.nextCommunity,
+};
+
 /// Runs [actionFor]'s actions from a hardware keyboard while [enabled] and
 /// this widget's route is the current one.
 ///
@@ -253,7 +261,7 @@ class AppKeyboardShortcuts extends HookWidget {
     required this.actionFor,
     required this.child,
     this.enabled = true,
-    this.coveredWithin,
+    this.coverWithin,
     this.onCommunity,
     this.onBackWhenCovered,
     super.key,
@@ -264,10 +272,10 @@ class AppKeyboardShortcuts extends HookWidget {
   /// Whether the shortcuts apply here at all.
   final bool enabled;
 
-  /// Whether something inside this widget's route, such as a sheet on a nested
-  /// navigator, sits over the content the shortcuts act on. That route then
-  /// owns the keys.
-  final bool Function(Route<dynamic> route)? coveredWithin;
+  /// What sits inside this widget's route, on a nested navigator, over the
+  /// content the shortcuts act on, or null. A sheet or dialog there owns every
+  /// key; under a page, keys that would replace the conversation do nothing.
+  final Route<dynamic>? Function(Route<dynamic> route)? coverWithin;
 
   /// Selects the community at a switcher index; returns whether one exists.
   final bool Function(int index)? onCommunity;
@@ -311,17 +319,20 @@ class AppKeyboardShortcuts extends HookWidget {
       return KeyEventResult.ignored;
     }
     final route = ModalRoute.of(context);
-    if (route != null && (coveredWithin?.call(route) ?? false)) {
-      return KeyEventResult.ignored;
-    }
+    final cover = route == null ? null : coverWithin?.call(route);
+    if (cover is PopupRoute) return KeyEventResult.ignored;
     final community = communityShortcutIndex(event, keyboard);
     if (community != null) {
+      if (cover != null) return KeyEventResult.ignored;
       return onCommunity?.call(community) ?? false
           ? KeyEventResult.handled
           : KeyEventResult.ignored;
     }
     for (final shortcut in AppShortcut.values) {
       if (!shortcut.accepts(event, keyboard)) continue;
+      if (cover != null && _replacesConversation.contains(shortcut)) {
+        return KeyEventResult.ignored;
+      }
       // Like desktop, a text field other than the composer keeps Option+Arrow.
       if (_conversationSteps.contains(shortcut) &&
           editable != null &&
@@ -370,7 +381,7 @@ Future<void> showKeyboardShortcutsHelp(BuildContext context) {
       // Shift turns brackets into braces; list each chord once.
       (shortcut.title, describeShortcut(shortcut.bindings.first)),
     ('Switch to community 1–9', '${mod}1–9'),
-    ('Send message', 'Return'),
+    ('Send message', commandIsShortcutModifier ? 'Return' : 'Enter'),
     ('New line', commandIsShortcutModifier ? '⇧Return' : 'Shift+Enter'),
     ('Bold', describeShortcut(_composerBinding(LogicalKeyboardKey.keyB))),
     ('Italic', describeShortcut(_composerBinding(LogicalKeyboardKey.keyI))),

@@ -7,11 +7,13 @@ import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/default_agent_launcher.dart';
+import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
 import 'package:buzz/features/channels/me/me_section.dart';
 import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/features/home/messages_navigation_bar.dart';
 import 'package:buzz/features/search/search_page.dart';
 import 'package:buzz/shared/me/default_agent.dart';
+import 'package:buzz/shared/read_state/read_state_provider.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/theme/theme.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -20,6 +22,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -37,7 +40,10 @@ void main() {
     );
   });
 
-  Future<Widget> buildHome() async {
+  Future<Widget> buildHome({
+    _Channels Function() channels = _Channels.new,
+    List<Override> overrides = const [],
+  }) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     return ProviderScope(
@@ -45,8 +51,9 @@ void main() {
         savedPrefsProvider.overrideWithValue(prefs),
         inboxHasUnreadProvider.overrideWithValue(false),
         defaultAgentProvider.overrideWith((ref) => Stream.value(null)),
-        channelsProvider.overrideWith(_Channels.new),
+        channelsProvider.overrideWith(channels),
         appLifecycleProvider.overrideWith(_Lifecycle.new),
+        ...overrides,
       ],
       child: MaterialApp(
         theme: AppTheme.light(),
@@ -154,6 +161,30 @@ void main() {
       );
       expect(pane.selectedId, visited[1]);
 
+      // Under a thread page, keys that would replace the conversation wait,
+      // and the rest still work.
+      unawaited(
+        Navigator.of(tester.element(find.byType(ChannelDetailPage))).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('Thread page')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await chord(
+        LogicalKeyboardKey.arrowDown,
+        modifiers: [LogicalKeyboardKey.altLeft],
+      );
+      await chord(LogicalKeyboardKey.digit1, modifiers: [mod]);
+      expect(pane.selectedId, visited[1]);
+      expect(find.text('Thread page'), findsOneWidget);
+      await chord(LogicalKeyboardKey.keyK, modifiers: [mod]);
+      expect(find.byType(SearchPage), findsOneWidget);
+      await chord(LogicalKeyboardKey.bracketLeft, modifiers: [mod]);
+      expect(find.byType(SearchPage), findsNothing);
+      Navigator.of(tester.element(find.text('Thread page'))).pop();
+      await tester.pumpAndSettle();
+
       // A sheet over the conversation, such as Edit message, keeps the keys:
       // stepping away would discard what it holds.
       unawaited(
@@ -242,6 +273,10 @@ void main() {
         find.text(platform == TargetPlatform.iOS ? '⌥↓' : 'Alt+↓'),
         findsOneWidget,
       );
+      expect(
+        find.text(platform == TargetPlatform.iOS ? 'Return' : 'Enter'),
+        findsOneWidget,
+      );
       await chord(LogicalKeyboardKey.bracketLeft, modifiers: [mod]);
       expect(
         find.byKey(const ValueKey('keyboard-shortcuts-help')),
@@ -261,6 +296,59 @@ void main() {
       expect(find.byType(SearchPage), findsNothing);
     },
   );
+
+  testWidgets('unread stepping skips a row the sidebar shows as read', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1194, 834);
+    addTearDown(tester.view.reset);
+    ObservedUnreadEvent post(String id) => makeObservedUnreadEvent(
+      id: id,
+      createdAt: 27,
+      rootId: null,
+      highPriority: false,
+      channelType: 'stream',
+      isThreadedReply: false,
+    );
+    await tester.pumpWidget(
+      await buildHome(
+        channels: () =>
+            _Channels(observed: {'general': post('g'), 'random': post('r')}),
+        overrides: [
+          readStateProvider.overrideWith(
+            () => _ReadState(
+              const ReadStateState(
+                isReady: true,
+                pubkey: 'pk',
+                // Another device saw General's post: no dot, not bold.
+                contexts: {
+                  'general': 10,
+                  'activity:general': 25,
+                  'seen:general': 28,
+                  'random': 10,
+                },
+                version: 0,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final pane = ConversationPaneScope.maybeOf(
+      tester.element(find.text('Personal')),
+    )!;
+    for (var i = 0; i < 2; i++) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.pumpAndSettle();
+      expect(pane.selectedId, 'random');
+    }
+  });
 }
 
 Channel _channel(String id, String name) => Channel(
@@ -276,11 +364,51 @@ Channel _channel(String id, String name) => Channel(
 );
 
 class _Channels extends ChannelsNotifier {
+  _Channels({this.observed = const {}});
+
+  final Map<String, ObservedUnreadEvent> observed;
+
   @override
   Future<List<Channel>> build() async => [
     _channel('general', 'General'),
     _channel('random', 'Random'),
   ];
+
+  @override
+  Map<String, int> get latestObservedByChannel => {
+    for (final MapEntry(:key, :value) in observed.entries) key: value.createdAt,
+  };
+
+  @override
+  Map<String, Map<String, ObservedUnreadEvent>>
+  get observedUnreadEventsByChannel => {
+    for (final MapEntry(:key, :value) in observed.entries)
+      key: {value.id: value},
+  };
+}
+
+class _ReadState extends ReadStateNotifier {
+  _ReadState(this._initial);
+
+  final ReadStateState _initial;
+
+  @override
+  ReadStateState build() => _initial;
+
+  @override
+  void seedContextsRead(Map<String, int> contexts) {
+    for (final MapEntry(:key, :value) in contexts.entries) {
+      state = state.copyWithContext(key, value);
+    }
+  }
+
+  @override
+  void markContextRead(
+    String contextId,
+    int unixTimestamp, {
+    bool clearForcedMessages = false,
+    bool explicit = false,
+  }) => state = state.copyWithContext(contextId, unixTimestamp);
 }
 
 class _Lifecycle extends AppLifecycleNotifier {

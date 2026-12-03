@@ -660,10 +660,13 @@ class _SliverChannelsList extends HookConsumerWidget {
           ...shownRows(key),
       ];
       final selected = rows.indexWhere((c) => c.id == pane?.selectedId);
+      // Unread as the sidebar's Unread filter counts it.
       bool eligible(Channel channel) =>
           !unreadOnly ||
-          unreadChannelIds.contains(channel.id) ||
-          attentionChannelIds.contains(channel.id);
+          (isSoloRow(channel)
+              ? soloUnreadIds.contains(channel.id)
+              : rowUnreadChannelIds.contains(channel.id) ||
+                    attentionChannelIds.contains(channel.id));
       for (var offset = 1; offset <= rows.length; offset++) {
         final start = selected < 0 ? (forward ? -1 : rows.length) : selected;
         final index = (start + (forward ? offset : -offset)) % rows.length;

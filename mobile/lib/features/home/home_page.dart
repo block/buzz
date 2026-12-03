@@ -580,7 +580,7 @@ class HomePage extends HookConsumerWidget {
       // A phone keeps its keyboard's own keys, such as Option+Arrow for the
       // caret; the workspace shortcuts are for the side-by-side layout.
       enabled: wide,
-      coveredWithin: conversationPaneDetailCovered,
+      coverWithin: conversationPaneDetailCover,
       actionFor: (shortcut) => switch (shortcut) {
         AppShortcut.search => handles(openSearch),
         AppShortcut.newChat => handles(newChat.value),

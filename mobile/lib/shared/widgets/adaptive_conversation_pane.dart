@@ -55,19 +55,20 @@ Rect? bookDivisionOf(BuildContext context) {
 final _compactPaneNavigators = Expando<GlobalKey<NavigatorState>>();
 final _paneNavigators = Expando<GlobalKey<NavigatorState>>();
 
-/// Whether a sheet or page pushed onto the detail pane's own navigator covers
-/// the selected conversation, in any layout. Shortcuts then leave their keys
-/// to it, so a step to another conversation can't discard an unsaved edit.
-bool conversationPaneDetailCovered(Route<dynamic> route) {
+/// The sheet, dialog or page pushed onto the detail pane's own navigator over
+/// the selected conversation, in any layout, or null when none is. Shortcuts
+/// leave a sheet or dialog every key, and a page the keys that would replace
+/// the conversation, so they can't discard an unsaved edit.
+Route<dynamic>? conversationPaneDetailCover(Route<dynamic> route) {
   final navigator = _paneNavigators[route]?.currentState;
-  if (navigator == null) return false;
+  if (navigator == null) return null;
   Route<dynamic>? top;
   // A predicate that accepts the first route it sees pops nothing.
   navigator.popUntil((nested) {
     top = nested;
     return true;
   });
-  return top != null && top!.settings is! Page;
+  return top?.settings is Page ? null : top;
 }
 
 /// Unwinds a compact destination for a shortcut, without bypassing page vetoes.
