@@ -437,6 +437,25 @@ async fn add_joined_threads(
     Ok(())
 }
 
+/// Why the query is invalid, if it is.
+fn invalid(query: &Query) -> Option<&'static str> {
+    let limit_ok = |limit: &usize| (1..=MAX_LIMIT).contains(limit);
+    match &query.select {
+        Select::Page { limit, .. } | Select::Mentions { limit, .. } if !limit_ok(limit) => {
+            Some("invalid limit")
+        }
+        Select::Ids { channels, roots }
+            if !(1..=MAX_NAMED).contains(&(channels.len() + roots.len())) =>
+        {
+            Some("invalid id list")
+        }
+        Select::Mentions { .. } => None,
+        // Mentions are a feed of their own, not rows of this list.
+        _ if query.kinds.contains(&RowKind::Mention) => Some("mentions are read on their own"),
+        _ => None,
+    }
+}
+
 impl Db {
     /// One read of the person's activity list.
     ///
@@ -451,41 +470,25 @@ impl Db {
         retention_seconds: u32,
         query: &Query,
     ) -> Result<Page> {
-        let invalid = |what: &str| Err(DbError::InvalidData(what.into()));
-        match &query.select {
-            Select::Page { limit, .. } if !(1..=MAX_LIMIT).contains(limit) => {
-                return invalid("invalid limit")
-            }
-            Select::Ids { channels, roots }
-                if channels.len() + roots.len() > MAX_NAMED
-                    || (channels.is_empty() && roots.is_empty()) =>
-            {
-                return invalid("invalid id list")
-            }
-            Select::Mentions { limit, .. } if !(1..=MAX_LIMIT).contains(limit) => {
-                return invalid("invalid limit")
-            }
-            Select::Mentions {
-                before,
-                limit,
-                unread,
-            } => {
-                return self
-                    .mentions(
-                        community,
-                        actor,
-                        retention_seconds,
-                        before.as_ref(),
-                        *limit,
-                        *unread,
-                    )
-                    .await
-            }
-            _ => {}
+        if let Some(what) = invalid(query) {
+            return Err(DbError::InvalidData(what.into()));
         }
-        // Mentions are a feed of their own, not rows of this list.
-        if query.kinds.contains(&RowKind::Mention) {
-            return invalid("mentions are read on their own");
+        if let Select::Mentions {
+            before,
+            limit,
+            unread,
+        } = &query.select
+        {
+            return self
+                .mentions(
+                    community,
+                    actor,
+                    retention_seconds,
+                    before.as_ref(),
+                    *limit,
+                    *unread,
+                )
+                .await;
         }
         let actor_bytes = actor.to_bytes();
         let actor_hex = hex::encode(actor_bytes);
@@ -504,31 +507,8 @@ impl Db {
             }
         );
         if first {
-            self.start_account(community, &actor_bytes).await?;
-            let wanting = {
-                let mut conn = observability::acquire_writer(
-                    &self.pool,
-                    observability::WriterOperation::SubscriptionHistory,
-                )
+            self.start_and_repair(community, &actor_bytes, named.as_ref())
                 .await?;
-                // Bounded like the read itself, so a request that gives up
-                // does not leave the check running.
-                let mut tx = conn.begin().await?;
-                sqlx::raw_sql("SET LOCAL statement_timeout = '3000ms'; SET LOCAL jit = off")
-                    .execute(&mut *tx)
-                    .await?;
-                fill::wanting(
-                    &mut tx,
-                    community,
-                    &actor_bytes,
-                    named.as_ref().map(|named| named.0.as_slice()),
-                    named.as_ref().map(|named| named.1.as_slice()),
-                )
-                .await?
-            };
-            if !wanting.is_empty() {
-                self.repair_activity(community, &wanting).await;
-            }
         }
 
         let mut conn = observability::acquire_writer(
@@ -703,6 +683,43 @@ impl Db {
         }
         tx.commit().await?;
         Ok(page)
+    }
+
+    /// Starts the person's account, then rebuilds the shared rows the read
+    /// would show that are behind the event log: all of them, or only the
+    /// `named` channels and threads.
+    async fn start_and_repair(
+        &self,
+        community: CommunityId,
+        actor: &[u8; 32],
+        named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+    ) -> Result<()> {
+        self.start_account(community, actor).await?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        // Bounded like the read itself, so a request that gives up does not
+        // leave the check running.
+        let mut tx = conn.begin().await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '3000ms'; SET LOCAL jit = off")
+            .execute(&mut *tx)
+            .await?;
+        let wanting = fill::wanting(
+            &mut tx,
+            community,
+            actor,
+            named.map(|named| named.0.as_slice()),
+            named.map(|named| named.1.as_slice()),
+        )
+        .await?;
+        drop(tx);
+        drop(conn);
+        if !wanting.is_empty() {
+            self.repair_activity(community, &wanting).await;
+        }
+        Ok(())
     }
 
     /// One page of the person's mentions, newest first; `unread` keeps only
