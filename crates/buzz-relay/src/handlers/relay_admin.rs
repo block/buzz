@@ -171,6 +171,143 @@ fn admits_relay_admin_command(
     Ok(())
 }
 
+/// A member write that failed after validation.
+#[derive(Debug)]
+pub(crate) enum MemberWriteError {
+    /// The database write failed; nothing changed.
+    Database(buzz_db::DbError),
+    /// The row is gone, but closing live access failed. Retrying the removal
+    /// retries the revoke.
+    RevokeIncomplete(String),
+}
+
+/// Whose authority a removal uses: an admin removes only members; an owner
+/// (or the deployment operator) removes anyone but an owner.
+#[derive(Clone, Copy)]
+pub(crate) enum RemoveAs {
+    Owner,
+    Admin,
+}
+
+/// Add `target_hex` as `role`, the effect of a kind:9030 add. Idempotent: an
+/// existing member keeps its role. Announces kind:8000 only on insert, then
+/// resumes default-channel joins and republishes the kind:13534 roster.
+/// Returns whether a row was inserted.
+pub(crate) async fn add_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    role: &str,
+    actor_hex: &str,
+) -> Result<bool, buzz_db::DbError> {
+    let write = state
+        .db
+        .add_relay_member_with_default_channels(
+            Scope::Home(tenant.community()),
+            target_hex,
+            role,
+            actor_hex,
+            &state.relay_keypair,
+        )
+        .await?;
+    let was_inserted = write.outcome;
+
+    info!(
+        sender = %actor_hex,
+        target_pubkey = %target_hex,
+        role = %role,
+        was_inserted,
+        "relay member add attempted"
+    );
+
+    // Only publish NIP-43 announcements when the row was actually inserted —
+    // skip on no-op re-adds to avoid spurious kind:8000 events.
+    if was_inserted {
+        if let Err(e) = publish_nip43_member_added(tenant, state, target_hex).await {
+            warn!(error = %e, "failed to publish NIP-43 member added event");
+        }
+    }
+    // A no-op re-add also resumes unfinished work from the original actor.
+    auto_join_default_channels(tenant, state, target_hex, None).await;
+    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+    Ok(was_inserted)
+}
+
+/// Remove `target_hex`, the effect of a kind:9031 remove. Only a `Removed`
+/// outcome has side effects: it closes the member's and their agents' live
+/// sessions, announces kind:8001 and republishes the kind:13534 roster.
+/// `cause_id` names the removal in the disconnect.
+pub(crate) async fn remove_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    remove_as: RemoveAs,
+    cause_id: &str,
+) -> Result<RemoveResult, MemberWriteError> {
+    // Both deletes are atomic and conditional, so a target promoted between a
+    // role read and the delete cannot slip through; neither removes an owner.
+    let write = match remove_as {
+        RemoveAs::Admin => {
+            state
+                .db
+                .remove_relay_member_if_role(
+                    Scope::Home(tenant.community()),
+                    target_hex,
+                    "member",
+                    &state.relay_keypair,
+                )
+                .await
+        }
+        RemoveAs::Owner => {
+            state
+                .db
+                .remove_relay_member(
+                    Scope::Home(tenant.community()),
+                    target_hex,
+                    &state.relay_keypair,
+                )
+                .await
+        }
+    }
+    .map_err(MemberWriteError::Database)?;
+    if !matches!(write.outcome, RemoveResult::Removed) {
+        return Ok(write.outcome);
+    }
+
+    info!(target_pubkey = %target_hex, cause_id, "relay member removed");
+
+    // Removal ends access now: close the member's and their agents'
+    // live sessions (agents hold membership through their owner).
+    let revoked = revoke_member_access(tenant, state, target_hex, cause_id).await;
+
+    if let Err(e) = publish_nip43_member_removed(tenant, state, target_hex).await {
+        warn!(error = %e, "failed to publish NIP-43 member removed event");
+    }
+    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+    revoked.map(|()| RemoveResult::Removed)
+}
+
+/// Close `target_hex`'s and their agents' live sessions in this community.
+pub(crate) async fn revoke_member_access(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    cause_id: &str,
+) -> Result<(), MemberWriteError> {
+    let target = hex::decode(target_hex)
+        .map_err(|e| MemberWriteError::RevokeIncomplete(format!("invalid target pubkey: {e}")))?;
+    state
+        .revoke_live_access(
+            tenant,
+            &target,
+            cause_id,
+            "restricted: you were removed from this relay",
+        )
+        .await
+        .map(|_| ())
+        .map_err(MemberWriteError::RevokeIncomplete)
+}
+
 /// Validate and execute a relay admin command (kinds 9030–9033).
 ///
 /// Admission: rejects a sender under a durable community ban before any
@@ -337,40 +474,9 @@ async fn execute_relay_admin_command(
                 return Err(format!("invalid role: {role}"));
             }
 
-            // Note: idempotent — if target already exists at any role, this is a
-            // silent no-op. The existing role is NOT overwritten. Use kind:9032
-            // to change an existing member's role.
-            let write = state
-                .db
-                .add_relay_member_with_default_channels(
-                    Scope::Home(tenant.community()),
-                    &target_hex,
-                    &role,
-                    &sender_hex,
-                    &state.relay_keypair,
-                )
+            add_member(tenant, state, &target_hex, &role, &sender_hex)
                 .await
                 .map_err(|e| format!("database error: {e}"))?;
-            let was_inserted = write.outcome;
-
-            info!(
-                sender = %sender_hex,
-                target_pubkey = %target_hex,
-                role = %role,
-                was_inserted,
-                "relay member add attempted"
-            );
-
-            // Only publish NIP-43 announcements when the row was actually inserted —
-            // skip on no-op re-adds to avoid spurious kind:8000 events.
-            if was_inserted {
-                if let Err(e) = publish_nip43_member_added(tenant, state, &target_hex).await {
-                    warn!(error = %e, "failed to publish NIP-43 member added event");
-                }
-            }
-            // A no-op re-add also resumes unfinished work from the original actor.
-            auto_join_default_channels(tenant, state, &target_hex, None).await;
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 
         // kind:9031 — Remove relay member
@@ -385,36 +491,20 @@ async fn execute_relay_admin_command(
                 return Err("cannot remove yourself".to_string());
             }
 
-            // Dispatch removal by sender role:
-            // - Admins: atomic conditional delete, only removes 'member' targets.
-            //   This eliminates the TOCTOU race where the target could be promoted
-            //   between a prior role read and the delete.
-            // - Owners: can remove admins and members, not other owners.
-            let write = if sender_role == "admin" {
-                state
-                    .db
-                    .remove_relay_member_if_role(
-                        Scope::Home(tenant.community()),
-                        &target_hex,
-                        "member",
-                        &state.relay_keypair,
-                    )
-                    .await
-                    .map_err(|e| format!("database error: {e}"))?
+            let remove_as = if sender_role == "admin" {
+                RemoveAs::Admin
             } else {
-                // Owner path — atomic delete that refuses to remove other owners.
-                state
-                    .db
-                    .remove_relay_member(
-                        Scope::Home(tenant.community()),
-                        &target_hex,
-                        &state.relay_keypair,
-                    )
-                    .await
-                    .map_err(|e| format!("database error: {e}"))?
+                RemoveAs::Owner
             };
-
-            match write.outcome {
+            let outcome = remove_member(tenant, state, &target_hex, remove_as, &event.id.to_hex())
+                .await
+                .map_err(|e| match e {
+                    MemberWriteError::Database(e) => format!("database error: {e}"),
+                    MemberWriteError::RevokeIncomplete(e) => {
+                        format!("error: member removed but live revoke incomplete: {e}")
+                    }
+                })?;
+            match outcome {
                 RemoveResult::Removed => {}
                 RemoveResult::IsOwner => {
                     return Err("cannot remove the relay owner".to_string());
@@ -426,34 +516,6 @@ async fn execute_relay_admin_command(
                     return Err("actor not authorized: admins can only remove members".to_string());
                 }
             }
-
-            info!(
-                sender = %sender_hex,
-                target_pubkey = %target_hex,
-                "relay member removed"
-            );
-
-            // Removal ends access now: close the member's and their agents'
-            // live sessions (agents hold membership through their owner).
-            let revoked = match hex::decode(&target_hex) {
-                Ok(target_bytes) => state
-                    .revoke_live_access(
-                        tenant,
-                        &target_bytes,
-                        &event.id.to_hex(),
-                        "restricted: you were removed from this relay",
-                    )
-                    .await
-                    .map(|_| ()),
-                Err(e) => Err(format!("invalid target pubkey: {e}")),
-            };
-
-            if let Err(e) = publish_nip43_member_removed(tenant, state, &target_hex).await {
-                warn!(error = %e, "failed to publish NIP-43 member removed event");
-            }
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
-            revoked
-                .map_err(|e| format!("error: member removed but live revoke incomplete: {e}"))?;
         }
 
         // kind:9032 — Change relay member role
