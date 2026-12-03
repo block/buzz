@@ -52,7 +52,21 @@ pub(super) async fn message(
     name: &str,
     parent: Option<(&nostr::Event, &nostr::Event, i32)>,
 ) -> nostr::Event {
+    tagged_message(db, community, channel, author, name, parent, &[]).await
+}
+
+/// [`message`] with `extra` tags appended, such as `["audience", "agents"]`.
+pub(super) async fn tagged_message(
+    db: &Db,
+    community: CommunityId,
+    channel: Uuid,
+    author: &Keys,
+    name: &str,
+    parent: Option<(&nostr::Event, &nostr::Event, i32)>,
+    extra: &[[&str; 2]],
+) -> nostr::Event {
     let mut tags = vec![Tag::parse(["h", &channel.to_string()]).unwrap()];
+    tags.extend(extra.iter().map(|tag| Tag::parse(*tag).unwrap()));
     if let Some((p, r, _)) = parent {
         tags.push(Tag::parse(["e", &r.id.to_hex(), "", "root"]).unwrap());
         tags.push(Tag::parse(["e", &p.id.to_hex(), "", "reply"]).unwrap());
@@ -181,10 +195,20 @@ async fn plain_references_do_not_require_ancestor_retention() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
+    const AGENTS: &[[&str; 2]] = &[["audience", "agents"]];
     let (db, c, ch, alice, bob) = setup().await;
     let root = message(&db, c, ch, &bob, "root", None).await;
-    let a = message(&db, c, ch, &alice, "erase a", Some((&root, &root, 1))).await;
-    let b = message(&db, c, ch, &alice, "erase b", Some((&a, &root, 2))).await;
+    let a = tagged_message(
+        &db,
+        c,
+        ch,
+        &alice,
+        "erase a",
+        Some((&root, &root, 1)),
+        AGENTS,
+    )
+    .await;
+    let b = tagged_message(&db, c, ch, &alice, "erase b", Some((&a, &root, 2)), AGENTS).await;
     let survivor = message(&db, c, ch, &bob, "preserve", Some((&b, &root, 3))).await;
     let leaf = message(&db, c, ch, &alice, "unreferenced", Some((&root, &root, 1))).await;
     let before = row(&db, c, &survivor).await;
@@ -257,8 +281,26 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
 
     // Use the actual manual-deletion storage path for the same shape.
     let root2 = message(&db, c, ch, &bob, "manual root", None).await;
-    let a2 = message(&db, c, ch, &alice, "manual a", Some((&root2, &root2, 1))).await;
-    let b2 = message(&db, c, ch, &alice, "manual b", Some((&a2, &root2, 2))).await;
+    let a2 = tagged_message(
+        &db,
+        c,
+        ch,
+        &alice,
+        "manual a",
+        Some((&root2, &root2, 1)),
+        AGENTS,
+    )
+    .await;
+    let b2 = tagged_message(
+        &db,
+        c,
+        ch,
+        &alice,
+        "manual b",
+        Some((&a2, &root2, 2)),
+        AGENTS,
+    )
+    .await;
     let _survivor2 = message(&db, c, ch, &bob, "manual survivor", Some((&b2, &root2, 3))).await;
     let leaf2 = message(&db, c, ch, &alice, "manual leaf", Some((&root2, &root2, 1))).await;
     for (e, parent) in [(&a2, &root2), (&b2, &a2), (&leaf2, &root2)] {
@@ -280,6 +322,17 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
         (manual.reply_count, manual.descendant_count),
         (meta.reply_count, meta.descendant_count)
     );
+    // Both paths also drop the erased agent-audience replies from the agent count.
+    let mut summaries = Vec::new();
+    for thread in [&root, &root2] {
+        let summary = db
+            .get_thread_summary(c, thread.id.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        summaries.push((summary.descendant_count, summary.agent_descendant_count));
+    }
+    assert_eq!(summaries, [(1, 0), (1, 0)]);
 }
 
 #[tokio::test]
