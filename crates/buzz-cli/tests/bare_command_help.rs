@@ -1,12 +1,12 @@
-//! Runs the real `buzz` binary with no subcommand to check that it prints
-//! help as text rather than a JSON usage error.
+//! Runs the real `buzz` binary with no subcommand and stderr captured, as a
+//! script does: the documented JSON error envelope and exit 1 must hold.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::process::Command;
 
 #[test]
-fn bare_commands_print_help_as_text() {
+fn bare_commands_keep_the_json_error_when_stderr_is_captured() {
     for args in [&[][..], &["messages"][..]] {
         let output = Command::new(env!("CARGO_BIN_EXE_buzz"))
             .args(args)
@@ -18,9 +18,7 @@ fn bare_commands_print_help_as_text() {
             Some(1),
             "args {args:?}; stderr: {stderr}"
         );
-        assert!(
-            !stderr.starts_with('{') && stderr.contains("\nUsage: buzz"),
-            "args {args:?} should print help as text; stderr: {stderr}"
-        );
+        let error: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(error["error"], "user_error", "args {args:?}");
     }
 }
