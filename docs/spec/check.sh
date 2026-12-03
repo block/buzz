@@ -75,7 +75,9 @@ wanted() {
 #   verdict: "pass", "violated:<property>", or "error"
 tlc() {
   local name=$1 module=$2 config=$3 log="$out/$1.txt" verdict states
-  java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$workers" -deadlock \
+  # The default heap, 25% of RAM, is only about 4 GB on a 16 GB hosted runner.
+  java -XX:+UseParallelGC -XX:MaxRAMPercentage=75 -cp "$jar" \
+    tlc2.TLC -workers "$workers" -deadlock \
     -metadir "$out/$name.meta" -config "$config" "$module" >"$log" 2>&1 || true
   rm -rf "$out/$name.meta"
   if grep -q "Model checking completed. No error has been found." "$log"; then
@@ -92,6 +94,7 @@ tlc() {
     verdict=violated:temporal
   else
     verdict=error
+    tail -n 30 "$log" >&2 # name the cause (out of memory, disk, crash) in the job log
   fi
   states=$(sed -n 's/^\([0-9,]*\) states generated, \([0-9,]*\) distinct states found.*/\2/p' "$log" | tail -1)
   echo "$verdict ${states:-?}"
