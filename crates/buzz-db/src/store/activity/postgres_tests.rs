@@ -2025,29 +2025,17 @@ async fn activity_late_write_applies_no_deleted_edit() {
     assert_eq!(f.head_text().await.as_deref(), Some("kept"));
 }
 
-/// Reading or flagging one message on one device holds on every device: a
-/// mention read on its own stops being unread without reading the rest of
-/// its timeline, and marking a message unread brings it and everything after
-/// it back, never reading what came before it.
+/// Reading one message on one device holds on every device: a mention read
+/// on its own stops being unread without reading the rest of its timeline.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn activity_one_message_reads_and_unreads_on_its_own() {
+async fn activity_one_mention_reads_on_its_own() {
     let f = fixture().await;
     f.list().await;
     let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
     f.store(&shout, f.channel, None).await;
     let later = f.post(&f.other, "later", 30).await;
     assert!(f.conversation().await.unread);
-    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
-
-    let unread_from = |message: &Event| ReadIntent::MarkUnread {
-        target: f.target(None),
-        message_id: Some(message.id.to_hex()),
-    };
-    // Marking a later message unread only moves back: the earlier mention
-    // stays unread.
-    assert_eq!(f.intent(unread_from(&later)).await, IntentOutcome::Applied);
-    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
     assert_eq!(f.list().await.totals.expect("totals").mention, 1);
 
     f.quiet().await;
@@ -2086,6 +2074,48 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     );
     assert!(f.conversation().await.unread);
 
+    // Operands are checked.
+    let bad = ReadIntent::MarkRead {
+        target: f.target(None),
+        message_id: "not hex".into(),
+    };
+    assert_eq!(f.intent(bad).await, IntentOutcome::Invalid);
+    let bad = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: Some("ab".repeat(32)),
+    };
+    assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
+}
+
+/// Marking a message unread brings it and everything after it back on every
+/// device, never reading what came before it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unread_from_here_brings_back_a_message_and_what_follows() {
+    let f = fixture().await;
+    f.list().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let later = f.post(&f.other, "later", 30).await;
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+
+    let unread_from = |message: &Event| ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: Some(message.id.to_hex()),
+    };
+    // Marking a later message unread only moves back: the earlier mention
+    // stays unread.
+    assert_eq!(f.intent(unread_from(&later)).await, IntentOutcome::Applied);
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+
+    // The mention read on its own, then the whole channel read through.
+    let read_shout = ReadIntent::MarkRead {
+        target: f.target(None),
+        message_id: shout.id.to_hex(),
+    };
+    assert_eq!(f.intent(read_shout).await, IntentOutcome::Applied);
     assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
     assert!(!f.conversation().await.unread);
 
@@ -2107,10 +2137,22 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     f.post(&f.me, "mine", 40).await;
     assert_eq!(f.intent(unread_from(&later)).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
+}
 
+/// A mention in a thread is read with the thread as its target, whether or
+/// not the thread is still on the person's list.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_thread_mention_is_read_with_its_thread() {
+    let f = fixture().await;
+    f.list().await;
+    let mark_read = |root: Option<&Event>, message: &Event| ReadIntent::MarkRead {
+        target: f.target(root),
+        message_id: message.id.to_hex(),
+    };
+    let root = f.post(&f.me, "my root", 50).await;
     // A mention in a thread is read with the thread as its target; the
     // thread's own position does not move.
-    let root = f.post(&f.me, "my root", 50).await;
     let tagged = f.event(
         &f.other,
         9,
@@ -2191,7 +2233,20 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
     .await
     .expect("thread row");
     assert_eq!(stamped, 0, "the thread row is not stamped");
+}
 
+/// Mark unread from here unreads every mention its context can read on its
+/// own.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unread_from_here_unreads_the_mentions_its_context_reads() {
+    let f = fixture().await;
+    f.list().await;
+    let mark_read = |root: Option<&Event>, message: &Event| ReadIntent::MarkRead {
+        target: f.target(root),
+        message_id: message.id.to_hex(),
+    };
+    let root = f.post(&f.me, "my root", 50).await;
     // Mark unread from here unreads every mention its context can read on
     // its own: a broadcast reply on the channel, and a thread's own root.
     let unread = |root: Option<&Event>, message: &Event| ReadIntent::MarkUnread {
@@ -2236,18 +2291,6 @@ async fn activity_one_message_reads_and_unreads_on_its_own() {
         IntentOutcome::Applied
     );
     assert_eq!(f.mention_ids(true).await, [(asked.id.to_hex(), true)]);
-
-    // Operands are checked.
-    let bad = ReadIntent::MarkRead {
-        target: f.target(None),
-        message_id: "not hex".into(),
-    };
-    assert_eq!(f.intent(bad).await, IntentOutcome::Invalid);
-    let bad = ReadIntent::MarkUnread {
-        target: f.target(None),
-        message_id: Some("ab".repeat(32)),
-    };
-    assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
 }
 
 /// When only the shared rows fail, the writer's retry leaves the people's rows
