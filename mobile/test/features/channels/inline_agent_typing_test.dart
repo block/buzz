@@ -4,6 +4,7 @@ import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/features/channels/channel_typing_provider.dart';
 import 'package:buzz/features/channels/inline_agent_typing.dart';
 import 'package:buzz/features/channels/typing_motion_preview.dart';
+import 'package:buzz/features/channels/typing_dots.dart';
 import 'package:buzz/shared/identity_names/identity_names.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
@@ -326,9 +327,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 700));
       expect(find.byType(AvatarImage), findsNWidgets(count == 4 ? 4 : 3));
       expect(find.byType(AgentTypingBubble), findsOneWidget);
-      // Each repeating ticker schedules one transient callback for the next
-      // frame: this measures active work, not just visible dot widgets.
-      expect(tester.binding.transientCallbackCount, 1);
+      // One set of dots steps from the shared clock; nothing animates at
+      // display rate.
+      expect(find.byType(TypingDots), findsOneWidget);
+      expect(debugTypingDotsClockRunning, isTrue);
+      expect(tester.binding.transientCallbackCount, 0);
       for (final entry in entries.take(3)) {
         expect(
           find.byKey(ValueKey('inline-agent-typing-${entry.pubkey}')),
@@ -349,7 +352,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 700));
     expect(find.byType(AvatarImage), findsOneWidget);
     expect(find.textContaining('and '), findsNothing);
-    expect(tester.binding.transientCallbackCount, 1);
+    expect(find.byType(TypingDots), findsOneWidget);
+    expect(debugTypingDotsClockRunning, isTrue);
     await tester.pumpWidget(surface(entries: entries, reduced: true));
     await tester.pumpAndSettle();
     expect(find.byType(AgentTypingBubble), findsOneWidget);
