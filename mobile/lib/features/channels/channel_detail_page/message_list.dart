@@ -617,12 +617,11 @@ class _MessageList extends HookConsumerWidget {
     // A sheet over the page, such as the message actions, leaves its rows
     // shown, so a mark unread made from it holds.
     final pageShown =
-        readStateReady &&
-        appInUse &&
-        TickerMode.valuesOf(context).enabled &&
-        ConversationPaneScope.isActiveOf(context);
+        readStateReady && appInUse && TickerMode.valuesOf(context).enabled;
     final readingActive =
-        pageShown && (ModalRoute.of(context)?.isCurrent ?? true);
+        pageShown &&
+        (ModalRoute.of(context)?.isCurrent ?? true) &&
+        ConversationPaneScope.isActiveOf(context);
     final clearCovered = useClearsCoveredUnread(ref, active: pageShown);
     void readVisibleRows() {
       final readState = ref.read(readStateProvider);

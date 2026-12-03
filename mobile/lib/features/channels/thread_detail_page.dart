@@ -753,8 +753,6 @@ class ThreadDetailPage extends HookConsumerWidget {
         headHeight.value,
       ],
     );
-    // Reading waits for the thread to hold still with this page in front. A
-    // sheet over it still shows its rows, so a mark unread from it holds.
     final appInUse = isAppInUse(useAppLifecycleState());
     final readStateReady = ref.watch(
       readStateProvider.select((state) => state.isReady),
@@ -764,8 +762,7 @@ class ThreadDetailPage extends HookConsumerWidget {
         !accessDenied &&
         readStateReady &&
         appInUse &&
-        TickerMode.valuesOf(context).enabled &&
-        ConversationPaneScope.isActiveOf(context);
+        TickerMode.valuesOf(context).enabled;
     final clearCovered = useClearsCoveredUnread(ref, active: pageShown);
     void readVisibleReplies() {
       final readState = ref.read(readStateProvider);
@@ -842,7 +839,10 @@ class ThreadDetailPage extends HookConsumerWidget {
 
     useReadingDwell(
       positions: itemPositionsListener.itemPositions,
-      active: pageShown && (ModalRoute.of(context)?.isCurrent ?? true),
+      active:
+          pageShown &&
+          (ModalRoute.of(context)?.isCurrent ?? true) &&
+          ConversationPaneScope.isActiveOf(context),
       onDwell: readVisibleReplies,
       keys: [
         threadHead.id,

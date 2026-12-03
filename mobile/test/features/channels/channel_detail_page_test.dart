@@ -4052,93 +4052,74 @@ void main() {
       expect(readState.state.isForcedUnread('msg:shown'), isFalse);
     });
 
-    testWidgets('Mark unread from the message sheet holds after it closes', (
-      tester,
-    ) async {
-      final readState = _SynchronousReadStateNotifier(
-        const ReadStateState(
-          isReady: true,
-          pubkey: 'self',
-          contexts: {_channelId: 1200},
-          version: 0,
-        ),
-      );
-      await tester.pumpWidget(
-        _buildTestable(
-          messages: [
-            _textMsg(
-              id: 'shown',
-              pubkey: 'alice',
-              content: 'Here',
-              createdAt: 1200,
+    testWidgets(
+      'Mark unread from the message sheet holds after it closes',
+      (tester) async {
+        final readState = _SynchronousReadStateNotifier(
+          const ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: 1200},
+            version: 0,
+          ),
+        );
+        final pane = ConversationPaneController();
+        addTearDown(pane.dispose);
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _textMsg(
+                id: threadIdRoot,
+                pubkey: 'alice',
+                content: 'Root',
+                createdAt: 1000,
+              ),
+              _textMsg(
+                id: threadIdR1,
+                pubkey: 'bob',
+                content: 'Answer',
+                createdAt: 1100,
+                extraTags: const [
+                  ['e', threadIdRoot, '', 'reply'],
+                ],
+              ),
+            ],
+            readStateNotifier: readState,
+            // On iOS the sheet opens on the root navigator, over the pane.
+            home: AdaptiveConversationPane(
+              controller: pane,
+              list: const SizedBox(),
             ),
-          ],
-          readStateNotifier: readState,
-        ),
-      );
-      await tester.pumpAndSettle();
+          ),
+        );
+        pane.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
 
-      await tester.longPress(findRichText('Here'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Mark unread'));
-      await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 300));
+        Future<void> markUnread(Finder page, String text) async {
+          await tester.longPress(
+            find.descendant(of: page, matching: findRichText(text)),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Mark unread'));
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
 
-      expect(readState.state.isForcedUnread('msg:shown'), isTrue);
-    });
+        await markUnread(find.byType(ChannelDetailPage), 'Root');
+        expect(readState.state.isForcedUnread('msg:$threadIdRoot'), isTrue);
 
-    testWidgets('Mark unread on a reply holds after the sheet closes', (
-      tester,
-    ) async {
-      final readState = _SynchronousReadStateNotifier(
-        const ReadStateState(
-          isReady: true,
-          pubkey: 'self',
-          contexts: {_channelId: 1200},
-          version: 0,
-        ),
-      );
-      await tester.pumpWidget(
-        _buildTestable(
-          messages: [
-            _textMsg(
-              id: threadIdRoot,
-              pubkey: 'alice',
-              content: 'Root',
-              createdAt: 1000,
-            ),
-            _textMsg(
-              id: threadIdR1,
-              pubkey: 'bob',
-              content: 'Answer',
-              createdAt: 1100,
-              extraTags: const [
-                ['e', threadIdRoot, '', 'reply'],
-              ],
-            ),
-          ],
-          readStateNotifier: readState,
-        ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.longPress(
-        find.descendant(
-          of: find.byType(ThreadDetailPage),
-          matching: findRichText('Answer'),
-        ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Mark unread'));
-      await tester.pumpAndSettle();
-      await tester.pump(const Duration(milliseconds: 300));
-
-      expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
-    });
+        await tester.tap(
+          find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
+        );
+        await tester.pumpAndSettle();
+        await markUnread(find.byType(ThreadDetailPage), 'Answer');
+        expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
 
     testWidgets('displaying a message ends its Inbox mark unread', (
       tester,
