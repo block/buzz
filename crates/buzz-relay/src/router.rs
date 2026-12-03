@@ -534,6 +534,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/operator/communities/invites",
             post(api::operator::mint_community_invite),
         )
+        .route(
+            "/operator/communities/members",
+            get(api::operator::list_community_members).post(api::operator::write_community_member),
+        )
         // Relay invites: mint/list (owner/admin), revoke (admin or creator) + claim (membership-gate exempt)
         .route(
             "/api/invites",
