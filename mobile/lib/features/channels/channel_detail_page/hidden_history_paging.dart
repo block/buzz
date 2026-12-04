@@ -103,57 +103,6 @@ bool _historyFits(
     (!notifier.isDetachedTarget(rows.first.first.message.id) ||
         positions.any((position) => position.index == 0));
 
-/// The oldest row when it is a detached deep-link target on screen, which an
-/// older page would push out of view.
-({String id, int index})? _heldTarget(
-  Iterable<ItemPosition> positions,
-  List<List<MainTimelineEntry>> rows,
-  ChannelMessagesNotifier notifier,
-) {
-  if (rows.isEmpty) return null;
-  final id = rows.first.first.message.id;
-  final index = rows.length - 1;
-  return notifier.isDetachedTarget(id) &&
-          positions.any((position) => position.index == index)
-      ? (id: id, index: index)
-      : null;
-}
-
-/// Holds a detached target that a page is loading below, and puts it back
-/// where the reader has it once the page lands: the list keeps its numeric
-/// position, which now holds a newer row.
-ObjectRef<({String id, int index})?> _useHeldTarget(
-  BuildContext context,
-  int? Function(String? id) indexOf,
-  ItemPositionsListener itemPositionsListener,
-  ItemScrollController itemScrollController,
-) {
-  final heldTarget = useRef<({String id, int index})?>(null);
-  final heldIndex = indexOf(heldTarget.value?.id);
-  useEffect(() {
-    final held = heldTarget.value;
-    // The loading row alone rebuilds without moving the target.
-    if (held == null || heldIndex == null || heldIndex == held.index) {
-      return null;
-    }
-    // A live post moves it too; keep holding until the page lands.
-    heldTarget.value = (id: held.id, index: heldIndex);
-    // Positions still describe the last layout, so this is where the reader
-    // has the target now, after any drag while the page loaded.
-    final edge = itemPositionsListener.itemPositions.value
-        .where((position) => position.index == held.index)
-        .firstOrNull
-        ?.itemLeadingEdge;
-    if (edge == null) return null;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!context.mounted || !itemScrollController.isAttached) return;
-      itemScrollController.jumpTo(index: heldIndex, alignment: edge);
-    });
-    return null;
-  }, [heldIndex]);
-  return heldTarget;
-}
-
 /// History that fits the viewport can't be scrolled (Android clamping), so
 /// while the loaded rows [fits] the viewport and the user hasn't [scrolled],
 /// older pages are fetched automatically ([fills]). Every automatic fetch

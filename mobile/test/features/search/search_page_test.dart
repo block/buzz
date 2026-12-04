@@ -1198,18 +1198,6 @@ void main() {
           memberCount: 1,
           isMember: member,
         );
-        final event = NostrEvent(
-          id: 'hit-1',
-          pubkey: 'alice',
-          createdAt: 1,
-          kind: kind,
-          tags: [
-            ['h', 'ops'],
-            ...tags,
-          ],
-          content: 'Deploy is done',
-          sig: 'sig',
-        );
         SharedPreferences.setMockInitialValues({});
         final prefs = await SharedPreferences.getInstance();
         await tester.pumpWidget(
@@ -1230,7 +1218,6 @@ void main() {
                         createdAt: 1,
                         score: 1,
                         tags: tags,
-                        event: event,
                       ),
                     ],
                   ),
@@ -1266,8 +1253,6 @@ void main() {
         );
         expect(page.channel.id, 'ops');
         expect(page.initialMessageId, messageId);
-        // The hit's event goes along as a hint the channel may skip a read on.
-        expect(page.initialMessage, messageId == null ? null : same(event));
         expect(page.initialThreadRootId, threadRootId);
         // On a phone the thread replaces the channel, except for a
         // non-member, whose channel keeps Join beneath the thread.

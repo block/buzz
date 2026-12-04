@@ -169,11 +169,10 @@ part 'channel_detail_page/dm_identity.dart';
 /// Fetch deep-link targets that may be outside the loaded channel window.
 Future<void> _loadDeepLinkEvents(
   ChannelMessagesNotifier notifier,
-  Set<String> eventIds, {
-  required List<NostrEvent> hints,
-}) async {
+  Set<String> eventIds,
+) async {
   try {
-    await notifier.loadEventsById(eventIds, hints: hints);
+    await notifier.loadEventsById(eventIds);
   } catch (error) {
     debugPrint('deep-link: failed to load target messages: $error');
   }
@@ -210,7 +209,6 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
   final bool placementKnown;
   final String? initialAssistant;
   final String? initialMessageId;
-  final NostrEvent? initialMessage;
   final String? initialThreadRootId;
 
   /// How the automatically opened initial thread affects the route stack.
@@ -224,7 +222,6 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     required this.placementKnown,
     this.initialAssistant,
     this.initialMessageId,
-    this.initialMessage,
     this.initialThreadRootId,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
@@ -606,9 +603,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         };
         if (eventIds.isEmpty) return null;
         final notifier = ref.read(messagesProvider.notifier);
-        unawaited(
-          _loadDeepLinkEvents(notifier, eventIds, hints: [?initialMessage]),
-        );
+        unawaited(_loadDeepLinkEvents(notifier, eventIds));
         return () => notifier.releaseDeepLinkEvents(eventIds);
       },
       [

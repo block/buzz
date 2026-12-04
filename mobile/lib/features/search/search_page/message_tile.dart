@@ -236,7 +236,6 @@ class _MessageTile extends ConsumerWidget {
           context,
           channel,
           messageId: hit.eventId,
-          message: hit.event,
           threadRootId: broadcast
               ? null
               : parseThreadReference(hit.tags).parentId,

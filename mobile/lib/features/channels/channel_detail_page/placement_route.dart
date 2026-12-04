@@ -12,10 +12,6 @@ class ChannelDetailPage extends ConsumerWidget {
   final ChannelRoutePlacement placement;
   final String? initialAssistant;
   final String? initialMessageId;
-
-  /// A copy of the [initialMessageId] event, which may be stale: it spares
-  /// a read when the newest window has the target, and is never shown.
-  final NostrEvent? initialMessage;
   final String? initialThreadRootId;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
 
@@ -26,7 +22,6 @@ class ChannelDetailPage extends ConsumerWidget {
     this.placement = ChannelRoutePlacement.lookup,
     this.initialAssistant,
     this.initialMessageId,
-    this.initialMessage,
     this.initialThreadRootId,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
@@ -67,7 +62,6 @@ class ChannelDetailPage extends ConsumerWidget {
             placement != ChannelRoutePlacement.unresolved,
         initialAssistant: initialAssistant,
         initialMessageId: initialMessageId,
-        initialMessage: initialMessage,
         initialThreadRootId: initialThreadRootId,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
       ),

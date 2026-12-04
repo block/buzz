@@ -1601,62 +1601,16 @@ void main() {
     },
   );
 
-  for (final inWindow in [true, false]) {
-    test('a caller\'s copy of a deep-link target is only a hint '
-        '(in window: $inWindow)', () async {
-      final relaySession = _RecordingRelaySessionNotifier();
-      final container = _buildContainer(relaySession);
-      addTearDown(container.dispose);
-      final provider = channelMessagesProvider(_channelId);
-      container.listen(provider, (_, _) {});
-      await relaySession.subscribed;
-      final notifier = container.read(provider.notifier);
-
-      // Search's copy may be of a message deleted since it searched.
-      final load = notifier.loadEventsById(
-        const ['hit'],
-        hints: [_event(id: 'hit', createdAt: 10)],
-      );
-      await _pumpEventQueue();
-      relaySession.completeHistory([
-        if (inWindow) _event(id: 'hit', createdAt: 10),
-        _event(id: 'newer', createdAt: 20),
-      ]);
-      await _pumpEventQueue();
-      final idReads = relaySession.historyFilters.where((f) => f.ids != null);
-      // The newest window spares the read; otherwise the relay decides, and
-      // its ID read leaves a deleted message out.
-      expect(
-        idReads.map((f) => f.ids),
-        inWindow
-            ? isEmpty
-            : [
-                ['hit'],
-              ],
-      );
-      if (!inWindow) relaySession.completeTargetHistory(const []);
-      await load;
-      await _pumpEventQueue();
-      expect(container.read(provider).value?.map((event) => event.id), [
-        if (inWindow) 'hit',
-        'newer',
-      ]);
-    });
-  }
-
-  test('a failed first load keeps its error past a hinted lookup', () async {
+  test('a failed first load keeps its error past a target lookup', () async {
     final relaySession = _RecordingRelaySessionNotifier();
     final container = _buildContainer(relaySession);
     addTearDown(container.dispose);
     final provider = channelMessagesProvider(_channelId);
     container.listen(provider, (_, _) {});
     await relaySession.subscribed;
-    final load = container
-        .read(provider.notifier)
-        .loadEventsById(
-          const ['hit'],
-          hints: [_event(id: 'hit', createdAt: 10)],
-        );
+    final load = container.read(provider.notifier).loadEventsById(const [
+      'hit',
+    ]);
     await _pumpEventQueue();
     relaySession.failHistory(Exception('history failed'));
     await _pumpEventQueue();
@@ -1667,222 +1621,6 @@ void main() {
     // A target-only list would replace "Failed to load messages" and Retry.
     expect(container.read(provider).hasError, isTrue);
   });
-
-  for (final stale in ['disconnected', 'detached']) {
-    test('a hinted lookup waits for a due window refresh ($stale)', () async {
-      final relaySession = _RecordingRelaySessionNotifier(
-        historyResults: [
-          [_event(id: 'old', createdAt: 5)],
-          [_event(id: 'old', createdAt: 5), _event(id: 'hit', createdAt: 10)],
-        ],
-      );
-      final container = _buildContainer(relaySession);
-      addTearDown(container.dispose);
-      final provider = channelMessagesProvider(_channelId);
-      var subscription = container.listen(provider, (_, _) {});
-      await relaySession.subscribed;
-      await _pumpEventQueue();
-      if (stale == 'disconnected') {
-        relaySession.setConnected(false);
-      } else {
-        subscription.close();
-        await Future<void>.delayed(const Duration(seconds: 31));
-        subscription = container.listen(provider, (_, _) {});
-      }
-      final load = container
-          .read(provider.notifier)
-          .loadEventsById(
-            const ['hit'],
-            hints: [_event(id: 'hit', createdAt: 10)],
-          );
-      if (stale == 'disconnected') relaySession.setConnected(true);
-      await load;
-      await _pumpEventQueue();
-
-      // The refresh returns the hit, so reading it by ID too would be waste.
-      expect(relaySession.historyFilters.where((f) => f.ids != null), isEmpty);
-      expect(container.read(provider).value?.map((event) => event.id), [
-        'old',
-        'hit',
-      ]);
-    });
-  }
-
-  test(
-    'abandoned offline opens of a hit leave one read for the last',
-    () async {
-      final relaySession = _RecordingRelaySessionNotifier(
-        historyResults: [
-          [_event(id: 'newer', createdAt: 20)],
-          [_event(id: 'newer', createdAt: 20)],
-        ],
-      );
-      final container = _buildContainer(relaySession);
-      addTearDown(container.dispose);
-      final provider = channelMessagesProvider(_channelId);
-      var publishes = 0;
-      container.listen(provider, (_, _) => publishes++);
-      await relaySession.subscribed;
-      await _pumpEventQueue();
-      relaySession.setConnected(false);
-      await _pumpEventQueue();
-      final notifier = container.read(provider.notifier);
-      final hint = _event(id: 'hit', createdAt: 10);
-      final loads = <Future<void>>[];
-      var settled = 0;
-      publishes = 0;
-      for (var open = 0; open < 5; open++) {
-        if (open > 0) notifier.releaseDeepLinkEvents(const ['hit']);
-        final load = notifier.loadEventsById(const ['hit'], hints: [hint]);
-        loads.add(load.whenComplete(() => settled++));
-        await _pumpEventQueue();
-      }
-      // Every open waits on the one parked read, publishing nothing yet.
-      expect((settled, publishes), (0, 0));
-      relaySession.setConnected(true);
-      await _pumpEventQueue();
-      final reads = relaySession.historyFilters.where((f) => f.ids != null);
-      expect(reads.map((f) => f.ids), [
-        ['hit'],
-      ]);
-      relaySession.completeTargetHistory([hint]);
-      await Future.wait(loads);
-      await _pumpEventQueue();
-      // The reconnect's window, then the hit.
-      expect(publishes, 2);
-      expect(container.read(provider).value?.map((event) => event.id), [
-        'hit',
-        'newer',
-      ]);
-    },
-  );
-
-  test('a target dropped from a running read is read afresh', () async {
-    final relaySession = _RecordingRelaySessionNotifier(
-      historyResults: [
-        [_event(id: 'newer', createdAt: 20)],
-        [_event(id: 'newer', createdAt: 20)],
-      ],
-    );
-    final container = _buildContainer(relaySession);
-    addTearDown(container.dispose);
-    final provider = channelMessagesProvider(_channelId);
-    container.listen(provider, (_, _) {});
-    await relaySession.subscribed;
-    await _pumpEventQueue();
-    relaySession.setConnected(false);
-    await _pumpEventQueue();
-    final notifier = container.read(provider.notifier);
-    final hint = _event(id: 'hit', createdAt: 10);
-    final first = notifier.loadEventsById(const ['hit', 'root'], hints: [hint]);
-    final rootOnly = notifier.loadEventsById(const ['root']);
-    await _pumpEventQueue();
-    // The hit's page closes; the parked read keeps only the held root.
-    notifier.releaseDeepLinkEvents(const ['hit', 'root']);
-    relaySession.setConnected(true);
-    await _pumpEventQueue();
-    final reopened = notifier.loadEventsById(const ['hit'], hints: [hint]);
-    await _pumpEventQueue();
-    relaySession.completeTargetHistory([_event(id: 'root', createdAt: 5)]);
-    await _pumpEventQueue();
-    relaySession.completeTargetHistory([hint]);
-    await Future.wait([first, rootOnly, reopened]);
-    final reads = relaySession.historyFilters.where((f) => f.ids != null);
-    expect(reads.map((f) => f.ids), [
-      ['root'],
-      ['hit'],
-    ]);
-    expect(container.read(provider).value?.map((event) => event.id), [
-      'root',
-      'hit',
-      'newer',
-    ]);
-  });
-
-  test('target reads are per ID and cleared on failure', () async {
-    final relaySession = _RecordingRelaySessionNotifier(
-      historyResults: [
-        [_event(id: 'newer', createdAt: 20)],
-      ],
-    );
-    final container = _buildContainer(relaySession);
-    addTearDown(container.dispose);
-    final provider = channelMessagesProvider(_channelId);
-    container.listen(provider, (_, _) {});
-    await relaySession.subscribed;
-    await _pumpEventQueue();
-    final notifier = container.read(provider.notifier);
-    final failed = notifier.loadEventsById(const ['hit']);
-    await _pumpEventQueue();
-    relaySession.failTargetHistory(Exception('connection reset'));
-    await expectLater(failed, throwsException);
-    notifier.releaseDeepLinkEvents(const ['hit']);
-    final retried = notifier.loadEventsById(const ['hit']);
-    await _pumpEventQueue();
-    // A thread open joins the hit's read and reads only its root.
-    final thread = notifier.loadEventsById(const ['hit', 'root']);
-    await _pumpEventQueue();
-    final reads = relaySession.historyFilters.where((f) => f.ids != null);
-    expect(reads.map((f) => f.ids), [
-      ['hit'],
-      ['hit'],
-      ['root'],
-    ]);
-    relaySession.completeTargetHistory([_event(id: 'hit', createdAt: 10)]);
-    relaySession.completeTargetHistory([_event(id: 'root', createdAt: 5)]);
-    await Future.wait([retried, thread]);
-    expect(container.read(provider).value?.map((event) => event.id), [
-      'root',
-      'hit',
-      'newer',
-    ]);
-  });
-
-  // Wide-pane re-taps remount: the new page loads before the old releases.
-  // Back and re-tap releases first. Either way one read places the hit.
-  for (final remount in [true, false]) {
-    test(
-      'repeated opens of a hit share one read (remount: $remount)',
-      () async {
-        final relaySession = _RecordingRelaySessionNotifier(
-          historyResults: [
-            [_event(id: 'newer', createdAt: 20)],
-          ],
-        );
-        final container = _buildContainer(relaySession);
-        addTearDown(container.dispose);
-        final provider = channelMessagesProvider(_channelId);
-        var publishes = 0;
-        container.listen(provider, (_, _) => publishes++);
-        await relaySession.subscribed;
-        await _pumpEventQueue();
-        final notifier = container.read(provider.notifier);
-        final hint = _event(id: 'hit', createdAt: 10);
-        publishes = 0;
-        final loads = [
-          notifier.loadEventsById(const ['hit'], hints: [hint]),
-        ];
-        for (var tap = 1; tap < 4; tap++) {
-          if (!remount) notifier.releaseDeepLinkEvents(const ['hit']);
-          loads.add(notifier.loadEventsById(const ['hit'], hints: [hint]));
-          if (remount) notifier.releaseDeepLinkEvents(const ['hit']);
-          await _pumpEventQueue();
-        }
-        relaySession.completeTargetHistory([hint]);
-        await Future.wait(loads);
-        await _pumpEventQueue();
-        final reads = relaySession.historyFilters.where((f) => f.ids != null);
-        expect(reads.map((f) => f.ids), [
-          ['hit'],
-        ]);
-        expect(publishes, 1);
-        expect(container.read(provider).value?.map((event) => event.id), [
-          'hit',
-          'newer',
-        ]);
-      },
-    );
-  }
 
   List<NostrEvent> olderWindow() => [
     _event(id: _paddedId('a100'), createdAt: 100),
@@ -7584,10 +7322,6 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
 
   void completeTargetHistory(List<NostrEvent> events) {
     _targetHistories.removeFirst().complete(events);
-  }
-
-  void failTargetHistory(Object error) {
-    _targetHistories.removeFirst().completeError(error);
   }
 
   void completeHistory(List<NostrEvent> events) {

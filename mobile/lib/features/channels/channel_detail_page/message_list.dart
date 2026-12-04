@@ -79,7 +79,6 @@ class _MessageList extends HookConsumerWidget {
     final navigatingOldest = useRef(false);
     final olderFetchPaused = useRef(false);
     final viewportFillPages = useRef(0);
-    final checkOlderPages = useRef<VoidCallback?>(null);
     final boundaryFetchInFlight = useRef(false);
     final showLoadEarlier = useState(false);
     final oldestNavigationGeneration = useRef(0);
@@ -266,13 +265,6 @@ class _MessageList extends HookConsumerWidget {
           : displayEntries.length - 1 - chronologicalIndex;
     }
 
-    final heldTarget = _useHeldTarget(
-      context,
-      reversedIndexOf,
-      itemPositionsListener,
-      itemScrollController,
-    );
-
     double latestAlignment() {
       final viewportHeight = timelineViewportHeight.value;
       return viewportHeight > 0
@@ -349,7 +341,9 @@ class _MessageList extends HookConsumerWidget {
       final activeHeaderPosition = positions
           .where((position) => position.index == activeDayStartIndex)
           .firstOrNull;
-      final oldestVisibleIndex = positions.map((p) => p.index).reduce(max);
+      final oldestVisibleIndex = positions
+          .map((position) => position.index)
+          .reduce((a, b) => a > b ? a : b);
       final activeHeaderHasCrossed = activeHeaderPosition != null
           ? physicalTop(activeHeaderPosition) <= stickyTop
           : activeDayStartIndex > oldestVisibleIndex;
@@ -420,10 +414,9 @@ class _MessageList extends HookConsumerWidget {
     }
 
     // Ends a pending first jump too, so a late target can't pull away.
-    void releaseInitialMessage({bool navigating = true}) {
+    void releaseInitialMessage() {
       didJumpToInitialMessage.value = true;
       initialMessageAnchor.value = null;
-      if (navigating) heldTarget.value = null;
     }
 
     void scrollToLatest({String? targetMessageId}) {
@@ -473,7 +466,10 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // Item 0's leading edge meets the composer; a row pulled off it stays.
+      // In this reversed list, item 0's leading edge is the visible bottom
+      // boundary above the composer. Being merely visible is not enough: a
+      // user who has pulled a tall newest row away from that boundary must not
+      // snap back on live updates.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
         (position) =>
@@ -535,7 +531,9 @@ class _MessageList extends HookConsumerWidget {
             latestIsAtBoundary()) {
           return;
         }
-        // A layout fix: instant, so settling doesn't restart a smooth scroll.
+        // A dock or keyboard resize is a layout correction, not a navigation
+        // action. Keeping it instant avoids restarting a smooth scroll for
+        // every position report while the viewport settles.
         itemScrollController.jumpTo(index: 0);
       });
     }
@@ -564,7 +562,9 @@ class _MessageList extends HookConsumerWidget {
             isAtLatest.value = false;
           }
           if (!relayHistoryReady) return;
-          final oldestVisible = positions.map((p) => p.index).reduce(max);
+          final oldestVisible = positions
+              .map((position) => position.index)
+              .reduce((a, b) => a > b ? a : b);
           final (:fills, :offerLoadEarlier) = _viewportFill(
             fits: _historyFits(positions, displayEntries, notifier),
             scrolled: hasUserScrolled.value,
@@ -586,7 +586,6 @@ class _MessageList extends HookConsumerWidget {
           }
           if (notifier.reachedOldest) return;
           viewportFillPages.value++;
-          heldTarget.value = _heldTarget(positions, displayEntries, notifier);
           _fetchOlderPage(
             context,
             notifier,
@@ -594,13 +593,11 @@ class _MessageList extends HookConsumerWidget {
             olderFetchPaused,
             // Re-check: a page of hidden notices adds no entry to re-run this.
             onDone: () => WidgetsBinding.instance.addPostFrameCallback((_) {
-              heldTarget.value = null;
               if (!disposed && context.mounted) onPositionsChanged();
             }),
           );
         }
 
-        checkOlderPages.value = onPositionsChanged;
         itemPositionsListener.itemPositions.addListener(onPositionsChanged);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!disposed && context.mounted) onPositionsChanged();
@@ -721,7 +718,9 @@ class _MessageList extends HookConsumerWidget {
       return null;
     }, [channelId]);
 
-    // Composer and keyboard resizes: keep the tail unless the user left it.
+    // Composer size changes and keyboard metrics changes arrive in separate
+    // layout passes. Preserve the latest-message anchor for both, but only
+    // while the user has not deliberately left the tail.
     useEffect(() {
       realignLatestAfterLayoutChange();
       return null;
@@ -936,14 +935,12 @@ class _MessageList extends HookConsumerWidget {
             if (notification is UserScrollNotification &&
                 notification.direction != ScrollDirection.idle) {
               navigatingOldest.value = false;
-              releaseInitialMessage(navigating: false);
+              releaseInitialMessage();
               oldestNavigationGeneration.value++;
               olderFetchPaused.value = false;
               viewportFillPages.value = 0;
               hasUserScrolled.value = true;
               followsLatest.value = false;
-              // A drag at a clamped edge moves no positions, so check here.
-              checkOlderPages.value?.call();
               if (showUnreadNavigation) {
                 detachedWhileUnreadShown.value = true;
               }
@@ -1009,7 +1006,9 @@ class _MessageList extends HookConsumerWidget {
                 final entry = entryGroup.first;
                 final message = entry.message;
 
-                // Day boundary, against the previous group's dating change.
+                // Day boundary check — applies to all messages including system.
+                // Compare with the change that dates the previous group (see
+                // the day index above).
                 final prevEntry = chronIdx > 0
                     ? displayEntries[chronIdx - 1].first
                     : null;

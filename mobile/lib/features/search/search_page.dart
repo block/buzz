@@ -41,7 +41,6 @@ import '../forum/forum_thread_page.dart';
 import '../profile/profile_provider.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
-import '../../shared/relay/relay.dart';
 import '../../shared/relay/thread_reference.dart';
 import 'recent_searches_provider.dart';
 import 'search_provider.dart';
@@ -795,7 +794,6 @@ Future<void> _openSearchChannel(
   BuildContext context,
   Channel channel, {
   String? messageId,
-  NostrEvent? message,
   String? threadRootId,
 }) async {
   try {
@@ -812,7 +810,6 @@ Future<void> _openSearchChannel(
       (_) => ChannelDetailPage(
         channel: channel,
         initialMessageId: messageId,
-        initialMessage: message,
         initialThreadRootId: threadRootId,
         initialThreadRouteBehavior: threadRouteBehavior,
       ),

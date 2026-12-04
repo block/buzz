@@ -21,9 +21,6 @@ class SearchHit {
   final double score;
   final List<List<String>> tags;
 
-  /// The signed event the relay returned, when this hit came from one.
-  final NostrEvent? event;
-
   const SearchHit({
     required this.eventId,
     required this.content,
@@ -34,7 +31,6 @@ class SearchHit {
     required this.createdAt,
     required this.score,
     this.tags = const [],
-    this.event,
   });
 
   factory SearchHit.fromJson(Map<String, dynamic> json) => SearchHit(
@@ -368,7 +364,6 @@ class SearchNotifier extends Notifier<SearchState> {
               createdAt: e.createdAt,
               score: 0.0,
               tags: e.tags,
-              event: e,
             ),
           )
           .toList();
