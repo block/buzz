@@ -62,6 +62,10 @@ pub mod membership_snapshot;
 pub mod moderation;
 /// Deployment-global operator-listener mention registrations and delivery queues.
 pub mod operator_listener;
+/// The generic transactional outbox.
+pub mod outbox;
+#[cfg(test)]
+mod outbox_postgres_tests;
 /// Monthly table partition management.
 pub mod partition;
 /// Private signer-owned accessory read progress.
