@@ -3,6 +3,82 @@ use super::*;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn direct_link_and_invite_claim_keep_the_first_personal_owner() {
+    let pool = postgres_tests::setup_pool().await;
+    let community = postgres_tests::make_test_community(&pool).await;
+    let agent = postgres_tests::test_pubkey();
+    let direct_owner = postgres_tests::test_pubkey();
+    let invite_owner = postgres_tests::test_pubkey();
+    let agent_bytes = hex::decode(&agent).unwrap();
+    let direct_owner_bytes = hex::decode(&direct_owner).unwrap();
+    crate::user::ensure_user(&pool, community, &agent_bytes)
+        .await
+        .unwrap();
+    crate::user::ensure_user(&pool, community, &direct_owner_bytes)
+        .await
+        .unwrap();
+
+    let invite = crate::test_support::mint_issued_invite(
+        &pool,
+        community,
+        &postgres_tests::test_pubkey(),
+        InviteExpiry::After(3600),
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let hash = hash_v2_code(&invite.code);
+    let relay_keys = nostr::Keys::generate();
+    let (direct, claim) = tokio::join!(
+        crate::user::set_agent_owner(&pool, community, &agent_bytes, &direct_owner_bytes),
+        claim_relay_invite_with_owner(
+            &pool,
+            community,
+            &hash,
+            &agent,
+            None,
+            Some(&invite_owner),
+            &relay_keys,
+        ),
+    );
+
+    let (winner, loser, uses) = if direct.expect("direct owner write") {
+        assert!(matches!(claim, Err(crate::DbError::InviteOwnerMismatch)));
+        (&direct_owner, &invite_owner, 0)
+    } else {
+        let claim = claim.expect("invite claim");
+        assert!(matches!(claim.outcome.outcome, ClaimOutcome::Joined { .. }));
+        assert!(claim.outcome.owner_link_created);
+        (&invite_owner, &direct_owner, 1)
+    };
+
+    let conflicting_claim = claim_relay_invite_with_owner(
+        &pool,
+        community,
+        &hash,
+        &agent,
+        None,
+        Some(loser),
+        &relay_keys,
+    )
+    .await;
+    assert!(matches!(
+        conflicting_claim,
+        Err(crate::DbError::InviteOwnerMismatch)
+    ));
+    assert_eq!(
+        postgres_tests::use_count(&pool, community, invite.invite_id).await,
+        uses
+    );
+    let (_, recorded) = crate::user::get_agent_channel_policy(&pool, community, &agent_bytes)
+        .await
+        .unwrap()
+        .expect("agent user");
+    assert_eq!(recorded, Some(hex::decode(winner).unwrap()));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn failed_policy_evidence_rolls_back_verified_owner_and_membership() {
     let pool = postgres_tests::setup_pool().await;
     let community = postgres_tests::make_test_community(&pool).await;
