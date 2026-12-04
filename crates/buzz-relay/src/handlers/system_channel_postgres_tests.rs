@@ -2070,3 +2070,76 @@ async fn a_strong_query_drops_a_stale_cached_membership() {
         "later default reads use the fresh entry"
     );
 }
+
+/// A strong read's member refresh reuses a member half its own request just
+/// read (a cache miss) and re-reads one taken from the cache. A membership
+/// written between the lookup and the refresh tells them apart: only a second
+/// read sees it. So a cold reconnect does one member read, not two.
+/// Mutation: set `member_read` to false in `get_channel_access_cached`, or
+/// never skip in `refresh_member_channels` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let reader = Keys::generate();
+    let community = f.tenant.community();
+    let pubkey = reader.public_key().to_bytes().to_vec();
+    let named =
+        |access: &crate::state::ChannelAccess| access.named_only().cloned().collect::<Vec<_>>();
+    let channel = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["t", "agent-config"]],
+    )
+    .await;
+
+    // Cold: the lookup reads the member half, so the refresh does not.
+    let mut cold = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("cold lookup");
+    // Straight to the database: no invalidation reaches the cache.
+    f.state
+        .db
+        .add_member(
+            Scope::Channel(community, channel),
+            &pubkey,
+            buzz_core::channel::MemberRole::Member,
+            None,
+        )
+        .await
+        .expect("add member");
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut cold)
+        .await
+        .expect("cold refresh");
+    assert_eq!(
+        named(&cold),
+        Vec::new(),
+        "a cold lookup's own read answers the refresh"
+    );
+
+    // Warm: the lookup answers from the cache, so the refresh reads.
+    let mut warm = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("warm lookup");
+    assert_eq!(
+        named(&warm),
+        Vec::new(),
+        "the cached half predates the join"
+    );
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut warm)
+        .await
+        .expect("warm refresh");
+    assert_eq!(
+        named(&warm),
+        [(channel, "system".to_owned())],
+        "a cached half is read again"
+    );
+}
