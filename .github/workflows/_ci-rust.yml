@@ -46,6 +46,8 @@ jobs:
         run: just clippy
       - name: SQLx boundary
         run: just sqlx-boundary-check
+      - name: Migration lint
+        run: just migration-lint
 
   unit-tests:
     name: Unit Tests
