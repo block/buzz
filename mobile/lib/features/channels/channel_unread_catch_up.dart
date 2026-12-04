@@ -35,6 +35,12 @@ class _HomeThreadRoots {
 }
 
 extension _UnreadCatchUp on ChannelsNotifier {
+  void _notifyUnreadReadinessChanged() {
+    final previous = _unreadReadinessChanged;
+    _unreadReadinessChanged = Completer<void>();
+    previous.complete();
+  }
+
   /// Backfills unread badges for the channels this refresh just installed.
   ///
   /// Runs detached from the refresh that starts it, so the lifecycle token
@@ -56,6 +62,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
     if (!_lifecycleRef.mounted) return;
     // A catch-up that misses channels is retried, as a list read.
     var incomplete = false;
+    _completeWindows.clear();
     var catchUpChannelIds = const <String>{};
     try {
       // Before any read that can throw, so a failed setup marks them unknown.
@@ -266,6 +273,20 @@ extension _UnreadCatchUp on ChannelsNotifier {
           recordedAtByChannel[channelId] ?? 0,
           event.createdAt,
         );
+      }
+      for (final id in channelById.keys) {
+        final baseline = (readAtByChannel[id] ?? -1) + 1;
+        final complete =
+            !failedChannelIds.contains(id) &&
+            (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
+            (_observedUnreadEventsByChannel[id]?.length ?? 0) <
+                _unreadCatchUpLimit &&
+            sinceByChannel[id]! <= baseline;
+        if (complete) {
+          _completeWindows[id] = subscriptionGeneration;
+        } else {
+          _completeWindows.remove(id);
+        }
       }
       // A full window of quiet agent messages can hide an older unread event,
       // and every refresh asks for the same window. Count its oldest quiet

@@ -39,6 +39,7 @@ import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
 
 import '../channels/channel_detail_page.dart';
+import '../channels/typing_avatar_cluster.dart';
 import '../../shared/widgets/adaptive_conversation_pane.dart';
 import 'catch_up_feed.dart';
 import '../channels/date_formatters.dart';
@@ -156,24 +157,38 @@ class CatchUpPage extends HookConsumerWidget {
     for (final id in ids) {
       cardKeys.putIfAbsent(id, GlobalKey.new);
     }
-    void reveal(String id) {
-      final target = cardKeys[id]?.currentContext;
-      if (target == null) return;
-      Scrollable.ensureVisible(
-        target,
-        alignment: .18,
-        duration: MediaQuery.disableAnimationsOf(context)
-            ? Duration.zero
-            : const Duration(milliseconds: 300),
-        curve: Curves.easeOutCubic,
-      );
-    }
-
-    void jumpToSection(List<_FeedRow> items) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (context.mounted) reveal(items.first.id);
-      });
-      WidgetsBinding.instance.ensureVisualUpdate();
+    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final jumpGeneration = useRef(0);
+    Future<void> jumpToSection(List<_FeedRow> items) async {
+      final generation = ++jumpGeneration.value;
+      final id = items.first.id;
+      double? lastOffset;
+      while (context.mounted && generation == jumpGeneration.value) {
+        final target = cardKeys[id]?.currentContext;
+        if (target == null || !target.mounted) return;
+        final box = target.findRenderObject();
+        if (box is! RenderBox || !box.attached || !box.hasSize) return;
+        final viewport = RenderAbstractViewport.of(box);
+        final position = Scrollable.of(target).position;
+        final goal = viewport
+            .getOffsetToReveal(box, .18)
+            .offset
+            .clamp(position.minScrollExtent, position.maxScrollExtent);
+        if ((goal - position.pixels).abs() < 1 ||
+            lastOffset == position.pixels) {
+          return;
+        }
+        lastOffset = position.pixels;
+        await Scrollable.ensureVisible(
+          target,
+          alignment: .18,
+          duration: reducedMotion
+              ? Duration.zero
+              : const Duration(milliseconds: 300),
+          curve: Curves.easeOutCubic,
+        );
+        await WidgetsBinding.instance.endOfFrame;
+      }
     }
 
     final theme = Theme.of(context);
@@ -183,7 +198,6 @@ class CatchUpPage extends HookConsumerWidget {
         ? utilitySheetThemeData(theme).scaffoldBackgroundColor
         : surfaces.colorScheme.surfaceContainerHighest;
     final controller = useScrollController(keepScrollOffset: false);
-    final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final navHeight = frostedAppBarHeight(context);
     final heading = messageBodyTextStyle.copyWith(
       fontSize: 40,

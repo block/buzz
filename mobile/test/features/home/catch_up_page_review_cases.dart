@@ -201,13 +201,17 @@ void _reviewRegressionTests() {
     expect(built, isNot(contains(unchanged)));
     expect(built, isNot(contains(page)));
   });
-  for (final ready in [true, false]) {
+  for (final (ready, complete) in [
+    (true, true),
+    (true, false),
+    (false, false),
+  ]) {
     testWidgets(
-      'swiping a channel recap preserves its mention and thread reply (history ready: $ready)',
+      'swiping a channel recap preserves its mention and thread reply (history ready: $ready, complete channel: $complete)',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(500, 1200));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        await _openHome(tester, historyReady: ready);
+        await _openHome(tester, historyReady: ready, completeWindow: complete);
         final container = ProviderScope.containerOf(
           tester.element(find.byType(CatchUpPage)),
           listen: false,
@@ -229,7 +233,7 @@ void _reviewRegressionTests() {
           unorderedEquals(['Mentions', 'Thread replies']),
         );
         expect(container.read(readStateProvider).contexts, {
-          (ready ? 'activity:mobile' : 'msg:mobile'): 100,
+          (ready && complete ? 'activity:mobile' : 'msg:mobile'): 100,
         });
       },
     );

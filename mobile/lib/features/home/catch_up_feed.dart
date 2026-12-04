@@ -26,6 +26,7 @@ typedef CatchUpEntry = ({
   String id,
   Channel channel,
   String messageId,
+  int messageKind,
   String? threadId,
   String replyHeadId,
   String replyRootId,
@@ -80,7 +81,8 @@ final _auxBatchProvider = Provider.autoDispose
     .family<_HomeHistoryBatch, String>((ref, channelId) {
       final session = ref.watch(relaySessionProvider.notifier);
       return _HomeHistoryBatch(
-        (ids) => readChannelMessageAux(session, channelId, ids),
+        (ids) =>
+            readChannelMessageAux(session, channelId, ids, includeEdits: true),
       );
     });
 
@@ -103,9 +105,10 @@ final catchUpReactionHistoryProvider = FutureProvider.autoDispose
         final batch = await ref
             .watch(_auxBatchProvider(target.channelId))
             .read(target.messageId);
-        final reactions = {
+        final targeted = {
           for (final event in batch)
-            if (event.kind == EventKind.reaction &&
+            if ((event.kind == EventKind.reaction ||
+                    event.kind == EventKind.streamMessageEdit) &&
                 event.tags.any(
                   (t) =>
                       t.length >= 2 &&
@@ -114,11 +117,11 @@ final catchUpReactionHistoryProvider = FutureProvider.autoDispose
                 ))
               event.id: event,
         };
-        for (final id in reactions.keys) {
-          index.reactionTargets[id] = target;
+        for (final id in targeted.keys) {
+          index.auxTargets[id] = target;
         }
         return [
-          ...reactions.values,
+          ...targeted.values,
           for (final event in [...batch, ...index.pendingDeletes.values])
             if ((event.kind == EventKind.deletion ||
                     event.kind == EventKind.nip29DeleteEvent) &&
@@ -128,7 +131,7 @@ final catchUpReactionHistoryProvider = FutureProvider.autoDispose
                   (t) =>
                       t.length >= 2 &&
                       t.first == 'e' &&
-                      reactions.containsKey(t[1]),
+                      targeted.containsKey(t[1]),
                 ))
               event,
         ];
@@ -148,7 +151,7 @@ final homeAuxObserverProvider = Provider<HomeAuxObserver>(
 /// One observer routes live changes only to messages requested in this session.
 class _HomeAuxIndex {
   final messages = <String, CatchUpReactionTarget>{};
-  final reactionTargets = <String, CatchUpReactionTarget>{};
+  final auxTargets = <String, CatchUpReactionTarget>{};
   final updates = <CatchUpReactionTarget, void Function(NostrEvent)>{};
 
   // A delete can arrive after a history request starts but before its
@@ -160,18 +163,22 @@ class _HomeAuxIndex {
     final deletion =
         event.kind == EventKind.deletion ||
         event.kind == EventKind.nip29DeleteEvent;
-    if (!deletion && event.kind != EventKind.reaction) return;
+    if (!deletion &&
+        event.kind != EventKind.reaction &&
+        event.kind != EventKind.streamMessageEdit) {
+      return;
+    }
     if (deletion && reading > 0) pendingDeletes[event.id] = event;
     final targets = <CatchUpReactionTarget>{};
     for (final tag in event.tags) {
       if (tag.length < 2 || tag.first != 'e') continue;
-      final target = messages[tag[1]] ?? reactionTargets[tag[1]];
+      final target = messages[tag[1]] ?? auxTargets[tag[1]];
       if (target == null ||
           (event.channelId != null && target.channelId != event.channelId)) {
         continue;
       }
       targets.add(target);
-      if (event.kind == EventKind.reaction) reactionTargets[event.id] = target;
+      if (!deletion) auxTargets[event.id] = target;
     }
     for (final target in targets) {
       updates[target]?.call(event);
@@ -210,13 +217,18 @@ final _messageLiveAuxProvider =
       CatchUpReactionTarget
     >(_MessageLiveAux.new);
 
-final catchUpReactionsProvider = Provider.autoDispose
-    .family<List<TimelineReaction>, CatchUpReactionTarget>((ref, target) {
+final catchUpMessageAuxProvider = Provider.autoDispose
+    .family<List<NostrEvent>, CatchUpReactionTarget>((ref, target) {
       final history =
           ref.watch(catchUpReactionHistoryProvider(target)).value ??
           const <NostrEvent>[];
       final live = ref.watch(_messageLiveAuxProvider(target)).values;
-      final events = mergeThreadEvents(history, live);
+      return mergeThreadEvents(history, live);
+    });
+
+final catchUpReactionsProvider = Provider.autoDispose
+    .family<List<TimelineReaction>, CatchUpReactionTarget>((ref, target) {
+      final events = ref.watch(catchUpMessageAuxProvider(target));
       final deleted = {
         for (final e in events)
           if (e.kind == EventKind.deletion ||
@@ -452,6 +464,7 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
               : 'dm-thread:${c.id}:${group.key}',
           channel: c,
           messageId: latest.id,
+          messageKind: latest.kind,
           replyHeadId: group.key ?? latest.id,
           replyRootId: threadReferenceOf(latest.tags).rootId ?? latest.id,
           threadId: group.key,
@@ -478,6 +491,7 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
       id: 'source:${c.id}',
       channel: c,
       messageId: latest.id,
+      messageKind: latest.kind,
       replyHeadId: threadReferenceOf(latest.tags).parentId ?? latest.id,
       replyRootId: threadReferenceOf(latest.tags).rootId ?? latest.id,
       threadId: isBroadcastReply(latest.tags)
@@ -562,6 +576,7 @@ final _unreadConversationActivityProvider = Provider<List<CatchUpEntry>>((ref) {
         id: mention ? event.id : 'thread:${row.conversationId}',
         channel: c,
         messageId: event.id,
+        messageKind: event.kind,
         replyHeadId: threadReferenceOf(event.tags).parentId ?? event.id,
         replyRootId: threadReferenceOf(event.tags).rootId ?? event.id,
         threadId: isBroadcastReply(event.tags) && row.threadRootId == null

@@ -51,8 +51,15 @@ class _Reactions extends Fake implements ChannelActions {
 }
 
 class _Channels extends ChannelsNotifier {
-  _Channels({this.extraChannel = false, this.includeDm = false});
-  final bool includeDm;
+  @override
+  bool hasCompleteUnreadWindow(String id) => completeWindow;
+  _Channels({
+    this.extraChannel = false,
+    this.includeDm = false,
+    this.groupDm = false,
+    this.completeWindow = true,
+  });
+  final bool includeDm, groupDm, completeWindow;
   final bool extraChannel;
   ObservedUnreadEvent? incoming;
   void deliver(ObservedUnreadEvent event) {
@@ -74,7 +81,9 @@ class _Channels extends ChannelsNotifier {
         id: name,
         name: name,
         channelType: name == 'DM' ? 'dm' : 'stream',
-        participantPubkeys: name == 'DM' ? [root, author] : [],
+        participantPubkeys: name == 'DM'
+            ? [root, author, if (groupDm) 'other']
+            : [],
         visibility: 'private',
         description: '',
         createdBy: author,
@@ -128,7 +137,7 @@ class _Channels extends ChannelsNotifier {
             channelCatchUp: name != 'DM',
             recapEvent: NostrEvent(
               id: 'earlier',
-              pubkey: name == 'DM' ? author : 'other',
+              pubkey: name == 'DM' && !groupDm ? author : 'other',
               createdAt: 90,
               kind: 9,
               tags: [

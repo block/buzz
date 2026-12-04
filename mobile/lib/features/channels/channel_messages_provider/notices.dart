@@ -156,24 +156,25 @@ extension _ChannelNotices on ChannelMessagesNotifier {
 Future<List<NostrEvent>> readChannelMessageAux(
   RelaySessionNotifier session,
   String channelId,
-  List<String> messageIds,
-) async {
+  List<String> messageIds, {
+  bool includeEdits = false,
+}) async {
   if (messageIds.isEmpty) return const [];
-  final aux = await _readTargeting(
-    session,
-    channelId,
-    messageIds,
-    NostrFilters.channelAuxKinds,
-  );
-  final reactions = [
+  final aux = await _readTargeting(session, channelId, messageIds, [
+    ...NostrFilters.channelAuxKinds,
+    if (includeEdits) EventKind.streamMessageEdit,
+  ]);
+  final deletableIds = [
     for (final event in aux)
-      if (event.kind == EventKind.reaction) event.id,
+      if (event.kind == EventKind.reaction ||
+          event.kind == EventKind.streamMessageEdit)
+        event.id,
   ];
-  if (reactions.isEmpty) return aux;
+  if (deletableIds.isEmpty) return aux;
   final removed = await _readTargeting(
     session,
     channelId,
-    reactions,
+    deletableIds,
     _deletionKinds,
   );
   return [...aux, ...removed];
