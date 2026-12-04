@@ -200,6 +200,7 @@ async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
     sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
+    // scope-lint: manual: locks search_index_generations, which is not a tenant table
     sqlx::query("LOCK TABLE search_index_generations IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut **tx)
         .await?;

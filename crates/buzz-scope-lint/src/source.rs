@@ -6,12 +6,19 @@
 //! that needs `test`) are skipped, together with any module file they
 //! declare.
 //!
-//! A function that calls `scope.fleet_key()` has declared `Scope::Fleet`
-//! work, so its sites are marked [`Site::fleet`].
+//! A string literal is SQL when it is the text argument of a `sqlx`
+//! query call, or when it starts with a statement keyword (after comments)
+//! and either the keyword is upper case or the text parses as SQL.
 //!
-//! Text passed to `QueryBuilder::new`, `with_arguments` or a `push` call is
+//! A function whose body starts its work with `scope.fleet_key()?;`, on a
+//! parameter of type `Scope`, has declared `Scope::Fleet` work, so its sites
+//! after that line are marked [`Site::fleet`].
+//!
+//! Text passed to `QueryBuilder::new` or `with_arguments`, and text passed
+//! to a `push` call in a function that builds or takes a `QueryBuilder`, is
 //! a fragment of a dynamic statement, not a statement of its own: the
-//! `QueryBuilder` site already needs a `manual` comment.
+//! `QueryBuilder` site already needs a `manual` comment. A function that
+//! takes a `&mut QueryBuilder` is a site of its own.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,8 +34,8 @@ pub struct Site {
     pub file: PathBuf,
     pub line: usize,
     pub kind: SiteKind,
-    /// The site is in a function that calls `scope.fleet_key()`: the store
-    /// call takes `Scope::Fleet`, so it may work across communities.
+    /// The site comes after `scope.fleet_key()?;` in its function: the
+    /// store call takes `Scope::Fleet`, so it may work across communities.
     pub fleet: bool,
 }
 
@@ -50,6 +57,8 @@ pub struct Annotation {
     pub reason: String,
     /// The last line the annotation covers (see [`covers`](Self::covers)).
     pub end_line: usize,
+    /// The annotation sits inside a block, rather than above an item.
+    pub in_block: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,7 +139,7 @@ pub fn scan(lib: &Path) -> Scan {
             modules: Vec::new(),
             errors: Vec::new(),
             fragment: 0,
-            fleet: 0,
+            functions: Vec::new(),
         };
         walker.visit_file(&parsed);
         scan.annotations
@@ -177,8 +186,17 @@ struct Walker {
     /// Text there is a fragment of a dynamic statement, which needs a
     /// `manual` comment anyway, not a statement of its own.
     fragment: usize,
-    /// Above zero inside a function that calls `fleet_key()`.
-    fleet: usize,
+    /// The functions being visited, innermost last.
+    functions: Vec<Function>,
+}
+
+/// What the lint knows about the function it is in.
+struct Function {
+    /// The line of its `scope.fleet_key()?;` statement, if it has one.
+    fleet_after: Option<usize>,
+    /// It builds or takes a `QueryBuilder`, so its `push` arguments are
+    /// fragments.
+    builder: bool,
 }
 
 impl Walker {
@@ -187,7 +205,11 @@ impl Walker {
             file: self.file.clone(),
             line: span.start().line,
             kind,
-            fleet: self.fleet > 0,
+            fleet: self
+                .functions
+                .last()
+                .and_then(|function| function.fleet_after)
+                .is_some_and(|after| span.start().line > after),
         });
     }
 
@@ -197,14 +219,38 @@ impl Walker {
         }
     }
 
+    fn function(
+        &mut self,
+        sig: &syn::Signature,
+        block: &syn::Block,
+        visit: impl FnOnce(&mut Self),
+    ) {
+        let takes_builder = sig.inputs.iter().any(|input| match input {
+            syn::FnArg::Typed(arg) => type_names(&arg.ty, "QueryBuilder"),
+            syn::FnArg::Receiver(_) => false,
+        });
+        if takes_builder {
+            self.site(sig.ident.span(), SiteKind::Dynamic("QueryBuilder helper"));
+        }
+        self.functions.push(Function {
+            fleet_after: fleet_after(sig, block),
+            builder: takes_builder || builds_query_builder(block),
+        });
+        visit(self);
+        self.functions.pop();
+    }
+
     fn tokens(&mut self, tokens: TokenStream) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         for (index, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Group(group) => {
-                    // A `{ }` group in a macro body, such as a
+                    // A `{ }` or `( )` group in a macro body, such as a
                     // `macro_rules!` arm, is a block for comment reach.
-                    if group.delimiter() == proc_macro2::Delimiter::Brace {
+                    if matches!(
+                        group.delimiter(),
+                        proc_macro2::Delimiter::Brace | proc_macro2::Delimiter::Parenthesis
+                    ) {
                         self.range(group.span(), true);
                     }
                     self.tokens(group.stream());
@@ -339,6 +385,32 @@ impl<'ast> Visit<'ast> for Walker {
                 .map(|segment| segment.ident.to_string())
                 .collect();
             let last = segments.last().map(String::as_str);
+            // The text a `sqlx` query call sends is SQL whatever it looks
+            // like.
+            let executes = segments.first().is_some_and(|first| first == "sqlx")
+                && matches!(
+                    last,
+                    Some(
+                        "query"
+                            | "query_as"
+                            | "query_scalar"
+                            | "query_with"
+                            | "query_as_with"
+                            | "query_scalar_with"
+                            | "raw_sql"
+                    )
+                );
+            if let (true, Some(Expr::Lit(text))) = (executes, call.args.first()) {
+                if let syn::Lit::Str(text) = &text.lit {
+                    if self.fragment == 0 {
+                        self.site(text.span(), SiteKind::Sql(text.value()));
+                    }
+                    for arg in call.args.iter().skip(1) {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+            }
             if last == Some("AssertSqlSafe") {
                 self.site(
                     syn::spanned::Spanned::span(call),
@@ -362,25 +434,30 @@ impl<'ast> Visit<'ast> for Walker {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        let fleet = usize::from(calls_fleet_key(&item.block));
-        self.fleet += fleet;
-        visit::visit_item_fn(self, item);
-        self.fleet -= fleet;
+        self.function(&item.sig, &item.block, |walker| {
+            visit::visit_item_fn(walker, item)
+        });
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        let fleet = usize::from(calls_fleet_key(&item.block));
-        self.fleet += fleet;
-        visit::visit_impl_item_fn(self, item);
-        self.fleet -= fleet;
+        self.function(&item.sig, &item.block, |walker| {
+            visit::visit_impl_item_fn(walker, item)
+        });
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
-        // `QueryBuilder::push` text is a fragment too.
-        if matches!(
-            call.method.to_string().as_str(),
-            "push" | "push_unseparated"
-        ) {
+        // `QueryBuilder::push` text is a fragment too, in a function that
+        // has a builder.
+        let builder = self
+            .functions
+            .last()
+            .is_some_and(|function| function.builder);
+        if builder
+            && matches!(
+                call.method.to_string().as_str(),
+                "push" | "push_unseparated"
+            )
+        {
             self.visit_expr(&call.receiver);
             self.fragment += 1;
             for arg in &call.args {
@@ -393,14 +470,66 @@ impl<'ast> Visit<'ast> for Walker {
     }
 }
 
-/// True when `block` calls `.fleet_key()`, the check that a store call got
-/// `Scope::Fleet`.
-fn calls_fleet_key(block: &syn::Block) -> bool {
+/// The line of a top-level `<param>.fleet_key()?;` statement in `block`,
+/// where `<param>` is a parameter of type `Scope`. The check returns early
+/// for any other scope, so only the lines after it run with `Scope::Fleet`.
+fn fleet_after(sig: &syn::Signature, block: &syn::Block) -> Option<usize> {
+    let scopes: Vec<String> = sig
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            syn::FnArg::Typed(arg) if type_names(&arg.ty, "Scope") => match &*arg.pat {
+                syn::Pat::Ident(name) => Some(name.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    block.stmts.iter().find_map(|stmt| {
+        let syn::Stmt::Expr(Expr::Try(attempt), Some(semi)) = stmt else {
+            return None;
+        };
+        let Expr::MethodCall(call) = &*attempt.expr else {
+            return None;
+        };
+        let Expr::Path(receiver) = &*call.receiver else {
+            return None;
+        };
+        let named = receiver
+            .path
+            .get_ident()
+            .is_some_and(|ident| scopes.iter().any(|scope| ident == scope));
+        (named && call.method == "fleet_key" && call.args.is_empty())
+            .then(|| semi.span.start().line)
+    })
+}
+
+/// True when the type is, or refers to, a path ending in `name`.
+fn type_names(ty: &syn::Type, name: &str) -> bool {
+    match ty {
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == name),
+        syn::Type::Reference(reference) => type_names(&reference.elem, name),
+        syn::Type::Paren(inner) => type_names(&inner.elem, name),
+        _ => false,
+    }
+}
+
+/// True when `block` calls `QueryBuilder::new` or `with_arguments`.
+fn builds_query_builder(block: &syn::Block) -> bool {
     struct Finder(bool);
     impl<'ast> Visit<'ast> for Finder {
-        fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
-            self.0 |= call.method == "fleet_key" && call.args.is_empty();
-            visit::visit_expr_method_call(self, call);
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            let segments = &path.path.segments;
+            self.0 |= segments
+                .iter()
+                .any(|segment| segment.ident == "QueryBuilder")
+                && segments.last().is_some_and(|segment| {
+                    segment.ident == "new" || segment.ident == "with_arguments"
+                });
         }
     }
     let mut finder = Finder(false);
@@ -408,24 +537,35 @@ fn calls_fleet_key(block: &syn::Block) -> bool {
     finder.0
 }
 
+/// Statement keywords a SQL literal can start with.
+const KEYWORDS: [&str; 8] = [
+    "SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "TRUNCATE", "MERGE", "COPY",
+];
+
 /// True when `text` starts with a SQL statement keyword, after leading
-/// whitespace and `--` comments. Statement keywords in this crate are upper
-/// case; lower-case text is prose (log and error messages).
+/// whitespace, `--` comments and `/* */` comments. An upper-case keyword is
+/// enough. Lower-case text is often prose (log and error messages), so it
+/// counts only when it parses as SQL.
 pub fn is_sql(text: &str) -> bool {
     let mut rest = text.trim_start();
-    while let Some(comment) = rest.strip_prefix("--") {
-        rest = comment
-            .split_once('\n')
-            .map(|(_, after)| after)
-            .unwrap_or("")
-            .trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+        rest = rest.trim_start();
     }
-    ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"]
-        .iter()
-        .any(|keyword| {
-            rest.strip_prefix(keyword)
-                .is_some_and(|after| after.starts_with(char::is_whitespace))
-        })
+    let Some(keyword) = KEYWORDS.iter().find(|keyword| {
+        rest.get(..keyword.len())
+            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+            && rest[keyword.len()..].starts_with(char::is_whitespace)
+    }) else {
+        return false;
+    };
+    rest.starts_with(keyword) || crate::sql::parse(text).is_ok()
 }
 
 fn item_attrs(item: &Item) -> Option<&Vec<Attribute>> {
@@ -518,33 +658,35 @@ fn annotations(
             ));
             continue;
         };
+        let (end_line, in_block) = reach(number, ranges);
         found.push(Annotation {
             file: file.to_path_buf(),
             line: number,
             mark,
             reason: reason.to_owned(),
-            end_line: reach(number, ranges),
+            end_line,
+            in_block,
         });
     }
     found
 }
 
 /// The end of the innermost block that contains `line`, or the end of the
-/// first item that starts after it.
-fn reach(line: usize, ranges: &[Range]) -> usize {
+/// first item that starts after it; and whether it is a block.
+fn reach(line: usize, ranges: &[Range]) -> (usize, bool) {
     let enclosing = ranges
         .iter()
         .filter(|range| range.block && range.start < line && line < range.end)
         .min_by_key(|range| range.end - range.start);
     if let Some(block) = enclosing {
-        return block.end;
+        return (block.end, true);
     }
-    ranges
+    let item = ranges
         .iter()
         .filter(|range| !range.block && range.start > line)
         .min_by_key(|range| range.start)
-        .map(|item| item.end)
-        .unwrap_or(line)
+        .map_or(line, |item| item.end);
+    (item, false)
 }
 
 #[cfg(test)]
@@ -598,7 +740,7 @@ mod tests {
                 ),
                 (
                     "src/store.rs",
-                    "fn f() {\n    let _ = format!(\"UPDATE b SET x = {}\", 1);\n    let _ = include_str!(\"store/c.sql\");\n    let _ = r#\"DELETE FROM d\"#;\n    let _ = \"select is prose\";\n}\n",
+                    "fn f() {\n    let _ = format!(\"UPDATE b SET x = {}\", 1);\n    let _ = include_str!(\"store/c.sql\");\n    let _ = r#\"DELETE FROM d\"#;\n    let _ = \"select a channel first\";\n}\n",
                 ),
                 ("src/store/c.sql", "-- note\nINSERT INTO c VALUES (1)\n"),
             ],
@@ -658,21 +800,56 @@ mod tests {
     }
 
     #[test]
-    fn marks_sites_in_functions_that_call_fleet_key() {
-        let tree = Tree::new(
-            "fleet",
-            &[(
-                "src/lib.rs",
-                "fn fleet(scope: Scope) {\n    scope.fleet_key()?;\n    let _ = \"SELECT 1 FROM t\";\n}\nfn tenant(scope: Scope) {\n    scope.community_key()?;\n    let _ = \"SELECT 2 FROM t\";\n}\nimpl Db {\n    fn listed(&self, scope: Scope) {\n        scope.fleet_key()?;\n        let _ = \"SELECT 3 FROM t\";\n    }\n}\n",
-            )],
-        );
+    fn marks_sites_after_a_top_level_fleet_key_check() {
+        let source = [
+            "fn fleet(scope: Scope) {",
+            "    let _ = \"SELECT 1 FROM t\";",
+            "    scope.fleet_key()?;",
+            "    let _ = \"SELECT 2 FROM t\";",
+            "}",
+            "fn tenant(scope: Scope) {",
+            "    scope.community_key()?;",
+            "    let _ = \"SELECT 3 FROM t\";",
+            "}",
+            "impl Db {",
+            "    fn listed(&self, scope: &Scope) {",
+            "        scope.fleet_key()?;",
+            "        let _ = \"SELECT 4 FROM t\";",
+            "    }",
+            "}",
+            "fn conditional(scope: Scope, all: bool) {",
+            "    if all { scope.fleet_key()?; }",
+            "    let _ = \"SELECT 5 FROM t\";",
+            "}",
+            "fn other(home: Home) {",
+            "    home.fleet_key()?;",
+            "    let _ = \"SELECT 6 FROM t\";",
+            "}",
+            "fn unchecked(scope: Scope) {",
+            "    let _ = scope.fleet_key();",
+            "    let _ = \"SELECT 7 FROM t\";",
+            "}",
+        ]
+        .join("\n");
+        let tree = Tree::new("fleet", &[("src/lib.rs", &source)]);
         let scan = tree.scan();
         let fleet: Vec<(usize, bool)> = scan
             .sites
             .iter()
             .map(|site| (site.line, site.fleet))
             .collect();
-        assert_eq!(fleet, [(3, true), (7, false), (12, true)]);
+        assert_eq!(
+            fleet,
+            [
+                (2, false),
+                (4, true),
+                (8, false),
+                (13, true),
+                (18, false),
+                (22, false),
+                (26, false)
+            ]
+        );
     }
 
     #[test]
@@ -702,6 +879,46 @@ mod tests {
                 (3, "QueryBuilder"),
                 (4, "QueryBuilder"),
                 (5, "AssertSqlSafe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_text_is_a_fragment_only_where_a_builder_is() {
+        let source = [
+            "fn helper(qb: &mut QueryBuilder<'_, Postgres>) {",
+            "    qb.push(\"SELECT id FROM t\");",
+            "}",
+            "fn plain(list: &mut Vec<&str>) {",
+            "    list.push(\"SELECT id FROM u\");",
+            "}",
+        ]
+        .join("\n");
+        let tree = Tree::new("push", &[("src/lib.rs", &source)]);
+        let scan = tree.scan();
+        assert_eq!(sql(&scan), [(5, "SELECT id FROM u".to_owned())]);
+        // A function that takes a builder is a site of its own.
+        assert_eq!(scan.sites[0].kind, SiteKind::Dynamic("QueryBuilder helper"));
+        assert_eq!(scan.sites[0].line, 1);
+    }
+
+    #[test]
+    fn the_text_of_a_sqlx_query_call_is_always_sql() {
+        let source = [
+            "fn f() {",
+            "    let _ = sqlx::query(\"lock table t in share mode\");",
+            "    let _ = sqlx::query_scalar::<_, i64>(\"select count(*) from t\");",
+            "    let _ = other::query(\"not sql\");",
+            "}",
+        ]
+        .join("\n");
+        let tree = Tree::new("exec", &[("src/lib.rs", &source)]);
+        let scan = tree.scan();
+        assert_eq!(
+            sql(&scan),
+            [
+                (2, "lock table t in share mode".to_owned()),
+                (3, "select count(*) from t".to_owned())
             ]
         );
     }
@@ -740,26 +957,38 @@ mod tests {
             "macro",
             &[(
                 "src/lib.rs",
-                "macro_rules! m {\n    (a) => {\n        // scope-lint: manual: arm a\n        \"SELECT 1\"\n    };\n    (b) => {\n        \"SELECT 2\"\n    };\n}\n",
+                "macro_rules! m {\n    (a) => {\n        // scope-lint: manual: arm a\n        \"SELECT 1\"\n    };\n    (b) => {\n        \"SELECT 2\"\n    };\n    (c) => (\n        // scope-lint: manual: arm c\n        \"SELECT 3\"\n    );\n    (d) => (\n        \"SELECT 4\"\n    );\n}\n",
             )],
         );
         let scan = tree.scan();
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
-        let annotation = &scan.annotations[0];
-        let covered: Vec<usize> = scan
-            .sites
+        let covered: Vec<Vec<usize>> = scan
+            .annotations
             .iter()
-            .filter(|site| annotation.covers(site))
-            .map(|site| site.line)
+            .map(|annotation| {
+                scan.sites
+                    .iter()
+                    .filter(|site| annotation.covers(site))
+                    .map(|site| site.line)
+                    .collect()
+            })
             .collect();
-        assert_eq!(covered, [4]);
+        assert_eq!(covered, [vec![4], vec![11]]);
     }
 
     #[test]
-    fn sql_detection_needs_an_upper_case_statement_keyword() {
+    fn sql_detection_needs_a_keyword_in_upper_case_or_text_that_parses() {
         assert!(is_sql("  SELECT 1"));
         assert!(is_sql("-- why\nWITH x AS (SELECT 1) SELECT * FROM x"));
-        assert!(!is_sql("select from the list"));
+        assert!(is_sql("/* why */ SELECT 1"));
+        assert!(is_sql("TRUNCATE t"));
+        assert!(is_sql(
+            "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE"
+        ));
+        assert!(is_sql("select id from t where community_id = $1"));
+        assert!(is_sql("/* why */\n  delete from t"));
+        assert!(!is_sql("select a channel first"));
+        assert!(!is_sql("update failed for channel"));
         assert!(!is_sql("UPDATED rows"));
         assert!(!is_sql("SELECTED"));
     }

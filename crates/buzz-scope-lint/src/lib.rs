@@ -6,9 +6,9 @@
 //! backend it would go to every shard. The lint finds the SQL the crate
 //! sends (see [`source`]) and checks each statement (see [`sql`]).
 //!
-//! A store call that takes `Scope::Fleet` (its function calls
-//! `scope.fleet_key()`) works across communities by design, so its
-//! statements need no filter.
+//! A store call that takes `Scope::Fleet` (its function starts with
+//! `scope.fleet_key()?;`) works across communities by design, so its
+//! statements after that line need no filter.
 //!
 //! Two comments let other statements through, each with a reason:
 //!
@@ -21,8 +21,10 @@
 //!   by hand that the final statement filters on the key.
 //!
 //! A comment covers the rest of the block it sits in, or the next item when
-//! it sits outside any block. A comment that covers nothing it is needed for
-//! fails, so stale ones do not pile up.
+//! it sits outside any block. Inside a block, a `manual` comment covers only
+//! SQL the lint cannot check, so a checkable statement added there later is
+//! still checked. A comment that covers nothing it is needed for fails, so
+//! stale ones do not pile up.
 
 pub mod source;
 pub mod sql;
@@ -31,7 +33,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use source::{Scan, Site, SiteKind};
+use source::{Mark, Scan, Site, SiteKind};
 use sql::Verdict;
 use syn::visit::Visit;
 
@@ -124,13 +126,16 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
             .enumerate()
             .filter(|(_, annotation)| annotation.covers(site))
             .max_by_key(|(_, annotation)| annotation.line);
+        // A `manual` comment in a block does not cover checkable SQL.
+        let checkable_cover =
+            cover.filter(|(_, annotation)| annotation.mark == Mark::Fleet || !annotation.in_block);
         match &site.kind {
             SiteKind::Sql(text) => {
                 report.statements += 1;
                 match sql::check(text, tenant) {
                     Verdict::Filtered => {}
                     Verdict::Unfiltered(_) if site.fleet => report.fleet_scope += 1,
-                    Verdict::Unfiltered(tables) => match cover {
+                    Verdict::Unfiltered(tables) => match checkable_cover {
                         Some((index, _)) => used[index] = true,
                         _ => report.errors.push(format!(
                             "{}: {} not filtered on {}. Add the filter, or mark the statement \
@@ -187,7 +192,7 @@ fn location(site: &Site) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::source::{Annotation, Mark};
+    use super::source::Annotation;
     use super::*;
 
     fn tenant() -> HashSet<String> {
@@ -214,6 +219,7 @@ mod tests {
             mark,
             reason: "because".to_owned(),
             end_line,
+            in_block: false,
         }
     }
 
@@ -278,6 +284,29 @@ mod tests {
 
         let errors = run(sites(), vec![mark(1, Mark::Manual, 4)]);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_manual_comment_in_a_block_does_not_cover_checkable_sql() {
+        let sites = || {
+            vec![
+                site(2, SiteKind::Dynamic("AssertSqlSafe")),
+                sql(3, UNFILTERED),
+            ]
+        };
+        let mut manual = mark(1, Mark::Manual, 9);
+        manual.in_block = true;
+        let errors = run(sites(), vec![manual.clone()]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("lib.rs:3: events not filtered"),
+            "{errors:?}"
+        );
+        let mut fleet = mark(1, Mark::Fleet, 9);
+        fleet.in_block = true;
+        assert!(run(sites(), vec![fleet]).is_empty());
+        manual.in_block = false;
+        assert!(run(sites(), vec![manual]).is_empty());
     }
 
     #[test]

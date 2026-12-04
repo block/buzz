@@ -533,13 +533,18 @@ them) MUST filter on `community_id`. `just scope-lint-check` checks every
 statement in `crates/buzz-db` and runs in CI. See
 [crates/buzz-scope-lint](../crates/buzz-scope-lint/src/lib.rs) for the rules.
 
-A store call that takes `Scope::Fleet` may work across communities. Any other
+The lint fails closed: it passes a statement only when it can prove the
+filter. A store call that starts with `scope.fleet_key()?;` takes
+`Scope::Fleet` and may work across communities after that line. Any other
 statement the lint cannot pass needs a comment with a reason:
 
 - `// scope-lint: fleet: <reason>` for cross-community work in a function that
   takes no `Scope`, such as a background sweep.
-- `// scope-lint: manual: <reason>` for SQL built at run time or text the lint
-  cannot parse, after checking by hand that it filters on `community_id`.
+- `// scope-lint: manual: <reason>` for SQL built at run time, text the lint
+  cannot parse, or a filter it cannot prove, after checking by hand that it
+  filters on `community_id`. Inside a function body, a `manual` comment covers
+  only SQL the lint cannot check, so a checkable statement added later is
+  still checked.
 
 ## Review checklist
 

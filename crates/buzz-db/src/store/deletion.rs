@@ -4392,7 +4392,7 @@ fn purge_pick_sql(
     after_cursor: bool,
     lock_rows: bool,
 ) -> String {
-    // scope-lint: manual: every branch selects WHERE {predicate}; callers bind community_id = $1
+    // scope-lint: manual: {predicate} is community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let lock = if lock_rows { " FOR UPDATE" } else { "" };
     let Some(keys) = keys else {
         return format!(
@@ -4440,7 +4440,7 @@ async fn change_picked_rows(
     community: &Uuid,
     ctids: Vec<String>,
 ) -> Result<u64> {
-    // scope-lint: manual: DELETE or UPDATE adds AND {predicate}; callers bind community_id = $1
+    // scope-lint: manual: adds AND {predicate}: community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let (change, set) = match action {
         PurgeAction::Delete => ("DELETE FROM", ""),
         PurgeAction::ClearProvenance { clear } => ("UPDATE", clear),

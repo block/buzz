@@ -31,6 +31,7 @@ pub struct ArtifactSummary {
     cursor: Option<String>,
 }
 
+// scope-lint: manual: appends artifact_heads JOINs on a.community_id = e.community_id; push_scope binds e.community_id
 /// Own the visibility and tag rules for artifact queries and current-ID
 /// reads: the `query.view` join, then `push_scope` with the channels `#h`
 /// names.
@@ -70,6 +71,7 @@ pub(super) fn predicates(
     }
 }
 
+// scope-lint: manual: pushes WHERE e.community_id = <bound community>; channels and channel_members join on community_id
 /// Append the reader's permission scope and the exact tag predicates. A
 /// system channel, or an unlisted open channel the reader is not a member
 /// of, is readable only when `named_channels` names it (NIP-CL). This is the
@@ -94,6 +96,7 @@ fn push_scope(
     tag_predicates(qb, tags);
 }
 
+// scope-lint: manual: pushes tag tests on e.tags only; reads no table
 /// Apply exact artifact tag predicates after access is resolved.
 fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)]) {
     for (name, values) in tags {
@@ -116,6 +119,7 @@ fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)
     }
 }
 
+// scope-lint: manual: pushes a jsonb_array_elements subquery on e.tags; reads no table
 fn push_artifact_tag_value(qb: &mut QueryBuilder<Postgres>, name: &'static str) {
     qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0=")
         .push_bind(name)

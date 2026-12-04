@@ -55,6 +55,7 @@ const EVENT_COLS: &str =
 const EVENT_COLS_UNALIASED: &str =
     "id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id";
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// Append channel visibility filtering for feed queries.
 ///
 /// Feed reads may include channel-less community-global events, plus events in

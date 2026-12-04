@@ -812,6 +812,7 @@ fn build_query_events_sql(
     qb
 }
 
+// scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
 /// AND every [`EventQuery`] predicate except the community, the `deleted_at`
 /// test, the channel scope (`push_channel_scope`) and the `#p` join, on
 /// columns qualified by `col_prefix` (`""` or `"e."`).
@@ -1116,6 +1117,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
     eligible.then_some(ids)
 }
 
+// scope-lint: manual: pushes e.community_id = and m.community_id = the bound community
 /// `#p` reads join `event_mentions` by the full event key, including
 /// `created_at`: mention rows copy the event's `created_at` at insert, so the
 /// equality is exact and turns each joined row into one primary-key probe on
@@ -1344,6 +1346,7 @@ pub(crate) async fn fetch_with_read_deadline(
     Ok(rows)
 }
 
+// scope-lint: manual: pushes tag tests on the caller's row; reads no table
 /// Match a tag whose first element is `name` and whose second is any of
 /// `values` (NIP-01), as one parenthesized predicate.
 ///
@@ -1390,6 +1393,7 @@ fn plans_with_bound_values(q: &EventQuery) -> bool {
         || q.d_tags.as_ref().is_some_and(|ds| !ds.is_empty())
 }
 
+// scope-lint: manual: pushes a d_tag test only; reads no table
 /// AND the NIP-33 `d` match: one value, or any of [`EventQuery::d_tags`] as
 /// one array bind, so the number of values does not change the SQL text.
 fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
@@ -1405,6 +1409,7 @@ fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
     }
 }
 
+// scope-lint: manual: pushes tag tests through push_exact_tag_match; reads no table
 /// AND one [`push_exact_tag_match`] per non-empty [`EventQuery::tag_values`]
 /// entry, so entries are ANDed and values within an entry are ORed.
 fn push_tag_value_filters(
@@ -1421,6 +1426,7 @@ fn push_tag_value_filters(
     }
 }
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// AND the [`EventQuery::channel_ids`] scope, before `LIMIT`. Access-scope
 /// queries retain channel-less global events; explicit multi-value `#h`
 /// filters do not.
@@ -1453,6 +1459,7 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         .push("))");
 }
 
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Return only membership notices whose channel type the query may see
 /// (NIP-CL), as [`buzz_core::filter::notice_visible`] does in `filters_match`:
 /// `AND (kind NOT IN (44100, 44101) OR <type tag in visible types>
@@ -1501,6 +1508,7 @@ fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &st
     qb.push(")");
 }
 
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Match `#d` on artifact rows before `LIMIT` while leaving other kinds to the
 /// caller's post-filter: `(kind NOT IN (artifact kinds) OR <exact d match>)`.
 fn push_artifact_d_tag_predicate(

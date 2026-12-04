@@ -381,6 +381,7 @@ const PREFIX_RANK_WINDOW: i64 = 1000;
 /// one-character typeahead.
 const PREFIX_MIN_CHARS: i32 = 3;
 
+// scope-lint: manual: pushes a tsquery built from the bound text; reads no table
 /// `min_prefix_chars` applies to [`SearchMode::Prefix`] only; 0 disables it.
 fn push_tsquery(
     qb: &mut QueryBuilder<sqlx::Postgres>,
@@ -868,6 +869,7 @@ fn verified_names_tsv() -> String {
     format!("to_tsvector('simple', {names})")
 }
 
+// scope-lint: manual: pushes rank and tier expressions; reads no table
 /// Pushes `rank, created_at, tier` for one match over the `names` columns
 /// built by [`push_name_columns`] from the same `fields`.
 fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], created_at: &str) {
@@ -888,6 +890,7 @@ fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], creat
     qb.push(") AS tier");
 }
 
+// scope-lint: manual: pushes a LATERAL over the caller's fields row; reads no table
 /// Pushes the `names` lateral: the `simple` tsvector of `fields` and each
 /// field normalized for tiers ([`TIER_TEXT`]).
 fn push_name_columns(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str]) {

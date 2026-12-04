@@ -163,6 +163,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     .bind(tags)
     .fetch_one(tx.conn())
     .await?;
+    // scope-lint: manual: the DO blocks only raise an error; they read no table
     match verdict {
         0 => return Ok(()),
         1 => sqlx::query(
