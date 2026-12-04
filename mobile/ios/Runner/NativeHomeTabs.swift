@@ -140,7 +140,7 @@ private final class RailTabBarHost: UIView {
 
   required init?(coder: NSCoder) { nil }
 
-  // Centering below needs the window's coordinates for the item's hit frame.
+  // Centering below needs the window's screen for the item's hit frame.
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window != nil { setNeedsLayout() }
@@ -154,8 +154,10 @@ private final class RailTabBarHost: UIView {
     bar.bounds = CGRect(x: 0, y: 0, width: bounds.height + 40, height: bounds.width + bottomInset)
     bar.center = CGPoint(x: bounds.midX - bottomInset / 2, y: bounds.midY)
     bar.layoutIfNeeded()
-    if let item = bar.items?.first, !item.accessibilityFrame.isEmpty, window != nil {
-      let hitFrame = convert(item.accessibilityFrame, from: nil)
+    // The accessibility frame is in screen space, which is offset from the
+    // window when Split View places the app on the right.
+    if let window, let item = bar.items?.first, !item.accessibilityFrame.isEmpty {
+      let hitFrame = convert(item.accessibilityFrame, from: window.screen.coordinateSpace)
       bar.center.x += bounds.midX - hitFrame.midX
     }
   }

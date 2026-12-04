@@ -7,6 +7,7 @@ import 'package:duo_kit/duo_kit.dart';
 import '../diagnostics/diagnostic_navigation_observer.dart';
 import 'duo_toolbar.dart';
 import 'app_route_observer.dart';
+import 'bottom_up_page_route.dart';
 import 'covered_route_keyboard_insets.dart';
 import 'ios_navigation_metrics.dart';
 import 'duo_workspace_scaffold.dart';
@@ -102,19 +103,30 @@ class CenteredConversationRoute extends MaterialPageRoute<void> {
     super.onPopInvokedWithResult(didPop, result);
   }
 
+  // Reduce Motion paints the backdrop at once only while opening.
+  var _opened = false;
+
   @override
-  Widget buildContent(BuildContext context) => CenteredConversationColumn(
-    child: _ConversationPaneActive(
-      // The column's pages are current inside it even while another route
-      // covers the whole conversation.
-      active: ModalRoute.isCurrentOf(context) ?? true,
-      child: Navigator(
-        key: _column,
-        observers: [_observer],
-        onGenerateInitialRoutes: (_, _) => [_first],
+  TickerFuture didPush() => super.didPush()..then((_) => _opened = true);
+
+  @override
+  Widget buildContent(BuildContext context) {
+    // The column's pages are current inside it even while another route
+    // covers the whole conversation.
+    final current = ModalRoute.isCurrentOf(context) ?? true;
+    return CenteredConversationColumn(
+      // A sheet that keeps the chat's controls leaves them in the rail.
+      active: current || BottomUpPageRoute.hasRetainedControls(_first),
+      child: _ConversationPaneActive(
+        active: current,
+        child: Navigator(
+          key: _column,
+          observers: [_observer],
+          onGenerateInitialRoutes: (_, _) => [_first],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   @override
   Widget buildTransitions(
@@ -131,23 +143,17 @@ class CenteredConversationRoute extends MaterialPageRoute<void> {
             .platformDispatcher
             .accessibilityFeatures
             .reduceMotion;
-    final gesture = navigator!.userGestureInProgressNotifier;
     return Stack(
       fit: StackFit.expand,
       children: [
         IgnorePointer(
           child: ListenableBuilder(
-            listenable: Listenable.merge([animation, gesture]),
+            listenable: animation,
             builder: (context, backdrop) => Opacity(
               key: const ValueKey('conversation-backdrop-fade'),
-              // Reduce Motion paints the surface at once on open. Closing,
-              // including a back swipe, still reveals Home as it goes.
-              opacity:
-                  reduceMotion &&
-                      animation.status != AnimationStatus.reverse &&
-                      !gesture.value
-                  ? 1
-                  : animation.value,
+              // Closing, including a back swipe and its cancel, still follows
+              // the route so Home appears as it goes.
+              opacity: reduceMotion && !_opened ? 1 : animation.value,
               child: backdrop,
             ),
             child: ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
@@ -187,7 +193,14 @@ class _CenteredFirstPageRoute extends MaterialPageRoute<void> {
 /// Every pose builds the same wrappers, so folding or rotating keeps the
 /// conversation, its composer and its scroll position mounted.
 class CenteredConversationColumn extends StatelessWidget {
-  const CenteredConversationColumn({super.key, required this.child});
+  const CenteredConversationColumn({
+    super.key,
+    this.active = true,
+    required this.child,
+  });
+
+  /// Whether the column's rail controls are live.
+  final bool active;
   final Widget child;
 
   @override
@@ -229,7 +242,7 @@ class CenteredConversationColumn extends StatelessWidget {
                 ),
           child: DuoToolbarScope(
             strip: strip,
-            active: parent?.active ?? true,
+            active: active && (parent?.active ?? true),
             contentInsets: width == null
                 ? duoContentInsetsOf(context)
                 : EdgeInsets.zero,

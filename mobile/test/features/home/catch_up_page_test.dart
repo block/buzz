@@ -1011,6 +1011,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    // The covered chat's rail controls leave with it.
+    expect(back, findsNothing);
     (ProviderScope.containerOf(
               tester.element(chatPage),
             ).read(channelMessagesProvider('mobile').notifier)

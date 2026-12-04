@@ -678,6 +678,21 @@ void main() {
       ).bottom,
       0,
     );
+    // A chat opened over Home in portrait stays on screen after rotating.
+    tabs.selectTab(MobileTab.home);
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.viewPadding = const FakeViewPadding(top: 82, bottom: 34);
+    tester.view.padding = const FakeViewPadding(top: 82, bottom: 34);
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation content'), findsNothing);
+    pane.open('sample', (_) => const Text('Home chat'), reopen: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Home chat'), findsOneWidget);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    expect(find.text('Home chat'), findsOneWidget);
 
     tester.view.physicalSize = const Size(466, 678);
     await tester.pumpAndSettle();

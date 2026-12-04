@@ -113,6 +113,18 @@ class HomePage extends HookConsumerWidget {
       };
       return () => conversations.onOpen = null;
     }, [conversations]);
+    // Rotating the open Duo into the rail moves a chat opened over Home to
+    // Messages, where landscape opens it, instead of hiding it behind Home.
+    final revealsMessages = revealMessagesOnOpen.value;
+    useEffect(() {
+      if (!revealsMessages || !openedOnHome.value) return null;
+      openedOnHome.value = false;
+      if (conversations.selectedId == null) return null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) selectedTab.value = MobileTab.messages;
+      });
+      return null;
+    }, [revealsMessages]);
     final homeSelected =
         selectedTab.value == MobileTab.home && (ios || strip == null || wide);
     final expandHome =
@@ -424,36 +436,46 @@ class HomePage extends HookConsumerWidget {
                 // The workspace gives the rail the home indicator's inset too.
                 bottom: MediaQuery.paddingOf(railContext).bottom + Grid.xs,
               ),
-              child: Column(
-                children: [
-                  if (homeSelected)
-                    IosMessageCreateButton(
-                      key: homeCommunityAvatar,
-                      actions: communityActions(
-                        () => communitySwitcher.value?.call(),
-                      ),
-                      avatarUrl: communityIcon,
-                      avatarInitial: communityName.isEmpty
-                          ? '?'
-                          : communityName.characters.first.toUpperCase(),
-                      accessibilityLabel: 'Community menu',
-                      width: 44,
-                      height: 44,
-                      plain: false,
-                    )
-                  else
-                    activityButton(),
-                  const SizedBox(height: Grid.xs),
-                  IosMessageCreateButton(
-                    actions: creationActions,
-                    dividerBefore: const {3},
-                    accessibilityLabel: 'New',
-                    width: 44,
-                    height: 44,
-                    plain: false,
+              // A short window scrolls the rail rather than clipping its tabs.
+              child: CustomScrollView(
+                primary: false,
+                physics: const ClampingScrollPhysics(),
+                slivers: [
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Column(
+                      children: [
+                        if (homeSelected)
+                          IosMessageCreateButton(
+                            key: homeCommunityAvatar,
+                            actions: communityActions(
+                              () => communitySwitcher.value?.call(),
+                            ),
+                            avatarUrl: communityIcon,
+                            avatarInitial: communityName.isEmpty
+                                ? '?'
+                                : communityName.characters.first.toUpperCase(),
+                            accessibilityLabel: 'Community menu',
+                            width: 44,
+                            height: 44,
+                            plain: false,
+                          )
+                        else
+                          activityButton(),
+                        const SizedBox(height: Grid.xs),
+                        IosMessageCreateButton(
+                          actions: creationActions,
+                          dividerBefore: const {3},
+                          accessibilityLabel: 'New',
+                          width: 44,
+                          height: 44,
+                          plain: false,
+                        ),
+                        const Spacer(),
+                        navigationBar(Axis.vertical),
+                      ],
+                    ),
                   ),
-                  const Spacer(),
-                  navigationBar(Axis.vertical),
                 ],
               ),
             ),
