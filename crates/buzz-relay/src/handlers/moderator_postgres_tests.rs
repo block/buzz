@@ -830,6 +830,15 @@ async fn a_removal_waiting_on_a_pin_command_does_not_hold_the_channel_row() {
     )
     .await;
     home.appoint_moderator(&state, &moderator).await;
+    edit_channel(
+        &state,
+        &home.tenant,
+        &owner,
+        home.channel,
+        &[&["ttl", "3600"]],
+    )
+    .await
+    .expect("set a one-hour expiry");
     let message = home.post(&state, &member).await.expect("member posts");
 
     let mut pin = state.db.pool().begin().await.expect("begin pin command");
