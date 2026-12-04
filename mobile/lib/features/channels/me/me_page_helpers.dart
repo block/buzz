@@ -49,12 +49,14 @@ class SoloChatTile extends ConsumerWidget {
     required this.channel,
     this.onTap,
     this.hasActivityTarget = false,
+    this.unreadThread = false,
   });
   final VoidCallback? onTap;
   final Channel channel;
 
   /// The row represents a mention or reply in Messages.
   final bool hasActivityTarget;
+  final bool unreadThread;
 
   static void showActions(
     BuildContext context,
@@ -109,7 +111,7 @@ class SoloChatTile extends ConsumerWidget {
               child: _MeChatRow(
                 channelId: channel.id,
                 name: channel.name,
-                isUnread: isUnread,
+                isUnread: isUnread || unreadThread,
                 onLongPress: () => openConversationListDetails(
                   context,
                   channel,
