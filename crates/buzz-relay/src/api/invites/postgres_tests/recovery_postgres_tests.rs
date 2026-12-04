@@ -72,7 +72,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .list_auto_join_channels(community)
+                .list_auto_join_channels(Scope::Home(community))
                 .await
                 .unwrap()
                 .iter()
@@ -372,15 +372,18 @@ mod postgres_tests {
             .token;
         assert!(state
             .db
-            .put_pending_default_member(community, a, &member.public_key().to_bytes(), old)
+            .put_pending_default_member(
+                Scope::Channel(community, a),
+                &member.public_key().to_bytes(),
+                old
+            )
             .await
             .unwrap()
             .is_some());
         state
             .db
             .remove_member(
-                community,
-                a,
+                Scope::Channel(community, a),
                 &member.public_key().to_bytes(),
                 &member.public_key().to_bytes(),
             )
@@ -422,7 +425,11 @@ mod postgres_tests {
             .unwrap();
         assert!(state
             .db
-            .put_pending_default_member(community, c, &member.public_key().to_bytes(), old)
+            .put_pending_default_member(
+                Scope::Channel(community, c),
+                &member.public_key().to_bytes(),
+                old
+            )
             .await
             .unwrap()
             .is_none());
@@ -444,7 +451,11 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .put_pending_default_member(community, a, &member.public_key().to_bytes(), new,)
+                .put_pending_default_member(
+                    Scope::Channel(community, a),
+                    &member.public_key().to_bytes(),
+                    new
+                )
                 .await
                 .unwrap()
                 .is_some(),

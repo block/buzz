@@ -25,6 +25,15 @@ class SidebarRelay {
   late final session = ConnectedRelaySession(
     httpClient: MockClient(_handleHttp),
     rateLimitGate: rateLimitGate,
+    socketFactory:
+        ({
+          required wsUrl,
+          required nsec,
+          required onMessage,
+          required onConnected,
+          required onDisconnected,
+        }) =>
+            _WorkspaceSocket((frame) => _onSend(frame, onMessage), onConnected),
   );
   late final signer = SignedEventRelay(session: session, nsec: keys.nsec);
   final _storedByRelay = <String?, List<NostrEvent>>{};
@@ -116,7 +125,8 @@ class SidebarRelay {
   void closeLive(String dTag, String message) =>
       session.debugHandleMessage(['CLOSED', _liveSubIds[dTag], message]);
 
-  void _onSend(List<dynamic> message) {
+  void _onSend(List<dynamic> message, [void Function(List<dynamic>)? reply]) {
+    final acknowledge = reply ?? _reply;
     if (message.first == 'EVENT') {
       final event = NostrEvent.fromJson(message[1] as Map<String, dynamic>);
       published.add(event);
@@ -132,8 +142,8 @@ class SidebarRelay {
       ];
       final hold = holdOk;
       hold == null
-          ? scheduleMicrotask(() => _reply(ok))
-          : hold.future.then((_) => _reply(ok));
+          ? scheduleMicrotask(() => acknowledge(ok))
+          : hold.future.then((_) => acknowledge(ok));
     }
     if (message.first != 'REQ') return;
     reqs.add(message);
@@ -196,12 +206,12 @@ class SidebarRelay {
         200,
       );
     }
-    expect(request.method, 'POST');
-    expect(request.url.path, '/query');
-    expect(request.headers['Authorization'], isNotNull);
+    expectSync(request.method, 'POST');
+    expectSync(request.url.path, '/query');
+    expectSync(request.headers['Authorization'], isNotNull);
     final filter = (jsonDecode(request.body) as List).single as Map;
     if (filter['#d'] case [final String coordinate]) {
-      expect(filter, {
+      expectSync(filter, {
         'kinds': [30078],
         'authors': [pubkey],
         '#d': [coordinate],
@@ -220,7 +230,7 @@ class SidebarRelay {
       if (hold != null) await hold.future;
       return http.Response(jsonEncode([if (head != null) head.toJson()]), 200);
     }
-    expect(jsonDecode(request.body), [
+    expectSync(jsonDecode(request.body), [
       {
         'kinds': [30078],
         'authors': [pubkey],
@@ -273,14 +283,17 @@ class SidebarRelay {
 }
 
 class ConnectedRelaySession extends RelaySessionNotifier {
-  ConnectedRelaySession({super.httpClient, super.rateLimitGate})
-    : super(
-        snapshotDecoder: (input) async => validateReadStateSnapshot(input),
-        queryDecoder: (response) async => parseRelayQueryEvents(
-          response.bodyBytes,
-          response.headers['content-type'],
-        ),
-      );
+  ConnectedRelaySession({
+    super.httpClient,
+    super.rateLimitGate,
+    super.socketFactory,
+  }) : super(
+         snapshotDecoder: (input) async => validateReadStateSnapshot(input),
+         queryDecoder: (response) async => parseRelayQueryEvents(
+           response.bodyBytes,
+           response.headers['content-type'],
+         ),
+       );
 
   void setStatus(SessionStatus status) => state = SessionState(status: status);
 
@@ -290,6 +303,15 @@ class ConnectedRelaySession extends RelaySessionNotifier {
     debugRelayUrl = ref.watch(relayConfigProvider).baseUrl;
     return const SessionState(status: SessionStatus.connected);
   }
+}
+
+class _WorkspaceSocket extends _ScriptedSocket {
+  _WorkspaceSocket(super.sendFrame, this.connected);
+  final void Function() connected;
+  @override
+  Future<void> connect() async => connected();
+  @override
+  Future<void> disconnect() async {}
 }
 
 class _ScriptedSocket extends RelaySocket {

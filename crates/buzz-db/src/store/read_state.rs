@@ -1,11 +1,11 @@
 //! Atomic, bounded, writer-only snapshots of an author's kind-30078 state.
 
-use buzz_core::{kind::KIND_READ_STATE, CommunityId};
+use buzz_core::kind::KIND_READ_STATE;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::{observability, Db, DbError, Result};
+use crate::{observability, Db, DbError, Result, Scope};
 
 /// Maximum number of events in a complete snapshot; overflow is an error.
 pub const MAX_SNAPSHOT_EVENTS: usize = 4096;
@@ -50,12 +50,15 @@ impl Db {
     /// retrieval to the same MVCC snapshot. No tag, horizon, replica, or ordinary
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
+    ///
+    /// Scope: [`Scope::User`] naming the author. A cross-scope read: it reads
+    /// the author's kind:30078 events in every channel and in Home.
     pub async fn read_state_snapshot(
         &self,
-        community: CommunityId,
-        author: &nostr::PublicKey,
+        scope: Scope,
         received_after: Option<i64>,
     ) -> Result<ReadStateSnapshot> {
+        let (community, author) = scope.user_key()?;
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::SubscriptionHistory,
@@ -121,7 +124,7 @@ impl Db {
                 DbError::InvalidData("unreadable read-state snapshot event".into())
             })?;
             let event = stored.event;
-            if event.pubkey != *author || event.kind.as_u16() as u32 != KIND_READ_STATE {
+            if event.pubkey != author || event.kind.as_u16() as u32 != KIND_READ_STATE {
                 return Err(DbError::InvalidData(
                     "read-state snapshot scope mismatch".into(),
                 ));
@@ -163,6 +166,7 @@ impl Db {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use crate::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
     use sqlx::{postgres::PgPoolOptions, PgPool};
     use std::time::Duration;
@@ -190,7 +194,7 @@ mod postgres_tests {
         };
         let before = make(1789090000, "before");
         let after = make(1789090001, "after");
-        db.replace_parameterized_event(community, &before, &slot, None)
+        db.replace_parameterized_event(Scope::Home(community), &before, &slot)
             .await
             .unwrap();
 
@@ -225,8 +229,11 @@ mod postgres_tests {
             .unwrap();
         let reader = snapshot_db.clone();
         let pubkey = key.public_key();
-        let pending =
-            tokio::spawn(async move { reader.read_state_snapshot(community, &pubkey, None).await });
+        let pending = tokio::spawn(async move {
+            reader
+                .read_state_snapshot(Scope::User(community, pubkey), None)
+                .await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -246,7 +253,7 @@ mod postgres_tests {
         .await
         .expect("snapshot must reach the real metadata read");
         assert!(
-            db.replace_parameterized_event(community, &after, &slot, None)
+            db.replace_parameterized_event(Scope::Home(community), &after, &slot)
                 .await
                 .unwrap()
                 .1
@@ -258,7 +265,7 @@ mod postgres_tests {
         let cut = pending.await.unwrap().unwrap();
         assert_eq!(cut.events, vec![serde_json::to_value(&before).unwrap()]);
         let next = snapshot_db
-            .read_state_snapshot(community, &key.public_key(), None)
+            .read_state_snapshot(Scope::User(community, key.public_key()), None)
             .await
             .unwrap();
         assert_eq!(next.events, vec![serde_json::to_value(&after).unwrap()]);
@@ -303,7 +310,7 @@ mod postgres_tests {
         let settled = event("read-state:settled");
         let late_commit = event("read-state:late-commit");
         for e in [&settled, &late_commit] {
-            db.insert_event(community, e, None).await.unwrap();
+            db.insert_event(Scope::Home(community), e).await.unwrap();
         }
         age(&settled, SNAPSHOT_CURSOR_OVERLAP_MS + 60_000)
             .await
@@ -312,7 +319,7 @@ mod postgres_tests {
             .await
             .unwrap();
         let full = db
-            .read_state_snapshot(community, &key.public_key(), None)
+            .read_state_snapshot(Scope::User(community, key.public_key()), None)
             .await
             .unwrap();
         assert_eq!(full.events.len(), 2);
@@ -325,9 +332,11 @@ mod postgres_tests {
         assert!((now_ms - SNAPSHOT_CURSOR_OVERLAP_MS - full.cursor).abs() < 5_000);
 
         let fresh = event("read-state:fresh");
-        db.insert_event(community, &fresh, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &fresh)
+            .await
+            .unwrap();
         let delta = db
-            .read_state_snapshot(community, &key.public_key(), Some(full.cursor))
+            .read_state_snapshot(Scope::User(community, key.public_key()), Some(full.cursor))
             .await
             .unwrap();
         let mut ids: Vec<_> = delta
@@ -344,7 +353,9 @@ mod postgres_tests {
         // A write received within the cursor's millisecond, but after it,
         // is newer than the cursor.
         let same_ms = event("read-state:same-ms");
-        db.insert_event(community, &same_ms, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &same_ms)
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE events SET received_at = to_timestamp($3::double precision / 1000) + interval '500 microseconds'
              WHERE community_id=$1 AND id=$2",
@@ -356,7 +367,7 @@ mod postgres_tests {
         .await
         .unwrap();
         let after = db
-            .read_state_snapshot(community, &key.public_key(), Some(delta.cursor))
+            .read_state_snapshot(Scope::User(community, key.public_key()), Some(delta.cursor))
             .await
             .unwrap();
         assert!(after
@@ -383,7 +394,9 @@ mod postgres_tests {
             .tags([Tag::identifier("escape-fixture")])
             .sign_with_keys(&key)
             .unwrap();
-        db.insert_event(community, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .unwrap();
         let dead_replica = PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/absent")
             .unwrap();
@@ -391,7 +404,7 @@ mod postgres_tests {
         let routed = Db::from_pools(pool.clone(), dead_replica);
         assert!(matches!(
             routed
-                .read_state_snapshot(community, &key.public_key(), None)
+                .read_state_snapshot(Scope::User(community, key.public_key()), None)
                 .await,
             Err(DbError::ReadStateSnapshotTooLarge)
         ));
@@ -399,7 +412,7 @@ mod postgres_tests {
         // from a cursor past any database timestamp.
         assert!(matches!(
             routed
-                .read_state_snapshot(community, &key.public_key(), Some(i64::MAX))
+                .read_state_snapshot(Scope::User(community, key.public_key()), Some(i64::MAX))
                 .await,
             Err(DbError::ReadStateSnapshotTooLarge)
         ));
@@ -409,7 +422,7 @@ mod postgres_tests {
             .await
             .unwrap();
         let empty = routed
-            .read_state_snapshot(community, &key.public_key(), None)
+            .read_state_snapshot(Scope::User(community, key.public_key()), None)
             .await
             .unwrap();
         assert!(empty.events.is_empty());

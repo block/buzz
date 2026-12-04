@@ -1,9 +1,10 @@
-//! Inspect staging at the real savepoint writer boundary, before a missing
-//! database row could hide incorrectly staged work from the enqueue worker.
+//! PostgreSQL tests for `CommunityTx`: scope admission, and staging at the
+//! real savepoint writer boundary, before a missing database row could hide
+//! incorrectly staged work from the enqueue worker.
 
 use super::*;
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-use crate::{Db, DbConfig};
+use crate::{Db, DbConfig, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
 #[tokio::test]
@@ -63,7 +64,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     .execute(db.pool())
     .await
     .unwrap();
-    let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await
+        .unwrap();
     assert!(
         crate::event::insert_event_in_transaction(&mut tx, &retained, None)
             .await
@@ -73,10 +77,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     assert_eq!(tx.push_events.len(), 1);
     let error = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &failed,
             "failed",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -85,10 +89,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     assert_eq!(tx.push_events.len(), 1, "failed savepoint stages nothing");
     let replay = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &duplicate,
             "duplicate",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -101,10 +105,10 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     );
     let result = db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             &mut tx,
             &later,
             "later",
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -120,4 +124,38 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
     }
     tx.commit().await.unwrap();
     db.push_enqueue.as_ref().unwrap().flush().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn admission_records_the_scope() {
+    let db = Db::new(&DbConfig {
+        database_url: crate::test_support::database_url(),
+        ..DbConfig::default()
+    })
+    .await
+    .unwrap();
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("community-tx-scope-{community}.example"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let store = DeletionStore::new(db.pool().clone());
+
+    let channel = WriteScope::Channel(community, Uuid::new_v4());
+    let tx = db.pool().begin().await.unwrap();
+    let admitted = CommunityTx::admit(tx, &store, channel).await.unwrap();
+    assert_eq!(admitted.scope(), channel);
+    assert_eq!(admitted.community(), community);
+    admitted.rollback().await.unwrap();
+
+    // An event write transaction records the scope its caller names.
+    let event_write = db
+        .begin_event_write_transaction(WriteScope::Community(community))
+        .await
+        .unwrap();
+    assert_eq!(event_write.scope(), WriteScope::Community(community));
+    event_write.rollback().await.unwrap();
 }

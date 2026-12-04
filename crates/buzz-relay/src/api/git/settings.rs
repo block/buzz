@@ -8,6 +8,7 @@
 // Response is the natural error type for axum handlers.
 #![allow(clippy::result_large_err)]
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -290,7 +291,7 @@ async fn authorize_management(
     let community = auth.tenant.community();
     let bound = state
         .db
-        .get_channel(community, channel)
+        .get_channel(Scope::Channel(community, channel))
         .await
         .map_err(backend)?;
     if bound.archived_at.is_some() {
@@ -323,7 +324,7 @@ async fn authorize_management(
     if let Some(principal) = &auth.delegated_owner {
         let role = state
             .db
-            .get_member_role(community, channel, principal.as_bytes())
+            .get_member_role(Scope::Channel(community, channel), principal.as_bytes())
             .await
             .map_err(backend)?;
         if role.is_some_and(|r| r.parse::<buzz_core::channel::MemberRole>().is_ok())

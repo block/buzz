@@ -1,5 +1,6 @@
 //! NIP-29 and NIP-25 side-effect handlers.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::{Event, EventBuilder, Kind, Tag};
@@ -100,7 +101,10 @@ pub(crate) async fn apply_kick_live_side_effects(
     // workflow-disable so no concurrent add_member can commit in that window.
     let fence = state
         .db
-        .membership_removal_fence(tenant.community(), channel_id, target_pubkey)
+        .membership_removal_fence(
+            Scope::Channel(tenant.community(), channel_id),
+            target_pubkey,
+        )
         .await
         .map_err(|e| {
             warn!(
@@ -178,8 +182,7 @@ pub(crate) async fn apply_kick_live_side_effects(
         state
             .db
             .soft_delete_discovery_events(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 state.relay_keypair.public_key().as_bytes(),
             )
             .await?;
@@ -344,7 +347,7 @@ async fn evict_non_member_channel_subscriptions(
 ) -> anyhow::Result<()> {
     let members = state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await?;
     let member_pubkeys: std::collections::HashSet<Vec<u8>> =
         members.into_iter().map(|m| m.pubkey).collect();
@@ -439,7 +442,10 @@ pub(crate) async fn authorized_standard_deletion_target(
 ) -> anyhow::Result<Option<StoredEvent>> {
     let Some(target) = state
         .db
-        .get_event_by_id_including_deleted_for_event_write(tenant.community(), target_id)
+        .get_event_by_id_including_deleted_for_event_write(
+            Scope::Community(tenant.community()),
+            target_id,
+        )
         .await?
     else {
         return Ok(None);
@@ -487,7 +493,10 @@ async fn may_delete_channel_event(
         return Ok(true);
     }
     Ok(actor_is_channel_owner_or_admin(
-        &state.db.get_members(tenant.community(), channel_id).await?,
+        &state
+            .db
+            .get_members(Scope::Channel(tenant.community(), channel_id))
+            .await?,
         actor,
     ) || state
         .db
@@ -595,7 +604,10 @@ async fn actor_has_channel_authority(
     channel_id: Uuid,
     actor_bytes: &[u8],
 ) -> anyhow::Result<bool> {
-    let members = state.db.get_members(community_id, channel_id).await?;
+    let members = state
+        .db
+        .get_members(Scope::Channel(community_id, channel_id))
+        .await?;
     if members
         .iter()
         .any(|m| m.pubkey == actor_bytes && (m.role == "owner" || m.role == "admin"))
@@ -649,7 +661,10 @@ pub async fn validate_admin_event(
         if members.is_empty()
             || state
                 .db
-                .get_event_by_id_for_event_write(tenant.community(), event.id.as_bytes())
+                .get_event_by_id_for_event_write(
+                    Scope::Community(tenant.community()),
+                    event.id.as_bytes(),
+                )
                 .await?
                 .is_some()
         {
@@ -681,7 +696,7 @@ pub async fn validate_admin_event(
     // the first commit is a duplicate and not a refusal.
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
@@ -716,7 +731,10 @@ pub async fn validate_admin_event(
             // REMOVE_USER: self-remove allowed unless actor is the last owner; removing others requires owner/admin
             let target_pubkey =
                 extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
-            let members = state.db.get_members(tenant.community(), channel_id).await?;
+            let members = state
+                .db
+                .get_members(Scope::Channel(tenant.community(), channel_id))
+                .await?;
             if target_pubkey == actor_bytes {
                 // Self-removal: must be an active member, and cannot be the last owner.
                 channel_authz::decide_self_departure(&members, &actor_bytes)?;
@@ -940,7 +958,7 @@ pub async fn validate_admin_event(
                 }
                 let channel = state
                     .db
-                    .get_channel_for_event_write(tenant.community(), channel_id)
+                    .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
                     .await?;
                 if super::ingest::may_post(
                     state,
@@ -993,7 +1011,10 @@ pub async fn validate_admin_event(
             let denied = || anyhow::anyhow!(DELETION_TARGET_DENIED);
             let target_event = state
                 .db
-                .get_event_by_id_for_event_write(tenant.community(), &target_id)
+                .get_event_by_id_for_event_write(
+                    Scope::Channel(tenant.community(), channel_id),
+                    &target_id,
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("db error looking up target: {e}"))?
                 .ok_or_else(denied)?;
@@ -1031,7 +1052,10 @@ pub async fn validate_admin_event(
         }
         9008 => {
             // DELETE_GROUP: owner only, or the owning human of the channel's agent-owner.
-            let members = state.db.get_members(tenant.community(), channel_id).await?;
+            let members = state
+                .db
+                .get_members(Scope::Channel(tenant.community(), channel_id))
+                .await?;
             let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
             match actor_member {
                 Some(m) if m.role == "owner" => Ok(()),
@@ -1051,7 +1075,10 @@ pub async fn validate_admin_event(
         9022 => {
             // LEAVE_REQUEST: must be an active member, and cannot be the last owner.
             // Identical rule to kind:9001 self-removal, including its wording.
-            let members = state.db.get_members(tenant.community(), channel_id).await?;
+            let members = state
+                .db
+                .get_members(Scope::Channel(tenant.community(), channel_id))
+                .await?;
             channel_authz::decide_self_departure(&members, &actor_bytes)?;
             Ok(())
         }
@@ -1080,7 +1107,7 @@ pub async fn emit_system_message(
     // Durable insert is the completion boundary — propagate failure.
     state
         .db
-        .insert_event(tenant.community(), &event, Some(channel_id))
+        .insert_event(Scope::Channel(tenant.community(), channel_id), &event)
         .await
         .map_err(|e| anyhow::anyhow!("system message insert failed: {}", e.kind()))?;
 
@@ -1167,7 +1194,7 @@ async fn publish_live_thread_summary(
 ) {
     let summary = match state
         .db
-        .get_thread_summary(tenant.community(), &root_id)
+        .get_thread_summary(Scope::Channel(tenant.community(), channel_id), &root_id)
         .await
     {
         Ok(Some(summary)) => summary,
@@ -1368,7 +1395,7 @@ pub(crate) async fn emit_membership_notification_tagged(
     // untagged notice, which every client would treat as a legacy type.
     let Some(channel_type) = state
         .db
-        .channel_type_of(tenant.community(), channel_id)
+        .channel_type_of(Scope::Channel(tenant.community(), channel_id))
         .await?
     else {
         warn!(%channel_id, "membership notice skipped: channel not found");
@@ -1446,7 +1473,7 @@ async fn emit_typed_membership_notification(
     // Store with channel_id = None → globally scoped, reachable by global subscribers.
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await
         .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
     if !was_inserted {
@@ -1579,8 +1606,7 @@ async fn emit_addressable_discovery_event(
     let snapshot = state
         .db
         .lock_group_state_snapshot(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             kind as i32,
             &state.relay_keypair.public_key().to_bytes(),
         )
@@ -1725,7 +1751,10 @@ pub async fn emit_group_discovery_events(
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let mut member_snapshot = state
         .db
-        .lock_member_snapshot(tenant.community(), channel_id, &relay_pubkey)
+        .lock_member_snapshot(
+            Scope::Channel(tenant.community(), channel_id),
+            &relay_pubkey,
+        )
         .await?;
     let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
     member_snapshot.release().await?;
@@ -1931,7 +1960,7 @@ pub(crate) async fn validate_put_user(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.archived_at.is_some() {
@@ -1943,7 +1972,10 @@ pub(crate) async fn validate_put_user(
     let targets = put_user_targets(event)?;
 
     let actor_bytes = event.pubkey.to_bytes().to_vec();
-    let mut members = state.db.get_members(tenant.community(), channel_id).await?;
+    let mut members = state
+        .db
+        .get_members(Scope::Channel(tenant.community(), channel_id))
+        .await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
 
     // A third-party add also checks the target's channel_add_policy. Read
@@ -2121,7 +2153,12 @@ pub(crate) async fn persist_put_user(
         .collect();
     let (stored, results) = match state
         .db
-        .put_members_with_event(tenant.community(), channel_id, event, &puts, thread_meta)
+        .put_members_with_event(
+            Scope::Channel(tenant.community(), channel_id),
+            event,
+            &puts,
+            thread_meta,
+        )
         .await?
     {
         buzz_db::channel_members::MemberPutEventWrite::Applied { stored, results } => {
@@ -2148,7 +2185,7 @@ pub(crate) async fn persist_put_user(
     let channel_type = if results.iter().any(Result::is_ok) {
         match state
             .db
-            .channel_type_of(tenant.community(), channel_id)
+            .channel_type_of(Scope::Channel(tenant.community(), channel_id))
             .await
         {
             Ok(None) => {
@@ -2267,8 +2304,7 @@ pub(crate) async fn persist_remove_user(
     let (stored, inserted) = state
         .db
         .remove_member_with_event(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &target_pubkey,
             event,
             thread_meta,
@@ -2470,8 +2506,7 @@ pub(crate) async fn persist_edit_metadata(
     let write = state
         .db
         .apply_channel_metadata_event(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             event,
             edit,
             &system_messages,
@@ -2540,7 +2575,7 @@ async fn resubscribe_members_after_unarchive(
 ) {
     let members = match state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
     {
         Ok(members) => members,
@@ -2653,7 +2688,10 @@ async fn plan_group_deletion_target(
     // by sending h=A, e=<event-in-B>.
     let Some(target) = state
         .db
-        .get_event_by_id_including_deleted_for_event_write(tenant.community(), &target_id)
+        .get_event_by_id_including_deleted_for_event_write(
+            Scope::Channel(tenant.community(), channel_id),
+            &target_id,
+        )
         .await
         .map_err(|e| anyhow::anyhow!("get_event_by_id failed: {e}"))?
     else {
@@ -2741,7 +2779,7 @@ async fn handle_create_group(
     let (channel, members_added) = if let Some(client_uuid) = extract_h_tag_channel(event) {
         match state
             .db
-            .get_channel_for_event_write(tenant.community(), client_uuid)
+            .get_channel_for_event_write(Scope::Channel(tenant.community(), client_uuid))
             .await
         {
             Ok(ch) => (ch, true),
@@ -2751,7 +2789,7 @@ async fn handle_create_group(
                 let ch = state
                     .db
                     .create_labeled_channel(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         &name,
                         channel_type,
                         visibility,
@@ -2872,7 +2910,7 @@ async fn handle_delete_group(
     // concurrent join is either included or refused.
     let deleted = state
         .db
-        .soft_delete_channel_capturing_members(tenant.community(), channel_id)
+        .soft_delete_channel_capturing_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
@@ -2884,8 +2922,7 @@ async fn handle_delete_group(
     if let Err(e) = state
         .db
         .soft_delete_discovery_events(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             state.relay_keypair.public_key().as_bytes(),
         )
         .await
@@ -2965,7 +3002,7 @@ pub(crate) async fn join_channel_as_self(
     // Only open channels allow self-join via kind:9021.
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.visibility != "open" {
@@ -2994,7 +3031,12 @@ pub(crate) async fn join_channel_as_self(
     // here, with no side effects.
     state
         .db
-        .put_member(tenant.community(), channel_id, pubkey, None, None)
+        .put_member(
+            Scope::Channel(tenant.community(), channel_id),
+            pubkey,
+            None,
+            None,
+        )
         .await?;
     announce_self_join(tenant, state, channel_id, pubkey).await?;
     Ok(SelfJoinOutcome::Joined)
@@ -3112,7 +3154,10 @@ async fn finish_default_channel_joins(
             }
         }
     }
-    let channels = state.db.list_auto_join_channels(tenant.community()).await?;
+    let channels = state
+        .db
+        .list_auto_join_channels(Scope::Home(tenant.community()))
+        .await?;
     let mut failure = None;
     for channel in channels {
         #[cfg(test)]
@@ -3153,7 +3198,11 @@ async fn finish_default_channel_join(
 ) -> anyhow::Result<()> {
     match state
         .db
-        .put_pending_default_member(tenant.community(), channel, pubkey, admission.token)
+        .put_pending_default_member(
+            Scope::Channel(tenant.community(), channel),
+            pubkey,
+            admission.token,
+        )
         .await
     {
         Ok(Some(_)) => {
@@ -3207,10 +3256,16 @@ async fn join_never_joined_channels(
     gate: &Arc<crate::nip_fi_gate::SessionAdmissionGate>,
 ) {
     let member = hex::encode(pubkey);
-    let channels = match state
-        .db
-        .list_never_joined_auto_join_channels(tenant.community(), pubkey)
-        .await
+    let channels = match async {
+        state
+            .db
+            .list_never_joined_auto_join_channels(crate::state::user_scope(
+                tenant.community(),
+                pubkey,
+            )?)
+            .await
+    }
+    .await
     {
         Ok(channels) => channels,
         Err(e) => {
@@ -3228,7 +3283,7 @@ async fn join_never_joined_channels(
         };
         let joined = match state
             .db
-            .put_first_member(tenant.community(), channel_id, pubkey)
+            .put_first_member(Scope::Channel(tenant.community(), channel_id), pubkey)
             .await
         {
             Ok(None) => continue,
@@ -3279,7 +3334,7 @@ async fn handle_leave_request(
     // Guard: prevent last-owner orphaning on leave.
     let members = state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await?;
     if channel_authz::is_sole_owner(&members, &actor_bytes) {
         return Err(ChannelAuthzError::LastOwnerRemovalTransferFirst.into());
@@ -3287,7 +3342,11 @@ async fn handle_leave_request(
 
     state
         .db
-        .remove_member(tenant.community(), channel_id, &actor_bytes, &actor_bytes)
+        .remove_member(
+            Scope::Channel(tenant.community(), channel_id),
+            &actor_bytes,
+            &actor_bytes,
+        )
         .await?;
     state.invalidate_membership(tenant, channel_id, &actor_bytes);
     evict_live_channel_subscriptions(tenant, state, channel_id, &actor_bytes).await;
@@ -3437,7 +3496,7 @@ async fn handle_a_tag_deletion(
             let deleted = state
                 .db
                 .soft_delete_by_coordinate(
-                    tenant.community(),
+                    Scope::Community(tenant.community()),
                     kind_i32,
                     &pubkey_bytes,
                     d_tag,
@@ -3508,7 +3567,10 @@ impl PlannedDeletionTarget {
     ) -> anyhow::Result<Self> {
         let meta = state
             .db
-            .get_thread_metadata_by_event(tenant.community(), &id)
+            .get_thread_metadata_by_event(
+                Scope::channel_or_home(tenant.community(), target.channel_id),
+                &id,
+            )
             .await?;
         Ok(Self {
             parent_id: meta.as_ref().and_then(|m| m.parent_event_id.clone()),
@@ -3569,9 +3631,8 @@ pub(crate) async fn persist_deletion(
     let (stored, inserted, deleted, pin_lists) = state
         .db
         .insert_deletion_event(
-            tenant.community(),
+            Scope::channel_or_home(tenant.community(), channel_id),
             event,
-            channel_id,
             thread_meta,
             &targets,
             &state.relay_keypair,
@@ -3615,7 +3676,10 @@ async fn plan_standard_deletion_targets(
     for target_id in extract_target_event_ids(event) {
         let Some(target) = state
             .db
-            .get_event_by_id_including_deleted_for_event_write(tenant.community(), &target_id)
+            .get_event_by_id_including_deleted_for_event_write(
+                Scope::Community(tenant.community()),
+                &target_id,
+            )
             .await?
         else {
             continue;
@@ -3681,7 +3745,7 @@ async fn remove_deleted_reaction(
     };
     if let Ok(Some(react_target_event)) = state
         .db
-        .get_event_by_id_for_event_write(tenant.community(), &react_target_id)
+        .get_event_by_id_for_event_write(Scope::Community(tenant.community()), &react_target_id)
         .await
     {
         let react_target_ts = chrono::DateTime::from_timestamp(
@@ -4409,7 +4473,7 @@ async fn publish_nip43_delta(
 
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await?;
     if !was_inserted {
         return Ok(());
@@ -4462,6 +4526,7 @@ pub async fn reconcile_large_channel_member_snapshots(
     let candidates = state
         .db
         .list_large_channel_rosters_needing_reconciliation(
+            Scope::Fleet,
             LEGACY_ROSTER_LIMIT,
             &relay_pubkey.to_bytes(),
         )
@@ -4478,7 +4543,10 @@ pub async fn reconcile_large_channel_member_snapshots(
             // roster A after another relay commits and publishes roster B.
             let mut member_snapshot = state
                 .db
-                .lock_member_snapshot(candidate.community_id, channel_id, &relay_pubkey.to_bytes())
+                .lock_member_snapshot(
+                    Scope::Channel(candidate.community_id, channel_id),
+                    &relay_pubkey.to_bytes(),
+                )
                 .await?;
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
             let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
@@ -4527,7 +4595,7 @@ pub async fn reconcile_channel_events(
 ) -> anyhow::Result<()> {
     let channels = state
         .db
-        .list_channels_for_bootstrap(tenant.community(), None)
+        .list_channels_for_bootstrap(Scope::Home(tenant.community()), None)
         .await?;
     if channels.is_empty() {
         return Ok(());
@@ -4657,10 +4725,9 @@ pub async fn publish_nipia_archival_list(
         let (stored, was_inserted) = state
             .db
             .replace_addressable_event_after_head(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 KIND_IA_ARCHIVED_LIST as i32,
                 &relay_pubkey.to_bytes(),
-                None,
                 |previous| {
                     let now = nostr::Timestamp::now().as_secs();
                     let created_at = previous.map_or(now, |previous| (previous + 1).max(now));
@@ -4731,7 +4798,7 @@ pub async fn persist_dm_message(
     let author = effective_message_author(event, &state.relay_keypair.public_key());
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Channel(tenant.community(), channel_id))
         .await?;
     // Agent-only coordination (`audience: agents`) does not resurface a DM.
     let agents_only = event.tags.iter().any(|tag| {
@@ -4771,7 +4838,7 @@ pub async fn publish_dm_visibility_snapshot(
 ) -> anyhow::Result<()> {
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Home(tenant.community()))
         .await?;
     let stored = write_dm_visibility_snapshot(&mut tx, state, viewer).await?;
     tx.commit().await?;
@@ -4784,7 +4851,7 @@ pub async fn publish_dm_visibility_snapshot(
 /// Returns the stored snapshot, for dispatch once `tx` commits. The snapshot
 /// is dated past the last one under its lock, so it always replaces it.
 async fn write_dm_visibility_snapshot(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     state: &Arc<AppState>,
     viewer: &[u8],
 ) -> anyhow::Result<StoredEvent> {
@@ -4834,10 +4901,10 @@ async fn write_dm_visibility_snapshot(
     let result = state
         .db
         .replace_parameterized_event_in_transaction(
+            Scope::Home(tx.community()),
             tx,
             &event,
             &viewer_hex,
-            None,
             ParameterizedReplacePrecondition::Unconditional,
         )
         .await
@@ -4918,7 +4985,7 @@ async fn publish_nipia_delta(
 
     let (stored, was_inserted) = state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await?;
     if !was_inserted {
         return Ok(());

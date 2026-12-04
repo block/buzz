@@ -1,3 +1,5 @@
+import 'text_outbox_provider.dart';
+import 'text_outbox_rows.dart';
 import 'solo_follow_ups.dart';
 import 'solo_queue_store.dart';
 import '../../shared/widgets/app_list.dart';
@@ -245,6 +247,11 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     final sendMessage = ref.read(
       personalChat ? meSendMessageProvider : sendMessageProvider,
     );
+    final outboxSupported = ref.watch(textOutboxSupportedProvider);
+    final queueText = ref.read(queueConversationTextProvider);
+    final outboxScope = outboxSupported
+        ? ref.watch(textOutboxScopeProvider)
+        : null;
     final relayMessagesState = ref.watch(messagesProvider);
     final workspace = useMeWorkspace(
       context,
@@ -562,10 +569,13 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       messagesState: relayMessagesState,
     );
 
+    // A page covered by another route is paused, so it isn't shown.
+    final shown = TickerMode.valuesOf(context).enabled;
     useEffect(() {
+      if (!shown) return null;
       final session = ref.read(relaySessionProvider.notifier);
       return session.registerVisibleChannel(channel.id);
-    }, [channel.id]);
+    }, [channel.id, shown]);
     useOpenChannelRoute(ref, channel.id);
     useEffect(() {
       if (!resolvedChannel.isForum && messagesNotifier.hasLoadedMessages) {
@@ -710,6 +720,14 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     // changes. Reformat only when events, reaction identity, or trusted edit
     // authorship changes; the notifier publishes a new list for event changes.
     final events = messagesState.value ?? const <NostrEvent>[];
+    final outboxRows = outboxScope == null || resolvedChannel.isForum
+        ? null
+        : TextOutboxRows(
+            scope: outboxScope,
+            channelId: channel.id,
+            visibleEventIds: events.map((event) => event.id),
+            atBottom: !showsComposer && resolvedChannel.isDm,
+          );
     final editAuthority = useEditAuthority(ref, events);
     final timelineMessages = useMemoized(
       () => resolvedChannel.isForum
@@ -783,6 +801,51 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       );
     }
 
+    Future<void> queueOffline(
+      String id,
+      String text,
+      String content,
+      List<String> recipients,
+      List<List<String>> tags, {
+      NostrEvent? possiblySent,
+    }) {
+      if (!placementKnown) {
+        ref.invalidate(meGroupsProvider);
+        throw StateError('Reconnect to verify this chat before sending.');
+      }
+      String? implicitAgent;
+      if (personalChat) {
+        if (!resolvedChannel.isPersonalChat(
+          outboxScope?.pubkey,
+          mePlacement?.asData?.value.channels ?? const [],
+        )) {
+          throw StateError('Refresh Solo before sending to this chat.');
+        }
+        if (recipients.isEmpty) {
+          implicitAgent = assistant.selected;
+          if (implicitAgent == null) {
+            throw StateError(
+              'Choose an agent in the chat header before sending.',
+            );
+          }
+          recipients = [implicitAgent];
+        }
+      }
+      return queueText(
+        scope: outboxScope,
+        id: id,
+        channelId: channel.id,
+        channel: resolvedChannel,
+        text: text,
+        content: content,
+        recipients: recipients,
+        tags: tags,
+        personal: personalChat,
+        implicitSoloAgent: implicitAgent,
+        possiblySent: possiblySent,
+      );
+    }
+
     final queueScope =
         '${ref.watch(relayConfigProvider).baseUrl}/$currentPubkey/${channel.id}';
     Widget composer(
@@ -820,6 +883,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
           ? null
           : (restoreFocus) => restoreComposerFocus.value = restoreFocus,
       channelName: resolvedChannel.isDm ? '' : resolvedChannel.name,
+      onQueueText: editText == null && outboxSupported ? queueOffline : null,
       onSend: submit,
     );
     return FrostedScaffold(
@@ -1053,7 +1117,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                         ),
                       ),
               ),
-              if (!showsComposer) ?refreshNotice,
+              if (!showsComposer) ...[?refreshNotice, ?outboxRows],
               if (!resolvedChannel.isForum &&
                   (!resolvedChannel.isMember ||
                       resolvedChannel.isArchived)) ...[
@@ -1078,6 +1142,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                       ?refreshNotice,
                       BestieTranscriptionStatus(channelId: channel.id),
                       ?assistant.pendingNotice,
+                      ?outboxRows,
                       if (personalChat)
                         Flexible(
                           child: SoloFollowUps(

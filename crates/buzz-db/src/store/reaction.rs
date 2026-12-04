@@ -8,7 +8,7 @@ use nostr::Event;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{
     error::Result,
     event::{insert_event_with_thread_metadata_tx, ThreadMetadataParams},
@@ -114,7 +114,7 @@ pub async fn add_reaction(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -145,7 +145,7 @@ pub async fn add_reaction(
 /// statement as [`add_reaction`], preserving the new / re-activate / active-duplicate
 /// semantics while letting callers atomically couple the reaction row to other writes.
 pub(crate) async fn add_reaction_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     pubkey: &[u8],
@@ -184,7 +184,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -252,7 +252,7 @@ pub async fn remove_reaction(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -291,7 +291,7 @@ pub async fn remove_reaction_by_source_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -372,7 +372,7 @@ pub async fn set_reaction_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1588,7 +1588,7 @@ mod postgres_tests {
 
         let writer = crate::begin_community_event_write_transaction(
             &pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

@@ -1,5 +1,6 @@
 //! Durable NIP-PL event matcher and gateway delivery worker.
 
+use buzz_db::Scope;
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -154,19 +155,22 @@ async fn load_match_context(
     authors.dedup();
     let memberships = state
         .db
-        .membership_pairs(batch.community, &channels, &authors)
+        .membership_pairs(
+            Scope::Channels(batch.community, channels.to_vec()),
+            &authors,
+        )
         .await?
         .into_iter()
         .collect();
     let named_only = NamedOnlyChannels::from_typed(
         state
             .db
-            .named_only_channels_among(batch.community, &channels)
+            .named_only_channels_among(Scope::Channels(batch.community, channels.to_vec()))
             .await?,
     );
     let listed = state
         .db
-        .listed_channels_among(batch.community, &channels)
+        .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
         .await?
         .into_iter()
         .collect();
@@ -426,7 +430,7 @@ async fn channel_authorizes_wake(
 ) -> buzz_db::Result<bool> {
     if state
         .db
-        .is_member(wake.community, channel, &wake.author)
+        .is_member(Scope::Channel(wake.community, channel), &wake.author)
         .await?
     {
         return Ok(true);
@@ -446,7 +450,7 @@ async fn channel_authorizes_wake(
     }
     if state
         .db
-        .listed_channels_among(wake.community, &[channel])
+        .listed_channels_among(Scope::Channels(wake.community, [channel].to_vec()))
         .await?
         .is_empty()
     {
@@ -455,7 +459,7 @@ async fn channel_authorizes_wake(
     let author_hex = hex::encode(&wake.author);
     Ok(state
         .db
-        .get_event_by_id(wake.community, &wake.event_id)
+        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
         .await?
         .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
@@ -1282,6 +1286,7 @@ mod shutdown_tests {
 #[cfg(test)]
 mod postgres_tests {
     use super::{channel_authorizes_wake, load_match_context, match_job};
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
     /// Real workflow messages from `RelayActionSink` against mobile-shaped
@@ -1326,8 +1331,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 &agent_bytes,
                 buzz_core::channel::MemberRole::Bot,
                 Some(&owner_bytes),
@@ -1390,7 +1394,7 @@ mod postgres_tests {
             let stored = state
                 .db
                 .get_event_by_id(
-                    community,
+                    Scope::Community(community),
                     nostr::EventId::from_hex(&event_id).unwrap().as_bytes(),
                 )
                 .await
@@ -1430,11 +1434,14 @@ mod postgres_tests {
         // live matching: only the message that mentions the owner is theirs.
         let owner_mentions = state
             .db
-            .query_events(&buzz_db::EventQuery {
-                kinds: Some(vec![9]),
-                p_tag_hex: Some(owner.public_key().to_hex()),
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Community(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![9]),
+                    p_tag_hex: Some(owner.public_key().to_hex()),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query owner mentions");
         assert_eq!(
@@ -1526,7 +1533,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1609,7 +1616,7 @@ mod postgres_tests {
         for channel in [open, unlisted, system] {
             let record = state
                 .db
-                .get_channel(community, channel)
+                .get_channel(Scope::Channel(community, channel))
                 .await
                 .expect("channel");
             assert_eq!(record.visibility, "open", "{channel}");
@@ -1665,7 +1672,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1696,7 +1703,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .is_member(community, open, &outsider_bytes)
+                .is_member(Scope::Channel(community, open), &outsider_bytes)
                 .await
                 .expect("membership"),
             "a mention does not add the non-member"

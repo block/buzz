@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -50,7 +50,7 @@ impl World {
     async fn channel(&self) -> Uuid {
         self.db
             .create_channel(
-                self.community,
+                Scope::Home(self.community),
                 &Uuid::new_v4().to_string(),
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -100,7 +100,12 @@ impl World {
     async fn delete(&self, event: &nostr::Event) {
         assert!(self
             .db
-            .soft_delete_event_and_update_thread(self.community, event.id.as_bytes(), None, None)
+            .soft_delete_event_and_update_thread(
+                Scope::Community(self.community),
+                event.id.as_bytes(),
+                None,
+                None
+            )
             .await
             .unwrap());
     }
@@ -108,10 +113,9 @@ impl World {
     async fn row(&self, channel: Uuid) -> ChannelReadSummary {
         self.db
             .personal_read_sidebar_channels(
-                self.community,
+                Scope::Channels(self.community, [channel].to_vec()),
                 &self.actor.public_key(),
                 DEFAULT_RETENTION_SECONDS,
-                &[channel],
             )
             .await
             .unwrap()
@@ -294,15 +298,14 @@ async fn eligibility_frontier_and_membership_each_leave_replies_out() {
 
     assert_eq!(
         w.db.apply_personal_read_intent(
-            w.community,
-            &w.actor.public_key(),
+            Scope::User(w.community, w.actor.public_key()),
             &ReadIntent::MarkThrough {
                 target: ReadTarget {
                     channel_id: c,
                     root_id: Some(root.id.to_hex()),
                 },
                 message_id: anchor.id.to_hex(),
-            },
+            }
         )
         .await
         .unwrap(),

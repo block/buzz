@@ -106,6 +106,8 @@ Future<Channel> _createMeChat(
   List<List<String>> initialMediaTags = const [],
 }) async {
   sync = _currentMeSync(ref, sync);
+  final container = ProviderScope.containerOf(ref.context, listen: false);
+  final messenger = ScaffoldMessenger.maybeOf(ref.context);
   final pending = MeChatCreation.pending(sync);
   final initialMessage = initialContent == null
       ? null
@@ -148,8 +150,37 @@ Future<Channel> _createMeChat(
   (head == null ? const MeGroups() : sync.decode(head))
       .place(channelId, group: filing())
       .encode(sync.community);
+  var filedInLegacy = false;
+  MeGroups placeChat(MeGroups current) {
+    final group = filing();
+    filedInLegacy = group != null;
+    return current.place(channelId, group: group);
+  }
+
   return intent.complete<Channel>(
     sync,
+    rememberWorkspace: () async {
+      if (project != null &&
+          !filedInLegacy &&
+          !container.read(channelSectionsProvider).editable) {
+        sync.check();
+        await container
+            .read(channelSectionsProvider.notifier)
+            .rememberFiling(channelId, project);
+      }
+    },
+    onWorkspacePending: (_) {
+      if (messenger?.mounted == true && !sync.disposed) {
+        messenger!.showFeedbackSnackBar(
+          const SnackBar(
+            content: Text(
+              'Message sent. Resume chat setup to finish saving its workspace.',
+            ),
+          ),
+          kind: ToastKind.error,
+        );
+      }
+    },
     findChannel: () async => preflight[2] as Channel?,
     createChannel: () => actions.createChannel(
       channelId: channelId,
@@ -171,6 +202,8 @@ Future<Channel> _createMeChat(
       if (latest == null) return false;
       final groups = sync.decode(latest);
       final group = filing();
+      filedInLegacy =
+          project != null && groups.assignments[channelId] == project;
       return groups.channels.contains(channelId) &&
           (group == null || groups.assignments[channelId] == group);
     },
@@ -178,16 +211,10 @@ Future<Channel> _createMeChat(
     place: () async {
       bool mayFile() => ref.read(channelSectionsProvider).editable;
       try {
-        await sync.update(
-          mayFile: mayFile,
-          (current) => current.place(channelId, group: filing()),
-        );
+        await sync.update(placeChat, mayFile: mayFile);
       } on MeFilingClosed {
         // The lock landed mid-send. Place the chat without the filing.
-        await sync.update(
-          mayFile: mayFile,
-          (current) => current.place(channelId, group: filing()),
-        );
+        await sync.update(placeChat, mayFile: mayFile);
       }
     },
   );

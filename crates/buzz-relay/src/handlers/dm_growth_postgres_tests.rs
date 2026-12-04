@@ -2,6 +2,7 @@
 //! (`["history", "include"]`) or into a new DM, agents joining without
 //! changing which DM it is, and kind:41010 finding a DM by its people.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -110,7 +111,7 @@ async fn add(
 async fn members(state: &AppState, tenant: &TenantContext, dm: Uuid) -> Vec<String> {
     let mut members: Vec<String> = state
         .db
-        .get_members(tenant.community(), dm)
+        .get_members(Scope::Channel(tenant.community(), dm))
         .await
         .expect("members")
         .into_iter()
@@ -513,8 +514,7 @@ async fn growing_does_not_reveal_a_dm_the_actor_is_not_in() {
     let result = state
         .db
         .grow_dm(
-            tenant.community(),
-            dm,
+            Scope::Channel(tenant.community(), dm),
             &agent.public_key().to_bytes(),
             &[c_bytes.as_slice()],
             &|_: &str, _: &[u8]| Ok(()),
@@ -541,7 +541,7 @@ async fn the_moderation_dm_cannot_grow() {
     let (dm, _) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[&a.public_key().to_bytes()],
             &relay,
             false,
@@ -1660,8 +1660,7 @@ async fn a_new_dm_cannot_start_from_an_archived_dm() {
     let result = state
         .db
         .fork_dm(
-            tenant.community(),
-            dm,
+            Scope::Channel(tenant.community(), dm),
             &a.public_key().to_bytes(),
             &[c_pk.as_slice()],
             true,

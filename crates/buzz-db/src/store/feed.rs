@@ -45,7 +45,7 @@ use buzz_core::kind::{
 use buzz_core::{CommunityId, StoredEvent};
 
 use crate::event::row_to_stored_event;
-use crate::{error::Result, Db, RouteDecision, RoutePredicate};
+use crate::{error::Result, Db, RouteDecision, RoutePredicate, Scope};
 
 /// Column list shared by every feed subquery that aliases the `events` table as `e`.
 const EVENT_COLS: &str =
@@ -324,15 +324,21 @@ pub(crate) async fn query_activity_on(
 
 impl Db {
     /// Find events that @mention the given pubkey.
+    ///
+    /// Scope: [`Scope::User`] of the pubkey whose mentions are read;
+    /// `accessible_channel_ids` bounds the channels, and channel-less rows are
+    /// included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_mentions", system = "postgresql")]
     pub async fn query_feed_mentions(
         &self,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
+        scope: Scope,
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         crate::feed::query_mentions(
             &self.pool,
             community,
@@ -347,6 +353,8 @@ impl Db {
     /// [`Db::query_feed_mentions`] with replica routing — same contract and
     /// classification-table requirement as [`Db::query_events_routed`].
     ///
+    /// Scope: as [`Db::query_feed_mentions`].
+    ///
     /// Feed queries route on the BOUNDED arm only: the `accessible_channel_ids`
     /// parameter admits community-global rows alongside channel rows, so no
     /// single channel's fence floor can prove completeness — the covered arm
@@ -354,13 +362,15 @@ impl Db {
     #[datastore_span(name = "query_feed_mentions_routed", system = "postgresql")]
     pub async fn query_feed_mentions_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         match self
             .route_read(
                 path,
@@ -421,15 +431,21 @@ impl Db {
     }
 
     /// Find events that require action from the given pubkey.
+    ///
+    /// Scope: [`Scope::User`] of the pubkey whose needs-action events are read;
+    /// `accessible_channel_ids` bounds the channels, and channel-less rows are
+    /// included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_needs_action", system = "postgresql")]
     pub async fn query_feed_needs_action(
         &self,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
+        scope: Scope,
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         crate::feed::query_needs_action(
             &self.pool,
             community,
@@ -444,16 +460,20 @@ impl Db {
     /// [`Db::query_feed_needs_action`] with replica routing — BOUNDED arm
     /// only; see [`Db::query_feed_mentions_routed`] for why the covered arm
     /// is structurally unavailable to feed queries.
+    ///
+    /// Scope: as [`Db::query_feed_needs_action`].
     #[datastore_span(name = "query_feed_needs_action_routed", system = "postgresql")]
     pub async fn query_feed_needs_action_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         match self
             .route_read(
                 path,
@@ -516,14 +536,17 @@ impl Db {
     }
 
     /// Find recent activity across accessible channels.
+    ///
+    /// Scope: [`Scope::Channels`] listing the accessible channels; channel-less
+    /// rows are included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_activity", system = "postgresql")]
     pub async fn query_feed_activity(
         &self,
-        community: CommunityId,
-        accessible_channel_ids: &[Uuid],
+        scope: Scope,
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, accessible_channel_ids) = scope.channels_key()?;
         crate::feed::query_activity(&self.pool, community, accessible_channel_ids, since, limit)
             .await
     }
@@ -531,15 +554,17 @@ impl Db {
     /// [`Db::query_feed_activity`] with replica routing — BOUNDED arm only;
     /// see [`Db::query_feed_mentions_routed`] for why the covered arm is
     /// structurally unavailable to feed queries.
+    ///
+    /// Scope: as [`Db::query_feed_activity`].
     #[datastore_span(name = "query_feed_activity_routed", system = "postgresql")]
     pub async fn query_feed_activity_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, accessible_channel_ids) = scope.channels_key()?;
         match self
             .route_read(
                 path,

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
-
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 import 'package:nostr/nostr.dart' as nostr;
@@ -31,10 +30,11 @@ import 'read_state_snapshot.dart';
 import '../verified_profiles/verified_profile.dart';
 import 'relay_session_types.dart';
 import 'relay_socket.dart';
+import 'signed_event_relay.dart';
 import 'package:buzz/shared/crypto/event_signing.dart';
 
 export 'relay_session_types.dart';
-
+part 'relay_session_workspace.dart';
 part 'relay_session_auth.dart';
 part 'relay_session_background.dart';
 part 'relay_session_delivery.dart';
@@ -506,6 +506,10 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     _visibleChannelsByOwner[owner] = channelId;
     return () => _visibleChannelsByOwner.remove(owner);
   }
+
+  /// Whether a page on screen shows [channelId], so its timeline is listened to.
+  bool showsChannel(String channelId) =>
+      _visibleChannelsByOwner.containsValue(channelId);
 
   /// Force a reconnect (e.g., returning from background).
   Future<void> reconnect() async {
