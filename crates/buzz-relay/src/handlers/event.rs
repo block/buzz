@@ -970,7 +970,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         issuer: conn
             .nip_fi_assertion
             .as_ref()
-            .map(crate::nip_fi_core::issuer_class),
+            .map(buzz_auth::VerifiedAssertion::actor_class),
     };
 
     // B2: acquire effect permit immediately before the persistent ingest call.

@@ -115,7 +115,7 @@ pub(crate) struct ProvenCaller {
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
     /// The class the verified assertion states (Enforce only).
-    pub(crate) issuer: Option<buzz_db::git_evidence::Issuer>,
+    pub(crate) issuer: Option<buzz_auth::ActorClass>,
     slot: AccessSlot,
 }
 
@@ -129,7 +129,9 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
-        let issuer = admission.assertion().map(crate::nip_fi_core::issuer_class);
+        let issuer = admission
+            .assertion()
+            .map(buzz_auth::VerifiedAssertion::actor_class);
         let (event_id_bytes, signed_at) = admission.into_extra();
         Self {
             pubkey,

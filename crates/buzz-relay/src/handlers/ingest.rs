@@ -315,8 +315,8 @@ pub enum IngestAuth {
         channel_ids: Option<Vec<Uuid>>,
         /// WebSocket connection identifier.
         conn_id: Uuid,
-        /// The class a live NIP-FI assertion states for `pubkey`, if any.
-        issuer: Option<buzz_db::git_evidence::Issuer>,
+        /// The verifier's class for `pubkey` from a live NIP-FI assertion, if any.
+        issuer: Option<buzz_auth::ActorClass>,
     },
     /// HTTP bridge authenticated request (NIP-98 or dev X-Pubkey).
     Http {
@@ -326,8 +326,8 @@ pub enum IngestAuth {
         scopes: Vec<Scope>,
         /// How the HTTP request was authenticated.
         auth_method: HttpAuthMethod,
-        /// The class a verified NIP-FI assertion states for `pubkey`, if any.
-        issuer: Option<buzz_db::git_evidence::Issuer>,
+        /// The verifier's class for `pubkey` from a verified NIP-FI assertion, if any.
+        issuer: Option<buzz_auth::ActorClass>,
     },
 }
 
@@ -373,7 +373,7 @@ impl IngestAuth {
     }
 
     /// The class a verified NIP-FI assertion paired to `pubkey` states.
-    pub fn issuer(&self) -> Option<buzz_db::git_evidence::Issuer> {
+    pub fn issuer(&self) -> Option<buzz_auth::ActorClass> {
         match self {
             Self::Nip42 { issuer, .. } | Self::Http { issuer, .. } => *issuer,
         }

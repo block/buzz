@@ -196,7 +196,7 @@ pub(super) async fn evidence(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
-    issuer: Option<buzz_db::git_evidence::Issuer>,
+    issuer: Option<buzz_auth::ActorClass>,
 ) -> Result<(), IngestError> {
     let evidence = buzz_core::governance::Evidence::parse(event).map_err(IngestError::Rejected)?;
     if evidence.community != *tenant.community().as_uuid() {
@@ -219,7 +219,13 @@ pub(super) async fn evidence(
         return Ok(());
     }
     let mut detail = serde_json::json!({"evidence": evidence, "event_id": event.id.to_hex()});
-    if let Some(issuer) = issuer {
+    if let Some(class) = issuer {
+        use buzz_db::git_evidence::Issuer;
+        let issuer = match class {
+            buzz_auth::ActorClass::Person => Issuer::Person,
+            buzz_auth::ActorClass::Agent => Issuer::Agent,
+            buzz_auth::ActorClass::Client => Issuer::Client,
+        };
         detail["issuer"] = issuer.as_str().into();
     }
     AuditService::log_in_transaction(
