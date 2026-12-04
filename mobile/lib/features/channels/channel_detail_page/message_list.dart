@@ -473,9 +473,7 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // Item 0's leading edge is the bottom boundary above the composer. Being
-      // visible isn't enough: a tall newest row pulled away from it must not
-      // snap back on live updates.
+      // Item 0's leading edge meets the composer; a row pulled off it stays.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
         (position) =>
@@ -537,8 +535,7 @@ class _MessageList extends HookConsumerWidget {
             latestIsAtBoundary()) {
           return;
         }
-        // A layout correction, not navigation: instant, so a settling
-        // viewport doesn't restart a smooth scroll on every report.
+        // A layout fix: instant, so settling doesn't restart a smooth scroll.
         itemScrollController.jumpTo(index: 0);
       });
     }
@@ -724,8 +721,7 @@ class _MessageList extends HookConsumerWidget {
       return null;
     }, [channelId]);
 
-    // Composer and keyboard changes arrive in separate layout passes; keep
-    // the latest-message anchor for both unless the user left the tail.
+    // Composer and keyboard resizes: keep the tail unless the user left it.
     useEffect(() {
       realignLatestAfterLayoutChange();
       return null;
@@ -755,36 +751,33 @@ class _MessageList extends HookConsumerWidget {
     _useInitialThreadRoute(context, ref);
 
     // Pages and live posts move the target's index; re-place it until released.
-    final initialMessageIndex = reversedIndexOf(initialMessageId);
+    final initialTargetIndex = reversedIndexOf(initialMessageId);
     useEffect(() {
-      final targetIndex = initialMessageIndex;
       final placed = initialMessageAnchor.value;
       if (initialThreadRootId != null ||
-          targetIndex == null ||
+          initialTargetIndex == null ||
           (didJumpToInitialMessage.value &&
-              (placed == null || placed == targetIndex))) {
+              (placed == null || placed == initialTargetIndex))) {
         return null;
       }
       final placement = ++initialMessagePlacement.value;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (placement != initialMessagePlacement.value ||
             !context.mounted ||
-            !itemScrollController.isAttached) {
-          return;
-        }
-        if (didJumpToInitialMessage.value &&
-            initialMessageAnchor.value == null) {
+            !itemScrollController.isAttached ||
+            (didJumpToInitialMessage.value &&
+                initialMessageAnchor.value == null)) {
           return;
         }
         didJumpToInitialMessage.value = true;
-        initialMessageAnchor.value = targetIndex;
+        initialMessageAnchor.value = initialTargetIndex;
         followsLatest.value = false;
         hasUserScrolled.value = false;
         isAtLatest.value = false;
-        itemScrollController.jumpTo(index: targetIndex, alignment: 0.35);
+        itemScrollController.jumpTo(index: initialTargetIndex, alignment: 0.35);
       });
       return null;
-    }, [initialMessageId, initialThreadRootId, initialMessageIndex]);
+    }, [initialMessageId, initialThreadRootId, initialTargetIndex]);
 
     useEffect(() {
       final previous = previousLatestEntryId.value;
@@ -1016,8 +1009,7 @@ class _MessageList extends HookConsumerWidget {
                 final entry = entryGroup.first;
                 final message = entry.message;
 
-                // Day boundary check for all messages, against the change
-                // that dates the previous group (see the day index above).
+                // Day boundary, against the previous group's dating change.
                 final prevEntry = chronIdx > 0
                     ? displayEntries[chronIdx - 1].first
                     : null;
