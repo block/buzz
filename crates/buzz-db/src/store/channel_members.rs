@@ -1870,14 +1870,16 @@ pub struct ReadableNamedOnlyChannel {
 /// non-member ([`ReadableNamedOnlyChannel::opt_in`]).
 ///
 /// This runs on the writer for every strong query that opts in to system
-/// channels, so it never walks all of a community's channels. It is the union
-/// of three arms, each driven by an index, deduplicated by channel id:
+/// channels. It is the union of three arms, deduplicated by channel id. Each
+/// arm is shaped for one index; the planner still picks the access path, so a
+/// community where most channels are open still has the listed arm read most of
+/// them:
 /// - the non-legacy channels where the pubkey is an active member: the
 ///   member ids come from `idx_channel_members_pubkey`, and `channels` is read
 ///   by primary key for just those. The ids go in as an array on purpose. Joined
 ///   plainly, the planner reads every channel of the community first, since
 ///   few are non-legacy and `NOT IN` cannot use an index;
-/// - the non-legacy open listed channels, from
+/// - the non-legacy open listed channels, for
 ///   `idx_channels_community_visibility`;
 /// - the unlisted open channels of any type among `named`, by primary key.
 ///   Skipped when `named` is empty.

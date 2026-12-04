@@ -1,4 +1,4 @@
-//! `get_readable_named_only_channels` is three index-driven arms (a member's
+//! `get_readable_named_only_channels` is three arms (a member's
 //! non-legacy channels, the non-legacy open listed channels, and the unlisted
 //! open channels a request names) deduplicated by id. It must return the same
 //! rows and `opt_in` values as the single-predicate read it replaced, kept
@@ -88,13 +88,7 @@ impl Fixture {
                 .await
                 .expect("migrate test DB");
         }
-        let community = CommunityId::from_uuid(Uuid::new_v4());
-        sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
-            .bind(community.as_uuid())
-            .bind(format!("named-only-{}.test", community.as_uuid()))
-            .execute(&pool)
-            .await
-            .expect("insert community");
+        let community = insert_community(&pool).await;
         Self {
             db: Db::from_pool(pool.clone()),
             pool,
@@ -108,12 +102,25 @@ impl Fixture {
     /// visibility, unlisted and deleted is reachable. `members` are active.
     async fn channel(&self, seed: Seed<'_>, members: &[&Keys]) -> Uuid {
         let id = Uuid::new_v4();
+        self.channel_at(self.community, id, seed, members).await;
+        id
+    }
+
+    /// [`Self::channel`] with a given community and id, so one id can exist in
+    /// two communities.
+    async fn channel_at(
+        &self,
+        community: CommunityId,
+        id: Uuid,
+        seed: Seed<'_>,
+        members: &[&Keys],
+    ) {
         sqlx::query(
             "INSERT INTO channels(community_id,id,name,channel_type,visibility,unlisted,deleted_at,created_by)
              VALUES($1,$2,$3,$4::channel_type,$5::channel_visibility,$6,
                     CASE WHEN $7 THEN NOW() END,$8)",
         )
-        .bind(self.community.as_uuid())
+        .bind(community.as_uuid())
         .bind(id)
         .bind(format!("{}-{id}", seed.name))
         .bind(seed.channel_type)
@@ -125,17 +132,21 @@ impl Fixture {
         .await
         .expect("insert channel");
         for member in members {
-            self.member(id, member, false).await;
+            self.member_at(community, id, member, false).await;
         }
-        id
     }
 
     async fn member(&self, channel: Uuid, member: &Keys, removed: bool) {
+        self.member_at(self.community, channel, member, removed)
+            .await;
+    }
+
+    async fn member_at(&self, community: CommunityId, channel: Uuid, member: &Keys, removed: bool) {
         sqlx::query(
             "INSERT INTO channel_members(community_id,channel_id,pubkey,role,removed_at)
              VALUES($1,$2,$3,'member',CASE WHEN $4 THEN NOW() END)",
         )
-        .bind(self.community.as_uuid())
+        .bind(community.as_uuid())
         .bind(channel)
         .bind(member.public_key().to_bytes().as_slice())
         .bind(removed)
@@ -176,6 +187,17 @@ impl Fixture {
             .expect("oracle read");
         sorted(rows)
     }
+}
+
+async fn insert_community(pool: &PgPool) -> CommunityId {
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+        .bind(community.as_uuid())
+        .bind(format!("named-only-{}.test", community.as_uuid()))
+        .execute(pool)
+        .await
+        .expect("insert community");
+    community
 }
 
 fn sorted<T: Ord>(mut rows: Vec<T>) -> Vec<T> {
@@ -390,5 +412,65 @@ async fn the_arms_return_what_the_single_predicate_read_returned() {
                 named.len()
             );
         }
+    }
+}
+
+/// A channel id is unique only within a community. The reader's membership and
+/// the listed channels of another community never make a same-id channel here
+/// readable or opted in.
+/// Mutation: drop `cm.community_id = $1` from the member arm, or
+/// `cm.community_id = c.community_id` from the named arm's membership check, or
+/// `c.community_id = $1` from the listed arm → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn another_communitys_channel_with_the_same_id_stays_out() {
+    let f = Fixture::new().await;
+    let elsewhere = insert_community(&f.pool).await;
+    let (reader, other) = (&f.reader, &f.other);
+
+    // The same id in both communities. Here it is unlisted and open, and the
+    // reader is not in it. In the other community the reader is a member.
+    let shared = Uuid::new_v4();
+    f.channel_at(
+        f.community,
+        shared,
+        Seed::new("shared", "system", "open").unlisted(),
+        &[other],
+    )
+    .await;
+    f.channel_at(
+        elsewhere,
+        shared,
+        Seed::new("shared", "system", "private"),
+        &[reader],
+    )
+    .await;
+    // A listed open system channel that exists only in the other community.
+    let listed_elsewhere = Uuid::new_v4();
+    f.channel_at(
+        elsewhere,
+        listed_elsewhere,
+        Seed::new("listed-elsewhere", "system", "open"),
+        &[other],
+    )
+    .await;
+
+    assert_eq!(
+        f.read(reader, &[]).await,
+        Vec::new(),
+        "membership elsewhere does not list the same-id channel here"
+    );
+    assert_eq!(
+        f.read(reader, &[shared, listed_elsewhere]).await,
+        expect(&[(shared, "system", false)]),
+        "named, the same-id channel is one row, not opted in"
+    );
+    for named in [Vec::new(), vec![shared], vec![shared, listed_elsewhere]] {
+        assert_eq!(
+            f.read(reader, &named).await,
+            f.oracle(reader, &named).await,
+            "{} names",
+            named.len()
+        );
     }
 }
