@@ -105,6 +105,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
               - '.github/actions/**'
+              - 'scripts/ci-hermit-retry.sh'
               - 'scripts/ci-apt-retry.sh'
               - 'Justfile'
               - 'web/**'
