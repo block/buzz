@@ -3822,7 +3822,7 @@ async fn moderated_author(
     if self_delete
         || state
             .db
-            .is_agent_owner(tenant.community(), &author, actor)
+            .is_agent_owner(Scope::Home(tenant.community()), &author, actor)
             .await?
     {
         return Ok(None);

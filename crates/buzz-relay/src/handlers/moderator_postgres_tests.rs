@@ -35,7 +35,7 @@ impl Community {
         let _ = state
             .db
             .add_relay_member(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 &owner_hex,
                 "owner",
                 None,
@@ -49,7 +49,7 @@ impl Community {
             let _ = state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     &hex,
                     role,
                     Some(&owner_hex),
