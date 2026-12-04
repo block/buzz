@@ -1428,12 +1428,15 @@ impl Db {
 
     /// The subset of `pubkeys` (hex) with a roster row in `community`, read
     /// from the writer in one query.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
     pub async fn relay_members_among_writer(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkeys: &[String],
     ) -> Result<std::collections::HashSet<String>> {
+        let community = scope.home_key()?;
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::Authorization,

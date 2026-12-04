@@ -2887,7 +2887,7 @@ impl AppState {
         keys.dedup();
         let members = self
             .db
-            .relay_members_among_writer(community_id, &keys)
+            .relay_members_among_writer(buzz_db::Scope::Home(community_id), &keys)
             .await?;
         let is_member = |key: &[u8]| members.contains(&hex::encode(key));
         // Each socket keeps access only as a fresh AUTH would grant it
