@@ -7,6 +7,7 @@ import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
@@ -19,6 +20,8 @@ import 'package:buzz/features/profile/profile_edit_page.dart';
 import 'package:buzz/features/channels/channels_page.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/shared/me/default_agent.dart';
+import 'package:buzz/shared/me/me_groups.dart';
+import 'package:buzz/shared/me/me_sync.dart';
 import 'package:buzz/shared/relay/app_lifecycle_provider.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
@@ -72,6 +75,7 @@ void main() {
     String? bestie,
     Stream<String?>? bestieUpdates,
     ValueChanged<String>? onOpenBestie,
+    VoidCallback? onSoloRead,
   }) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
@@ -83,6 +87,11 @@ void main() {
           (ref) => bestieUpdates ?? Stream.value(bestie),
         ),
         channelsProvider.overrideWith(_Channels.new),
+        if (onSoloRead != null)
+          meGroupsProvider.overrideWith((ref) {
+            onSoloRead();
+            return Stream.value(const MeGroups());
+          }),
         // Lifecycle changes here exercise Home, not the relay connection.
         appLifecycleProvider.overrideWith(_Lifecycle.new),
       ],
@@ -533,7 +542,9 @@ void main() {
   testWidgets(
     'Messages lists its inventory and opens Search and Settings above it',
     (tester) async {
-      await pumpMessages(tester, await buildHome());
+      var soloReads = 0;
+      void onSoloRead() => soloReads++;
+      await pumpMessages(tester, await buildHome(onSoloRead: onSoloRead));
       await tester.pumpAndSettle();
       expect(find.byTooltip('Messages'), findsNothing);
       expect(find.byTooltip('Solo'), findsNothing);
@@ -545,6 +556,30 @@ void main() {
       expect(header.alwaysFrosted, isTrue);
       expect(header.titleStyle?.fontSize, 17);
       expect(header.centerTitle, isTrue);
+      final search = find.bySemanticsLabel('Open search');
+      expect(search, findsOneWidget);
+      final searchNode = tester.getSemantics(search);
+      expect(searchNode.getSemanticsData().flagsCollection.isButton, isTrue);
+      expect(
+        searchNode.getSemanticsData().hasAction(ui.SemanticsAction.tap),
+        isTrue,
+      );
+      expect(
+        tester.getTopLeft(search).dy,
+        greaterThan(tester.getBottomLeft(find.text('Messages')).dy),
+      );
+      expect(
+        tester.getBottomLeft(search).dy,
+        lessThan(tester.getTopLeft(find.text('Chats')).dy),
+      );
+      final beforeRefresh = soloReads;
+      await tester.timedDrag(
+        search,
+        const Offset(0, 320),
+        const Duration(milliseconds: 500),
+      );
+      await tester.pumpAndSettle();
+      expect(soloReads, beforeRefresh + 1);
 
       final teamSection = find.descendant(
         of: find.byType(CustomScrollView),
@@ -566,15 +601,15 @@ void main() {
       expect(find.byType(ActivityPage), findsOneWidget);
       Navigator.of(tester.element(find.byType(ActivityPage))).pop();
       await tester.pumpAndSettle();
-      expect(find.byTooltip('Search'), findsOneWidget);
       expect(find.byType(BeeRefreshIndicator), findsOneWidget);
-      await tester.tap(find.byTooltip('Search'));
+      await tester.tap(search);
       await tester.pumpAndSettle();
       expect(find.byType(SearchPage), findsOneWidget);
       expect(find.byKey(const Key('search-close')), findsOneWidget);
       await tester.tap(find.byKey(const Key('search-close')));
       await tester.pumpAndSettle();
       expect(find.text('General'), findsOneWidget);
+      expect(search.hitTestable(), findsOneWidget);
       expect(find.byType(MessagesNavigationBar), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.house300));
       await tester.pumpAndSettle();
@@ -591,7 +626,10 @@ void main() {
       await tester.tap(find.byIcon(BuzzIcons.messageCircle));
       await tester.pumpAndSettle();
       expect(find.text('General'), findsOneWidget);
-      await pumpMessages(tester, await buildHome(longSolo: true));
+      await pumpMessages(
+        tester,
+        await buildHome(longSolo: true, onSoloRead: onSoloRead),
+      );
       await tester.pumpAndSettle();
       await tester.drag(
         find.byType(CustomScrollView).first,
@@ -983,6 +1021,15 @@ void main() {
         await tester.pumpAndSettle();
       }
       if (platform == TargetPlatform.iOS) {
+        final inlineSearch = find.text('Search...');
+        scroll.jumpTo(150);
+        await tester.pumpAndSettle();
+        expect(inlineSearch.hitTestable(), findsNothing);
+        scroll.jumpTo(0);
+        await tester.pumpAndSettle();
+        expect(inlineSearch.hitTestable(), findsOneWidget);
+        scroll.jumpTo(150);
+        await tester.pumpAndSettle();
         // Widget tests hit-test the platform view but cannot run UIKit's
         // button action. Exercise the callback that native taps dispatch.
         tester
@@ -1091,7 +1138,7 @@ void main() {
             .map((a) => a.label),
         ['New chat', 'New channel', 'New DM', 'New workspace'],
       );
-      expect(find.byTooltip('Search'), findsOneWidget);
+      expect(find.bySemanticsLabel('Open search'), findsOneWidget);
       expect(find.byTooltip('Bestie'), findsNothing);
       Future<void> selectNativeTab(String name) async {
         await binding.defaultBinaryMessenger.handlePlatformMessage(

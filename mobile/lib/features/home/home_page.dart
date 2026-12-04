@@ -190,6 +190,7 @@ class HomePage extends HookConsumerWidget {
       communityActions: communityActions(() => communitySwitcher.value?.call()),
     );
     final messages = ChannelsPage(
+      onSearch: openSearch,
       settingsPageBuilder: settingsPageBuilder,
       communitySwitcherAction: communitySwitcher,
       communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
@@ -197,11 +198,6 @@ class HomePage extends HookConsumerWidget {
         final moreActions = communityActions(openSwitcher);
         return [
           if (strip == null || wide) ...[
-            IconButton(
-              tooltip: 'Search',
-              onPressed: openSearch,
-              icon: const Icon(BuzzIcons.search300),
-            ),
             if (defaultTargetPlatform == TargetPlatform.iOS)
               IosMessageCreateButton(
                 key: const ValueKey('messages-header-new'),

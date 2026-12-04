@@ -6,6 +6,7 @@
 //! invite row is locked. An unknown invite is answered before the admission
 //! lock, so it never queues behind claims. Owners and admins may revoke any
 //! invite; any other member only one they created.
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row as _};
@@ -246,24 +247,30 @@ pub async fn revoke_relay_invite(
 
 impl Db {
     /// See [`list_relay_invites`].
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_relay_invites", system = "postgresql")]
     pub async fn list_relay_invites(
         &self,
-        community: CommunityId,
+        scope: Scope,
         limit: i64,
         before: Option<(DateTime<Utc>, Uuid)>,
     ) -> Result<Vec<InviteSummary>> {
+        let community = scope.home_key()?;
         list_relay_invites(&self.pool, community, limit, before).await
     }
 
     /// See [`revoke_relay_invite`].
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "revoke_relay_invite", system = "postgresql")]
     pub async fn revoke_relay_invite(
         &self,
-        community: CommunityId,
+        scope: Scope,
         actor: &str,
         selector: InviteSelector<'_>,
     ) -> Result<Option<RevokedInvite>> {
+        let community = scope.home_key()?;
         revoke_relay_invite(&self.pool, community, actor, selector).await
     }
 }

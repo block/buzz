@@ -70,7 +70,7 @@ pub async fn handle_identity_archive_event(
         state
             .db
             .archive(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &target_hex,
                 consent_path.as_str(),
                 &actor_hex,
@@ -83,7 +83,7 @@ pub async fn handle_identity_archive_event(
     } else {
         state
             .db
-            .unarchive(tenant.community(), &target_hex)
+            .unarchive(Scope::Home(tenant.community()), &target_hex)
             .await
             .map_err(|e| format!("database error: {e}"))?
     };
@@ -238,7 +238,7 @@ async fn determine_consent_path(
 
     let actor_member = state
         .db
-        .get_relay_member(community_id, actor_hex)
+        .get_relay_member(Scope::Home(community_id), actor_hex)
         .await
         .map_err(|e| format!("database error: {e}"))?;
     let actor_role = actor_member.as_ref().map(|m| m.role.as_str()).unwrap_or("");
@@ -539,7 +539,7 @@ mod tests {
             state
                 .db
                 .archive(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &target_hex,
                     "self",
                     &target_hex,
@@ -572,7 +572,7 @@ mod tests {
 
             state
                 .db
-                .unarchive(tenant.community(), &target_hex)
+                .unarchive(Scope::Home(tenant.community()), &target_hex)
                 .await
                 .expect("unarchive identity");
             publish_nipia_archival_list(&tenant, &state)
@@ -644,7 +644,7 @@ mod tests {
             state
                 .db
                 .archive(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &target_hex,
                     "self",
                     &target_hex,
@@ -672,7 +672,7 @@ mod tests {
             // canonical -> {} while the stale publisher holds its `{target}` view.
             state
                 .db
-                .unarchive(tenant.community(), &target_hex)
+                .unarchive(Scope::Home(tenant.community()), &target_hex)
                 .await
                 .expect("unarchive identity");
             // Production publishes after every archive-state mutation; do the same.
@@ -832,7 +832,7 @@ mod tests {
             assert!(
                 state
                     .db
-                    .is_archived(tenant.community(), &target_hex)
+                    .is_archived(Scope::Home(tenant.community()), &target_hex)
                     .await
                     .expect("is_archived"),
                 "first owner archive should mutate archive state"

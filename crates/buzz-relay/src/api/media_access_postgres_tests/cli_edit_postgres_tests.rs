@@ -121,7 +121,11 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host_string = http_listener.local_addr().unwrap().to_string();
     let host = host_string.as_str();
-    state.db.ensure_configured_community(host).await.unwrap();
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, host)
+        .await
+        .unwrap();
     let tenant = crate::tenant::bind_community(&state.db, host)
         .await
         .unwrap();
@@ -131,7 +135,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     for key in [&owner, &member, &outsider] {
         state
             .db
-            .ensure_user(tenant.community(), key.public_key().as_bytes())
+            .ensure_user(Scope::Home(tenant.community()), key.public_key().as_bytes())
             .await
             .unwrap();
     }
@@ -343,8 +347,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     let current = state
         .db
         .message_edit_state(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             original.id.as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -396,7 +399,7 @@ async fn cli_successive_edits_preserve_and_revoke_attachments() {
     state
         .db
         .set_agent_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             owner.public_key().as_bytes(),
             outsider.public_key().as_bytes(),
         )
