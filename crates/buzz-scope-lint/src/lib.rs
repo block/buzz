@@ -238,16 +238,25 @@ pub fn reads_membership_for_access(sql: &str) -> bool {
     static ACTIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static ROLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| regex::Regex::new(r"(?i)\bchannel_members\b").expect("valid"));
-    let active =
-        ACTIVE.get_or_init(|| regex::Regex::new(r"(?i)\bremoved_at\s+is\s+null\b").expect("valid"));
-    let role = ROLE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\brole\s*(::\s*\w+\s*)?(<>|!=|=|\bin\b|\bnot\s+in\b)")
-            .expect("valid")
+    let active = ACTIVE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:\b(\w+)\.)?\bremoved_at\s+is\s+null\b").expect("valid")
     });
-    table
-        .split(sql)
-        .skip(1)
-        .any(|arm| active.is_match(arm) && !role.is_match(arm))
+    let role = ROLE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:\b(\w+)\.)?\brole\s*(?:::\s*\w+\s*)?(?:<>|!=|=|\bin\b|\bnot\s+in\b)",
+        )
+        .expect("valid")
+    });
+    table.split(sql).skip(1).any(|arm| {
+        active.captures_iter(arm).any(|filter| {
+            // A qualified `cm.removed_at IS NULL` needs `cm.role …`.
+            let alias = filter.get(1).map(|m| m.as_str().to_ascii_lowercase());
+            !role.captures_iter(arm).any(|compare| {
+                let other = compare.get(1).map(|m| m.as_str().to_ascii_lowercase());
+                alias.is_none() || other == alias
+            })
+        })
+    })
 }
 
 fn location(site: &Site) -> String {
@@ -453,7 +462,12 @@ mod tests {
                        WHERE community_id = $1 AND removed_at IS NULL AND role <> 'writer' \
                        UNION SELECT channel_id FROM channel_members \
                        WHERE community_id = $1 AND removed_at IS NULL";
-        for text in [selected, one_arm] {
+        // A role comparison on another alias does not filter `cm`.
+        let other_alias = "SELECT cm.channel_id FROM channel_members cm \
+                           JOIN relay_members rm ON rm.community_id = cm.community_id \
+                           WHERE cm.community_id = $1 AND cm.removed_at IS NULL \
+                           AND rm.role = 'admin'";
+        for text in [selected, one_arm, other_alias] {
             let errors = run(vec![sql(2, text)], vec![]);
             assert_eq!(errors.len(), 1, "{text}: {errors:?}");
         }
