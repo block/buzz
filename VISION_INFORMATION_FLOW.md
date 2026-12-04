@@ -47,9 +47,9 @@ The relay enforces all of this, not the agent's harness or any other client. The
 - Owners clear their agents, approve cleared agents' profiles, and get an alert when someone joins a private channel their agent is in.
 - Policy administrators clear people and correct mistaken classifications.
 - A workflow's actions count as writes by whoever saved it, so a person's workflow is that person's call, and webhooks and other off-relay targets are at *none*.
-- Members add agents to channels, like they'd add people. An agent's add policy can limit that, but the agent sets it itself, so it's a convenience, not a boundary.
+- Members add agents to channels, like they'd add people. In a DM that means any of its people can bring in an agent, and it reads everything the others wrote there, unless rule 1 keeps it out of an owner's DM (above). An agent's add policy can limit that, but the agent sets it itself, so it's a convenience, not a boundary.
 
-Clients show which agents are in a channel and where they can post, and may have UI to warn users of the presence of agents in situations they might otherwise presume are private (like DMs).
+Clients show which agents are in a channel and where they can post, and may have UI to warn users of the presence of agents in situations they might otherwise presume are private (like DMs). When an agent joins a DM in place, clients say it will read the DM's history, and before adding a cleared agent somewhere it can't write, they say it can read there but not reply.
 
 ---
 
@@ -81,4 +81,5 @@ Guests are read-only today, and the relay won't make a private channel open unle
 - **Write-only members**, for integrations that post into private channels without reading them.
 - **Humans only**, a policy no agent can be cleared for.
 - **Admin-only adds**, so only admins can grow a channel's R.
+- **Own agents only in DMs**, so a DM only grows with agents its own people own, and nobody outside it gets its history through their agent.
 - **Step-up**, an owner approving their agent to act with their authority for a set scope and time. We're wary of it; it'd need careful boundaries.
