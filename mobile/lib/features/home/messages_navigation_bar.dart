@@ -2,11 +2,11 @@ import 'dart:async';
 
 import '../../shared/widgets/navigation_button_surface.dart';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
@@ -95,7 +95,7 @@ class MessagesNavigationBar extends HookWidget {
     Widget tab(
       String label,
       IconData icon,
-      IconData filledIcon,
+      String filledAsset,
       MobileTab destination,
     ) {
       final selected = selectedTab == destination;
@@ -112,7 +112,20 @@ class MessagesNavigationBar extends HookWidget {
           child: SizedBox(
             width: 64,
             height: 48,
-            child: Icon(selected ? filledIcon : icon, size: 24),
+            child: Center(
+              child: selected
+                  ? SvgPicture.asset(
+                      filledAsset,
+                      width: 24,
+                      height: 24,
+                      colorFilter: ColorFilter.mode(
+                        IconTheme.of(context).color!,
+                        BlendMode.srcIn,
+                      ),
+                      excludeFromSemantics: true,
+                    )
+                  : Icon(icon, size: 24),
+            ),
           ),
         ),
       );
@@ -165,13 +178,13 @@ class MessagesNavigationBar extends HookWidget {
                   tab(
                     'Home',
                     BuzzIcons.house300,
-                    CupertinoIcons.house_fill,
+                    'ios/Runner/Assets.xcassets/tabler-home-filled.imageset/icon.svg',
                     MobileTab.home,
                   ),
                   tab(
                     'Messages',
                     BuzzIcons.messageCircle,
-                    CupertinoIcons.chat_bubble_fill,
+                    'ios/Runner/Assets.xcassets/tabler-message-circle-filled.imageset/icon.svg',
                     MobileTab.messages,
                   ),
                 ],

@@ -1,4 +1,4 @@
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
@@ -591,7 +591,17 @@ void main() {
           .ancestor(of: selection, matching: find.byType(Padding))
           .first;
       expect(tester.getSize(capsulePadding), const Size(136, 56));
-      expect(find.byIcon(CupertinoIcons.chat_bubble_fill), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is SvgPicture &&
+              widget.bytesLoader ==
+                  const SvgAssetLoader(
+                    'ios/Runner/Assets.xcassets/tabler-message-circle-filled.imageset/icon.svg',
+                  ),
+        ),
+        findsOneWidget,
+      );
       await tester.tap(find.byIcon(BuzzIcons.house300));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Community menu'));
@@ -604,7 +614,17 @@ void main() {
       expect(find.text('Your profile destination'), findsOneWidget);
       Navigator.of(tester.element(find.text('Your profile destination'))).pop();
       await tester.pumpAndSettle();
-      expect(find.byIcon(CupertinoIcons.house_fill), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is SvgPicture &&
+              widget.bytesLoader ==
+                  const SvgAssetLoader(
+                    'ios/Runner/Assets.xcassets/tabler-home-filled.imageset/icon.svg',
+                  ),
+        ),
+        findsOneWidget,
+      );
       await tester.tap(find.byIcon(BuzzIcons.messageCircle));
       await tester.pumpAndSettle();
       expect(find.text('General'), findsOneWidget);
