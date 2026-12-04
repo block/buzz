@@ -476,6 +476,111 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn personal_retry_uses_the_roster_after_refusing_an_outside_add() {
+    let state = state().await;
+    let tenant = community(&state, "conversion-batch-roles").await;
+    let owner = Keys::generate();
+    let member = Keys::generate();
+    let agent = Keys::generate();
+    let opted_out_agent = Keys::generate();
+    let outsider = Keys::generate();
+    seed(&state, &tenant, &owner, "owner").await;
+    for keys in [&member, &agent, &opted_out_agent, &outsider] {
+        seed(&state, &tenant, keys, "member").await;
+    }
+    for keys in [&agent, &opted_out_agent] {
+        link_agent(&state, &tenant, keys, &member).await;
+    }
+    set_creation(&state, &tenant, &owner, "maintainers")
+        .await
+        .expect("restrict");
+    let channel = create(
+        &state,
+        &tenant,
+        &member,
+        &[
+            &["visibility", "private"],
+            &["p", &agent.public_key().to_hex()],
+            &["p", &opted_out_agent.public_key().to_hex()],
+        ],
+    )
+    .await
+    .expect("create personal channel");
+    state
+        .db
+        .set_channel_add_policy(
+            Scope::Home(tenant.community()),
+            opted_out_agent.public_key().as_bytes(),
+            "nobody",
+        )
+        .await
+        .expect("set agent's add policy");
+
+    let event = sign(
+        &member,
+        9000,
+        vec![
+            strs(&["h", &channel.to_string()]),
+            strs(&["p", &outsider.public_key().to_hex(), "owner"]),
+            strs(&["p", &member.public_key().to_hex(), "member"]),
+            strs(&["p", &agent.public_key().to_hex(), "admin"]),
+            strs(&["p", &opted_out_agent.public_key().to_hex(), "admin"]),
+        ],
+    );
+    let result = ingest_event(&state, &tenant, event, http_auth(&member))
+        .await
+        .expect("apply the eligible agent role change");
+    assert!(result.accepted, "{}", result.message);
+    let report: serde_json::Value = serde_json::from_str(
+        result
+            .message
+            .strip_prefix("members: ")
+            .expect("batch report"),
+    )
+    .expect("JSON report");
+    assert_eq!(
+        report["updated"],
+        serde_json::json!([agent.public_key().to_hex()])
+    );
+    for (target, reason) in [
+        (&outsider, "only community owners, admins and maintainers"),
+        (&member, "cannot demote the last owner"),
+        (&opted_out_agent, "policy:nobody"),
+    ] {
+        assert!(
+            report["rejected"]
+                .as_array()
+                .expect("refusals")
+                .iter()
+                .any(|entry| {
+                    entry["reason"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(reason))
+                        && entry["pubkeys"] == serde_json::json!([target.public_key().to_hex()])
+                }),
+            "{report}"
+        );
+    }
+    for (target, expected) in [
+        (&outsider, None),
+        (&member, Some("owner")),
+        (&agent, Some("admin")),
+        (&opted_out_agent, Some("member")),
+    ] {
+        let role = state
+            .db
+            .get_member_role(
+                Scope::Channel(tenant.community(), channel),
+                target.public_key().as_bytes(),
+            )
+            .await
+            .expect("read effective role");
+        assert_eq!(role.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn creation_rejections_keep_the_client_error_and_target_report() {
     let state = state().await;
     let tenant = community(&state, "creation-rejections").await;
