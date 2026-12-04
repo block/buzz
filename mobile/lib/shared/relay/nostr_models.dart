@@ -246,8 +246,14 @@ class NostrFilter {
     for (final entry in tags.entries) {
       json[entry.key] = entry.value;
     }
+    // A null extension removes the key, e.g. `limit` for a NIP-AR sync REQ,
+    // which rejects it.
     for (final entry in extensions.entries) {
-      json[entry.key] = entry.value;
+      if (entry.value == null) {
+        json.remove(entry.key);
+      } else {
+        json[entry.key] = entry.value;
+      }
     }
     return json;
   }

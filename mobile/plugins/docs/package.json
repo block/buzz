@@ -1,0 +1,15 @@
+{
+  "name": "buzz-mobile-docs-plugin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "./build.sh"
+  },
+  "dependencies": {
+    "dompurify": "3.2.6",
+    "marked": "15.0.12"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.5"
+  }
+}

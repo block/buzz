@@ -28,6 +28,7 @@ import '../../shared/widgets/ios_message_create_button.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import '../../shared/widgets/bottom_up_page_route.dart';
 import '../../shared/widgets/mobile_tab_footer_backdrop.dart';
+import '../../shared/plugins/web_plugin_page.dart';
 import '../activity/activity_page.dart';
 import '../activity/inbox_unread_provider.dart';
 import '../channels/channels_page.dart';
@@ -164,6 +165,17 @@ class HomePage extends HookConsumerWidget {
             label: 'Agents',
             symbol: 'agent',
             onPressed: () => onAgents(context),
+          ),
+          (
+            label: 'Docs',
+            symbol: 'doc',
+            onPressed: () => openPage(
+              (_) => const WebPluginPage(
+                plugin: 'buzz.docs',
+                title: 'Docs',
+                asset: 'assets/plugins/docs/index.html',
+              ),
+            ),
           ),
           if (communityAppearancePageBuilder != null)
             (
