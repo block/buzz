@@ -48,13 +48,18 @@ class PushWakeAvatarTest {
         return ByteArrayOutputStream().also { bitmap.compress(format, 100, it) }.toByteArray()
     }
 
+    // Lossless WebP is API 30; the lossy one keeps the red near enough below.
+    @Suppress("DEPRECATION")
+    private val webp =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP
+
     @Test fun thumbnailIsBoundedCircularAndOnlyMadeFromImages() {
         // Every format a profile picture can be, large or small, ends as a PNG
         // no larger than the thumbnail size whose corners are cut away.
         val sources = listOf(
             image(1000, 600, Bitmap.CompressFormat.PNG) to AvatarThumbnail.SIZE,
             image(900, 1500, Bitmap.CompressFormat.JPEG) to AvatarThumbnail.SIZE,
-            image(640, 640, Bitmap.CompressFormat.WEBP_LOSSLESS) to AvatarThumbnail.SIZE,
+            image(640, 640, webp) to AvatarThumbnail.SIZE,
             image(48, 32, Bitmap.CompressFormat.PNG) to 32,
         )
         for ((source, side) in sources) {
@@ -77,7 +82,7 @@ class PushWakeAvatarTest {
 
     @Test fun senderIconShowsInTheNotification() {
         val avatar = AvatarThumbnail.create(image(300, 300, Bitmap.CompressFormat.PNG))
-        fun message(id: String, title: String, avatar: ByteArray?) = WakeNotification(
+        fun message(id: String, title: String, avatarKey: String?) = WakeNotification(
             eventId = id,
             // The platform ignores a notification with an old time.
             createdAtMillis = System.currentTimeMillis(),
@@ -87,27 +92,33 @@ class PushWakeAvatarTest {
             conversationTitle = null,
             category = WakeCategory.DIRECT_MESSAGE,
             target = mapOf("communityId" to "community", "channelId" to title, "eventId" to id),
-            avatar = avatar,
+            avatarKey = avatarKey,
         )
 
         notifier.postConversations(
-            listOf(message("a".repeat(64), "WithAvatar", avatar), message("b".repeat(64), "Letter", null)),
+            listOf(
+                message("a".repeat(64), "WithAvatar", "community:alice"),
+                message("c".repeat(64), "WithAvatar", "community:alice"),
+                message("b".repeat(64), "Letter", null),
+            ),
+            mapOf("community:alice" to avatar!!),
             silent = false,
         )
 
-        fun senderIcon(title: String): Boolean {
+        fun senderIcons(title: String): List<Boolean> {
             val deadline = SystemClock.elapsedRealtime() + 5_000
             while (SystemClock.elapsedRealtime() < deadline) {
                 val posted = manager.activeNotifications.firstOrNull { it.tag == "conversation:community:$title" }
                 if (posted != null) {
                     val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted.notification)
-                    return assertNotNull(style).messages.single().person!!.icon != null
+                    return assertNotNull(style).messages.map { it.person!!.icon != null }
                 }
                 Thread.sleep(50)
             }
             fail("No notification for $title")
         }
-        assertTrue(senderIcon("WithAvatar"))
-        assertEquals(false, senderIcon("Letter"))
+        // Both of one sender's messages show the avatar sent once for them.
+        assertEquals(listOf(true, true), senderIcons("WithAvatar"))
+        assertEquals(listOf(false), senderIcons("Letter"))
     }
 }

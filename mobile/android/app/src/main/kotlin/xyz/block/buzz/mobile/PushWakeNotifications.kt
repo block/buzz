@@ -68,8 +68,12 @@ internal data class WakeNotification(
     val conversationTitle: String?,
     val category: WakeCategory,
     val target: Map<String, String>,
-    /** The sender's avatar as a PNG, or null for the letter placeholder. */
-    val avatar: ByteArray? = null,
+    /**
+     * Which of the result's avatars is the sender's, or null for the letter
+     * placeholder. Dart sends each sender's avatar once, however many of their
+     * messages it found.
+     */
+    val avatarKey: String? = null,
 ) {
     companion object {
         fun fromDart(value: Any?): WakeNotification {
@@ -89,7 +93,7 @@ internal data class WakeNotification(
                 target = target.entries.associate { (key, value) ->
                     key as String to value as String
                 },
-                avatar = map["avatar"] as? ByteArray,
+                avatarKey = map["avatarKey"] as? String,
             )
         }
     }
@@ -142,10 +146,23 @@ internal class WakeNotifier(private val context: Context) {
 
     /**
      * Posts each conversation's messages, added to what its notification
-     * already shows. [silent] keeps them from alerting, for a result that
-     * replaces the generic notification, which already did.
+     * already shows, with the senders' [avatars] (PNGs by avatar key). [silent]
+     * keeps them from alerting, for a result that replaces the generic
+     * notification, which already did.
      */
-    fun postConversations(notifications: List<WakeNotification>, silent: Boolean) {
+    fun postConversations(
+        notifications: List<WakeNotification>,
+        avatars: Map<String, ByteArray>,
+        silent: Boolean,
+    ) {
+        // Each sender's avatar is decoded once per post, however many messages
+        // they sent.
+        val icons = mutableMapOf<String, IconCompat?>()
+        fun icon(key: String): IconCompat? = icons.getOrPut(key) {
+            avatars[key]?.let { png ->
+                BitmapFactory.decodeByteArray(png, 0, png.size)?.let { IconCompat.createWithBitmap(it) }
+            }
+        }
         for ((conversationId, messages) in notifications.groupBy { it.conversationId }) {
             val oldestFirst = messages.sortedWith(compareBy({ it.createdAtMillis }, { it.eventId }))
             val newest = oldestFirst.last()
@@ -164,7 +181,7 @@ internal class WakeNotifier(private val context: Context) {
                     NotificationCompat.MessagingStyle.Message(
                         message.body,
                         message.createdAtMillis,
-                        sender(message),
+                        sender(message, message.avatarKey?.let(::icon)),
                     ).also { it.extras.putString(EVENT_ID_EXTRA, message.eventId) },
                 )
             }
@@ -193,15 +210,12 @@ internal class WakeNotifier(private val context: Context) {
     }
 
     /**
-     * The message's sender, with the avatar Dart sent as its icon. An avatar
-     * that doesn't decode leaves the letter, since the notification must post.
+     * The message's sender, with their avatar as its icon. An avatar that
+     * didn't decode leaves the letter, since the notification must post.
      */
-    private fun sender(message: WakeNotification): Person {
+    private fun sender(message: WakeNotification, icon: IconCompat?): Person {
         val builder = Person.Builder().setName(message.title).setKey(message.title)
-        message.avatar?.let { png ->
-            BitmapFactory.decodeByteArray(png, 0, png.size)
-                ?.let { builder.setIcon(IconCompat.createWithBitmap(it)) }
-        }
+        icon?.let(builder::setIcon)
         return builder.build()
     }
 

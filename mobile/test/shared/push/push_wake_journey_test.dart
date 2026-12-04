@@ -486,9 +486,27 @@ void main() {
       return avatar == null ? null : utf8.decode(avatar);
     }
 
-    int cacheFiles(FakePushRelay relay) {
+    int filesEnding(FakePushRelay relay, String suffix) {
       final directory = fixture.avatarDirectory(relay.community);
-      return directory.existsSync() ? directory.listSync().length : 0;
+      return directory.existsSync()
+          ? directory.listSync().where((f) => f.path.endsWith(suffix)).length
+          : 0;
+    }
+
+    int cacheFiles(FakePushRelay relay) => filesEnding(relay, '.png');
+    int misses(FakePushRelay relay) => filesEnding(relay, '.miss');
+
+    /// Lets late work (a released download or thumbnail) run to its end.
+    Future<void> drain() async {
+      await pumpEventQueue();
+      await Future.wait(fixture.thumbnails);
+      await pumpEventQueue();
+    }
+
+    Future<void> untilMediaRequests(FakePushRelay relay, int count) async {
+      while (relay.mediaRequests.length < count) {
+        await pumpEventQueue(times: 1);
+      }
     }
 
     const assertion = {'Nostr-Federated-Identity': 'Bearer assertion'};
@@ -669,66 +687,126 @@ void main() {
           everyElement(isIn(['/missing.png', '/bad.png', '/huge.png'])),
         );
         expect(cacheFiles(relay), 0);
+
+        // Each failure is remembered for a while, so the next wakes don't
+        // ask for those pictures again.
+        expect(misses(relay), first.avatarFetches.length);
+        final failed = {for (final f in first.avatarFetches) f.cacheKey};
+        for (final MapEntry(:key, :value) in skipped.entries) {
+          relay.message(
+            relay.dmChannel(),
+            relay.person(key, picture: value),
+            key,
+          );
+        }
+        final second = await fixture.wake(relayHeaders: assertion);
+        expect(
+          second.avatarFetches.where((f) => failed.contains(f.cacheKey)),
+          isEmpty,
+        );
       },
     );
 
-    test('a slow picture never holds a notification up, and is dropped when it '
-        'arrives too late', () async {
+    test('a stalled picture host never moves when the wake answers', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      // Every picture host stalls for the whole test.
+      final stalled = relay.mediaHold = Completer<void>();
+      Future<Duration> timedWake({required bool withAvatars}) async {
+        relay.message(
+          dm,
+          relay.person(
+            'Friend',
+            picture: 'https://${relay.host}/media/${'ef' * 32}.png',
+          ),
+          withAvatars ? 'with' : 'without',
+        );
+        final watch = Stopwatch()..start();
+        final result = await fixture.wake(
+          relayHeaders: assertion,
+          withAvatars: withAvatars,
+        );
+        expect(result.notifications, hasLength(1));
+        return watch.elapsed;
+      }
+
+      final without = await timedWake(withAvatars: false);
+      final withStalled = await timedWake(withAvatars: true);
+
+      // The wake asks no picture host for anything, so a stalled one can't
+      // hold the answer past the native generic notification at 2 s, or take
+      // a joined wake's pass: both wakes take only their relay lookups.
+      expect(relay.mediaRequests, isEmpty);
+      expect(fixture.web.requests, isEmpty);
+      expect(
+        withStalled,
+        lessThan(without + const Duration(milliseconds: 500)),
+      );
+      expect(withStalled, lessThan(const Duration(seconds: 2)));
+      stalled.complete();
+    });
+
+    test('a slow picture is dropped when it arrives too late, and is not asked '
+        'for again for a while', () async {
       final relay = fixture.addCommunity();
       final dm = relay.dmChannel();
       final slowHash = 'ef' * 32;
       relay.media['/media/$slowHash.thumb.webp'] = bytes('late');
-      final held = relay.mediaHold = Completer<void>();
-      relay.message(
-        dm,
-        relay.person(
-          'Slow',
-          picture: 'https://${relay.host}/media/$slowHash.png',
-        ),
-        'slow',
+      final slow = relay.person(
+        'Slow',
+        picture: 'https://${relay.host}/media/$slowHash.png',
       );
-
-      // The wake never waits on the picture's host, which never answers.
-      final result = await fixture
-          .wake(relayHeaders: assertion)
-          .timeout(const Duration(seconds: 5));
+      relay.message(dm, slow, 'slow');
+      final result = await fixture.wake(relayHeaders: assertion);
       expect(avatarOf(result, 'Slow'), isNull);
-      expect(relay.mediaRequests, isEmpty);
 
-      // Fetching it afterwards ends with its budget, and nothing is saved or
-      // decoded when the picture does arrive.
-      final watch = Stopwatch()..start();
+      // Fetching it afterwards ends with its budget, and nothing is decoded
+      // or saved when the picture does arrive.
+      final held = relay.mediaHold = Completer<void>();
       await fixture.cacheAvatars(
         result,
-        budget: const Duration(milliseconds: 300),
+        budget: const Duration(milliseconds: 100),
       );
-      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
       held.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(cacheFiles(relay), 0);
+      await drain();
       expect(fixture.thumbnailed, isEmpty);
+      expect(cacheFiles(relay), 0);
+      // It counts as a miss, so the sender's next wakes don't ask again.
+      expect(misses(relay), 1);
+      relay.message(dm, slow, 'again');
+      expect(
+        (await fixture.wake(relayHeaders: assertion)).avatarFetches,
+        isEmpty,
+      );
 
       // The same when the picture arrives in time and the decoder is slow.
       relay.mediaHold = null;
-      fixture.thumbnailDelay = const Duration(milliseconds: 600);
+      final decoding = fixture.thumbnailHold = Completer<void>();
       await fixture.cacheAvatars(
         result,
-        budget: const Duration(milliseconds: 300),
+        budget: const Duration(milliseconds: 100),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 700));
+      decoding.complete();
+      await drain();
       expect(cacheFiles(relay), 0);
+      fixture.thumbnailHold = null;
 
-      // A new wake stops a fetch still running.
-      fixture.thumbnailDelay = Duration.zero;
+      // A new wake stops a fetch still running, and that is no miss: the
+      // picture may well be quick next time.
+      for (final file in fixture.avatarDirectory(relay.community).listSync()) {
+        file.deleteSync();
+      }
       final stalled = relay.mediaHold = Completer<void>();
       final cancel = Completer<void>();
+      final requests = relay.mediaRequests.length;
       final fetching = fixture.cacheAvatars(result, cancel: cancel.future);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await untilMediaRequests(relay, requests + 1);
       cancel.complete();
-      await fetching.timeout(const Duration(seconds: 2));
+      await fetching;
       stalled.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await drain();
       expect(cacheFiles(relay), 0);
+      expect(misses(relay), 0);
     });
 
     test('a picture is fetched once, and only for notifications that are '
@@ -791,7 +869,7 @@ void main() {
           result,
           loadCommunities: () async => stored,
         );
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await untilMediaRequests(relay, 1);
 
         // Removal updates the stored list first, then sweeps its caches.
         stored = [];

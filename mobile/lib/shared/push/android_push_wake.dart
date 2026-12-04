@@ -63,8 +63,21 @@ Duration? wakeRemaining(Object? arguments) {
 /// tells the handler to post nothing for it.
 const joinedWake = <String, Object?>{'joined': true};
 
-Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) => {
-  'notifications': [
+/// Each sender's avatar is sent once, in `avatars`, and each of their
+/// notifications names it by `avatarKey`, so the handler decodes it once.
+Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) {
+  final avatars = <String, Uint8List>{};
+  String? avatarKey(PushWakeNotification notification) {
+    final avatar = notification.avatar;
+    final sender = notification.sender;
+    if (avatar == null || sender == null) return null;
+    // Each community has its own cache, so its own key.
+    final key = '${notification.target.communityId}:$sender';
+    avatars[key] = avatar;
+    return key;
+  }
+
+  final notifications = [
     for (final notification in result.notifications)
       {
         'eventId': notification.eventId,
@@ -75,12 +88,16 @@ Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) => {
         'conversationTitle': ?notification.conversationTitle,
         'category': notification.category.name,
         'target': notification.target.toMap(),
-        'avatar': ?notification.avatar,
+        'avatarKey': ?avatarKey(notification),
       },
-  ],
-  'incomplete': result.incomplete,
-  'unreported': result.unreported,
-};
+  ];
+  return {
+    'notifications': notifications,
+    if (avatars.isNotEmpty) 'avatars': avatars,
+    'incomplete': result.incomplete,
+    'unreported': result.unreported,
+  };
+}
 
 /// Answers the native handler's wake requests from a [PushWakeRunner].
 ///

@@ -100,6 +100,7 @@ class PushWakeNotification {
     this.conversationTitle,
     required this.category,
     required this.target,
+    this.sender,
     this.avatar,
   });
 
@@ -120,6 +121,10 @@ class PushWakeNotification {
   final PushWakeCategory category;
   final PushWakeTarget target;
 
+  /// The sender's pubkey, once named; it keys [avatar], so a sender's avatar
+  /// is sent once however many of their messages a wake returns.
+  final String? sender;
+
   /// The sender's profile picture as a bounded, circular PNG, from the avatar
   /// cache, or null when the sender has none or it isn't cached yet. Never
   /// filled in after the wake returns.
@@ -128,6 +133,7 @@ class PushWakeNotification {
   PushWakeNotification named({
     String? title,
     String? conversationTitle,
+    String? sender,
     Uint8List? avatar,
   }) => PushWakeNotification(
     eventId: eventId,
@@ -138,6 +144,7 @@ class PushWakeNotification {
     conversationTitle: conversationTitle,
     category: category,
     target: target,
+    sender: sender,
     avatar: avatar,
   );
 }
@@ -752,6 +759,7 @@ Future<void> _resolveCommunity(
           conversationTitle: n.category == PushWakeCategory.directMessage
               ? null
               : channels[n.target.channelId],
+          sender: senders[n.eventId],
           avatar: thumbnails[senders[n.eventId]],
         ),
     ]);

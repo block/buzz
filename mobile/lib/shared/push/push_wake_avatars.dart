@@ -179,7 +179,7 @@ cachedPushAvatars({
     final saved = await cache.read(key);
     if (saved != null && saved.length <= pushAvatarMaxThumbnailBytes) {
       found[sender] = saved;
-    } else {
+    } else if (!await cache.recentlyMissed(key)) {
       misses.add(
         PushAvatarFetch(
           community: community,
@@ -214,7 +214,10 @@ bool _sameOrigin(Uri url, Uri base) {
 /// Everything ends with [budget] or [cancel], whatever the network does:
 /// downloads still running are aborted, and a picture that arrives later is
 /// neither decoded nor saved. Each picture is fetched once, however many
-/// senders share it, and a picture that can't be fetched or decoded is skipped.
+/// senders share it. A picture that can't be fetched or decoded, or that is
+/// still loading when [budget] ends, is recorded as missed, and wakes skip it
+/// for [PushAvatarCache.missAge]; one stopped by [cancel] is not, since a new
+/// wake cut it short.
 ///
 /// A picture hosted on its community's relay (`/media/` on the relay's own
 /// origin: scheme, host and port) is read as the app reads it: the relay's
@@ -241,9 +244,38 @@ Future<void> cachePushAvatars({
   }
 
   final timer = Timer(budget, halt);
-  unawaited(cancel?.then((_) => halt()));
+  var cancelled = false;
+  unawaited(
+    cancel?.then((_) {
+      cancelled = true;
+      halt();
+    }),
+  );
   final saves = <Future<void>>[];
   final saved = <String, Community>{};
+  final settled = <String>{};
+
+  /// Runs [save] on [fetch]'s cache. It is tracked from the moment it is
+  /// called, so the removal check below always comes after it.
+  Future<void> store(
+    PushAvatarFetch fetch,
+    Future<void> Function(PushAvatarCache cache) save,
+  ) {
+    Future<void> run() async {
+      try {
+        final directory = await avatars.cacheDirectory(fetch.community);
+        if (directory == null) return;
+        saved[fetch.community.id] = fetch.community;
+        await save(PushAvatarCache(directory));
+      } on Object catch (error) {
+        debugPrint('[PushWakeAvatars] not saved: ${error.runtimeType}');
+      }
+    }
+
+    final saving = run();
+    saves.add(saving);
+    return saving;
+  }
 
   Future<Uint8List?> download(
     Uri url, {
@@ -294,6 +326,7 @@ Future<void> cachePushAvatars({
   }
 
   Future<void> load(PushAvatarFetch fetch) async {
+    Uint8List? thumbnail;
     try {
       final Uint8List? image;
       switch (fetch.source) {
@@ -308,25 +341,25 @@ Future<void> cachePushAvatars({
       }
       // A picture that arrives too late is dropped before it costs the
       // native decoder anything.
-      if (image == null || stop.isCompleted) return;
-      final thumbnail = await avatars.thumbnail(image);
-      if (thumbnail == null ||
-          thumbnail.isEmpty ||
-          thumbnail.length > pushAvatarMaxThumbnailBytes ||
-          stop.isCompleted) {
-        return;
-      }
-      final directory = await avatars.cacheDirectory(fetch.community);
-      if (directory == null || stop.isCompleted) return;
-      saved[fetch.community.id] = fetch.community;
-      final save = PushAvatarCache(directory).write(fetch.cacheKey, thumbnail);
-      saves.add(save);
-      await save;
+      if (stop.isCompleted) return;
+      if (image != null) thumbnail = await avatars.thumbnail(image);
     } on Object catch (error) {
       // No picture, a failed download or an undecodable image leave the
       // sender's letter, as before.
       debugPrint('[PushWakeAvatars] no avatar: ${error.runtimeType}');
     }
+    if (stop.isCompleted) return;
+    settled.add(fetch.id);
+    final usable =
+        thumbnail != null &&
+        thumbnail.isNotEmpty &&
+        thumbnail.length <= pushAvatarMaxThumbnailBytes;
+    await store(
+      fetch,
+      (cache) => usable
+          ? cache.write(fetch.cacheKey, thumbnail!)
+          : cache.writeMiss(fetch.cacheKey),
+    );
   }
 
   try {
@@ -343,10 +376,21 @@ Future<void> cachePushAvatars({
       Future.wait([for (final fetch in unique.values) load(fetch)]),
       stop.future,
     ]);
-  } finally {
     timer.cancel();
     // Aborts whatever is still running, so a request that outlived the budget
     // does not keep downloading, and nothing more is saved.
+    halt();
+    // A picture slower than the whole budget would be as slow on the next
+    // wake, so it waits out a miss too.
+    if (!cancelled) {
+      for (final fetch in unique.values) {
+        if (!settled.contains(fetch.id)) {
+          unawaited(store(fetch, (cache) => cache.writeMiss(fetch.cacheKey)));
+        }
+      }
+    }
+  } finally {
+    timer.cancel();
     halt();
   }
   // Saves already started finish (they are local and short) before the

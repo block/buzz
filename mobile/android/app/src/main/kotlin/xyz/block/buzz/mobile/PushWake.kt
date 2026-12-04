@@ -253,7 +253,10 @@ internal object PushWake {
             val notifications = (map["notifications"] as List<*>).map { WakeNotification.fromDart(it) }
             answered = true
             if (notifications.isNotEmpty()) {
-                notifier.postConversations(notifications, silent = genericShown)
+                val avatars = (map["avatars"] as? Map<*, *>).orEmpty().entries.mapNotNull { (key, png) ->
+                    if (key is String && png is ByteArray) key to png else null
+                }.toMap()
+                notifier.postConversations(notifications, avatars, silent = genericShown)
                 log("posted count=${notifications.size}")
             }
             when {

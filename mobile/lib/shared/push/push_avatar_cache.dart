@@ -33,12 +33,17 @@ class PushAvatarCache {
     this.maxFiles = defaultMaxFiles,
     this.maxBytes = defaultMaxBytes,
     this.maxAge = defaultMaxAge,
+    this.missAge = defaultMissAge,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
   static const defaultMaxFiles = 64;
   static const defaultMaxBytes = 4 * 1024 * 1024;
   static const defaultMaxAge = Duration(days: 7);
+  static const defaultMissAge = Duration(hours: 1);
+
+  /// Most failure records kept; past it the oldest are dropped.
+  static const _maxMisses = 64;
 
   /// A save that left its part file behind, because the process ended
   /// mid-write, is removed once it is this old.
@@ -64,11 +69,39 @@ class PushAvatarCache {
   final int maxFiles;
   final int maxBytes;
   final Duration maxAge;
+
+  /// How long a source that failed is not fetched again.
+  final Duration missAge;
   final DateTime Function() _now;
 
-  File _file(String source) => File(
-    p.join(directory.path, '${sha256.convert(utf8.encode(source))}.png'),
-  );
+  String _name(String source) => '${sha256.convert(utf8.encode(source))}';
+  File _file(String source) =>
+      File(p.join(directory.path, '${_name(source)}.png'));
+  File _missFile(String source) =>
+      File(p.join(directory.path, '${_name(source)}.miss'));
+
+  /// Whether fetching [source] failed within [missAge], so a wake doesn't
+  /// request a dead or too slow picture again on every push.
+  Future<bool> recentlyMissed(String source) async {
+    try {
+      final modified = await _missFile(source).lastModified();
+      return _now().difference(modified) <= missAge;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  /// Records that fetching [source] failed. Like [write], a failure to record
+  /// costs only a later request, so it is logged, never thrown.
+  Future<void> writeMiss(String source) async {
+    try {
+      await directory.create(recursive: true);
+      await _missFile(source).writeAsBytes(const [], flush: true);
+      await _evict();
+    } on FileSystemException catch (error) {
+      debugPrint('[PushAvatarCache] miss save failed: ${error.runtimeType}');
+    }
+  }
 
   /// The thumbnail saved for [source], or null when there is none or it has
   /// expired.
@@ -102,6 +135,12 @@ class PushAvatarCache {
       final part = File('${target.path}.${const Uuid().v4()}.part');
       await part.writeAsBytes(thumbnail, flush: true);
       await part.rename(target.path);
+      // A picture that fetched is no longer one to skip.
+      try {
+        await _missFile(source).delete();
+      } on FileSystemException {
+        // There was none.
+      }
       await _evict();
     } on FileSystemException catch (error) {
       debugPrint('[PushAvatarCache] save failed: ${error.runtimeType}');
@@ -110,6 +149,7 @@ class PushAvatarCache {
 
   Future<void> _evict() async {
     final saves = <({File file, DateTime modified, int length})>[];
+    final misses = <({File file, DateTime modified})>[];
     await for (final entry in directory.list(followLinks: false)) {
       if (entry is! File) continue;
       try {
@@ -118,9 +158,23 @@ class PushAvatarCache {
           if (_now().difference(stat.modified) > _abandonedPartAge) {
             await entry.delete();
           }
+        } else if (entry.path.endsWith('.miss')) {
+          if (_now().difference(stat.modified) > missAge) {
+            await entry.delete();
+          } else {
+            misses.add((file: entry, modified: stat.modified));
+          }
         } else {
           saves.add((file: entry, modified: stat.modified, length: stat.size));
         }
+      } on FileSystemException {
+        // Removed by another writer since the listing.
+      }
+    }
+    misses.sort((a, b) => b.modified.compareTo(a.modified));
+    for (final miss in misses.skip(_maxMisses)) {
+      try {
+        await miss.file.delete();
       } on FileSystemException {
         // Removed by another writer since the listing.
       }

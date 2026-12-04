@@ -28,7 +28,7 @@ void main() {
       final relay = fixture.addCommunity();
       final room = relay.channel();
       // The sender's cached picture goes to the handler as the finished
-      // thumbnail.
+      // thumbnail, once for all of the sender's notifications.
       final picture =
           'data:image/png;base64,${base64.encode(utf8.encode('png'))}';
       final friend = relay.person('Friend', picture: picture);
@@ -47,6 +47,8 @@ void main() {
 
       expect(payload['incomplete'], isFalse);
       expect(payload, isNot(contains('avatarsPending')));
+      final avatarKey = '${relay.communityId}:${friend.pubkey}';
+      expect(payload['avatars'], {avatarKey: avatar});
       expect(payload['notifications'], [
         {
           'eventId': direct.id,
@@ -60,7 +62,7 @@ void main() {
             'channelId': dm.id,
             'eventId': direct.id,
           },
-          'avatar': avatar,
+          'avatarKey': avatarKey,
         },
         {
           'eventId': mention.id,
@@ -75,7 +77,7 @@ void main() {
             'channelId': room.id,
             'eventId': mention.id,
           },
-          'avatar': avatar,
+          'avatarKey': avatarKey,
         },
       ]);
     });
@@ -138,7 +140,7 @@ void main() {
         relay.person('Friend', picture: picture),
         'hello',
       );
-      final cached = <int>[];
+      final cached = Completer<int>();
       final budgets = <Duration>[];
       final handler = PushWakeChannelHandler(
         PushWakeRunner((_) => fixture.wake()),
@@ -153,7 +155,7 @@ void main() {
             loadCommunities: () async => [relay.community],
           );
         },
-        avatarsCached: (id) async => cached.add(id),
+        avatarsCached: (id) async => cached.complete(id),
       );
 
       final payload = await handler.wake(remaining: const Duration(seconds: 6));
@@ -165,9 +167,9 @@ void main() {
         ((payload['notifications'] as List).single as Map),
         isNot(contains('avatar')),
       );
-      expect(cached, isEmpty);
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(cached, [id]);
+      expect(payload, isNot(contains('avatars')));
+      expect(cached.isCompleted, isFalse);
+      expect(await cached.future, id);
       expect(budgets.single, lessThanOrEqualTo(pushAvatarCacheBudget));
       expect(relay.mediaRequests, hasLength(1));
     });
@@ -184,7 +186,7 @@ void main() {
       );
       relay.message(dm, friend, 'one');
       final cancels = <Future<void>>[];
-      final cached = <int>[];
+      final cached = Completer<int>();
       final handler = PushWakeChannelHandler(
         PushWakeRunner((_) => fixture.wake()),
         cacheAvatars: (fetches, {required budget, required cancel}) {
@@ -197,7 +199,7 @@ void main() {
             cancel: cancel,
           );
         },
-        avatarsCached: (id) async => cached.add(id),
+        avatarsCached: (id) async => cached.complete(id),
       );
       final first = await handler.wake();
       expect(first['avatarsPending'], isA<int>());
@@ -209,7 +211,7 @@ void main() {
       final hold = relay.hold = Completer<void>();
       relay.message(dm, friend, 'two', age: const Duration(minutes: 4));
       final second = handler.wake();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(stopped, isTrue);
       relay.message(
         relay.dmChannel(),
@@ -225,8 +227,8 @@ void main() {
           (n as Map)['body'],
       ], unorderedEquals(['two', 'three']));
       expect(payloads[1], joinedWake);
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(cached, contains(first['avatarsPending']));
+      // The stopped fetch still reports it is done, so native can finish.
+      expect(await cached.future, first['avatarsPending']);
     });
 
     test('after a run ends, the next wake gets its own result', () async {

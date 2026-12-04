@@ -42,8 +42,12 @@ class PushWakeFixture {
   /// The images the native thumbnailer was asked to make a thumbnail of.
   final thumbnailed = <Uint8List>[];
 
-  /// How long the native thumbnailer takes, as a slow phone would.
-  Duration thumbnailDelay = Duration.zero;
+  /// Withholds thumbnails until completed, as a slow phone would.
+  Completer<void>? thumbnailHold;
+
+  /// Every thumbnail asked for, finished or not, so a test can wait for late
+  /// work to drain.
+  final thumbnails = <Future<void>>[];
 
   /// The community's avatar cache, which sits under [directory].
   Directory avatarDirectory(Community community) =>
@@ -58,12 +62,19 @@ class PushWakeFixture {
   /// notification shows which picture it was made from.
   late final avatars = PushWakeAvatars(
     cacheDirectory: (community) async => avatarDirectory(community),
-    thumbnail: (image) async {
+    thumbnail: (image) {
       thumbnailed.add(image);
-      await Future<void>.delayed(thumbnailDelay);
-      return utf8.decode(image.take(3).toList(), allowMalformed: true) == 'bad'
-          ? null
-          : Uint8List.fromList([...utf8.encode('thumb:'), ...image]);
+      Future<Uint8List?> make() async {
+        await thumbnailHold?.future;
+        return utf8.decode(image.take(3).toList(), allowMalformed: true) ==
+                'bad'
+            ? null
+            : Uint8List.fromList([...utf8.encode('thumb:'), ...image]);
+      }
+
+      final made = make();
+      thumbnails.add(made);
+      return made;
     },
   );
 
@@ -86,6 +97,7 @@ class PushWakeFixture {
     Future<List<Community>> Function()? loadCommunities,
     Future<String?> Function(Community community)? relayMetadataKey,
     Map<String, String> relayHeaders = const {},
+    bool withAvatars = true,
   }) => resolvePushWake(
     store: store ?? openStore(at: at),
     loadCommunities:
@@ -98,7 +110,7 @@ class PushWakeFixture {
             .relayKey
             .public,
     relayHeaders: (_) async => relayHeaders,
-    avatars: avatars,
+    avatars: withAvatars ? avatars : null,
     httpClient: client,
     timeouts: timeouts,
     now: () => at ?? pushWakeClock,
