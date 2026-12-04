@@ -1160,6 +1160,36 @@ pub async fn emit_system_message(
     Ok(())
 }
 
+/// Emit a kind:40099 notice that someone joined, left or was removed, unless
+/// the channel is a group (`group`). A group is open, so the notices would let
+/// anyone who names it read its whole add and removal history, and its current
+/// members are already public in its kind:39002.
+async fn emit_member_notice(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    group: bool,
+    content: serde_json::Value,
+) -> anyhow::Result<()> {
+    if group {
+        return Ok(());
+    }
+    emit_system_message(tenant, state, channel_id, content, chrono::Utc::now()).await
+}
+
+/// Whether channel `channel_id` is a group, for a caller without its row.
+async fn channel_is_group(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<bool> {
+    Ok(state
+        .db
+        .channel_type_of(Scope::Channel(tenant.community(), channel_id))
+        .await?
+        .is_some_and(|t| super::groups::is_group(&t)))
+}
+
 /// Sign a kind:40099 system message for `channel_id` with the relay keypair.
 pub(super) fn sign_system_message(
     state: &Arc<AppState>,
@@ -2261,6 +2291,8 @@ pub(crate) async fn persist_put_user(
         None
     };
 
+    // A group gets no "joined" notices. An unknown type skips them too.
+    let group = channel_type.as_deref().is_none_or(super::groups::is_group);
     for (target, result) in allowed.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
@@ -2277,16 +2309,16 @@ pub(crate) async fn persist_put_user(
             // missed the first one.
             Some(prior) if prior == put.member.role => report.already_member.push(target_hex),
             prior => {
-                if let Err(e) = emit_system_message(
+                if let Err(e) = emit_member_notice(
                     tenant,
                     state,
                     channel_id,
+                    group,
                     serde_json::json!({
                         "type": "member_joined",
                         "actor": actor_hex,
                         "target": target_hex,
                     }),
-                    chrono::Utc::now(),
                 )
                 .await
                 {
@@ -2383,19 +2415,24 @@ pub(crate) async fn persist_remove_user(
     } else {
         "member_removed"
     };
-    if let Err(e) = emit_system_message(
-        tenant,
-        state,
-        channel_id,
-        serde_json::json!({
-            "type": msg_type,
-            "actor": actor_hex,
-            "target": target_hex,
-        }),
-        chrono::Utc::now(),
-    )
-    .await
-    {
+    let group = channel_is_group(tenant, state, channel_id).await;
+    if let Err(e) = match group {
+        Ok(group) => {
+            emit_member_notice(
+                tenant,
+                state,
+                channel_id,
+                group,
+                serde_json::json!({
+                    "type": msg_type,
+                    "actor": actor_hex,
+                    "target": target_hex,
+                }),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    } {
         warn!(channel = %channel_id, error = %e, "removal system message failed");
     }
 
@@ -2965,18 +3002,19 @@ async fn handle_create_group(
     } else {
         Vec::new()
     };
+    let group = channel_type == buzz_core::channel::ChannelType::Group;
     for member in members {
         state.invalidate_membership(tenant, channel.id, &member);
-        if let Err(e) = emit_system_message(
+        if let Err(e) = emit_member_notice(
             tenant,
             state,
             channel.id,
+            group,
             serde_json::json!({
                 "type": "member_joined",
                 "actor": actor_hex,
                 "target": hex::encode(&member),
             }),
-            chrono::Utc::now(),
         )
         .await
         {
@@ -3474,15 +3512,16 @@ async fn handle_leave_request(
     disable_departed_member_workflows(tenant, state, channel_id, &actor_bytes).await;
 
     let actor_hex = hex::encode(&actor_bytes);
-    emit_system_message(
+    let group = channel_is_group(tenant, state, channel_id).await?;
+    emit_member_notice(
         tenant,
         state,
         channel_id,
+        group,
         serde_json::json!({
             "type": "member_left",
             "actor": actor_hex,
         }),
-        chrono::Utc::now(),
     )
     .await?;
 

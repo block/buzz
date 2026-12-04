@@ -1155,11 +1155,19 @@ async fn handle_workflow_def(
     // different community — the same guarantee the `(community_id, channel_id)`
     // composite FK enforces on insert, surfaced here as a clean rejection.
     let community_id = tenant.community();
-    state
+    let channel = state
         .db
         .get_channel_for_event_write(Scope::Channel(community_id, channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: workflow channel not found".into()))?;
+    // A group takes no posts, and a workflow posts as its owner. Dropping the
+    // open transaction rolls the command event back.
+    if super::groups::is_group(&channel.channel_type) {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {}",
+            super::groups::GROUP_TAKES_NO_POSTS
+        )));
+    }
 
     state
         .db

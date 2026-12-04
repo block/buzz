@@ -48,6 +48,11 @@ pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
 /// Refusal for an agent in a group.
 pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
 
+/// Refusal for a group create. This release enforces every group rule but
+/// creates no groups, so a relay rolled back to it still keeps the rules for
+/// any group a later release created. A later release turns creation on.
+pub(crate) const GROUP_CREATION_OFF: &str = "this relay does not create groups yet";
+
 /// Whether `channel_type` (a stored channel type) is a group.
 pub(crate) fn is_group(channel_type: &str) -> bool {
     channel_type == ChannelType::Group.as_str()

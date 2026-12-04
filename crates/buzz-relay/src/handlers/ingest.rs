@@ -1119,7 +1119,7 @@ pub(crate) async fn check_channel_write(
 /// callers keep their missing-row behavior. Any other lookup error is returned
 /// as an internal error, so the write is denied instead of silently skipping
 /// the archive check.
-async fn load_channel_for_write(
+pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
     ch_id: Uuid,
@@ -3214,7 +3214,7 @@ async fn ingest_event_in_mode(
     // the event is global or the channel doesn't exist yet (kind:9007 creates
     // it later in this request); each gate keeps its existing missing-row
     // behavior.
-    let channel_row = match channel_id {
+    let mut channel_row = match channel_id {
         Some(ch_id) => load_channel_for_write(tenant, state, ch_id).await?,
         None => None,
     };
@@ -3457,7 +3457,15 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
-    if channel_id.is_some() {
+    if let Some(ch_id) = channel_id {
+        // A channel missing at the first read may have been created since,
+        // by a kind:9007 that committed while this request ran (its creator
+        // and initial members pass the membership gate then). Read it again
+        // so the archived and group gates below see it.
+        if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
+            channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+        }
+
         // Metadata edits and Solo member role changes decide the
         // archive state under the channel row lock, after its duplicate
         // check, so a resend that races the first commit is a duplicate.
@@ -3668,6 +3676,12 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        if channel_type == buzz_db::channel::ChannelType::Group {
+            return Err(IngestError::Rejected(format!(
+                "invalid: {}",
+                super::groups::GROUP_CREATION_OFF
+            )));
+        }
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)

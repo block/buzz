@@ -240,7 +240,7 @@ so they see no change.
 A client that knows every current type sends one filter:
 
 ```json
-{"kinds": [44100, 44101], "#p": ["<me>"], "#t": ["stream", "forum", "dm", "workflow", "system"]}
+{"kinds": [44100, 44101], "#p": ["<me>"], "#t": ["stream", "forum", "dm", "workflow", "system", "group"]}
 ```
 
 When Buzz adds a type, a client adds its value to `#t` when it supports that
@@ -268,7 +268,8 @@ the reader can read when it has:
 
 The filter then matches as usual. A label alone does not ask for system
 channels. These filters add only system channels. A channel of a type added
-later reaches only a filter that names it.
+later reaches only a filter whose `#t` names that type, such as
+`#t:["group"]` (see [Groups](#groups)).
 
 | To find | Filter |
 | --- | --- |
