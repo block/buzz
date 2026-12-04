@@ -1,6 +1,7 @@
 use super::scrub_postgres_tests::{options, setup};
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 use nostr::{EventBuilder, Kind};
 
 #[tokio::test]
@@ -22,8 +23,12 @@ async fn historical_file_publications_follow_source_scope() {
         db.ensure_user(community, bob.public_key().as_bytes())
             .await
             .unwrap();
-        db.insert_event(community, &source, None).await.unwrap();
-        db.insert_event(community, &survivor, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &source)
+            .await
+            .unwrap();
+        db.insert_event(Scope::Home(community), &survivor)
+            .await
+            .unwrap();
     }
     for mode in [ExecutionMode::ReadOnly, ExecutionMode::Delete] {
         let result = db

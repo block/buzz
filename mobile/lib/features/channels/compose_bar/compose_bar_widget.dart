@@ -11,6 +11,7 @@ class ComposeBar extends HookConsumerWidget {
   final String channelName;
   final String? hintText;
   final ComposeBarOnSend onSend;
+  final ComposeBarOnQueueText? onQueueText;
   final Future<void> Function()? onMissingRecipient;
 
   /// Temporarily freezes composition while its destination is being changed.
@@ -65,6 +66,7 @@ class ComposeBar extends HookConsumerWidget {
     this.prefillScopeMessages,
     this.textStyle,
     required this.onSend,
+    this.onQueueText,
     this.onMissingRecipient,
   });
   @override
@@ -160,7 +162,7 @@ class ComposeBar extends HookConsumerWidget {
       () => controller.mentions,
     );
     final prefillText = useRef<String?>(null);
-    _useComposeDraftLifecycle(
+    final outbox = _useComposeDraftLifecycle(
       queuedEditText: queuedEditText,
       queuedBindings: queuedBindings,
       onQueuedBindingsChanged: onQueuedBindingsChanged,
@@ -602,6 +604,7 @@ class ComposeBar extends HookConsumerWidget {
           selectedMentions: selectedMentions,
           currentPubkey: currentPubkey,
           draftMembers: draftMembers,
+          queuesOffline: onQueueText != null && attachments.value.isEmpty,
         );
       } catch (_) {
         // Nothing was sent and the draft is untouched, so Retry sends it again.
@@ -656,12 +659,12 @@ class ComposeBar extends HookConsumerWidget {
       isSending.value = true;
       try {
         if (queuedAttachments.isEmpty) {
-          if (!context.mounted) return;
           await _sendTextOnlyDraft(
             context: context,
             controller: controller,
             draftRevision: draftRevision,
             submittedDraftRevision: submittedDraftRevision,
+            submittedText: draft,
             cleanupStoredDraft: cleanupStoredDraft,
             focusNode: focusNode,
             clearComposer: clearComposer,
@@ -673,6 +676,8 @@ class ComposeBar extends HookConsumerWidget {
             ),
             outgoing: outgoing,
             onSend: sendWithOrigin,
+            onQueueText: onQueueText,
+            outbox: outbox,
             messenger: messenger,
           );
           return;
@@ -829,13 +834,7 @@ class ComposeBar extends HookConsumerWidget {
         }),
       );
     }, [context, ref, queueAttachment, uploadError]);
-    void format(String prefix, [String? suffix]) => _applyComposerFormat(
-      controller,
-      focusNode,
-      isModifyingText,
-      prefix,
-      suffix,
-    );
+    final format = _composerFormatter(controller, focusNode, isModifyingText);
     final buildContextMenu = useCallback<EditableTextContextMenuBuilder>((
       context,
       editable,
@@ -937,6 +936,7 @@ class ComposeBar extends HookConsumerWidget {
             if (attachmentSurface.value != _AttachmentSurface.closed) return;
             if (canSend()) _runComposerAction(() => unawaited(send()));
           },
+          format: readOnly ? null : format,
         );
 
     final suggestionPanel = chooserOpen && emojiSuggestions.isNotEmpty

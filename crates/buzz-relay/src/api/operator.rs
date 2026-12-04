@@ -1256,6 +1256,7 @@ pub async fn no_store_policy_response(
 
 #[cfg(test)]
 mod postgres_tests {
+    use buzz_db::Scope;
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;
@@ -1549,12 +1550,15 @@ mod postgres_tests {
     ) {
         let snapshot = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
-                global_only: true,
-                limit: Some(1),
-                ..EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Home(community),
+                &EventQuery {
+                    kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
+                    global_only: true,
+                    limit: Some(1),
+                    ..EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query membership snapshot")
             .into_iter()

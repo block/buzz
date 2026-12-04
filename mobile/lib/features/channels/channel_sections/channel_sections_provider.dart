@@ -10,6 +10,8 @@ import 'workspace_layout.dart';
 
 class ChannelSectionsState {
   final bool isReady;
+  final Set<String> pendingFilings;
+  final Map<String, String> filingErrors;
   final ChannelSectionStore store;
 
   /// Desktop's unified layout head, when it has saved one. Legacy group edits
@@ -21,6 +23,8 @@ class ChannelSectionsState {
 
   const ChannelSectionsState({
     this.isReady = false,
+    this.pendingFilings = const {},
+    this.filingErrors = const {},
     this.store = const ChannelSectionStore(),
     this.workspace,
     this.version = 0,
@@ -73,7 +77,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       onChanged: () => _emitManagerState(manager),
     );
     _manager = manager;
-
     // Resume re-read catches an EVENT a healthy socket never delivered.
     ref.listen(appForegroundProvider, (_, foreground) {
       if (foreground) manager.refreshFromRelay();
@@ -97,6 +100,8 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       isReady: false,
       store: manager.store,
       workspace: manager.workspace,
+      pendingFilings: manager.pendingFilings,
+      filingErrors: Map.of(manager.filingErrors),
       version: 1,
     );
   }
@@ -123,6 +128,22 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
   void assignChannel(String channelId, String sectionId) =>
       _edit((m) => m.assignChannel(channelId, sectionId));
 
+  Future<void> rememberFiling(String id, String target) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.enqueueFiling(id, target);
+  }
+
+  Future<void> fileSoloChat(
+    String channelId,
+    String? target,
+    String? previous,
+  ) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.fileSoloChat(channelId, target, previous);
+  }
+
   void unassignChannel(String channelId) =>
       _edit((m) => m.unassignChannel(channelId));
 
@@ -141,6 +162,8 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       isReady: _isInitialized,
       store: manager.store,
       workspace: manager.workspace,
+      pendingFilings: manager.pendingFilings,
+      filingErrors: Map.of(manager.filingErrors),
       version: state.version + 1,
     );
   }

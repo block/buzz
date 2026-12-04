@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use buzz_core::kind::{KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_PROFILE};
 use buzz_core::tenant::TenantContext;
 use buzz_core::CommunityId;
-use buzz_db::EventQuery;
+use buzz_db::{EventQuery, Scope};
 
 use crate::handlers::side_effects::{
     publish_nipia_archival_list, publish_nipia_archived, publish_nipia_unarchived,
@@ -270,13 +270,16 @@ async fn verify_owner_consent(
     let target_author = target_pubkey.to_bytes().to_vec();
     let profile = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![KIND_PROFILE as i32]),
-            authors: Some(vec![target_author]),
-            limit: Some(1),
-            global_only: true,
-            ..EventQuery::for_community(community_id)
-        })
+        .query_events(
+            Scope::Home(community_id),
+            &EventQuery {
+                kinds: Some(vec![KIND_PROFILE as i32]),
+                authors: Some(vec![target_author]),
+                limit: Some(1),
+                global_only: true,
+                ..EventQuery::for_community(community_id)
+            },
+        )
         .await
         .map_err(|e| format!("database error: {e}"))?
         .into_iter()
@@ -551,13 +554,16 @@ mod tests {
                 .expect("publish archived snapshot");
             let archived_snapshot = state
                 .db
-                .query_events(&EventQuery {
-                    kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
-                    pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
-                    global_only: true,
-                    limit: Some(1),
-                    ..EventQuery::for_community(tenant.community())
-                })
+                .query_events(
+                    Scope::Home(tenant.community()),
+                    &EventQuery {
+                        kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
+                        pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                        global_only: true,
+                        limit: Some(1),
+                        ..EventQuery::for_community(tenant.community())
+                    },
+                )
                 .await
                 .expect("query archived snapshot")
                 .into_iter()
@@ -574,13 +580,16 @@ mod tests {
                 .expect("publish unarchived snapshot");
             let final_snapshot = state
                 .db
-                .query_events(&EventQuery {
-                    kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
-                    pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
-                    global_only: true,
-                    limit: Some(1),
-                    ..EventQuery::for_community(tenant.community())
-                })
+                .query_events(
+                    Scope::Home(tenant.community()),
+                    &EventQuery {
+                        kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
+                        pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                        global_only: true,
+                        limit: Some(1),
+                        ..EventQuery::for_community(tenant.community())
+                    },
+                )
                 .await
                 .expect("query final snapshot")
                 .into_iter()
@@ -680,13 +689,16 @@ mod tests {
 
             let final_snapshot = state
                 .db
-                .query_events(&EventQuery {
-                    kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
-                    pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
-                    global_only: true,
-                    limit: Some(1),
-                    ..EventQuery::for_community(tenant.community())
-                })
+                .query_events(
+                    Scope::Home(tenant.community()),
+                    &EventQuery {
+                        kinds: Some(vec![buzz_core::kind::KIND_IA_ARCHIVED_LIST as i32]),
+                        pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                        global_only: true,
+                        limit: Some(1),
+                        ..EventQuery::for_community(tenant.community())
+                    },
+                )
                 .await
                 .expect("query final snapshot")
                 .into_iter()
@@ -737,7 +749,7 @@ mod tests {
             assert!(
                 state
                     .db
-                    .replace_addressable_event(tenant.community(), &pinned, None)
+                    .replace_addressable_event(Scope::Home(tenant.community()), &pinned)
                     .await
                     .expect("store pinned kind:13535")
                     .1
@@ -807,7 +819,7 @@ mod tests {
                 profile_event(&target_keys, auth_tag(&owner_keys, &target_pubkey), now);
             state
                 .db
-                .replace_addressable_event(tenant.community(), &live_profile, None)
+                .replace_addressable_event(Scope::Home(tenant.community()), &live_profile)
                 .await
                 .expect("insert initial target kind:0");
 
@@ -833,7 +845,7 @@ mod tests {
             );
             state
                 .db
-                .replace_addressable_event(tenant.community(), &revoked_profile, None)
+                .replace_addressable_event(Scope::Home(tenant.community()), &revoked_profile)
                 .await
                 .expect("replace target kind:0");
 

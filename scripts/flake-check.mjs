@@ -111,6 +111,7 @@ export const infraTest = (binaryName, name) =>
 export const rustFeatureGraphs = {
   "buzz-core": [{ features: [] }, { features: ["http-client"] }],
   "buzz-feature-flags": [{ features: ["launchdarkly"] }],
+  "buzz-workflow": [{ features: ["reqwest"] }],
   "buzz-push-gateway": [
     { features: [] },
     { features: ["personal-dev-app-attest"] },

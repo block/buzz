@@ -47,6 +47,7 @@ pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 /// the relay's default log filter shows it without enabling other workflow logs.
 pub const AGENT_MENTIONS_LOG_TARGET: &str = "buzz_relay::workflow_agent_mentions";
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -205,7 +206,7 @@ impl WorkflowEngine {
     ) -> Result<(), WorkflowError> {
         let role = self
             .db
-            .get_member_role(community_id, channel_id, owner_pubkey)
+            .get_member_role(Scope::Channel(community_id, channel_id), owner_pubkey)
             .await
             .map_err(|e| {
                 WorkflowError::Unauthorized(format!(
@@ -2110,8 +2111,7 @@ steps:
             .expect("member user");
         let channel_id = Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             &format!("ch-{}", channel_id.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -2122,8 +2122,7 @@ steps:
         .await
         .expect("create channel");
         db.add_member(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             member,
             buzz_db::channel::MemberRole::Member,
             Some(creator),
@@ -2186,7 +2185,7 @@ steps:
         assert_eq!(runs.len(), 1, "member owner's workflow must fire");
 
         // Remove the owner (actor = channel creator, an owner-role member).
-        db.remove_member(community, channel_id, &member, &creator)
+        db.remove_member(Scope::Channel(community, channel_id), &member, &creator)
             .await
             .expect("remove member");
 
@@ -2416,8 +2415,7 @@ steps:
             .await
             .expect("set agent owner"));
         db.add_member(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             &agent,
             buzz_db::channel::MemberRole::Member,
             Some(&creator),

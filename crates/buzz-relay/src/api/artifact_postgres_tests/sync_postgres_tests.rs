@@ -1,5 +1,6 @@
 use super::*;
 use axum::http::StatusCode;
+use buzz_db::Scope;
 #[path = "sync_access_postgres_tests.rs"]
 mod access_postgres_tests;
 #[path = "sync_cursor_postgres_tests.rs"]
@@ -31,7 +32,7 @@ async fn accept(f: &Fixture, event: &Event) {
     let source = if envelope.op == buzz_core::artifact::ArtifactOp::Move {
         f.state
             .db
-            .artifact_home(f.community, envelope.id)
+            .artifact_home(Scope::Community(f.community), envelope.id)
             .await
             .unwrap()
     } else {
@@ -41,7 +42,7 @@ async fn accept(f: &Fixture, event: &Event) {
         f.state
             .db
             .accept_artifact(
-                f.community,
+                Scope::Channel(f.community, envelope.home),
                 event,
                 &envelope,
                 source,

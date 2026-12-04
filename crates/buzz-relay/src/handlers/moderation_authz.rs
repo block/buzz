@@ -14,6 +14,7 @@
 //!
 //! Lane ownership: L2 (Mari). Signatures below are the contract.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
@@ -123,7 +124,7 @@ pub async fn authorize_moderation_action(
         (_, ModerationAction::DeleteMessage | ModerationAction::Kick, Some(channel_id)) => {
             state
                 .db
-                .get_member_role(community, channel_id, actor_pubkey)
+                .get_member_role(Scope::Channel(community, channel_id), actor_pubkey)
                 .await?
         }
         _ => None,

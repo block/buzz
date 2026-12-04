@@ -4,6 +4,7 @@ use axum::{
     http::{header, Request},
 };
 use base64::Engine;
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -738,7 +739,10 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
     let secret = EventBuilder::new(Kind::TextNote, "old required community data")
         .sign_with_keys(&caller)
         .unwrap();
-    base.db.insert_event(old.id, &secret, None).await.unwrap();
+    base.db
+        .insert_event(Scope::Home(old.id), &secret)
+        .await
+        .unwrap();
     // Prime the actual trunk cache before the operator remaps the same host.
     let bound = crate::tenant::bind_community(&*base, &host).await.unwrap();
     assert_eq!(bound.community(), old.id);
