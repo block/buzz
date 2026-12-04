@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
-use buzz_db::channel::ChannelUpdate;
+use buzz_db::{channel::ChannelUpdate, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
@@ -359,8 +359,7 @@ async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
         state
             .db
             .update_channel(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 ChannelUpdate {
                     official: Some(official),
                     ..Default::default()
@@ -409,8 +408,7 @@ async fn the_sweep_repairs_official_labels_after_archive_transitions() {
     state
         .db
         .update_channel(
-            community_id,
-            channel,
+            Scope::Channel(community_id, channel),
             ChannelUpdate {
                 official: Some(true),
                 ..Default::default()
@@ -443,20 +441,20 @@ async fn the_sweep_repairs_official_labels_after_archive_transitions() {
             .expect("expire the channel");
             let reaped = state
                 .db
-                .reap_expired_ephemeral_channels()
+                .reap_expired_ephemeral_channels(Scope::Fleet)
                 .await
                 .expect("reap");
             assert!(reaped.iter().any(|event| event.channel_id == channel));
         } else if archived {
             state
                 .db
-                .archive_channel(community_id, channel)
+                .archive_channel(Scope::Channel(community_id, channel))
                 .await
                 .expect("archive");
         } else {
             state
                 .db
-                .unarchive_channel(community_id, channel)
+                .unarchive_channel(Scope::Channel(community_id, channel))
                 .await
                 .expect("restore");
         }
@@ -500,8 +498,7 @@ async fn startup_repair_revisits_only_the_skipped_edit_window() {
             state
                 .db
                 .update_channel(
-                    community_id,
-                    channel,
+                    Scope::Channel(community_id, channel),
                     ChannelUpdate {
                         official: Some(official),
                         ..Default::default()
@@ -522,7 +519,7 @@ async fn startup_repair_revisits_only_the_skipped_edit_window() {
     set_official(unmarked, false).await;
     state
         .db
-        .archive_channel(tenant.community(), archived)
+        .archive_channel(Scope::Channel(tenant.community(), archived))
         .await
         .expect("archive the Official channel");
     backdate(&state, &tenant, older, 10).await;
