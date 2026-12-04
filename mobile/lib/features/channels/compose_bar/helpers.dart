@@ -618,49 +618,9 @@ String _sendFailureMessage(Object error) => switch (error) {
   RelayAckLostError() => 'Not confirmed. Connection lost.',
   TimeoutException() => "Not sent. The relay didn't respond.",
   StateError(:final message) => 'Not sent: $message',
+  _DmAddRefused(:final message) => 'Not sent. $message',
   _ => 'Not sent: ${_composeSendErrorMessage(error)}',
 };
-
-/// Ask whether to invite mentioned humans who aren't channel members, or
-/// send without inviting them. Mirrors desktop's `NonMemberMentionDialog`.
-/// [canInvite] false (a private channel the sender doesn't own/administer)
-/// drops the Invite action — the relay rejects that add, so offering it would
-/// only produce an error.
-Future<_NonMemberMentionChoice?> _promptNonMemberMention(
-  BuildContext context, {
-  required List<String> names,
-  required bool canInvite,
-}) {
-  final verb = names.length == 1 ? 'is' : 'are';
-  return showBuzzDialog<_NonMemberMentionChoice>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Mention people outside this conversation?'),
-      content: Text(
-        canInvite
-            ? '${names.join(', ')} $verb not in this conversation. Invite them, '
-                  'or send without inviting them.'
-            : '${names.join(', ')} $verb not in this conversation. '
-                  '$privateChannelAddDeniedMessage You can still send without '
-                  'inviting them.',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(
-            dialogContext,
-          ).pop(_NonMemberMentionChoice.sendWithoutInviting),
-          child: Text(canInvite ? 'Do nothing' : 'Send anyway'),
-        ),
-        if (canInvite)
-          TextButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(_NonMemberMentionChoice.invite),
-            child: const Text('Invite'),
-          ),
-      ],
-    ),
-  );
-}
 
 /// Send a typing indicator over the WebSocket (fire-and-forget).
 ///
@@ -781,6 +741,69 @@ Future<_NonMemberAddOutcome> _addMentionedNonMembers(
   return _NonMemberAddOutcome(notAdded: notAdded, errors: errors);
 }
 
+/// Why a send stopped before posting: its mentioned agents could not join
+/// the DM. The draft stays, so a tagged agent is never silently unheard.
+class _DmAddRefused implements Exception {
+  const _DmAddRefused(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// Adds mentioned agents to the DM before a send, in place: the relay adds
+/// them to this DM or refuses the whole add and changes nothing. Unlike a
+/// channel's, a refusal stops the send with [_DmAddRefused], keeping the draft
+/// as desktop does. [StateError] still propagates as itself.
+Future<void> _addMentionedAgentsToDm(
+  ChannelActions channelActions, {
+  required String channelId,
+  required List<String> agentPubkeys,
+  Future<bool> Function()? mayPublish,
+}) async {
+  if (agentPubkeys.isEmpty) return;
+  try {
+    await channelActions.addAgentsToDm(
+      channelId: channelId,
+      pubkeys: agentPubkeys,
+      mayPublish: mayPublish,
+    );
+  } on StateError {
+    rethrow;
+  } on RelayAckTimeoutError {
+    throw const _DmAddRefused('The invite is unconfirmed.');
+  } on RelayAckLostError {
+    throw const _DmAddRefused('The invite is unconfirmed.');
+  } catch (error) {
+    throw _DmAddRefused(relayErrorText(error));
+  }
+}
+
+/// Reports that a send's member checks failed with [error]. Nothing was sent
+/// and the draft is untouched, so [retry] sends it again.
+void _reportScanFailed(
+  BuildContext context,
+  Object error, {
+  required Future<void> Function() retry,
+}) => showBuzzToast(
+  context,
+  error is _DmAgentCheckFailed
+      ? 'Not sent. Couldn’t check if agents can join.'
+      : 'Not sent. Couldn’t check members.',
+  kind: ToastKind.error,
+  onRetry: () => unawaited(retry()),
+);
+
+/// Reports that the draft changed after it was sent, so nothing was sent.
+void _reportDraftChanged(
+  ScaffoldMessengerState? messenger,
+  _OutgoingMentions outgoing,
+) => messenger?.showFeedbackSnackBar(
+  SnackBar(content: Text(outgoing.afterJoin('Not sent. Message changed.'))),
+  kind: ToastKind.error,
+);
+
 /// Mentioned identities that aren't in the channel yet, plus whether the sender
 /// is allowed to add them at all.
 @immutable
@@ -791,21 +814,62 @@ class _NonMemberMentionScan {
   final List<MentionCandidate> outside;
   final bool canAddMembers;
 
-  /// Whether the destination is a DM. Nobody can be added to a DM, so its
-  /// outside people are sent as references without a prompt.
+  /// Whether the destination is a DM. Only agents join a DM from a mention,
+  /// so its outside people are sent as references without a prompt.
   final bool isDm;
+
+  /// Whether this is a Solo draft with no channel yet. Nobody joins it from a
+  /// mention, so everyone outside is sent as a reference without a prompt.
+  final bool isDraft;
+
+  /// Whether nobody outside is asked about, as for an offline DM text that
+  /// queues: its outside agents are sent as references, as on main.
+  final bool asksNobody;
 
   const _NonMemberMentionScan({
     required this.channelId,
     required this.outside,
     required this.canAddMembers,
     required this.isDm,
-  });
+    this.asksNobody = false,
+  }) : isDraft = false;
+
+  /// A Solo draft's scan: [selectedMentions] outside [members].
+  _NonMemberMentionScan.draft(
+    this.channelId,
+    List<MentionCandidate> selectedMentions,
+    List<ChannelMember> members,
+  ) : outside = [
+        for (final candidate in selectedMentions)
+          if (!members.any((member) => member.pubkey == candidate.pubkey))
+            candidate,
+      ],
+      canAddMembers = false,
+      isDm = true,
+      isDraft = true,
+      asksNobody = false;
+
+  /// Who the mention prompt asks about: everyone outside a channel, the
+  /// agents outside a DM, or nobody outside a draft.
+  List<MentionCandidate> get asked =>
+      isDraft || asksNobody ? const [] : _asked(outside, isDm: isDm);
 }
 
+List<MentionCandidate> _asked(
+  List<MentionCandidate> outside, {
+  required bool isDm,
+}) => isDm
+    ? [
+        for (final candidate in outside)
+          if (candidate.isAgent) candidate,
+      ]
+    : outside;
+
 /// Resolves which mentioned identities are non-members, and whether this
-/// identity may add them (see [Channel.canAddMembers]). A DM's participant set
-/// is fixed at creation, so nobody outside it can be added.
+/// identity may add them (see [Channel.canAddMembers]). Any member may add
+/// agents to a DM, except an archived one or the relay's moderation DM.
+/// [queuesOffline] says the text goes to the offline outbox, by the same
+/// decision the send makes: see [_shouldQueueText].
 Future<_NonMemberMentionScan> _scanNonMemberMentions(
   WidgetRef ref, {
   required String channelId,
@@ -815,17 +879,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   bool queuesOffline = false,
 }) async {
   if (draftMembers != null) {
-    return _NonMemberMentionScan(
-      channelId: channelId,
-      outside: selectedMentions
-          .where(
-            (candidate) => !draftMembers.any(
-              (member) => member.pubkey == candidate.pubkey,
-            ),
-          )
-          .toList(),
-      canAddMembers: false,
-      isDm: true,
+    return _NonMemberMentionScan.draft(
+      channelId,
+      selectedMentions,
+      draftMembers,
     );
   }
 
@@ -891,11 +948,24 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     outside.add(candidate);
   }
 
+  // A DM text bound for the outbox queues without asking about agents: the
+  // relay information that decides whether they can join can't be read
+  // offline.
+  final dmQueuesOffline = channel.isDm && queuesOffline;
+
   return _NonMemberMentionScan(
     channelId: channelId,
     outside: outside,
-    canAddMembers: channel.canAddMembers(selfRole),
+    // Checked only when someone would be asked, so other sends never wait.
+    canAddMembers: !channel.isDm
+        ? channel.canAddMembers(selfRole)
+        : !dmQueuesOffline &&
+              _asked(outside, isDm: true).isNotEmpty &&
+              selfRole != null &&
+              !channel.isArchived &&
+              await _dmAddsAgentsInPlace(ref, memberPubkeys),
     isDm: channel.isDm,
+    asksNobody: dmQueuesOffline,
   );
 }
 
@@ -908,6 +978,25 @@ class _OutgoingMentions {
   List<String> pubkeys;
   final List<List<String>> referenceTags = [];
   List<MentionCandidate> _invited = const [];
+
+  /// Agents the relay confirmed joined this DM before the send.
+  List<String> joined = const [];
+
+  /// Sends [payload] to these recipients and references through [onSend],
+  /// counting the agents just added as members of this send's DM.
+  Future<void> send(ComposeBarOnSend onSend, _ComposeDraftPayload payload) =>
+      withConfirmedDmMembers(
+        joined,
+        () => onSend(
+          payload.content,
+          pubkeys,
+          mediaTags: [...payload.mediaTags, ...referenceTags],
+        ),
+      );
+
+  /// [failure], saying first that the invite went through when it did.
+  String afterJoin(String failure) =>
+      joined.isEmpty ? failure : 'Added to the DM. $failure';
 
   _OutgoingMentions(List<MentionCandidate> selectedMentions)
     : pubkeys = LinkedHashSet<String>.from(
@@ -927,7 +1016,8 @@ class _OutgoingMentions {
   }
 
   /// Applies the mention prompt's outcome: invite everyone outside, or send
-  /// with them as references. Agents and people are treated the same.
+  /// with them as references. In a channel agents and people are treated the
+  /// same; in a DM only agents are asked about.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
     List<MentionCandidate> outside,
@@ -940,12 +1030,34 @@ class _OutgoingMentions {
     }
   }
 
-  /// Adds the scanned non-members, demoting and reporting whatever didn't land.
+  /// Adds the agents the DM [scan] asked about to it in place, from the
+  /// mention prompt while it stays open. A refusal throws. [mayPublish] stops
+  /// an add the prompt no longer waits for.
+  Future<void> inviteToDm(
+    ChannelActions channelActions,
+    _NonMemberMentionScan scan,
+    Future<bool> Function() mayPublish,
+  ) async {
+    final pubkeys = [
+      for (final agent in scan.asked) agent.pubkey.toLowerCase(),
+    ];
+    await _addMentionedAgentsToDm(
+      channelActions,
+      channelId: scan.channelId,
+      agentPubkeys: pubkeys,
+      mayPublish: mayPublish,
+    );
+    joined = pubkeys;
+  }
+
+  /// Adds the scanned non-members of a channel; whatever didn't land is
+  /// demoted and reported. A DM's agents were added by [inviteToDm].
   Future<void> addNonMembers(
-    ChannelActions channelActions, {
-    required _NonMemberMentionScan scan,
-    required ScaffoldMessengerState? messenger,
-  }) async {
+    ChannelActions channelActions,
+    _NonMemberMentionScan scan,
+    ScaffoldMessengerState? messenger,
+  ) async {
+    if (scan.isDm) return;
     final outcome = await _addMentionedNonMembers(
       channelActions,
       channelId: scan.channelId,

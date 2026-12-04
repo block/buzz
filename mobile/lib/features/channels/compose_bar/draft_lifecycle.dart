@@ -67,11 +67,7 @@ Future<void> _sendTextOnlyDraft({
     // A draft that changed while adding ran is not the draft the user sent.
     // Keep it and send nothing.
     if (context.mounted && draftChanged()) {
-      messenger?.showFeedbackSnackBar(
-        const SnackBar(content: Text('Not sent. Message changed.')),
-        kind: ToastKind.error,
-      );
-      return;
+      return _reportDraftChanged(messenger, outgoing);
     }
     final tags = [...payload.mediaTags, ...outgoing.referenceTags];
     if (onQueueText != null && outbox.shouldQueue(submittedText)) {
@@ -117,7 +113,7 @@ Future<void> _sendTextOnlyDraft({
       clearSubmittedDraft,
       () async {
         try {
-          await onSend(payload.content, outgoing.pubkeys, mediaTags: tags);
+          await outgoing.send(onSend, payload);
         } on RelayNotConnectedError {
           // A destination can also lose connectivity during send preparation,
           // before it reaches the signed publish and its own fallback.
@@ -140,7 +136,7 @@ Future<void> _sendTextOnlyDraft({
     // sent draft unless the user has already started a new one.
     restoreClearedDraft();
     messenger?.showFeedbackSnackBar(
-      SnackBar(content: Text(_sendFailureMessage(error))),
+      SnackBar(content: Text(outgoing.afterJoin(_sendFailureMessage(error)))),
       kind: ToastKind.error,
     );
   }

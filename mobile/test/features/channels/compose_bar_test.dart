@@ -8,6 +8,7 @@ import 'package:buzz/shared/emoji/emoji_data.dart';
 import 'package:buzz/shared/emoji/emoji_data_provider.dart';
 import 'package:buzz/shared/emoji/emoji_picker.dart';
 import 'package:buzz/shared/relay/gif_capability.dart';
+import 'package:buzz/shared/widgets/buzz_loading_indicator.dart';
 import 'package:buzz/shared/widgets/concentric_sheet_surface.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
@@ -65,6 +66,7 @@ import 'package:buzz/shared/agents/owned_agent_directory.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/shared/mentions/mention_bindings.dart';
 import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/share/pending_share.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
@@ -573,6 +575,36 @@ class _SwitchableRelayConfigNotifier extends RelayConfigNotifier {
 
   @override
   RelayConfig build() => initial;
+}
+
+/// Records DM adds; each lands in this DM unless [refusal] is thrown.
+class _DmAgentAdds extends Fake implements ChannelActions {
+  _DmAgentAdds({this.refusal, this.gate});
+
+  final Object? refusal;
+
+  /// When set, the add goes out only once this completes, as the relay
+  /// session's rate limit holds it.
+  final Future<void>? gate;
+  final calls = <({String channelId, List<String> pubkeys})>[];
+
+  /// Adds that went out: still wanted once [gate] opened.
+  var published = 0;
+
+  @override
+  Future<void> addAgentsToDm({
+    required String channelId,
+    required List<String> pubkeys,
+    Future<bool> Function()? mayPublish,
+  }) async {
+    calls.add((channelId: channelId, pubkeys: pubkeys));
+    await gate;
+    if (mayPublish != null && !await mayPublish()) {
+      throw StateError('Event no longer wanted');
+    }
+    published++;
+    if (refusal case final refusal?) throw refusal;
+  }
 }
 
 class _RecordingRelaySocket extends RelaySocket {
@@ -7731,58 +7763,953 @@ void main() {
       });
     });
 
-    testWidgets('sends a non-member in a DM as a reference without asking', (
+    group('an agent mentioned in a DM', () {
+      final agentPubkey = 'd' * 64;
+      final signer = nostr.Keys.generate();
+      // The relay the composer's test configuration points at.
+      const relayUrl = 'http://localhost:3000';
+      const addsAgents = RelayInformation(
+        author: null,
+        extensions: {'buzz-dm-agents'},
+      );
+      ChannelMember me() => ChannelMember(
+        pubkey: signer.public,
+        role: 'member',
+        joinedAt: DateTime.fromMillisecondsSinceEpoch(1000),
+      );
+
+      Future<({List<String>? recipients, List<List<String>>? tags})> send(
+        WidgetTester tester, {
+        required _DmAgentAdds actions,
+        required List<ChannelMember> members,
+        String? answer,
+        Iterable<String> prompt = const [],
+        Future<RelayInformation>? relay,
+        MediaUploadService? uploadService,
+        Object? sendFailure,
+      }) async {
+        List<String>? recipients;
+        List<List<String>>? tags;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: uploadService ?? _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: members,
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              channelActionsProvider.overrideWithValue(actions),
+              relayInformationProvider(
+                relayUrl,
+              ).overrideWith((ref) => relay ?? Future.value(addsAgents)),
+            ],
+            onSend: (_, mentions, {mediaTags = const <List<String>>[]}) async {
+              if (sendFailure case final failure?) throw failure;
+              recipients = mentions;
+              tags = mediaTags;
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (uploadService != null) {
+          await _openSystemPhotoPicker(tester);
+          await tester.pumpAndSettle();
+        }
+        await _selectAndSendAgentMention(tester);
+        if (answer == null) {
+          expect(find.text('Mention agents outside this DM?'), findsNothing);
+          return (recipients: recipients, tags: tags);
+        }
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        for (final text in prompt) {
+          expect(find.textContaining(text), findsOneWidget);
+        }
+        await tester.tap(find.widgetWithText(TextButton, answer));
+        await tester.pumpAndSettle();
+        return (recipients: recipients, tags: tags);
+      }
+
+      testWidgets('reads relay information only once an outside agent is '
+          'picked', (tester) async {
+        var reads = 0;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: [me()],
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              relayInformationProvider(relayUrl).overrideWith((ref) async {
+                reads++;
+                return addsAgents;
+              }),
+            ],
+            onSend: (_, _, {mediaTags = const <List<String>>[]}) async {},
+          ),
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        expect(reads, 0);
+
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        expect(reads, 1);
+      });
+
+      /// Mounts a DM composer whose relay information each read takes from
+      /// [read], counting reads in the returned getter.
+      Future<int Function()> mountDm(
+        WidgetTester tester, {
+        required Future<RelayInformation> Function() read,
+        required _DmAgentAdds actions,
+        void Function()? onSend,
+      }) async {
+        var reads = 0;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            // One account across mounts, so a remount restores its draft.
+            relayConfig: () => _SwitchableRelayConfigNotifier(
+              RelayConfig(baseUrl: relayUrl, nsec: signer.nsec),
+            ),
+            uploadService: _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: [me()],
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              channelActionsProvider.overrideWithValue(actions),
+              relayInformationProvider(relayUrl).overrideWith((ref) {
+                reads++;
+                return read();
+              }),
+            ],
+            onSend: (_, _, {mediaTags = const <List<String>>[]}) async {
+              onSend?.call();
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        return () => reads;
+      }
+
+      /// Picks the outside agent and taps Send, leaving the send's check
+      /// pending: settling would run it past its wait.
+      Future<void> pickAndTapSend(WidgetTester tester) async {
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pump();
+      }
+
+      testWidgets('offers Invite when relay information is still loading at '
+          'send', (tester) async {
+        final relay = Completer<RelayInformation>();
+        final actions = _DmAgentAdds();
+        await mountDm(tester, read: () => relay.future, actions: actions);
+        await pickAndTapSend(tester);
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        // The check shows as sending and owns the composer, which stays
+        // editable; another tap or Enter asks nothing more.
+        expect(find.byType(BuzzLoadingIndicator), findsOneWidget);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).readOnly,
+          isFalse,
+        );
+        await tester.tap(find.byTooltip('Send'), warnIfMissed: false);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+
+        relay.complete(addsAgents);
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+
+        // Dismissing the prompt releases the composer to send again.
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(find.byType(BuzzLoadingIndicator), findsNothing);
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        expect(actions.calls, isEmpty);
+      });
+
+      testWidgets('offers Invite once a reconnect rereads relay information', (
+        tester,
+      ) async {
+        // Picked offline, so the first read fails; the reconnect's read is
+        // still loading at send.
+        final reconnected = Completer<RelayInformation>();
+        final actions = _DmAgentAdds();
+        late final int Function() reads;
+        reads = await mountDm(
+          tester,
+          read: () => reads() == 1
+              ? Future.error(const SocketException('offline'))
+              : reconnected.future,
+          actions: actions,
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        expect(reads(), 1);
+
+        ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        ).invalidate(relayInformationProvider(relayUrl));
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pump();
+        expect(reads(), 2);
+
+        reconnected.complete(addsAgents);
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
+
+      testWidgets('offers Invite for an outside agent in a restored draft', (
+        tester,
+      ) async {
+        final actions = _DmAgentAdds();
+        await mountDm(
+          tester,
+          read: () => Future.value(addsAgents),
+          actions: actions,
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+
+        // The app restarts with the draft saved, so nothing is picked again.
+        await tester.pumpWidget(const SizedBox());
+        final relay = Completer<RelayInformation>();
+        final reads = await mountDm(
+          tester,
+          read: () => relay.future,
+          actions: actions,
+        );
+        await _expandComposer(tester);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          startsWith('hello @Helper Bot'),
+        );
+        expect(reads(), 0);
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pump();
+        expect(reads(), 1);
+
+        relay.complete(addsAgents);
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
+
+      testWidgets('a relay that never answers fails the send, keeping the '
+          'draft', (tester) async {
+        var sends = 0;
+        final actions = _DmAgentAdds();
+        await mountDm(
+          tester,
+          read: () => Completer<RelayInformation>().future,
+          actions: actions,
+          onSend: () => sends++,
+        );
+        await _selectAndSendAgentMention(tester);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsOneWidget,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(sends, 0);
+        expect(actions.calls, isEmpty);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          startsWith('hello @Helper Bot'),
+        );
+      });
+
+      testWidgets('Retry reads a failed relay lookup again', (tester) async {
+        final actions = _DmAgentAdds();
+        late final int Function() reads;
+        reads = await mountDm(
+          tester,
+          read: () => reads() == 1
+              ? Future.error(const SocketException('offline'))
+              : Future.value(addsAgents),
+          actions: actions,
+        );
+        await _selectAndSendAgentMention(tester);
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsOneWidget,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+        expect(reads(), 2);
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
+
+      /// Mounts a DM composer on [relay] whose text queues while offline,
+      /// recording what is queued and sent, and counting relay reads.
+      Future<
+        ({
+          List<({List<String> recipients, List<List<String>> tags})> queued,
+          List<List<String>> sent,
+          int Function() reads,
+        })
+      >
+      mountQueueingDm(WidgetTester tester, _ConnectedRelay relay) async {
+        final queued = <({List<String> recipients, List<List<String>> tags})>[];
+        final sent = <List<String>>[];
+        var reads = 0;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            relayConfig: () => _SwitchableRelayConfigNotifier(
+              RelayConfig(baseUrl: relayUrl, nsec: signer.nsec),
+            ),
+            uploadService: _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: [me()],
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              channelActionsProvider.overrideWithValue(_DmAgentAdds()),
+              relaySessionProvider.overrideWith(() => relay),
+              relayInformationProvider(relayUrl).overrideWith((ref) {
+                reads++;
+                return relay.state.status == SessionStatus.connected
+                    ? Future.value(addsAgents)
+                    : Future.error(const SocketException('offline'));
+              }),
+            ],
+            onSend:
+                (_, recipients, {mediaTags = const <List<String>>[]}) async {
+                  sent.add(recipients);
+                },
+            onQueueText: (_, _, _, recipients, tags, {possiblySent}) async {
+              queued.add((recipients: recipients, tags: tags));
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        return (queued: queued, sent: sent, reads: () => reads);
+      }
+
+      testWidgets('an offline DM text queues an outside agent as a reference, '
+          'asking nothing', (tester) async {
+        final dm = await mountQueueingDm(
+          tester,
+          _ConnectedRelay(status: SessionStatus.disconnected),
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        final readsBeforeSend = dm.reads();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.sent, isEmpty);
+        expect(dm.queued, hasLength(1));
+        expect(dm.queued.single.recipients, isNot(contains(agentPubkey)));
+        expect(
+          dm.queued.single.tags,
+          contains(orderedEquals(['mention', agentPubkey])),
+        );
+        expect(dm.reads(), readsBeforeSend);
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsNothing,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+      });
+
+      testWidgets('a restored DM text already claimed by the outbox queues '
+          'again online, asking nothing', (tester) async {
+        // A restart left the draft claimed for the outbox, so the send reuses
+        // that claim even though the relay is connected.
+        await _testPrefs.setString(
+          'compose_drafts_v1:$relayUrl:${signer.public}',
+          jsonEncode([
+            {
+              'key': 'channel-1',
+              'channel_id': 'channel-1',
+              'text': 'hello @Helper Bot ',
+              'mentions': [
+                {'start': 6, 'end': 17, 'pubkey': agentPubkey},
+              ],
+              'outbox_id': 'outbox-1',
+              'updated_at': 1,
+            },
+          ]),
+        );
+        final dm = await mountQueueingDm(tester, _ConnectedRelay());
+        await _expandComposer(tester);
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.sent, isEmpty);
+        expect(dm.queued, hasLength(1));
+        expect(
+          dm.queued.single.tags,
+          contains(orderedEquals(['mention', agentPubkey])),
+        );
+        expect(dm.reads(), 0);
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+      });
+
+      testWidgets('a DM text picked offline and sent after reconnecting asks '
+          'about the agent', (tester) async {
+        final relay = _ConnectedRelay(status: SessionStatus.disconnected);
+        final dm = await mountQueueingDm(tester, relay);
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+
+        // The reconnect rereads relay information, as the provider does
+        // (see relay_information_test.dart).
+        relay.setStatus(SessionStatus.connected);
+        ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        ).invalidate(relayInformationProvider(relayUrl));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.queued, isEmpty);
+        expect(dm.reads(), 2);
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
+
+      testWidgets('an edit while the relay lookup is pending sends nothing and '
+          'asks nothing', (tester) async {
+        var sends = 0;
+        final relay = Completer<RelayInformation>();
+        final actions = _DmAgentAdds();
+        await mountDm(
+          tester,
+          read: () => relay.future,
+          actions: actions,
+          onSend: () => sends++,
+        );
+        await pickAndTapSend(tester);
+        final field = tester.widget<TextField>(find.byType(TextField));
+        field.controller!.text = '${field.controller!.text}more';
+        await tester.pump();
+        // The edit releases the check's hold, so the new draft can send.
+        expect(find.byType(BuzzLoadingIndicator), findsNothing);
+
+        relay.complete(addsAgents);
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(find.text('Not sent. Message changed.'), findsOneWidget);
+        expect(sends, 0);
+        expect(actions.calls, isEmpty);
+        expect(field.controller!.text, endsWith('more'));
+      });
+
+      testWidgets('a send without an outside agent never reads the relay', (
+        tester,
+      ) async {
+        var sends = 0;
+        final reads = await mountDm(
+          tester,
+          read: () => Completer<RelayInformation>().future,
+          actions: _DmAgentAdds(),
+          onSend: () => sends++,
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello there');
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+        expect(sends, 1);
+        expect(reads(), 0);
+      });
+
+      /// Records a voice note, mentions the outside agent, sends, and taps
+      /// Invite on the prompt that asks about it.
+      Future<File> recordThenInvite(
+        WidgetTester tester, {
+        required _DmAgentAdds actions,
+        void Function(List<List<String>> mediaTags)? onSend,
+      }) async {
+        final recording = File(
+          '${Directory.systemTemp.createTempSync('invite').path}/note.m4a',
+        )..writeAsBytesSync(const [1, 2, 3]);
+        addTearDown(() {
+          if (recording.parent.existsSync()) {
+            recording.parent.deleteSync(recursive: true);
+          }
+        });
+        // Real file work below also wakes the connectivity stream.
+        const connectivity = MethodChannel(
+          'dev.fluttercommunity.plus/connectivity_status',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(connectivity, (_) async => null);
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(connectivity, null),
+        );
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _FakeVoiceNoteUploadService(),
+            voiceNoteRecorderFactory: () =>
+                _FakeVoiceNoteRecorder(path: recording.path),
+            currentPubkey: signer.public,
+            members: [me()],
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              channelActionsProvider.overrideWithValue(actions),
+              relayInformationProvider(
+                relayUrl,
+              ).overrideWith((ref) async => addsAgents),
+            ],
+            onSend: (_, _, {mediaTags = const <List<String>>[]}) async =>
+                onSend?.call(mediaTags),
+          ),
+        );
+        await _expandComposer(tester);
+        await _openAttachmentMenu(tester);
+        await tester.tap(find.text('Voice note'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('voice-note-recorder-stop')),
+        );
+        await tester.pumpAndSettle();
+        await _selectAndSendAgentMention(tester);
+        await tester.tap(find.widgetWithText(TextButton, 'Invite'));
+        await tester.pump();
+        expect(actions.calls, hasLength(1));
+        return recording;
+      }
+
+      testWidgets('nothing closes the prompt while the invite runs', (
+        tester,
+      ) async {
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        await recordThenInvite(tester, actions: actions);
+        expect(find.text('Inviting…'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        await tester.tapAt(const Offset(4, 4));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        await tester.tap(find.text('Inviting…'), warnIfMissed: false);
+        await tester.tap(find.text('Do nothing'), warnIfMissed: false);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        expect(find.byType(ComposeBar), findsOneWidget);
+        expect(actions.calls, hasLength(1));
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+      });
+
+      testWidgets('an invite with no answer keeps the draft and its files', (
+        tester,
+      ) async {
+        var sends = 0;
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+
+        await tester.pump(const Duration(seconds: 15));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(
+          find.text('Not sent. The invite didn’t finish in time. Try again.'),
+          findsOneWidget,
+        );
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('hello', findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.byType(MessageMentionPill), findsOneWidget);
+
+        // The add the prompt gave up on never leaves once the relay frees it.
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(actions.published, 0);
+      });
+
+      testWidgets('a page opened over the prompt during the invite stays', (
+        tester,
+      ) async {
+        var sends = 0;
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        // A notification tap opens a page above the prompt mid-add.
+        unawaited(
+          Navigator.of(
+            tester.element(find.text('Mention agents outside this DM?')),
+            rootNavigator: true,
+          ).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const Scaffold(body: Text('Other page')),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Other page'), findsOneWidget);
+        expect(
+          find.text('Mention agents outside this DM?', skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.text('Added to the DM. Not sent.'), findsOneWidget);
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+      });
+
+      testWidgets('a draft changed during the invite is kept, not sent', (
+        tester,
+      ) async {
+        var sends = 0;
+        final relayAnswer = Completer<void>();
+        final actions = _DmAgentAdds(gate: relayAnswer.future);
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        // A share appends to the stored draft while the prompt is open.
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        );
+        final stored = container.read(composeDraftsProvider).single;
+        container
+            .read(composeDraftsProvider.notifier)
+            .save(
+              key: stored.key,
+              channelId: stored.channelId,
+              text: '${stored.text}and more',
+              mentions: stored.mentions,
+            );
+        await tester.pump();
+
+        relayAnswer.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Added to the DM. Not sent. Message changed.'),
+          findsOneWidget,
+        );
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+        // The collapsed composer holds the newer draft.
+        expect(
+          find.textContaining('and more', findRichText: true),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('a refused invite keeps the recording', (tester) async {
+        var sends = 0;
+        final actions = _DmAgentAdds(refusal: Exception(dmAgentsOnlyMessage));
+        final recording = await recordThenInvite(
+          tester,
+          actions: actions,
+          onSend: (_) => sends++,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
+        expect(sends, 0);
+        expect(recording.existsSync(), isTrue);
+        expect(
+          find.byKey(const ValueKey('composer-voice-note-remove')),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('an accepted invite sends the queued voice note', (
+        tester,
+      ) async {
+        final delivered = Completer<List<List<String>>>();
+        await recordThenInvite(
+          tester,
+          actions: _DmAgentAdds(),
+          onSend: delivered.complete,
+        );
+        await _pumpUntilUpload(tester, () => delivered.isCompleted);
+        await tester.pumpAndSettle();
+
+        expect(
+          (await delivered.future).single,
+          contains('url https://relay.example/media/voice-note.mp4'),
+        );
+        expect(find.byType(SnackBar), findsNothing);
+      });
+
+      testWidgets('joins this DM in place when invited', (tester) async {
+        final actions = _DmAgentAdds();
+        final sent = await send(
+          tester,
+          actions: actions,
+          members: [me()],
+          answer: 'Invite',
+          prompt: ['where it can read earlier messages'],
+        );
+
+        expect(actions.calls.single.channelId, 'channel-1');
+        expect(actions.calls.single.pubkeys, [agentPubkey]);
+        expect(sent.recipients, contains(agentPubkey));
+      });
+
+      testWidgets('a refused add keeps the draft and sends nothing', (
+        tester,
+      ) async {
+        final actions = _DmAgentAdds(refusal: Exception(dmAgentsOnlyMessage));
+        final sent = await send(
+          tester,
+          actions: actions,
+          members: [me()],
+          answer: 'Invite',
+        );
+
+        expect(actions.calls, hasLength(1));
+        expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
+        expect(sent.recipients, isNull);
+        // The collapsed composer still holds the draft, mention and all.
+        expect(
+          find.textContaining('hello', findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.byType(MessageMentionPill), findsOneWidget);
+      });
+
+      for (final lost in [
+        RelayAckTimeoutError('no ack'),
+        RelayAckLostError(),
+      ]) {
+        testWidgets('an unanswered add is unconfirmed: ${lost.runtimeType}', (
+          tester,
+        ) async {
+          final sent = await send(
+            tester,
+            actions: _DmAgentAdds(refusal: lost),
+            members: [me()],
+            answer: 'Invite',
+          );
+
+          expect(
+            find.text('Not sent. The invite is unconfirmed.'),
+            findsOneWidget,
+          );
+          expect(sent.recipients, isNull);
+        });
+      }
+
+      testWidgets(
+        'a refused add keeps the attachment, uploading nothing first',
+        (tester) async {
+          var uploads = 0;
+          final uploadService = MediaUploadService(
+            baseUrl: 'https://relay.example',
+            nsec: signer.nsec,
+            httpClient: http_testing.MockClient((request) async {
+              uploads += 1;
+              return http.Response('{}', 500);
+            }),
+            pickGalleryVideo: () async => null,
+            pickGalleryImage: () async =>
+                XFile.fromData(_pngBytes, name: 'tiny.png'),
+          );
+          final actions = _DmAgentAdds(refusal: Exception(dmAgentsOnlyMessage));
+          final sent = await send(
+            tester,
+            actions: actions,
+            members: [me()],
+            answer: 'Invite',
+            uploadService: uploadService,
+          );
+
+          expect(actions.calls, hasLength(1));
+          expect(find.text('Not sent. $dmAgentsOnlyMessage'), findsOneWidget);
+          expect(sent.recipients, isNull);
+          expect(uploads, 0);
+          expect(find.byTooltip('Remove attachment'), findsOneWidget);
+          expect(
+            find.textContaining('hello', findRichText: true),
+            findsOneWidget,
+          );
+          expect(find.byType(MessageMentionPill), findsOneWidget);
+        },
+      );
+
+      testWidgets('says the agent joined when the send then fails', (
+        tester,
+      ) async {
+        final actions = _DmAgentAdds();
+        final sent = await send(
+          tester,
+          actions: actions,
+          members: [me()],
+          answer: 'Invite',
+          sendFailure: RelayNotConnectedError(),
+        );
+
+        expect(actions.calls, hasLength(1));
+        expect(sent.recipients, isNull);
+        expect(
+          find.text('Added to the DM. Not sent. No connection.'),
+          findsOneWidget,
+        );
+      });
+
+      for (final (state, relay) in [
+        (
+          'advertises no extensions',
+          const RelayInformation(author: null, extensions: {}),
+        ),
+        (
+          'advertises other extensions only',
+          const RelayInformation(author: null, extensions: {'nip-cl'}),
+        ),
+      ]) {
+        testWidgets('is a reference where the relay $state', (tester) async {
+          final actions = _DmAgentAdds();
+          final sent = await send(
+            tester,
+            actions: actions,
+            members: [me()],
+            answer: 'Send anyway',
+            relay: Future.value(relay),
+            prompt: ['You can’t add agents to this DM.'],
+          );
+
+          expect(find.widgetWithText(TextButton, 'Invite'), findsNothing);
+          expect(actions.calls, isEmpty);
+          expect(sent.recipients, isNot(contains(agentPubkey)));
+          expect(sent.tags, contains(orderedEquals(['mention', agentPubkey])));
+        });
+      }
+
+      testWidgets('is a reference in the relay moderation DM', (tester) async {
+        final relayAuthor = 'f' * 64;
+        final actions = _DmAgentAdds();
+        final sent = await send(
+          tester,
+          actions: actions,
+          members: [
+            me(),
+            ChannelMember(
+              pubkey: relayAuthor,
+              role: 'member',
+              joinedAt: DateTime.fromMillisecondsSinceEpoch(1000),
+            ),
+          ],
+          answer: 'Send anyway',
+          relay: Future.value(
+            RelayInformation(
+              author: relayAuthor,
+              extensions: const {'buzz-dm-agents'},
+            ),
+          ),
+        );
+
+        expect(actions.calls, isEmpty);
+        expect(sent.tags, contains(orderedEquals(['mention', agentPubkey])));
+      });
+
+      testWidgets('is a reference in a DM the sender cannot add to', (
+        tester,
+      ) async {
+        final actions = _DmAgentAdds();
+        final sent = await send(
+          tester,
+          actions: actions,
+          members: const [],
+          answer: 'Send anyway',
+          prompt: ['You can’t add agents to this DM.'],
+        );
+
+        expect(find.widgetWithText(TextButton, 'Invite'), findsNothing);
+        expect(actions.calls, isEmpty);
+        expect(sent.recipients, isNot(contains(agentPubkey)));
+        expect(sent.tags, contains(orderedEquals(['mention', agentPubkey])));
+      });
+    });
+
+    testWidgets('a new Solo draft sends a mentioned agent as a reference', (
       tester,
     ) async {
       final agentPubkey = 'd' * 64;
-      final signer = nostr.Keys.generate();
-      final publishedEvents = <Map<String, dynamic>>[];
-      String? sentContent;
-      List<String>? sentMentionPubkeys;
-      List<List<String>>? sentMediaTags;
-
+      List<String>? recipients;
+      List<List<String>>? tags;
       await tester.pumpWidget(
         _buildComposeBar(
-          uploadService: _testUploadService(signer.nsec),
-          currentPubkey: signer.public,
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          draftMembers: const [],
           relayAgents: [_testAgent(agentPubkey)],
-          channels: [
-            _makeCurrentChannel(channelType: 'dm'),
-            _makeSharedMemberChannel(),
-          ],
-          onSend:
-              (
-                content,
-                mentionPubkeys, {
-                mediaTags = const <List<String>>[],
-              }) async {
-                sentContent = content;
-                sentMentionPubkeys = mentionPubkeys;
-                sentMediaTags = mediaTags;
-              },
+          channels: [_makeSharedMemberChannel()],
+          onSend: (_, mentions, {mediaTags = const <List<String>>[]}) async {
+            recipients = mentions;
+            tags = mediaTags;
+          },
         ),
       );
-
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(ComposeBar)),
-      );
-      final session = container.read(relaySessionProvider.notifier);
-      final socket = _RecordingRelaySocket(
-        publishedEvents,
-        session.debugHandleSocketMessageForTest,
-      );
-      session.debugAttachSocketForTest(socket);
-
       await _selectAndSendAgentMention(tester);
 
-      // Nobody can be added to a DM, so there is no choice to ask about:
-      // the message sends at once and the agent becomes a reference.
-      await tester.pumpAndSettle();
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(sentContent, 'hello @Helper Bot');
-      expect(sentMentionPubkeys, isNot(contains(agentPubkey)));
-      expect(sentMediaTags, contains(orderedEquals(['mention', agentPubkey])));
-      expect(publishedEvents.where((event) => event['kind'] == 9000), isEmpty);
+      expect(find.text('Mention agents outside this DM?'), findsNothing);
+      expect(recipients, isNot(contains(agentPubkey)));
+      expect(tags, contains(orderedEquals(['mention', agentPubkey])));
     });
 
     testWidgets('waits for current member data before adding an agent', (

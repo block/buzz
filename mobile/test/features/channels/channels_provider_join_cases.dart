@@ -409,6 +409,163 @@ void _confirmedJoinCases() {
     );
 
     test(
+      'an agents-only DM add is never resent, and its refusals become words',
+      () async {
+        final keys = nostr.Keys.generate();
+        final session = _WriterReplicaRelaySession(memberships: const [])
+          ..dmAddRefusals.addAll([
+            'invalid: only agents join this DM in place',
+            'invalid: history must be "include", got "agents"',
+            "forbidden: only people can share a DM's history",
+          ]);
+        final container = _buildContainer(session: session);
+        addTearDown(container.dispose);
+        final actions = container.read(
+          Provider<ChannelActions>(
+            (ref) => ChannelActions(
+              ref: ref,
+              session: session,
+              signedEventRelay: SignedEventRelay(
+                session: session,
+                nsec: keys.nsec,
+              ),
+              currentPubkey: 'me',
+            ),
+          ),
+        );
+        Future<void> add() => actions.addAgentsToDm(
+          channelId: _otherJoinedChannel,
+          pubkeys: const ['robin'],
+        );
+        Matcher refused(String message) => throwsA(
+          isA<Exception>().having(
+            (error) => error.toString(),
+            'message',
+            'Exception: $message',
+          ),
+        );
+
+        await expectLater(add(), refused(dmAgentsOnlyMessage));
+        await expectLater(add(), refused('Couldn’t add them. Try again.'));
+        // Resending without the tag could start another DM, so it is not.
+        await expectLater(add(), refused('Couldn’t add them. Try again.'));
+        expect(
+          session.published.map(
+            (event) =>
+                event.tags.where((tag) => tag.first == 'history').toList(),
+          ),
+          List.filled(3, [
+            ['history', 'agents'],
+          ]),
+        );
+      },
+    );
+
+    test('an agents DM add that is no longer wanted never goes out', () async {
+      final keys = nostr.Keys.generate();
+      final gate = Completer<void>();
+      final session = _WriterReplicaRelaySession(memberships: const [])
+        ..dmAddGate = gate.future
+        ..dmAddResponse = 'response:{"channel_id":"$_otherJoinedChannel"}';
+      final container = _buildContainer(session: session);
+      addTearDown(container.dispose);
+      final actions = container.read(
+        Provider<ChannelActions>(
+          (ref) => ChannelActions(
+            ref: ref,
+            session: session,
+            signedEventRelay: SignedEventRelay(
+              session: session,
+              nsec: keys.nsec,
+            ),
+            currentPubkey: 'me',
+          ),
+        ),
+      );
+      var wanted = true;
+      final add = actions.addAgentsToDm(
+        channelId: _otherJoinedChannel,
+        pubkeys: const ['robin'],
+        mayPublish: () async => wanted,
+      );
+      // The prompt gives up while the rate limit still holds the add.
+      wanted = false;
+      gate.complete();
+
+      await expectLater(add, throwsStateError);
+      expect(session.published, isEmpty);
+    });
+
+    test('an agents DM add left unanswered is unconfirmed', () async {
+      final keys = nostr.Keys.generate();
+      final session = _WriterReplicaRelaySession(memberships: const []);
+      final container = _buildContainer(session: session);
+      addTearDown(container.dispose);
+      final actions = container.read(
+        Provider<ChannelActions>(
+          (ref) => ChannelActions(
+            ref: ref,
+            session: session,
+            signedEventRelay: SignedEventRelay(
+              session: session,
+              nsec: keys.nsec,
+            ),
+            currentPubkey: 'me',
+          ),
+        ),
+      );
+      Future<void> add() => actions.addAgentsToDm(
+        channelId: _otherJoinedChannel,
+        pubkeys: const ['robin'],
+      );
+
+      session.dmAddFailure = RelayAckTimeoutError('no ack');
+      await expectLater(add(), throwsA(isA<RelayAckTimeoutError>()));
+      session.dmAddFailure = RelayAckLostError();
+      await expectLater(add(), throwsA(isA<RelayAckLostError>()));
+      expect(session.published, hasLength(2));
+    });
+
+    test('an add the relay moved to another DM is refused', () async {
+      final keys = nostr.Keys.generate();
+      final session = _WriterReplicaRelaySession(memberships: const []);
+      final container = _buildContainer(session: session);
+      addTearDown(container.dispose);
+      final actions = container.read(
+        Provider<ChannelActions>(
+          (ref) => ChannelActions(
+            ref: ref,
+            session: session,
+            signedEventRelay: SignedEventRelay(
+              session: session,
+              nsec: keys.nsec,
+            ),
+            currentPubkey: 'me',
+          ),
+        ),
+      );
+      Future<void> add() => actions.addAgentsToDm(
+        channelId: _otherJoinedChannel,
+        pubkeys: const ['ROBIN'],
+      );
+      session.dmAddResponse = 'response:{"channel_id":"$_otherJoinedChannel"}';
+      await add();
+
+      // A relay that moved the add did not add them to this DM.
+      session.dmAddResponse = 'response:{"channel_id":"$_joinedChannel"}';
+      await expectLater(
+        add(),
+        throwsA(
+          isA<Exception>().having(
+            (error) => error.toString(),
+            'message',
+            'Exception: $dmAgentsOnlyMessage',
+          ),
+        ),
+      );
+    });
+
+    test(
       'an agent whose history tag is refused adds again without it',
       () async {
         final keys = nostr.Keys.generate();
@@ -943,6 +1100,13 @@ class _WriterReplicaRelaySession extends _FakeRelaySession {
   /// The relay's refusals of the next DM opens, in order, as their OK messages.
   final dmOpenRefusals = <String>[];
 
+  /// When set, a DM add waits for this before it goes out, as the rate limit
+  /// holds it, then asks its `mayPublish`.
+  Future<void>? dmAddGate;
+
+  /// Thrown for the next DM add after it goes out, such as a lost ack.
+  Object? dmAddFailure;
+
   /// The authors of each profile read, in order.
   final profileReads = <List<String>>[];
 
@@ -971,7 +1135,19 @@ class _WriterReplicaRelaySession extends _FakeRelaySession {
     Duration timeout = const Duration(seconds: 8),
     Future<bool> Function()? mayPublish,
   }) async {
+    if (event.kind == 41011) {
+      await dmAddGate;
+      if (mayPublish != null && !await mayPublish()) {
+        throw StateError('Event no longer wanted');
+      }
+    }
     published.add(event);
+    if (event.kind == 41011) {
+      if (dmAddFailure case final failure?) {
+        dmAddFailure = null;
+        throw failure;
+      }
+    }
     if (event.kind == 41011 && dmAddRefusals.isNotEmpty) {
       throw Exception(dmAddRefusals.removeAt(0));
     }
