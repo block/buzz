@@ -695,7 +695,10 @@ async fn assert_removal_orders_channel_row_before_membership_list(archived: bool
     if archived {
         state
             .db
-            .archive_channel(home.tenant.community(), home.channel)
+            .archive_channel(buzz_db::Scope::Channel(
+                home.tenant.community(),
+                home.channel,
+            ))
             .await
             .expect("archive the expiring channel after admission");
     }
@@ -803,7 +806,7 @@ async fn moderator_removal_updates_pins_and_expiry_in_an_expiring_channel() {
     assert_eq!(pins().await, [kept.id.to_hex()]);
     let deadline = state
         .db
-        .get_channel_for_event_write(community_id, home.channel)
+        .get_channel_for_event_write(buzz_db::Scope::Channel(community_id, home.channel))
         .await
         .expect("read expiring channel")
         .ttl_deadline
