@@ -1095,7 +1095,7 @@ pub(crate) async fn check_channel_write(
 /// callers keep their missing-row behavior. Any other lookup error is returned
 /// as an internal error, so the write is denied instead of silently skipping
 /// the archive check.
-async fn load_channel_for_write(
+pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
     ch_id: Uuid,
@@ -2972,7 +2972,7 @@ async fn ingest_event_inner(
     // the event is global or the channel doesn't exist yet (kind:9007 creates
     // it later in this request); each gate keeps its existing missing-row
     // behavior.
-    let channel_row = match channel_id {
+    let mut channel_row = match channel_id {
         Some(ch_id) => load_channel_for_write(tenant, state, ch_id).await?,
         None => None,
     };
@@ -3211,7 +3211,15 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
-    if channel_id.is_some() {
+    if let Some(ch_id) = channel_id {
+        // A channel missing at the first read may have been created since,
+        // by a kind:9007 that committed while this request ran (its creator
+        // and initial members pass the membership gate then). Read it again
+        // so the archived and group gates below see it.
+        if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
+            channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+        }
+
         // Metadata edits and Solo member role changes decide the
         // archive state under the channel row lock, after its duplicate
         // check, so a resend that races the first commit is a duplicate.
@@ -3229,6 +3237,22 @@ async fn ingest_event_inner(
                         None => IngestError::Rejected("invalid: channel is archived".into()),
                     });
                 }
+            }
+        }
+
+        // A group is a list, not a chat. It is open, so anything stored in
+        // it would be readable by anyone who names it.
+        if let Some(channel) = &channel_row {
+            if super::groups::is_group(&channel.channel_type)
+                && !super::groups::takes_kind(kind_u32)
+            {
+                return Err(match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected(format!(
+                        "invalid: {}",
+                        super::groups::GROUP_TAKES_NO_POSTS
+                    )),
+                });
             }
         }
     }
@@ -3381,21 +3405,8 @@ async fn ingest_event_inner(
 
         // Validate visibility/channel_type for ALL kind:9007 events (with or without h-tag).
         // This runs pre-storage so invalid enums are rejected before the event is persisted.
-        let channel_type_str = event
-            .tags
-            .iter()
-            .find_map(|t| {
-                if t.kind().to_string() == "channel_type" {
-                    t.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "stream".to_string());
-        let channel_type: buzz_db::channel::ChannelType =
-            channel_type_str.parse().map_err(|_| {
-                IngestError::Rejected(format!("invalid channel_type: {channel_type_str}"))
-            })?;
+        let channel_type = super::side_effects::create_channel_type(&event)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let visibility: buzz_db::channel::ChannelVisibility =
             match event.tags.iter().find_map(|t| {
                 if t.kind().to_string() == "visibility" {
@@ -3417,6 +3428,14 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        if channel_type == buzz_db::channel::ChannelType::Group {
+            return Err(IngestError::Rejected(format!(
+                "invalid: {}",
+                super::groups::GROUP_CREATION_OFF
+            )));
+        }
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)
@@ -3735,7 +3754,7 @@ async fn ingest_event_inner(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -3840,9 +3859,10 @@ async fn ingest_event_inner(
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
-                Some(taken @ buzz_db::DbError::ChannelNameTaken(_)) => {
-                    IngestError::Rejected(format!("invalid: {taken}"))
-                }
+                Some(
+                    taken @ (buzz_db::DbError::ChannelNameTaken(_)
+                    | buzz_db::DbError::GroupNameTaken(_)),
+                ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {

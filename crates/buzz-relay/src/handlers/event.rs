@@ -1219,7 +1219,7 @@ async fn set_agent_presence(
 
 /// Publishes a verified channel-scoped ephemeral event to the channel's live
 /// subscribers, on this node and through Redis to the others. The sender must
-/// be a channel member.
+/// be a channel member, and the channel must not be a group.
 async fn publish_channel_ephemeral(
     state: &Arc<AppState>,
     tenant: &TenantContext,
@@ -1227,6 +1227,9 @@ async fn publish_channel_ephemeral(
     ch_id: uuid::Uuid,
     pubkey_bytes: &[u8],
 ) -> Result<(), IngestError> {
+    // The membership gate reads this row anyway, so fetching it here costs
+    // no extra query on the per-pulse typing path.
+    let channel = super::ingest::load_channel_for_write(tenant, state, ch_id).await?;
     // Membership refusals are client-input rejections, and the shared
     // gate's message text is surfaced verbatim.
     super::ingest::check_channel_membership(
@@ -1234,11 +1237,21 @@ async fn publish_channel_ephemeral(
         state,
         ch_id,
         pubkey_bytes,
-        None,
+        channel.as_ref(),
         super::ingest::ChannelWrite::Post,
     )
     .await
     .map_err(IngestError::Rejected)?;
+    // A group is open, so anything published to it reaches anyone who names it.
+    if channel
+        .as_ref()
+        .is_some_and(|ch| super::groups::is_group(&ch.channel_type))
+    {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {}",
+            super::groups::GROUP_TAKES_NO_POSTS
+        )));
+    }
 
     // Mark as local before Redis publish to prevent double-delivery when
     // the event comes back through the Redis subscriber loop.
