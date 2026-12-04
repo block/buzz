@@ -17,6 +17,7 @@ import '../channels/reaction_row.dart';
 import '../channels/message_footer_layout.dart';
 import '../channels/timeline_message.dart';
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/material.dart';

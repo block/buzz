@@ -156,7 +156,12 @@ class _MarkReadSwipe extends HookWidget {
     );
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final accent = context.appColors.success;
-    return Dismissible(
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final media = MediaQuery.of(context);
+    final swipe = Dismissible(
+      dragStartBehavior: android
+          ? DragStartBehavior.down
+          : DragStartBehavior.start,
       key: ValueKey(id),
       direction: DismissDirection.endToStart,
       dismissThresholds: const {DismissDirection.endToStart: threshold},
@@ -247,7 +252,17 @@ class _MarkReadSwipe extends HookWidget {
           ),
         ),
       ),
-      child: child,
+      child: android ? MediaQuery(data: media, child: child) : child,
+    );
+    if (!android) return swipe;
+    // Give the feed a chance to claim diagonal drags at its normal scroll slop.
+    return MediaQuery(
+      data: media.copyWith(
+        gestureSettings: DeviceGestureSettings(
+          touchSlop: 2 * (media.gestureSettings.touchSlop ?? kTouchSlop),
+        ),
+      ),
+      child: swipe,
     );
   }
 }
