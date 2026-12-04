@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:buzz/shared/push/push_avatar_cache.dart';
 import 'package:buzz/shared/push/push_avatar_writer.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 
 import '../../helpers/push_wake_fixture.dart';
 
@@ -103,6 +104,29 @@ void main() {
       expect(await _size(file.readAsBytesSync()), (width: 80, height: 80));
     },
   );
+
+  test('an animated avatar is saved at the thumbnail size, and one too big '
+      'to decode whole is skipped', () async {
+    // Multi-frame codecs decode every frame at full size, whatever size is
+    // asked for.
+    final small = _gif(480, 480);
+    final frame = await ui.instantiateImageCodecWithSize(
+      await ui.ImmutableBuffer.fromUint8List(small),
+      getTargetSize: (_, _) => const ui.TargetImageSize(width: 10, height: 10),
+    );
+    expect(frame.frameCount, 2);
+    final first = (await frame.getNextFrame()).image;
+    expect(first.width, 480);
+    first.dispose();
+    frame.dispose();
+
+    final thumbnail = await pushAvatarThumbnail(small);
+    expect(await _size(thumbnail!), (
+      width: pushAvatarThumbnailSize,
+      height: pushAvatarThumbnailSize,
+    ));
+    expect(await pushAvatarThumbnail(_gif(2048, 2048)), isNull);
+  });
 
   test('pictures a wake never looks up, the user\'s own, large inline ones '
       'and bytes that do not decode save nothing', () async {
@@ -386,4 +410,14 @@ class _GatedCache extends PushAvatarCache {
     evicted = Completer<void>();
     done.complete();
   }
+}
+
+/// A two-frame animated GIF, [width] by [height].
+Uint8List _gif(int width, int height) {
+  final animation = img.Image(width: width, height: height)
+    ..clear(img.ColorRgb8(200, 40, 40));
+  animation.addFrame(
+    img.Image(width: width, height: height)..clear(img.ColorRgb8(40, 40, 200)),
+  );
+  return img.encodeGif(animation);
 }

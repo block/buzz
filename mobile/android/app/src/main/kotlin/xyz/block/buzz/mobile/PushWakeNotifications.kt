@@ -3,6 +3,7 @@ package xyz.block.buzz.mobile
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
@@ -116,7 +117,23 @@ internal class WakeNotifier(private val context: Context) {
         private const val EVENT_ID_EXTRA = "eventId"
         private const val LOST_EXTRA = "xyz.block.buzz.mobile.lost"
 
+        /** Side of the avatars the app saves (`pushAvatarThumbnailSize` in Dart). */
+        const val AVATAR_MAX_SIDE = 160
+
         private fun conversationTag(conversationId: String) = "conversation:$conversationId"
+
+        /**
+         * The saved avatar [png], or null when it doesn't decode or is larger
+         * than the app saves, so a bad file costs the picture, never a full-size
+         * decode on the main thread.
+         */
+        private fun decodeAvatar(png: ByteArray): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            if (bounds.outWidth > AVATAR_MAX_SIDE || bounds.outHeight > AVATAR_MAX_SIDE) return null
+            return BitmapFactory.decodeByteArray(png, 0, png.size)
+        }
     }
 
     fun createChannels() {
@@ -160,9 +177,7 @@ internal class WakeNotifier(private val context: Context) {
         // they sent.
         val icons = mutableMapOf<String, IconCompat?>()
         fun icon(key: String): IconCompat? = icons.getOrPut(key) {
-            avatars[key]?.let { png ->
-                BitmapFactory.decodeByteArray(png, 0, png.size)?.let { IconCompat.createWithBitmap(it) }
-            }
+            avatars[key]?.let { png -> decodeAvatar(png)?.let { IconCompat.createWithBitmap(it) } }
         }
         for ((conversationId, messages) in notifications.groupBy { it.conversationId }) {
             val oldestFirst = messages.sortedWith(compareBy({ it.createdAtMillis }, { it.eventId }))

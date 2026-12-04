@@ -21,15 +21,19 @@ const pushAvatarMaxSourceBytes = 2 * 1024 * 1024;
 const _maxDecodedSide = 4 * pushAvatarThumbnailSize;
 
 /// A circular PNG of [image], [pushAvatarThumbnailSize] pixels across (less
-/// when the image is smaller), or null when it does not decode. The image is
-/// decoded at the thumbnail's size, never at full size, and the decode,
-/// drawing and encode run on the engine's threads, not the UI thread.
+/// when the image is smaller), or null when it does not decode. A still image
+/// is decoded at the thumbnail's size, never at full size. An animated one
+/// (GIF, animated WebP, APNG) always decodes its frames at full size, so one
+/// larger than a still image's decode size is skipped, and any frame is drawn
+/// down to the thumbnail's size. The decode, drawing and encode run on the
+/// engine's threads, not the UI thread.
 Future<Uint8List?> pushAvatarThumbnail(Uint8List image) async {
   if (image.isEmpty || image.length > pushAvatarMaxSourceBytes) return null;
   ui.Codec? codec;
   ui.Image? frame;
   ui.Image? circle;
   ui.Picture? picture;
+  var intrinsicLongest = 0;
   try {
     final buffer = await ui.ImmutableBuffer.fromUint8List(image);
     codec = await ui.instantiateImageCodecWithSize(
@@ -37,6 +41,7 @@ Future<Uint8List?> pushAvatarThumbnail(Uint8List image) async {
       // Scaled so the short side is at most the thumbnail's and the long side
       // at most four times that, so a very long image is never decoded whole.
       getTargetSize: (width, height) {
+        intrinsicLongest = width < height ? height : width;
         final shortest = width < height ? width : height;
         final longest = width < height ? height : width;
         var scale = 1.0;
@@ -55,10 +60,17 @@ Future<Uint8List?> pushAvatarThumbnail(Uint8List image) async {
         );
       },
     );
+    // Multi-frame codecs ignore the target size.
+    if (codec.frameCount > 1 && intrinsicLongest > _maxDecodedSide) {
+      return null;
+    }
     frame = (await codec.getNextFrame()).image;
     final side = frame.width < frame.height ? frame.width : frame.height;
     if (side <= 0) return null;
-    final bounds = ui.Rect.fromLTWH(0, 0, side.toDouble(), side.toDouble());
+    final size = side < pushAvatarThumbnailSize
+        ? side
+        : pushAvatarThumbnailSize;
+    final bounds = ui.Rect.fromLTWH(0, 0, size.toDouble(), size.toDouble());
     final recorder = ui.PictureRecorder();
     ui.Canvas(recorder)
       ..clipPath(ui.Path()..addOval(bounds))
@@ -74,7 +86,7 @@ Future<Uint8List?> pushAvatarThumbnail(Uint8List image) async {
         ui.Paint()..filterQuality = ui.FilterQuality.medium,
       );
     picture = recorder.endRecording();
-    circle = await picture.toImage(side, side);
+    circle = await picture.toImage(size, size);
     final png = await circle.toByteData(format: ui.ImageByteFormat.png);
     return png?.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
   } catch (error) {

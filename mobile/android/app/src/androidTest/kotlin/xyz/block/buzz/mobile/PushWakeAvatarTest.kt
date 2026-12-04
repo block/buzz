@@ -128,6 +128,22 @@ class PushWakeAvatarTest {
         assertEquals(listOf(false, true), senderIcons("Channel", 2))
     }
 
+    @Test fun anAvatarLargerThanTheAppSavesLeavesTheLetter() {
+        val side = WakeNotifier.AVATAR_MAX_SIDE
+        notifier.postConversations(
+            listOf(
+                message("k", "Big", "community:big", conversation = "Sizes"),
+                message("l", "Fits", "community:fits", conversation = "Sizes"),
+            ),
+            mapOf(
+                "community:big" to image(side + 1, side, Bitmap.CompressFormat.PNG),
+                "community:fits" to image(side, side, Bitmap.CompressFormat.PNG),
+            ),
+            silent = false,
+        )
+        assertEquals(listOf(false, true), senderIcons("Sizes", 2))
+    }
+
     @Test fun aRunKeepsItsIconWhenItsFirstMessageIsDropped() {
         val max = NotificationCompat.MessagingStyle.MAXIMUM_RETAINED_MESSAGES
         notifier.postConversations(
