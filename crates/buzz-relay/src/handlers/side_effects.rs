@@ -530,7 +530,7 @@ async fn may_delete_channel_event(
                 || matches!(
                     state
                         .db
-                        .get_member_role(tenant.community(), channel_id, actor)
+                        .get_member_role(Scope::Channel(tenant.community(), channel_id), actor)
                         .await?
                         .as_deref(),
                     Some("owner" | "admin")
@@ -3714,7 +3714,7 @@ pub(crate) async fn persist_deletion(
         (Some(_), Some(channel_id)) => {
             state
                 .db
-                .get_member_role(tenant.community(), channel_id, &actor)
+                .get_member_role(Scope::Channel(tenant.community(), channel_id), &actor)
                 .await?
         }
         _ => None,
