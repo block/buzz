@@ -26,7 +26,7 @@ pub(crate) async fn seed(state: &AppState, tenant: &TenantContext, keys: &Keys, 
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &keys.public_key().to_hex(),
             role,
             None,
@@ -37,7 +37,10 @@ pub(crate) async fn seed(state: &AppState, tenant: &TenantContext, keys: &Keys, 
         .expect("seed member");
     state
         .db
-        .ensure_user(tenant.community(), keys.public_key().as_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(tenant.community()),
+            keys.public_key().as_bytes(),
+        )
         .await
         .expect("ensure user");
 }
@@ -66,7 +69,10 @@ pub(crate) async fn set_grant(
 pub(crate) async fn grants(state: &AppState, tenant: &TenantContext, keys: &Keys) -> Vec<String> {
     state
         .db
-        .get_relay_member(tenant.community(), &keys.public_key().to_hex())
+        .get_relay_member(
+            buzz_db::Scope::Home(tenant.community()),
+            &keys.public_key().to_hex(),
+        )
         .await
         .expect("read member")
         .map(|m| m.grants)
@@ -130,7 +136,10 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
     );
     assert!(state
         .db
-        .get_relay_member(a.community(), &outsider.public_key().to_hex())
+        .get_relay_member(
+            buzz_db::Scope::Home(a.community()),
+            &outsider.public_key().to_hex()
+        )
         .await
         .expect("read")
         .is_none());
