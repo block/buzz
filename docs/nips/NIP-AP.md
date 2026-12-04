@@ -571,11 +571,22 @@ An event watch selects relay events. Each matching event starts one agent task.
 | `interest_id` | Interest `<id>` | The Interest to use. |
 | `prompt` | text, not only whitespace, ≤ 16,384 bytes | The timer's own instructions. |
 | `enabled` | boolean | `false` stops the timer. |
-| `interval_secs` | integer, 1–31,536,000 | Time between occurrences. |
-| `armed_at` | time | The schedule start. The first occurrence is due at `armed_at + interval_secs`; later ones follow "Timer schedule". |
+| `interval_secs` | integer, 1–31,536,000, optional | Time between occurrences. |
+| `schedule` | object, optional | Local times of day instead of an interval (see below). A timer has exactly one of `interval_secs` and `schedule`. |
+| `armed_at` | time; with `schedule`, at most 8,640,000,000,000 | The schedule start. The first occurrence is due at `armed_at + interval_secs`, or at the first `schedule` time after `armed_at`; later ones follow "Timer schedule". |
 | `max_occurrences` | integer ≥ 1, or `null` | Occurrences allowed in one schedule. `1` is a one-shot; `null` is no limit. |
 | `expires_at` | time, or `null` | No occurrence runs at or after this time. `null` is no deadline. |
 | `channel`, `root` | optional | Destination. |
+
+A `schedule` is an object with these fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `time` | `"HH:MM"`, 24-hour, `00:00`–`23:59` | The local time of day. |
+| `days` | array of 1–7 unique values from `"sun"`, `"mon"`, `"tue"`, `"wed"`, `"thu"`, `"fri"`, `"sat"`, optional | The weekdays it runs on, as dates in `time_zone`. Absent: every day. |
+| `time_zone` | text | An IANA time zone, such as `Australia/Hobart`. A zone that the reader's time zone data does not know is invalid. The reference client accepts what ECMAScript's `Intl.DateTimeFormat` accepts as `timeZone`. |
+
+With a `schedule`, `armed_at` is read as a date, so it is at most 8,640,000,000,000: the last second that an ECMAScript `Date` can hold.
 
 #### Source watch
 
@@ -737,14 +748,18 @@ A watch that appears or changes while the runtime runs catches up from `since`. 
 
 The runtime keeps each timer's state on its host: occurrences used and the next due time. This state is never written to the channel.
 
-- When the next due time comes, the timer is enabled, its Interest is not paused, `expires_at` has not passed and occurrences used < `max_occurrences`, the runtime starts one task with the Interest's instructions and the timer's `prompt`. It adds 1 to occurrences used and sets the next due time to now + `interval_secs`. It never runs a timer before its due time.
+The **next time after** a time t is t + `interval_secs`, or for a `schedule` the first `time` strictly after t on a date in `time_zone` that `days` allows. The first occurrence is the next time after `armed_at`, and each later one is the next time after the one before.
+
+- When the next due time comes, the timer is enabled, its Interest is not paused, `expires_at` has not passed and occurrences used < `max_occurrences`, the runtime starts one task with the Interest's instructions and the timer's `prompt`. It adds 1 to occurrences used and sets the next due time to the next time after now. It never runs a timer before its due time.
 - A runtime that was stopped past one or more due times runs at most one occurrence, then continues from now.
-- A new `armed_at` (a rearm) sets the next due time to `armed_at` + `interval_secs` and keeps occurrences used. Other edits keep the state: a new `interval_secs` applies after the next run, and a raised limit lets a spent timer run again at its next due time.
+- A new `armed_at` (a rearm) sets the next due time to the next time after `armed_at` and keeps occurrences used. A changed `schedule`, or a change from `interval_secs` to `schedule` or back, sets it to the next time after now, or after `armed_at` when that is later, and keeps occurrences used. Other edits keep the state: a new `interval_secs` applies after the next run, and a raised limit lets a spent timer run again at its next due time.
 - **No state** (first seen, a host move, or lost state): the runtime counts every occurrence due at or before now as used and does not run it. The next due time is the first occurrence after now. So a timer never runs more often than its limits allow.
+
+A `schedule` follows the wall clock in `time_zone`. A local time that a clock change skips moves forward by the length of the gap: `02:30` in a one-hour gap is due at `03:30`. It still counts as its own date for `days`, even when the gap moves it past midnight. A local time that occurs twice is due at its first instant only.
 
 A timer is **spent** when occurrences used reach `max_occurrences` or `expires_at` has passed. The task for its last occurrence tells the agent that it is the last.
 
-This version defines interval timers only. Cron schedules can come later as a new `schema`, with an explicit timezone.
+A `schedule` names a time of day, every day or on some weekdays. Other calendar rules, such as cron expressions or days of the month, can come later as a new `schema`.
 
 #### Runtime writes
 
@@ -789,6 +804,23 @@ An Interest and an event watch that uses it. Content is shown as JSON for readin
 ```
 
 The writer publishes `interest/reviews` first, then `watch/review-requests`. To remove both, it deletes the watch first.
+
+### Portable attention
+
+A client that exports an agent, so that another client can import it as a new agent, carries its Attention as one JSON object:
+
+```jsonc
+{"interests": {"<id>": <value>, ...}, "watches": {"<id>": <value>, ...}}
+```
+
+Each key is the `<id>` of an object's slug, and each value is its `value` ("Values") without a timer's `armed_at` or an event watch's `since`. Both are times from where the agent ran, not part of what it does. The exporter writes only valid objects, never skipped records. A missing map is empty. The `buzz-agent-snapshot` v1 agent file carries this object in an optional `attention` field, which readers that predate it ignore.
+
+An importer:
+
+1. Sets each timer's `armed_at` and each event watch's `since` to the time of import, in place of any value in the file. So a timer starts over, with no occurrences used, and a watch matches only new events.
+2. Checks every value ("Values") and the limits: at most 250 Interests and 250 watches.
+3. Checks that each watch's `interest_id` names an Interest in the same object.
+4. Refuses the whole import when any check fails, and names the object, so that no part of an agent's Attention arrives without the rest.
 
 ### Attention security
 
