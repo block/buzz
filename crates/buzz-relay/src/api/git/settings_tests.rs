@@ -143,7 +143,7 @@ mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-settings-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -518,7 +518,7 @@ mod postgres_tests {
             "nip-fi-settings-pairing-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key_a = Keys::generate();
@@ -591,7 +591,7 @@ mod postgres_tests {
             "nip-fi-settings-samekey-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -651,7 +651,7 @@ mod postgres_tests {
             "nip-fi-settings-post-wrong-method-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -730,7 +730,7 @@ mod postgres_tests {
             "nip-fi-settings-post-no-payload-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -808,7 +808,7 @@ mod postgres_tests {
             "nip-fi-settings-post-ok-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -880,7 +880,7 @@ mod postgres_tests {
             "nip-fi-settings-off-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -940,7 +940,7 @@ mod postgres_tests {
             "nip-fi-settings-post-mismatch-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // key_a: the assertion's nostr_pubkey (the "identity" identity).
@@ -1022,7 +1022,7 @@ mod postgres_tests {
             "nip-fi-settings-post-hash-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -1099,7 +1099,7 @@ mod postgres_tests {
             "nip-fi-settings-off-post-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -1216,7 +1216,7 @@ mod external_infra {
             let host = format!("settings-{}.example", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .unwrap()
                 .id;
@@ -1227,7 +1227,7 @@ mod external_infra {
             let channel = uuid::Uuid::new_v4();
             state
                 .db
-                .ensure_user(community, owner.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), owner.public_key().as_bytes())
                 .await
                 .unwrap();
             state
@@ -1250,7 +1250,7 @@ mod external_infra {
             ] {
                 state
                     .db
-                    .ensure_user(community, key.public_key().as_bytes())
+                    .ensure_user(Scope::Home(community), key.public_key().as_bytes())
                     .await
                     .unwrap();
                 state
@@ -1391,7 +1391,10 @@ mod external_infra {
         async fn add(&self, key: &Keys) {
             self.state
                 .db
-                .ensure_user(self.tenant.community(), key.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(self.tenant.community()),
+                    key.public_key().as_bytes(),
+                )
                 .await
                 .unwrap();
             self.state
@@ -1634,7 +1637,7 @@ mod external_infra {
         let other_host = format!("other-{}.example", uuid::Uuid::new_v4());
         f.state
             .db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .unwrap();
         let token = token(&f.owner, "GET", &format!("http://{other_host}{path}"), None);
@@ -1703,7 +1706,7 @@ mod external_infra {
             .state
             .db
             .is_agent_owner(
-                f.tenant.community(),
+                Scope::Home(f.tenant.community()),
                 f.owner.public_key().as_bytes(),
                 f.member.public_key().as_bytes(),
             )
@@ -1743,7 +1746,7 @@ mod external_infra {
         f.state
             .db
             .ban_community_member(
-                f.tenant.community(),
+                Scope::Home(f.tenant.community()),
                 f.member.public_key().as_bytes(),
                 f.member.public_key().as_bytes(),
                 Some("test"),

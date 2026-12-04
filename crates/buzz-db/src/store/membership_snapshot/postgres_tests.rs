@@ -10,7 +10,10 @@ async fn fixture(count: usize) -> (Db, PgPool, CommunityId, Keys, Vec<Uuid>) {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community(&format!("membership-{}.local", Uuid::new_v4().simple()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("membership-{}.local", Uuid::new_v4().simple()),
+        )
         .await
         .unwrap()
         .id;
@@ -142,7 +145,10 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
         .unwrap();
     assert!(other.channels.is_empty());
     let other_tenant = db
-        .ensure_configured_community(&format!("other-{}.local", Uuid::new_v4().simple()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("other-{}.local", Uuid::new_v4().simple()),
+        )
         .await
         .unwrap()
         .id;

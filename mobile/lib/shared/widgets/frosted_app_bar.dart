@@ -456,6 +456,12 @@ class FrostedAppBar extends StatelessWidget {
             nativeLargeTitleWithActions ||
             (nativePaneSoftEdge && strip != null),
         leadingTitleRowTop: nativeLargeTitleWithActions ? actionsTop : null,
+        // Flutter draws the leading button and the actions in the title row,
+        // so keep a scaled compact title clear of both groups.
+        compactTitleClearance:
+            nativeLargeTitleWithActions && portraitTitleRow == null
+            ? horizontalInset + 2 * buzzNavigationActionSize + Grid.xs
+            : null,
         leadingTitleTopPadding: strip == null ? 0 : 24,
         horizontalControls:
             strip != null &&

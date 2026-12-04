@@ -94,18 +94,18 @@ async fn allowlist_writers_require_application_admission() {
     let (db, communities) = fixture().await;
     for community in &communities[1..] {
         assert_fenced(
-            db.add_to_allowlist(*community, &[1; 32], &[2; 32], None)
+            db.add_to_allowlist(Scope::Home(*community), &[1; 32], &[2; 32], None)
                 .await
                 .expect_err("allowlist add must reject"),
         );
         assert_fenced(
-            db.remove_from_allowlist(*community, &[1; 32])
+            db.remove_from_allowlist(Scope::Home(*community), &[1; 32])
                 .await
                 .expect_err("allowlist remove must reject"),
         );
     }
     assert!(db
-        .add_to_allowlist(communities[0], &[1; 32], &[2; 32], None)
+        .add_to_allowlist(Scope::Home(communities[0]), &[1; 32], &[2; 32], None)
         .await
         .expect("active allowlist add succeeds"));
 }
@@ -353,8 +353,8 @@ async fn workflow_writers_require_application_admission() {
         assert_fenced(
             super::workflow::create_approval(
                 &db.pool,
+                *community,
                 super::workflow::CreateApprovalParams {
-                    community_id: *community,
                     token: "fenced-approval",
                     workflow_id: Uuid::new_v4(),
                     run_id: Uuid::new_v4(),
@@ -808,7 +808,7 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
         super::relay_members::TransferResult::DeletionPending
     );
     assert_eq!(
-        db.provision_owner(quiescing, &owner, &nostr::Keys::generate())
+        db.provision_owner(Scope::Home(quiescing), &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("provision returns a result"),
@@ -831,7 +831,7 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
         super::relay_members::TransferResult::LifecycleConflict
     );
     assert_eq!(
-        db.provision_owner(fenced, &owner, &nostr::Keys::generate())
+        db.provision_owner(Scope::Home(fenced), &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("provision returns a result"),
