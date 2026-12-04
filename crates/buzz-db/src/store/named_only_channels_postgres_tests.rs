@@ -416,11 +416,11 @@ async fn the_arms_return_what_the_single_predicate_read_returned() {
 }
 
 /// A channel id is unique only within a community. The reader's membership and
-/// the listed channels of another community never make a same-id channel here
-/// readable or opted in.
+/// the listed or unlisted channels of another community never make a channel
+/// readable here, and never opt in a same-id channel here.
 /// Mutation: drop `cm.community_id = $1` from the member arm, or
 /// `cm.community_id = c.community_id` from the named arm's membership check, or
-/// `c.community_id = $1` from the listed arm → RED.
+/// `c.community_id = $1` from any arm → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn another_communitys_channel_with_the_same_id_stays_out() {
@@ -455,17 +455,32 @@ async fn another_communitys_channel_with_the_same_id_stays_out() {
     )
     .await;
 
+    // An unlisted open channel that exists only in the other community.
+    let unlisted_elsewhere = Uuid::new_v4();
+    f.channel_at(
+        elsewhere,
+        unlisted_elsewhere,
+        Seed::new("unlisted-elsewhere", "system", "open").unlisted(),
+        &[other],
+    )
+    .await;
+
     assert_eq!(
         f.read(reader, &[]).await,
         Vec::new(),
         "membership elsewhere does not list the same-id channel here"
     );
     assert_eq!(
-        f.read(reader, &[shared, listed_elsewhere]).await,
+        f.read(reader, &[shared, listed_elsewhere, unlisted_elsewhere])
+            .await,
         expect(&[(shared, "system", false)]),
         "named, the same-id channel is one row, not opted in"
     );
-    for named in [Vec::new(), vec![shared], vec![shared, listed_elsewhere]] {
+    for named in [
+        Vec::new(),
+        vec![shared],
+        vec![shared, listed_elsewhere, unlisted_elsewhere],
+    ] {
         assert_eq!(
             f.read(reader, &named).await,
             f.oracle(reader, &named).await,
