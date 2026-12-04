@@ -23,7 +23,7 @@ fn unread_mentions_sql() -> String {
         r#"SELECT count(*) FROM (
     SELECT 1
     FROM (
-        SELECT event_id, event_created_at, channel_id, root_id, received_at
+        SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3
             AND received_at > GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)
@@ -38,7 +38,7 @@ fn unread_mentions_sql() -> String {
         AND e.id = m.event_id
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
-    WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity')
+    WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
         AND e.deleted_at IS NULL AND e.pubkey <> $2
     LIMIT $18
 ) unread"#,
@@ -116,7 +116,7 @@ fn threads_sql() -> String {
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// One page of the messages that tag the person, newest first, in channels
 /// they are still in. A row's unread follows the read position of the channel
-/// or thread it is in.
+/// or thread it is in, unless the mention was read on its own (`read_at`).
 ///
 /// The inner query walks the person's mentions in arrival order and stops at
 /// `$10` of them, so a page costs a bounded scan however few rows pass the
@@ -128,11 +128,11 @@ fn mentions_sql() -> String {
         m.channel_id, m.root_id, m.received_at AS sort_at,
         m.event_id AS preview_id, e.pubkey AS preview_pubkey,
         e.created_at AS preview_created_at, left(e.content, $9) AS preview_text,
-        m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+        m.read_at IS NULL AND m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
             COALESCE($4::timestamptz, 'infinity')) AS unread,
         COALESCE(f.state, 'default') AS state
     FROM (
-        SELECT event_id, event_created_at, channel_id, root_id, received_at
+        SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
             AND channel_id IS NOT NULL AND event_kind = ANY($6)
@@ -148,8 +148,9 @@ fn mentions_sql() -> String {
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
-    WHERE NOT $11 OR m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-        COALESCE($4::timestamptz, 'infinity'))
+    WHERE NOT $11 OR (m.read_at IS NULL
+        AND m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+            COALESCE($4::timestamptz, 'infinity')))
     ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
     )

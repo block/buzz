@@ -547,10 +547,8 @@ async fn drain(draining: Draining) {
         for (community_id, (pool, mut channels)) in communities {
             let community = CommunityId::from_uuid(community_id);
             let again = write_round(&pool, community, &mut channels, &mut distrusts).await;
-            if !again.is_empty() {
-                requeued = true;
-                enqueue(&mut lock_pending(writer), &pool, community_id, again);
-            }
+            requeued |= !again.is_empty();
+            enqueue(&mut lock_pending(writer), &pool, community_id, again);
         }
         distrust_all(distrusts).await;
         // Hand-offs are done only once no part of them waits for a retry. A
@@ -582,6 +580,12 @@ async fn write_round(
             continue;
         };
         staged.attempts += 1;
+        if !people_unwritten {
+            // They landed. Writing them again could undo what the person did
+            // since, such as "mark unread from here".
+            staged.people.clear();
+            staged.parents.clear();
+        }
         if staged.attempts < WRITE_ATTEMPTS {
             again.insert(channel, staged);
             continue;
