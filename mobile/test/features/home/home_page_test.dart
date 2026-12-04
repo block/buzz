@@ -999,22 +999,12 @@ void main() {
         await tester.pumpAndSettle();
       }
       if (platform == TargetPlatform.iOS) {
-        final compact = find.byKey(
-          const ValueKey('centered-compact-navigation-title'),
-        );
         final inlineSearch = find.text('Search...');
         scroll.jumpTo(150);
         await tester.pumpAndSettle();
-        expect(tester.getCenter(compact).dx, closeTo(195, 1));
-        expect(tester.getSemantics(compact).headingLevel, 1);
-        expect(
-          tester.getCenter(compact).dy,
-          closeTo(tester.getCenter(find.byTooltip('Activity')).dy, 1),
-        );
         expect(inlineSearch.hitTestable(), findsNothing);
         scroll.jumpTo(0);
         await tester.pumpAndSettle();
-        expect(compact, findsNothing);
         expect(inlineSearch.hitTestable(), findsOneWidget);
         scroll.jumpTo(150);
         await tester.pumpAndSettle();

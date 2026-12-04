@@ -143,7 +143,6 @@ class IosNavigationBar extends HookConsumerWidget {
     this.onTitlePressed,
     this.largeTitle = false,
     this.externalExpandedTitle = false,
-    this.externalCompactTitle = false,
     this.alwaysFrosted = false,
     this.backdropOnly = false,
     this.standaloneControl = false,
@@ -154,6 +153,7 @@ class IosNavigationBar extends HookConsumerWidget {
     this.alignCollapsedTitleToLeading = false,
     this.prefersSoftTopEdge = false,
     this.leadingTitleRowTop,
+    this.compactTitleClearance,
     this.leadingTitleTopPadding = 24,
     this.leading,
     this.actions = const [],
@@ -180,9 +180,6 @@ class IosNavigationBar extends HookConsumerWidget {
   final bool largeTitle;
   final bool externalExpandedTitle;
 
-  /// Lets the Flutter overlay own the visible title after collapse.
-  final bool externalCompactTitle;
-
   /// Keeps the navigation backdrop visible before the first scroll update.
   final bool alwaysFrosted;
 
@@ -204,6 +201,9 @@ class IosNavigationBar extends HookConsumerWidget {
   final bool alignCollapsedTitleToLeading;
   final bool prefersSoftTopEdge;
   final double? leadingTitleRowTop;
+
+  /// Space Flutter's controls take at each side of the compact title row.
+  final double? compactTitleClearance;
   final double leadingTitleTopPadding;
   final IosNavigationAction? leading;
   final List<IosNavigationAction> actions;
@@ -405,7 +405,6 @@ class IosNavigationBar extends HookConsumerWidget {
       'titleEnabled': onTitlePressed != null,
       'largeTitle': largeTitle,
       'externalExpandedTitle': externalExpandedTitle,
-      'externalCompactTitle': externalCompactTitle,
       'alwaysFrosted': alwaysFrosted,
       'backdropOnly': backdropOnly,
       'standaloneControl': standaloneControl,
@@ -417,6 +416,7 @@ class IosNavigationBar extends HookConsumerWidget {
       'alignCollapsedTitleToLeading': alignCollapsedTitleToLeading,
       'prefersSoftTopEdge': prefersSoftTopEdge,
       'leadingTitleRowTop': leadingTitleRowTop,
+      'compactTitleClearance': compactTitleClearance,
       'leadingTitleTopPadding': leadingTitleTopPadding,
       'back': onBack != null,
       'leading': leading == null ? null : encodeAction(leading!, 'leading'),
