@@ -505,7 +505,9 @@ void main() {
     }
   });
 
-  testWidgets('See more expands a long Home card in place', (tester) async {
+  testWidgets('A long Home card expands and collapses in place', (
+    tester,
+  ) async {
     await tester.binding.setSurfaceSize(const Size(500, 1200));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await _openHome(
@@ -552,6 +554,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(more, findsNothing);
     expect(cardElement.size!.height, greaterThan(collapsedHeight));
+    final less = find.text('Show less');
+    final expandedPreview = find
+        .ancestor(of: less, matching: find.byType(Stack))
+        .first;
+    expect(
+      tester.getBottomLeft(expandedPreview).dy - tester.getBottomLeft(less).dy,
+      8,
+    );
+    await Scrollable.ensureVisible(tester.element(less), alignment: 0.5);
+    await tester.pumpAndSettle();
+    await tester.tap(less);
+    await tester.pumpAndSettle();
+    expect(less, findsNothing);
+    expect(more, findsOneWidget);
+    expect(cardElement.size!.height, collapsedHeight);
     expect(find.byType(CatchUpPage), findsOneWidget);
   });
 

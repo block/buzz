@@ -27,39 +27,44 @@ class _ExpandableHomeCard extends HookWidget {
               }
               return false;
             },
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: expanded.value ? double.infinity : limit,
-              ),
-              child: SingleChildScrollView(
-                primary: false,
-                physics: const NeverScrollableScrollPhysics(),
-                child: child,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: expanded.value ? 48 : 0),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: expanded.value ? double.infinity : limit,
+                ),
+                child: SingleChildScrollView(
+                  primary: false,
+                  physics: const NeverScrollableScrollPhysics(),
+                  child: child,
+                ),
               ),
             ),
           ),
-          if (overflows.value && !expanded.value)
+          if (overflows.value)
             Positioned(
               left: 0,
               right: 0,
               bottom: -8,
-              height: math.min(96.0, limit),
+              height: expanded.value ? 56 : math.min(96.0, limit),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [color.withValues(alpha: 0), color, color],
-                    stops: const [0, .65, 1],
-                  ),
+                  gradient: expanded.value
+                      ? null
+                      : LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [color.withValues(alpha: 0), color, color],
+                          stops: const [0, .65, 1],
+                        ),
                 ),
                 child: TextButton(
-                  onPressed: () => expanded.value = true,
+                  onPressed: () => expanded.value = !expanded.value,
                   style: TextButton.styleFrom(
                     alignment: Alignment.bottomCenter,
                     padding: const EdgeInsets.only(bottom: 16),
                   ),
-                  child: const Text('See more'),
+                  child: Text(expanded.value ? 'Show less' : 'See more'),
                 ),
               ),
             ),
