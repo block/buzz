@@ -811,6 +811,7 @@ Future<void> _openSearchChannel(
         channel: channel,
         initialMessageId: messageId,
         initialThreadRootId: threadRootId,
+        targetsAwaitWindow: true,
         initialThreadRouteBehavior: threadRouteBehavior,
       ),
       reopen: messageId != null,

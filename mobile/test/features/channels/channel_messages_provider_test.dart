@@ -1664,6 +1664,39 @@ void main() {
     expect(notifier.isDetachedTarget(closed), isFalse);
   });
 
+  test('pages opening one target share its read, and a page that joined '
+      'a failed read reads it once more on its own', () async {
+    final target = _paddedId('a10');
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [olderWindow()],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+    int idReads() => relaySession.historyFilters
+        .where((filter) => filter.ids != null)
+        .length;
+
+    final first = notifier.loadEventsById([target]);
+    final second = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    expect(idReads(), 1);
+    // The first read may have used up its deadline before the second
+    // page joined it, so the second reads again on its own deadline.
+    relaySession.failTargetHistory(Exception('timed out'));
+    await expectLater(first, throwsException);
+    await _pumpEventQueue();
+    expect(idReads(), 2);
+    relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+    await second;
+    expect(notifier.isDetachedTarget(target), isTrue);
+    expect(idReads(), 2);
+  });
+
   test(
     'a page opened while access was denied releases only its hold',
     () async {
@@ -7322,6 +7355,10 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
 
   void completeTargetHistory(List<NostrEvent> events) {
     _targetHistories.removeFirst().complete(events);
+  }
+
+  void failTargetHistory(Object error) {
+    _targetHistories.removeFirst().completeError(error);
   }
 
   void completeHistory(List<NostrEvent> events) {

@@ -1254,6 +1254,7 @@ void main() {
         expect(page.channel.id, 'ops');
         expect(page.initialMessageId, messageId);
         expect(page.initialThreadRootId, threadRootId);
+        expect(page.targetsAwaitWindow, isTrue);
         // On a phone the thread replaces the channel, except for a
         // non-member, whose channel keeps Join beneath the thread.
         expect(

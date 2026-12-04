@@ -68,6 +68,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   final Set<String> _liveSummaryRootsDuringInitialWindowQuery = {};
   final Map<String, NostrEvent> _deepLinkEvents = {};
   final Map<String, int> _deepLinkHolds = {}; // Pages holding each target.
+  final Map<String, Future<void>> _deepLinkReads = {}; // One read per target.
   Iterable<String> get _retainedDeepLinkEventIds => _deepLinkHolds.keys;
   final Map<String, String> _localReplyRoots = {};
   final Map<String, ChannelWindowThreadSummary> _queryThreadSummaries = {};
@@ -141,6 +142,13 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   /// history, as after a reconnect, to become current again.
   bool get isCatchingUp => _initInFlight && hasLoadedMessages;
 
+  /// Whether a read of the newest window is running or still to come, as
+  /// while offline or before a detached chat rebuilds.
+  bool get windowRefreshDue =>
+      _initInFlight ||
+      _liveDetached ||
+      ref.read(relaySessionProvider).status != SessionStatus.connected;
+
   Map<String, ChannelWindowThreadSummary> get threadSummaries => {
     for (final entry in _baseThreadSummaries.entries)
       entry.key: _deletionSummaryUncertainty.containsKey(entry.key)
@@ -190,9 +198,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _liveDetachTimer = null;
       if (_liveDetached) {
         // Keep the cached timeline on screen while a rebuild resubscribes
-        // and catches up, as it does after a reconnect. Life-cycle callbacks
-        // can't use ref, so rebuild just after.
-        _liveDetached = false;
+        // and catches up, as after a reconnect. Callbacks can't use ref, so
+        // rebuild just after; until then the window is still due a refresh.
         Future.microtask(() {
           if (ref.mounted) ref.invalidateSelf();
         });
@@ -1121,7 +1128,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool isDetachedTarget(String eventId) => _isDetachedTarget(eventId);
 
   /// Loads specific deep-link targets that may fall outside the newest window.
-  /// Each call holds its targets until a matching [releaseDeepLinkEvents].
+  /// Each call holds its targets until a matching [releaseDeepLinkEvents],
+  /// and shares a read already in flight for any of them.
   Future<void> loadEventsById(Iterable<String> eventIds) async {
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
     for (final id in ids) {
@@ -1134,37 +1142,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       if (ids.contains(event.id)) _deepLinkEvents[event.id] = event;
     }
     ids.removeAll(_deepLinkEvents.keys);
-    if (ids.isEmpty) return;
-
-    final events = await ref
-        .read(relaySessionProvider.notifier)
-        .fetchHistory(
-          NostrFilter(
-            kinds: EventKind.channelTimelineContentKinds,
-            ids: ids.toList(),
-            limit: ids.length,
-          ),
-        );
-    // The session holds a lookup sent while disconnected and answers it after
-    // authentication, past the connect's re-init. Only a denial retires it.
-    if (!ref.mounted || _accessDenial != null) return;
-    for (final event in events) {
-      if (event.channelId == channelId &&
-          _deepLinkHolds.containsKey(event.id)) {
-        _deepLinkEvents[event.id] = event;
-      }
-    }
-
-    // Let the initial history load publish the complete timeline once it
-    // finishes, and keep a failed load's Retry: a target-only list would
-    // spend the one-shot jump against a provisional ordering.
-    if (_initInFlight || state.hasError) return;
-    final merged = _withDeepLinkEvents(
-      state.value ?? _lastKnownMessages ?? const [],
-    );
-    _lastKnownMessages = merged;
-    _reconcileRetainedSummaryPayloads(events);
-    state = AsyncData(merged);
+    if (ids.isNotEmpty) await _readDeepLinkEvents(ids);
   }
 
   /// Ends one [loadEventsById] hold; a target unpins once nothing holds it.
