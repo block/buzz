@@ -1017,6 +1017,7 @@ async fn relation_contains_rows(
     schema: &str,
     relation: &str,
 ) -> Result<bool> {
+    // scope-lint: fleet: partition audit checks whether a catch-all events partition holds any rows
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM ONLY {}.{} LIMIT 1)",
         quote_identifier(schema),

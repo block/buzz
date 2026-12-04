@@ -141,7 +141,12 @@ class _HuddleHistoryMessages extends HookConsumerWidget {
           stickyDateHeaderState: stickyDateHeaderState,
           entries: buildMainTimelineEntries(
             timeline,
-            relaySummaries: ref.read(provider.notifier).threadSummaries,
+            relaySummaries: ref.watch(
+              channelThreadSummariesProvider((
+                channelId: channelId,
+                personal: false,
+              )),
+            ),
           ),
           allMessages: timeline,
           initialMessageId: null,

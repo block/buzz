@@ -108,6 +108,7 @@ async fn select_window(
     // Order metadata before event lookups. With stale statistics a root-wide
     // sort can otherwise execute one lateral lookup for every reply first.
     // OFFSET 0 keeps this boundary without limiting candidates prematurely.
+    // scope-lint: manual: thread_metadata and events both filter community_id (bound, then join)
     let mut q = QueryBuilder::new(
         "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, e.channel_id, \
          octet_length(e.content) + octet_length(e.tags::text) AS payload_bytes \
@@ -367,6 +368,7 @@ async fn select_aux(
         return Err(invalid("invalid thread auxiliary target batch"));
     }
     budget.query()?;
+    // scope-lint: manual: events filtered by community_id = bound param first in the template
     let mut q = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, deleted_at, \
          octet_length(content) + octet_length(tags::text) AS payload_bytes \

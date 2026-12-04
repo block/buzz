@@ -1363,6 +1363,7 @@ async fn lock_channel_row(
     admission: bool,
     ttl: TtlLock,
 ) -> Result<ChannelSettingsWriter<'_>> {
+    // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
     let community_id = tx.community();
     if admission {
         crate::channel_members::acquire_channel_membership_lock(
@@ -1412,6 +1413,7 @@ async fn update_channel_on(
     mut updates: ChannelUpdate,
     sender: &[u8],
 ) -> Result<()> {
+    // scope-lint: manual: UPDATE channels WHERE community_id = $n; SET list is columns only
     w.check_covers(&updates)?;
     if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
         && w.previous_visibility() == ChannelVisibility::Private.as_str()
@@ -2001,6 +2003,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the TTL reaper finds expired channels in every community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT ch.community_id FROM channels AS ch \
          JOIN communities AS c ON ch.community_id = c.id \

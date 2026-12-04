@@ -213,6 +213,68 @@ void largeRosterTests() {
     // sends alone took about ten with a pattern per member.
     expect(clock.elapsed, lessThan(const Duration(seconds: 15)));
   });
+
+  testWidgets(
+    'unrelated channelsProvider publications do not rebuild ComposeBar',
+    (tester) async {
+      final current = _makeCurrentChannel();
+      final other = _makeSharedMemberChannel();
+
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          channels: [current, other],
+          onSend: (_, _, {mediaTags = const []}) async {},
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(ComposeBar)),
+      );
+      final channelsNotifier =
+          container.read(channelsProvider.notifier) as _FakeChannelsNotifier;
+
+      var composeBuilds = 0;
+      final previousRebuildHook = debugOnRebuildDirtyWidget;
+      addTearDown(() => debugOnRebuildDirtyWidget = previousRebuildHook);
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        if (element.widget is ComposeBar) {
+          composeBuilds++;
+        }
+        previousRebuildHook?.call(element, builtOnce);
+      };
+
+      // Live traffic updating lastMessageAt on the active channel and another
+      // channel must not rebuild ComposeBar.
+      channelsNotifier.publish([
+        current.copyWith(
+          lastMessageAt: DateTime.fromMillisecondsSinceEpoch(1000),
+        ),
+        other.copyWith(
+          lastMessageAt: DateTime.fromMillisecondsSinceEpoch(2000),
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(composeBuilds, 0);
+
+      // Opening `#` autocomplete still subscribes to channel list changes and
+      // reflects a renamed channel.
+      await tester.tap(_collapsedInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '#ren');
+      await tester.pumpAndSettle();
+
+      channelsNotifier.publish([
+        current.copyWith(
+          lastMessageAt: DateTime.fromMillisecondsSinceEpoch(3000),
+        ),
+        other.copyWith(name: 'renamed-channel'),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('renamed-channel'), findsOneWidget);
+    },
+  );
 }
 
 /// Verified names a test sets one at a time.

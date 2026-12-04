@@ -46,6 +46,7 @@ pub async fn query_due_reminders(
     batch_limit: i64,
 ) -> Result<Vec<DueReminder>> {
     let kind_i32 = KIND_EVENT_REMINDER as i32;
+    // scope-lint: fleet: the reminder loop reads due reminders in every community
     let rows = sqlx::query(
         r#"
         SELECT DISTINCT ON (e.community_id, e.pubkey, e.d_tag)

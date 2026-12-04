@@ -21,6 +21,7 @@ fn unused(alias: &str) -> String {
 fn selections() -> Vec<(&'static str, String, &'static str)> {
     let empty = unused("f");
     vec![
+        // scope-lint: manual: each selection binds community_id = $1; unused() joins on community_id
         ("workflow_runs", format!("SELECT jsonb_build_object('id',id) AS row_key, NULL::text AS warning
             FROM workflow_runs WHERE community_id=$1 AND {RUN_INPUT}"), "would_scrub"),
         ("workflow_approvals", format!("SELECT jsonb_build_object('token',encode(token,'hex')) AS row_key, NULL::text AS warning
@@ -52,6 +53,7 @@ pub(super) async fn plan(
     }
     // A claim and its unused parent must commit together: a partial prefix
     // must never leave enabled automation without its at-most-once claim.
+    // scope-lint: manual: query binds f.community_id = $1; unused() joins on community_id
     let query = format!(
         "SELECT f.id FROM workflows f WHERE f.community_id=$1
         AND f.owner_pubkey=ANY($2::bytea[]) AND {} AND ($3::uuid IS NULL OR f.id>$3)
@@ -101,6 +103,7 @@ pub(super) async fn remaining(
     targets: &[Vec<u8>],
 ) -> Result<bool> {
     for (_, select, _) in selections() {
+        // scope-lint: manual: select comes from selections(), each bound to community_id = $1
         let exists: bool =
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS({select})")))
                 .bind(community)

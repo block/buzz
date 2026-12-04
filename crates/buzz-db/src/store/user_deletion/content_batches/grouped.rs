@@ -38,6 +38,7 @@ fn active(table: &str) -> &'static str {
 }
 
 pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Plan) -> Result<()> {
+    // scope-lint: manual: {table} from fixed selection() list; WHERE t.community_id=$1
     sqlx::query(
         "CREATE TEMP TABLE content_batch_work (
         table_name text NOT NULL, row_key jsonb NOT NULL, batch bigint NOT NULL,
@@ -88,6 +89,7 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
 }
 
 pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
+    // scope-lint: manual: {table} from fixed selection() list; all have t.community_id=$1
     let community = *tx.community().as_uuid();
     let number = batch["number"]
         .as_i64()
@@ -123,6 +125,7 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
                   AND w.action='would_delete'"
             );
+            // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
             let affected = sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(community)
                 .bind(table)
@@ -146,6 +149,7 @@ async fn children(
     number: i64,
     table: &str,
 ) -> Result<()> {
+    // scope-lint: manual: outer query reads temp table; every dependent EXISTS has community_id=$1
     let dependent = match table {
         "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
@@ -254,6 +258,7 @@ pub(super) async fn verify_remaining(
     options: &ContentBatchOptions,
     start: &Value,
 ) -> Result<()> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
     let targets: Vec<Vec<u8>> = start["target_pubkeys"]
         .as_array()
         .ok_or_else(|| invalid("missing internal targets"))?

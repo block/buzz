@@ -290,6 +290,7 @@ void main() {
       relay.connect();
       await relay.subscribed.future;
       relay.emit(head);
+      await Future<void>.microtask(() {});
       expect(container.read(channel).value, contains(head));
       relay.threadQueries.add(Future.value([reply]));
       final replies = threadRepliesProvider(args);
@@ -531,6 +532,7 @@ void main() {
     relay.emit(
       _event('', kind: EventKind.deletion, deletionTarget: removed.id),
     );
+    await Future<void>.microtask(() {});
     final displayed = await container.read(preview.future);
     expect(await store.read(store.capture(_scope, _args.savedPage)), [
       retained,
