@@ -300,6 +300,36 @@ async fn restricted_creation_gates_converting_personal_channels() {
         .await
         .expect("personal channels may become permanent");
 
+    let friend_hex = friend.public_key().to_hex();
+    let dm = create(
+        &state,
+        &tenant,
+        &member,
+        &[
+            &["channel_type", "dm"],
+            &["p", &friend_hex],
+            &["ttl", "3600"],
+        ],
+    )
+    .await
+    .expect("private ephemeral DM");
+    let dm_scope = Scope::Channel(tenant.community(), dm);
+    assert_eq!(
+        state
+            .db
+            .get_channel(dm_scope.clone())
+            .await
+            .expect("DM")
+            .ttl_seconds,
+        Some(3600)
+    );
+    edit_channel(&state, &tenant, &member, dm, &[&["ttl", ""]])
+        .await
+        .expect("a private DM may become permanent");
+    let dm_row = state.db.get_channel(dm_scope).await.expect("DM");
+    assert_eq!(dm_row.visibility, "private");
+    assert_eq!(dm_row.ttl_seconds, None);
+
     let shared = create(&state, &tenant, &member, private_ephemeral)
         .await
         .expect("ephemeral backing channel");
