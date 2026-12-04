@@ -2111,6 +2111,7 @@ pub async fn soft_delete_channel_capturing_members(
     .bind(channel_id)
     .fetch_one(writer.tx.conn())
     .await?;
+    // scope-lint: roster: channel deletion captures every member, writers included, for removal notices
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
