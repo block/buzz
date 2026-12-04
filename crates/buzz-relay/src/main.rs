@@ -1055,9 +1055,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Republish discovery events (kinds 39000–39002) that a failed
     // post-commit emission left missing or with stale Official labels, for
     // channels updated in the last BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS
-    // (default 72; 0 turns it off). It
-    // runs in the background so startup does not wait on it; replicas that
-    // race on one channel are fenced by its replacement locks.
+    // (default 72; 0 turns it off). The background sweep revisits its skipped
+    // startup window once the edit grace period expires. Replicas that race
+    // on one channel are fenced by its replacement locks.
     let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
         std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
     );
