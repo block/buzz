@@ -163,8 +163,8 @@ class MessagesNavigationBar extends HookWidget {
                       : AlignmentDirectional.centerEnd,
                   duration: _reduceShortcutMotion(context)
                       ? Duration.zero
-                      : const Duration(milliseconds: 180),
-                  curve: Curves.easeOutCubic,
+                      : const Duration(milliseconds: 280),
+                  curve: Curves.easeInOut,
                   child: FractionallySizedBox(
                     widthFactor: 0.5,
                     heightFactor: 1,
