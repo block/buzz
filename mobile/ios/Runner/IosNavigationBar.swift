@@ -678,7 +678,6 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       }
       refreshBar.setRefreshing(args["titleRefreshing"] as? Bool == true)
     } else if largeTitle {
-      compactTitle.isHidden = args["externalCompactTitle"] as? Bool == true
       compactTitle.text = title
       compactTitle.font = .preferredFont(forTextStyle: .headline)
       compactTitle.adjustsFontForContentSizeCategory = true

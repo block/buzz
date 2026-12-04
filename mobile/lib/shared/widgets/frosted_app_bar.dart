@@ -376,9 +376,10 @@ class FrostedAppBar extends StatelessWidget {
       // The bar reads the scroll offset itself, so scrolling rebuilds only
       // the frame around it, not its native payload.
       final view = View.of(context);
-      final windowSize = view.physicalSize / view.devicePixelRatio;
       final portraitHeader = alignWithStatusRegion
-          ? IosNavigationMetrics.of(context).portraitHeaderFor(windowSize)
+          ? IosNavigationMetrics.of(
+              context,
+            ).portraitHeaderFor(view.physicalSize / view.devicePixelRatio)
           : null;
       final portraitTitleRow = nativeLargeTitleWithActions
           ? portraitHeader
@@ -387,17 +388,15 @@ class FrostedAppBar extends StatelessWidget {
           nativeLargeTitleWithActions &&
           nativeLargeTitle &&
           strip != null &&
-          usesConversationPanes(context, strip: strip, windowSize: windowSize);
+          usesConversationPanes(
+            context,
+            strip: strip,
+            windowSize: view.physicalSize / view.devicePixelRatio,
+          );
       final centerExpandedTitle =
           splitMessages ||
           (centerLargeTitleBelowActions && strip == null) ||
           (nativeLargeTitleWithActions && portraitHeader != null);
-      final centerCompactTitle =
-          nativeLargeTitleWithActions &&
-          nativeLargeTitle &&
-          centerTitle &&
-          strip == null &&
-          !usesConversationPanes(context, windowSize: windowSize);
       var actionsTop =
           MediaQuery.paddingOf(context).top +
           (_barContentHeight(context, titleStyle, titleContentHeight) - 44) / 2;
@@ -429,7 +428,6 @@ class FrostedAppBar extends StatelessWidget {
       }
       if (portraitHeader != null) actionsTop = portraitHeader.center.dy - 22;
       final nativeBar = IosNavigationBar(
-        externalCompactTitle: centerCompactTitle,
         externalExpandedTitle: centerExpandedTitle,
         key: ConversationPaneScope.nativeHeaderKeyOf(context),
         centerTitleInPane:
@@ -541,40 +539,6 @@ class FrostedAppBar extends StatelessWidget {
                   height: barHeight,
                   child: nativeBar,
                 ),
-                if (centerCompactTitle && extra == 0)
-                  Positioned(
-                    top: actionsTop,
-                    left: railInsets.left,
-                    right: railInsets.right,
-                    height: buzzNavigationActionSize,
-                    child: IgnorePointer(
-                      child: Padding(
-                        // Reserve the action group on both sides so a scaled
-                        // title stays centered between unequal control groups.
-                        padding: EdgeInsets.symmetric(
-                          horizontal:
-                              horizontalInset +
-                              2 * buzzNavigationActionSize +
-                              Grid.xs,
-                        ),
-                        child: Center(
-                          child: Semantics(
-                            header: true,
-                            headingLevel: 1,
-                            child: Text(
-                              nativeTitle ?? '',
-                              key: const ValueKey(
-                                'centered-compact-navigation-title',
-                              ),
-                              style: titleStyle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
                 if (centerExpandedTitle && extra > 0)
                   Positioned(
                     left: Grid.xs + (splitMessages ? railInsets.left : 0),
