@@ -186,23 +186,25 @@ void _reviewRegressionTests() {
           openBestieConversation: (_, _, _) async {},
         ),
       );
+      const types = {
+        '_FeedCard',
+        '_ChannelRecap',
+        '_CardMessage',
+        '_ReactionBubble',
+        'MessageContent',
+        'ChannelsPage',
+        '_ChannelTile',
+      };
       final mounted = find
           .byWidgetPredicate(
-            (widget) => const {
-              '_FeedCard',
-              '_ChannelRecap',
-              '_CardMessage',
-              'MessageContent',
-              'ChannelsPage',
-              '_ChannelTile',
-            }.contains(widget.runtimeType.toString()),
+            (widget) => types.contains(widget.runtimeType.toString()),
             skipOffstage: false,
           )
           .evaluate()
           .toList();
       expect(
-        mounted.map((e) => e.widget.runtimeType.toString()),
-        containsAll(['_FeedCard', 'MessageContent', 'ChannelsPage']),
+        mounted.map((e) => e.widget.runtimeType.toString()).toSet(),
+        types,
       );
       final rebuilt = <Element>{};
       final previous = debugOnRebuildDirtyWidget;
