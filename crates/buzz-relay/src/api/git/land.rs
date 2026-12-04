@@ -3,9 +3,13 @@
 //!
 //! ```text
 //!   prepare   packs + manifest into the object store (content-addressed, inert)
-//!   land      hold ─► read authority ─► decide ─► swap the row ─► receipt ─► commit
+//!   land      hold ─► read authority ─► decide ─► swap the row ─► kind:30618 ─► receipt ─► commit
+//!   notify    the committed kind:30618 to live subscribers, here and on other relays
 //!   cache     pointer CAS to the committed manifest
 //! ```
+//!
+//! The kind:30618 that announces a land's refs commits with it, so a
+//! committed change always has its notice and a failed notice lands nothing.
 //!
 //! The repository row's manifest is the committed state; the object-store
 //! pointer is a cache of it, written after commit. Each manifest names its
@@ -41,6 +45,7 @@ use super::binding::{resolve_binding_tags, RepoBinding};
 use super::gate::{Counted, Decision};
 use super::hydrate::{get_verified_limited, load_pointer, HydrateError, MAX_MANIFEST_BYTES};
 use super::manifest::{pointer_key, Manifest};
+use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use super::store::{CasOutcome, ETag, GitStore, Precond};
 use crate::state::AppState;
 use buzz_conformance::git_land::{self as trace, LandAction, LandGuard, LandStep, LandTracer};
@@ -100,6 +105,18 @@ pub(super) struct Change<'a> {
     pub brought: Option<&'a [Vec<String>]>,
     /// When the actor's NIP-FI assertion lapses, in enforce mode only.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// The kind:30618 to commit with the change. `None` only when the change
+    /// leaves the refs and HEAD as they are.
+    pub notice: Option<Notice<'a>>,
+}
+
+/// The relay-signed kind:30618 a land commits for the manifest it installs,
+/// crediting the change's actor.
+pub(super) struct Notice<'a> {
+    /// The tenant whose subscribers it is delivered to.
+    pub tenant: &'a TenantContext,
+    /// The manifest the change installs.
+    pub manifest: &'a Manifest,
 }
 
 /// How a land ended.
@@ -135,6 +152,7 @@ pub(super) async fn land(
         .map_err(unavailable)?;
     let mut counted = BTreeMap::new();
     let (mut heads, mut principal) = (None, None);
+    let mut stored = None;
     let (verdict, role, version) = match judge(state, &mut tx, &change).await? {
         Judged::Refused(reason) => {
             let denials = refuse_all(&change, reason);
@@ -199,7 +217,12 @@ pub(super) async fn land(
                 .map_err(unavailable)?;
                 trace.land(swapped.as_ref().ok());
                 match swapped {
-                    Ok(swapped) => (Verdict::Landed, authority.role, Some(swapped.version)),
+                    Ok(swapped) => {
+                        if let Some(notice) = &change.notice {
+                            stored = commit_notice(state, &mut tx, &change, notice).await?;
+                        }
+                        (Verdict::Landed, authority.role, Some(swapped.version))
+                    }
                     Err(git_land::Miss::Superseded) => {
                         (Verdict::Superseded, authority.role, Some(version))
                     }
@@ -265,7 +288,53 @@ pub(super) async fn land(
         })?;
     tx.commit().await.map_err(unavailable)?;
     trace.receipts();
+    if let (Some(notice), Some(stored)) = (&change.notice, stored) {
+        crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
+    }
     Ok(verdict)
+}
+
+/// Sign and insert `notice` in the land's transaction, after the swap, so the
+/// repository row's lock orders it after every earlier notice for the repo.
+/// The stored event, if it is new.
+async fn commit_notice(
+    state: &AppState,
+    tx: &mut buzz_db::CommunityTx,
+    change: &Change<'_>,
+    notice: &Notice<'_>,
+) -> Result<Option<buzz_core::StoredEvent>, Response> {
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let at = notice
+        .manifest
+        .published_at
+        .unwrap_or_else(|| nostr::Timestamp::now().as_secs());
+    let at = git_land::next_ref_state_at(tx, &relay, &change.repo.name, at)
+        .await
+        .map_err(unavailable)?;
+    let event = build_ref_state_event(
+        &RefStateInputs {
+            repo_id: &change.repo.name,
+            head: &notice.manifest.head,
+            refs: &notice.manifest.refs,
+            actor_pubkey_hex: &hex::encode(change.actor),
+            published_at: Some(at),
+        },
+        &state.relay_keypair,
+    )
+    .map_err(|e| {
+        error!(repo = %change.repo, error = %e, "git land: kind:30618 build failed; nothing landed");
+        internal()
+    })?;
+    #[cfg(test)]
+    if super::manifest_event::notice_hooks::failing(tx.community()) {
+        return Err(unavailable(buzz_db::DbError::InvalidData(
+            "injected kind:30618 insert failure".into(),
+        )));
+    }
+    let (stored, inserted) = buzz_db::event::insert_event_in_serving_transaction(tx, &event, None)
+        .await
+        .map_err(unavailable)?;
+    Ok(inserted.then_some(stored))
 }
 
 enum Judged {

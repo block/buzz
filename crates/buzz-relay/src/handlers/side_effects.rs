@@ -395,7 +395,7 @@ pub async fn handle_side_effects(
     kind: u32,
     event: &Event,
     state: &Arc<AppState>,
-    repo_reservation: Option<bool>,
+    repo_reservation: Option<RepoReservation>,
 ) -> anyhow::Result<()> {
     match kind {
         0 => handle_kind0_profile(tenant, event, state).await,
@@ -420,9 +420,9 @@ pub async fn handle_side_effects(
         9021 => handle_join_request(tenant, event, state).await,
         9022 => handle_leave_request(tenant, event, state).await,
         KIND_GIT_REPO_ANNOUNCEMENT => {
-            let reserved = repo_reservation
+            let reservation = repo_reservation
                 .ok_or_else(|| anyhow::anyhow!("missing committed repo announcement"))?;
-            seed_repo_announcement(tenant, event, state, reserved, &Default::default()).await
+            seed_repo_announcement(tenant, event, state, reservation, &Default::default()).await
         }
         KIND_AGENT_PROFILE => handle_agent_profile(tenant, event, state).await,
         // kind:7 (reaction) handled inline in ingest_event() before storage.
@@ -4011,13 +4011,60 @@ pub(crate) struct GitRepoAnnouncementGate {
     pub(crate) resume: tokio::sync::Notify,
 }
 
+/// What a committed kind:30617 reserved: whether it took the name, and the
+/// empty kind:30618 that committed with the reservation.
+pub struct RepoReservation {
+    reserved: bool,
+    ref_state: Option<buzz_core::StoredEvent>,
+}
+
+impl From<&buzz_db::git_repo::Announced> for RepoReservation {
+    fn from(announced: &buzz_db::git_repo::Announced) -> Self {
+        Self {
+            reserved: announced.reserved,
+            ref_state: announced.ref_state.clone(),
+        }
+    }
+}
+
+/// The kind:30618 a reservation of `repo_id` commits: the empty ref state,
+/// relay-signed, crediting the announcer, at the `created_at` it is given.
+pub(crate) fn initial_ref_state<'a>(
+    state: &'a AppState,
+    tenant: &'a TenantContext,
+    owner: &'a nostr::PublicKey,
+    repo_id: &'a str,
+) -> impl Fn(u64) -> Result<Event, String> + 'a {
+    move |at| {
+        use crate::api::git::manifest_event::{build_ref_state_event, RefStateInputs};
+        #[cfg(not(test))]
+        let _ = tenant;
+        #[cfg(test)]
+        if crate::api::git::manifest_event::notice_hooks::failing(tenant.community()) {
+            return Err("injected kind:30618 insert failure".into());
+        }
+        build_ref_state_event(
+            &RefStateInputs {
+                repo_id,
+                head: DEFAULT_HEAD,
+                refs: &Default::default(),
+                actor_pubkey_hex: &owner.to_hex(),
+                published_at: Some(at),
+            },
+            &state.relay_keypair,
+        )
+        .map_err(|e| format!("build kind:30618: {e}"))
+    }
+}
+
 pub(crate) async fn seed_repo_announcement(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
-    reserved_by_this_attempt: bool,
+    reservation: RepoReservation,
     hooks: &GitRepoAnnouncementHooks,
 ) -> anyhow::Result<()> {
+    let reserved_by_this_attempt = reservation.reserved;
     #[cfg(not(test))]
     let _ = hooks;
     let repo_id = buzz_db::event::extract_d_tag(event).unwrap_or_default();
@@ -4109,32 +4156,13 @@ pub(crate) async fn seed_repo_announcement(
         "kind:30617 repo announced (name reserved, manifest pointer ensured)"
     );
 
-    // Derived after the pointer commits: kind:30618 ref-state event over the
-    // seeded empty manifest. Pointer is the commit; this event is the
-    // notification that the repo exists (with empty refs) so subscribers see
-    // a first signal without waiting for the first push.
-    //
-    // Emit ONLY on a fresh `Reserved` claim. On a same-owner `AlreadyOwned`
-    // re-announce the pointer already exists (and, after the first push, holds
-    // real refs). Re-emitting the empty-refs 30618 here would publish a *newer*
-    // replaceable event that, under NIP-16 latest-wins ordering, shadows the
-    // real pushed refs — making a live repo look empty to subscribers. The
-    // initial empty signal is a one-time seeding notification, not something a
-    // re-announce should replay.
-    if reserved_by_this_attempt {
-        if let Err(e) =
-            emit_initial_ref_state(tenant, state, serving_write.lease(), &owner_hex, &repo_id).await
-        {
-            // Non-fatal: the manifest is the source of truth; this is just the
-            // derived notification. A failure here means subscribers miss the
-            // "repo now exists" event, but clone/push still works.
-            warn!(
-                repo_id = %repo_id,
-                owner = %owner_hex,
-                error = %e,
-                "failed to emit initial kind:30618 ref state (non-fatal)"
-            );
-        }
+    // The reservation committed the empty kind:30618 with the name, so a
+    // first push that lands before this point always sorts after it. Announce
+    // it live once the pointer exists to clone.
+    #[cfg(test)]
+    crate::api::git::manifest_event::notice_hooks::after_seed(community).await;
+    if let Some(ref_state) = &reservation.ref_state {
+        crate::handlers::event::deliver_relay_event(state, tenant, ref_state).await;
     }
 
     serving_write.finish().await.map_err(|e| {
@@ -4272,49 +4300,6 @@ async fn ensure_manifest_pointer(
         // concurrent seeder/pusher is handled by `seed_manifest_pointer`.
         None => seed_manifest_pointer(state, tenant, owner_hex, repo_id).await,
     }
-}
-
-/// Emit the initial kind:30618 ref-state event for a freshly-announced repo.
-///
-/// The seeded empty manifest is the source of truth; this event is the
-/// derived notification. Fires once per announce, signed by the relay,
-/// carrying the announcer's pubkey in the `p` tag (buzz extension).
-async fn emit_initial_ref_state(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    lease: &buzz_db::deletion::ServingWriteLease,
-    owner_hex: &str,
-    repo_id: &str,
-) -> anyhow::Result<()> {
-    use crate::api::git::manifest_event::{build_ref_state_event, RefStateInputs};
-    use std::collections::BTreeMap;
-
-    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
-    let inputs = RefStateInputs {
-        repo_id,
-        head: DEFAULT_HEAD,
-        refs: &empty_refs,
-        actor_pubkey_hex: owner_hex,
-        published_at: None,
-    };
-    let event = build_ref_state_event(&inputs, &state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("build_ref_state_event: {e}"))?;
-    let (stored, was_inserted) = state
-        .db
-        .insert_event_with_serving_write_guard(lease, &event, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("insert kind:30618: {e}"))?;
-    if was_inserted {
-        // Routed through the guarded send path for uniformity; the access gate
-        // no-ops for this globally-scoped (channel_id = None) ref-state event.
-        crate::handlers::event::fan_out_event_to_local_subscribers(
-            state,
-            tenant.community(),
-            &stored,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 /// Per-item counts from one snapshot reconciliation sweep.

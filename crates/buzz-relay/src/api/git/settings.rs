@@ -27,7 +27,6 @@ use serde_json::{json, Value};
 
 use super::{
     manifest::{is_safe_refname, next_published_at, Manifest},
-    manifest_event::{build_ref_state_event, RefStateInputs},
     store::{ETag, GitStore},
     transport::{authorize_git_read, deny_banned_git_principal, validate_repo_id},
 };
@@ -194,6 +193,7 @@ impl DefaultBranchSnapshot {
         // A stale request is refused in the land, after the role, so the
         // refusal is receipted and a non-admin learns only that it may not.
         let stale = self.digest != request.expected_manifest;
+        let changed = digest != self.digest;
         let verdict = super::land::land(
             state,
             serving_write.lease(),
@@ -206,6 +206,11 @@ impl DefaultBranchSnapshot {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until,
+                // A no-op leaves HEAD as it is, so it has nothing to announce.
+                notice: changed.then_some(super::land::Notice {
+                    tenant: &self.tenant,
+                    manifest: &manifest,
+                }),
             },
             async |tx, authority| {
                 // The floor's grant cap can decide whether a grant counts.
@@ -247,7 +252,6 @@ impl DefaultBranchSnapshot {
                 return Err(error(StatusCode::FORBIDDEN, reason));
             }
         }
-        let changed = digest != self.digest;
         if changed {
             super::land::write_cache(
                 &state.git_store,
@@ -449,43 +453,9 @@ async fn set_default_branch(
             request,
         )
         .await?;
-    let publication = async {
-        if changed {
-            let actor = auth.caller.to_hex();
-            let event = build_ref_state_event(
-                &RefStateInputs {
-                    repo_id: repo_name,
-                    head: &snapshot.manifest.head,
-                    refs: &snapshot.manifest.refs,
-                    actor_pubkey_hex: &actor,
-                    published_at: snapshot.manifest.published_at,
-                },
-                &state.relay_keypair,
-            )
-            .map_err(backend)?;
-            let (stored, inserted) = state
-                .db
-                .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
-                .await
-                .map_err(backend)?;
-            if inserted {
-                crate::handlers::event::fan_out_event_to_local_subscribers(
-                    &state,
-                    auth.tenant.community(),
-                    &stored,
-                )
-                .await;
-            }
-        }
-        Ok::<(), Response>(())
-    }
-    .await;
+    // The land committed the change with its kind:30618.
     if let Err(error) = serving_write.finish().await {
-        tracing::warn!(%error, "failed to release community serving lease after default-branch publication");
-    }
-    // Publication failure is not mistaken for a rolled-back manifest.
-    if publication.is_err() {
-        return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "default branch committed but notification failed; read the current default branch before retrying"));
+        tracing::warn!(%error, "failed to release community serving lease after default-branch change");
     }
     let mut response = snapshot.response();
     response["changed"] = json!(changed);

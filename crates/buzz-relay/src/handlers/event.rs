@@ -408,6 +408,39 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     }
 }
 
+/// Deliver a committed relay-signed event once: to other relays through Redis,
+/// then to this relay's subscribers. Both sides pass every recipient through
+/// the access gate. Clients that miss it read the stored event on their next
+/// fetch. Whether Redis accepted it.
+pub(crate) async fn deliver_relay_event(
+    state: &AppState,
+    tenant: &TenantContext,
+    stored: &StoredEvent,
+) -> bool {
+    let community = tenant.community();
+    let topic = match stored.channel_id {
+        Some(channel) => EventTopic::Channel(channel),
+        None => EventTopic::Global,
+    };
+    state.mark_local_event(community, &stored.event.id);
+    let published = match state
+        .pubsub
+        .publish_event(tenant, topic, &stored.event)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            state
+                .local_event_ids
+                .invalidate(&(community, stored.event.id.to_bytes()));
+            warn!(event_id = %stored.event.id.to_hex(), "Redis publish failed: {e}");
+            false
+        }
+    };
+    fan_out_event_to_local_subscribers(state, community, stored).await;
+    published
+}
+
 /// Fan out one event received from Redis pub/sub to this relay's local subscribers.
 #[tracing::instrument(skip_all)]
 pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pubsub::ChannelEvent) {

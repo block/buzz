@@ -41,13 +41,20 @@ async fn announce(
         tags.push(&binding_tag);
     }
     let announcement = signed(owner, 30617, "", &tags, at);
-    let (stored, inserted, _) = state
+    let announced = state
         .db
-        .store_git_repo_announcement(tenant.community(), &announcement, name, binding, 100)
+        .store_git_repo_announcement(
+            tenant.community(),
+            &announcement,
+            name,
+            binding,
+            100,
+            super::side_effects::initial_ref_state(state, tenant, &owner.public_key(), name),
+        )
         .await
         .expect("store announcement");
-    assert!(inserted);
-    stored
+    assert!(announced.inserted);
+    announced.event
 }
 
 async fn count(state: &Arc<AppState>, tenant: &TenantContext, reader: &Keys, filter: Value) -> u64 {

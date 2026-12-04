@@ -225,9 +225,26 @@ pub async fn release_repo_name(
     Ok(result.rows_affected())
 }
 
+/// A stored kind:30617.
+#[derive(Debug)]
+pub struct Announced {
+    /// The announcement as stored.
+    pub event: StoredEvent,
+    /// Whether it was new.
+    pub inserted: bool,
+    /// Whether it reserved the name.
+    pub reserved: bool,
+    /// The kind:30618 committed with a reservation: the new repository's
+    /// empty ref state.
+    pub ref_state: Option<StoredEvent>,
+}
+
 impl Db {
     /// Store a kind:30617 with its validated `repo_id` and resolved binding.
-    /// Returns the event, whether it was inserted, and whether it reserved the name.
+    ///
+    /// A reservation commits with the repository's first kind:30618, which
+    /// `ref_state` signs for a `created_at`: now, or later than any notice an
+    /// earlier holder of the name left. Either both commit or neither does.
     #[datastore_span(name = "store_git_repo_announcement", system = "postgresql")]
     pub async fn store_git_repo_announcement(
         &self,
@@ -236,7 +253,8 @@ impl Db {
         repo_id: &str,
         announced: Option<uuid::Uuid>,
         limit: i64,
-    ) -> Result<(StoredEvent, bool, bool)> {
+        ref_state: impl Fn(u64) -> std::result::Result<nostr::Event, String>,
+    ) -> Result<Announced> {
         let mut tx = self
             .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await?;
@@ -283,12 +301,40 @@ impl Db {
             )
             .await?;
         let inserted = result.status == ParameterizedReplaceStatus::Inserted;
-        if inserted {
-            tx.commit().await?;
-        } else {
+        if !inserted {
             tx.rollback().await?;
+            return Ok(Announced {
+                event: result.event,
+                inserted,
+                reserved: false,
+                ref_state: None,
+            });
         }
-        Ok((result.event, inserted, inserted && reserved))
+        let mut stored_state = None;
+        if reserved {
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            let mut notice = ref_state(now).map_err(DbError::InvalidData)?;
+            let at = crate::git_land::next_ref_state_at(
+                &mut tx,
+                &notice.pubkey.to_bytes(),
+                repo_id,
+                now,
+            )
+            .await?;
+            if at != now {
+                notice = ref_state(at).map_err(DbError::InvalidData)?;
+            }
+            let (stored, new) =
+                crate::event::insert_event_in_serving_transaction(&mut tx, &notice, None).await?;
+            stored_state = new.then_some(stored);
+        }
+        tx.commit().await?;
+        Ok(Announced {
+            event: result.event,
+            inserted,
+            reserved,
+            ref_state: stored_state,
+        })
     }
 
     /// Return the current owner of git repo name `repo_id` in `community`, or

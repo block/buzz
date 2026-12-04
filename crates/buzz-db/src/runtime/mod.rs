@@ -2077,31 +2077,7 @@ impl Db {
         }
 
         let mut tx = self.begin_serving_write_transaction(lease).await?;
-        event::acquire_canvas_event_write_lock_if_needed(&mut tx, event, channel_id).await?;
-        let result =
-            event::insert_event_with_thread_metadata_tx(&mut tx, event, channel_id, None).await?;
-        if result.1 {
-            // Index mentions in the event's own transaction so a concurrent
-            // deletion cannot strand an orphan row. A savepoint keeps the
-            // existing best-effort contract: an indexing failure never rejects
-            // an otherwise valid event.
-            sqlx::query("SAVEPOINT serving_write_mentions")
-                .execute(tx.conn())
-                .await?;
-            match insert_mentions_in_transaction(&mut tx, event, channel_id).await {
-                Ok(()) => {
-                    sqlx::query("RELEASE SAVEPOINT serving_write_mentions")
-                        .execute(tx.conn())
-                        .await?;
-                }
-                Err(e) => {
-                    sqlx::query("ROLLBACK TO SAVEPOINT serving_write_mentions")
-                        .execute(tx.conn())
-                        .await?;
-                    tracing::warn!(event_id = %event.id, error_kind = %e.kind(), "Failed to insert mentions");
-                }
-            }
-        }
+        let result = event::insert_event_in_serving_transaction(&mut tx, event, channel_id).await?;
         tx.commit().await?;
         Ok(result)
     }

@@ -3879,7 +3879,7 @@ async fn ingest_event_inner(
             RepoBinding::Bound(channel) => Some(channel),
             RepoBinding::NotBound | RepoBinding::Broken => None,
         };
-        let (stored, inserted, reserved) = state
+        let stored_announcement = state
             .db
             .store_git_repo_announcement(
                 tenant.community(),
@@ -3887,6 +3887,7 @@ async fn ingest_event_inner(
                 &repo_id,
                 announced,
                 i64::from(state.config.git_max_repos_per_pubkey),
+                super::side_effects::initial_ref_state(state, tenant, &event.pubkey, &repo_id),
             )
             .await
             .map_err(|e| match e {
@@ -3895,8 +3896,10 @@ async fn ingest_event_inner(
                 }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })?;
-        repo_reservation = Some(reserved);
-        (stored, inserted)
+        repo_reservation = Some(super::side_effects::RepoReservation::from(
+            &stored_announcement,
+        ));
+        (stored_announcement.event, stored_announcement.inserted)
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
         let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();

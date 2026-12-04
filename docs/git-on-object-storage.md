@@ -696,18 +696,20 @@ transfer:
   that an unchanged workspace leaves the pointer unwritten and stores no
   kind:30618 event, and `e2e_git::git_partial_push_publishes_accepted_refs`
   drives a partially refused push through a live relay.
-- **kind:30618 derived after CAS.** `cas_publish` is reached only for a push
-  that changed refs, so every successful publication is followed by one
+- **kind:30618 commits with the land.** `cas_publish` is reached only for a
+  push that changed refs, so every successful publication is followed by one
   kind:30618 event and a push that changed nothing emits none. The event is
   built by `manifest_event::build_ref_state_event` from `CasSuccess.manifest` —
   the values that were written by the CAS. The event
   is relay-signed (the relay is authoritative for ref state of repos it hosts);
   the pusher's pubkey rides in a `p` tag (buzz extension; NIP-34 does not
-  define one). 30618 emission happens after `cas_publish` returns `Ok` and
-  before the success `Response` is constructed — so 30618 is a strict
-  consequence of a committed CAS, never the commit itself. A failed 30618
-  insert is non-fatal: the push remains durable in the object store, and the
-  next read/push surfaces the committed state from the manifest.
+  define one). `land::land` inserts it in the transaction that swaps the
+  repository row's manifest, after the swap and before the receipt, and fans
+  it out only after COMMIT. A failed insert rolls the land back and answers
+  503, so a push that committed always has its event and a client is never
+  told to retry one. The event's `created_at` is the manifest's
+  `published_at`, raised to one second past the newest kind:30618 for the
+  repository, read under the row lock.
 - **kind:30618 order follows the manifest chain.** kind:30618 events are
   stored side by side, and readers take the one with the greatest
   `created_at` (lowest id on a tie). Stamping each event with the emitting
@@ -726,8 +728,9 @@ transfer:
   the operation can fail because the heartbeat missed a renewal, not only
   because deletion has fenced the community. The CAS cannot be undone at that
   point, so `finalize_push` (and the default-branch setter) keeps its outcome
-  instead of answering 503, and lets the lease-guarded 30618 insert decide
-  whether publication may continue. Lease loss *during* the operation still
+  instead of answering 503, and lets the land, a serving-write transaction
+  that commits the 30618, decide whether publication may
+  continue. Lease loss *during* the operation still
   drops it and answers 503; whether the pointer PUT landed is then unknown.
 - **No advisory lock.** Writer serialization is the CAS. The per-repo mutex the
   legacy persistent-disk path used would only have spanned a single process and
@@ -985,8 +988,9 @@ what clients observe:
 | `publicationChangesRefs` | every published manifest differs in its refs from the one it replaced |
 
 The module `fixed` is the implementation: the publish decision of §Push step
-3, a landed conditional write kept when the lease lapses after it, and events
-stamped with the manifest's `published_at`. The other modules each restore one
+3, a landed conditional write kept when the lease lapses after it, events
+stamped with the manifest's `published_at`, and each event committed with the
+land that installs its manifest, so a failed insert lands nothing. The other modules each restore one
 earlier behavior, so that a counterexample is attributed to one defect.
 
 | Module | Restores | Result |
@@ -996,7 +1000,8 @@ earlier behavior, so that a counterexample is attributed to one defect.
 | `reportRuleOnly` | the status-report publish rule | violates `publicationChangesRefs`; `noFalseSuccess` and `noFalseFailure` hold |
 | `leaseBugOnly` | a landed write reported as a failure when the lease lapses | violates `noFalseFailure` |
 | `timestampBugOnly` | events stamped with the emitting instance's clock | violates `refStateMatchesPointer` |
-| `current` | all three original behaviors | violates `safety` |
+| `eventLossOnly` | the event inserted after the land, where a failed insert loses it | violates `refStateMatchesPointer` and `noFalseFailure` |
+| `current` | all four original behaviors | violates `safety` |
 
 The results were obtained with Quint 0.33.0 in two ways. Random simulation
 explores runs of at most 14 steps:
@@ -1022,10 +1027,12 @@ quint verify docs/spec/GitPushPath.qnt --main fixed --invariant safety \
   --max-steps 8
 ```
 
-With Apalache 0.62.1 this reports no violation for `fixed` (81 seconds), and
-the same command for `reportRuleOnly` with `publicationChangesRefs` returns a
-counterexample. A push that publishes takes four steps (advertisement,
-receive-pack, conditional write, event), so the bound of eight covers every
+With Apalache 0.62.1 this reports no violation for `fixed` (129 seconds), and
+the same command returns a counterexample for `reportRuleOnly` with
+`publicationChangesRefs` and for `eventLossOnly` with
+`refStateMatchesPointer`. A push that publishes takes three steps
+(advertisement, receive-pack, and the conditional write with its event), so
+the bound of eight covers every
 interleaving of the two pushes in which the clock does not advance. Runs in
 which it advances between steps of both pushes are longer, and are covered by
 simulation only.

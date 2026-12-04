@@ -496,6 +496,38 @@ pub async fn swap(
     }))
 }
 
+/// The `created_at` for this relay's next kind:30618 on `repo_id`: `at`, or
+/// one second after the coordinate's latest live event when that sorts later.
+///
+/// Readers take the latest event at a coordinate, so a notice stamped at or
+/// below an older one would be shadowed by it: by an event a relay with a
+/// faster clock wrote before an upgrade, or by the empty notice of an earlier
+/// reservation of the name. Read under the repository row's lock, so the
+/// lands that write this coordinate take their stamps one at a time.
+pub async fn next_ref_state_at(
+    tx: &mut CommunityTx,
+    relay: &[u8],
+    repo_id: &str,
+    at: u64,
+) -> Result<u64> {
+    let latest: Option<i64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM created_at)::bigint FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+           AND deleted_at IS NULL \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(buzz_core::kind::KIND_GIT_REPO_STATE as i32)
+    .bind(relay)
+    .bind(repo_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(match latest.and_then(|latest| u64::try_from(latest).ok()) {
+        Some(latest) => at.max(latest.saturating_add(1)),
+        None => at,
+    })
+}
+
 /// One repository's push receipts, through `idx_audit_git_landed`.
 const INTRODUCERS_SQL: &str = "SELECT DISTINCT coalesce(encode(u.agent_owner_pubkey,'hex'), a.detail->>'for', encode(a.actor_pubkey,'hex')) \
      FROM audit_log a LEFT JOIN users u ON u.community_id=a.community_id AND u.pubkey=a.actor_pubkey \

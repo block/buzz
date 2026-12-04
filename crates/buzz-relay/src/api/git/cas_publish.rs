@@ -27,9 +27,9 @@
 //! 4. `put_pointer(IfMatch(e) | IfNoneMatchStar)` — the CAS (§Push step 7),
 //!    with `e` taken from the `ParentState`.
 //!    - `Won` → return `CasSuccess { manifest, manifest_key }`. The caller
-//!      then derives kind:30618 against `m_after`
-//!      (`manifest_event::build_ref_state_event`) and constructs the
-//!      success response — the *fence* in §Push step 8.
+//!      then lands `m_after` with its kind:30618 in one transaction
+//!      (`land::land`) and only then constructs the success response — the
+//!      *fence* in §Push step 8.
 //!    - `LostRace` → re-read the pointer to fetch the winner's manifest,
 //!      then return `CasError::Conflict { winner_manifest,
 //!      winner_manifest_key }` (→ HTTP 409). The winner payload is for
@@ -54,11 +54,8 @@
 //! - **No retry on `LostRace`.** See above: re-using receive-pack's output
 //!   against a moved parent is unsafe, and re-hydrating from inside the
 //!   handler is expensive.
-//! - **No kind:30618 emission.** That is the *derived* publication after a
-//!   successful CAS. Caller passes `m_after` into
-//!   `manifest_event::build_ref_state_event` *after* this returns `Ok`.
-//!   Spec §Implementation Correspondence: "kind:30618 is derived after
-//!   CAS, never the commit."
+//! - **No kind:30618 emission.** The land that installs `m_after` inserts
+//!   it, in the same transaction, after this returns `Ok`.
 //! - **No advisory lock.** Spec §Push, "No advisory lock in v1": writer
 //!   serialization is the CAS. Adding a per-repo mutex would hide the
 //!   exact contention the refinement check (`Inv_NoFork`) covers.
@@ -188,7 +185,7 @@ struct PreparedCompaction {
 }
 
 /// Outcome of a successful CAS. Carries the composed manifest so the
-/// caller can derive kind:30618 against `m_after.refs` / `m_after.head` —
+/// land's kind:30618 names `m_after.refs` / `m_after.head` —
 /// these are the values that physically landed, by `Inv_RefEffectApplied`.
 #[derive(Debug)]
 pub struct CasSuccess {

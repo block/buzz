@@ -1433,6 +1433,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                notice: None,
             },
             async |_tx, authority| {
                 assert_eq!(
@@ -1496,6 +1497,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                notice: None,
             },
             async |_tx, authority| {
                 decided.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1876,6 +1878,10 @@ mod external_infra {
                     updates: &updates,
                     brought: brought.as_deref(),
                     issuer_until,
+                    notice: Some(super::super::super::land::Notice {
+                        tenant: &self.tenant,
+                        manifest: prepared.manifest(),
+                    }),
                 },
                 async |tx, authority| {
                     super::super::super::gate::push(
@@ -3824,6 +3830,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    notice: None,
                 },
                 async |_tx, authority| {
                     let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
@@ -3918,6 +3925,7 @@ mod external_infra {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                notice: None,
             },
             async |_tx, authority| {
                 assert_eq!(authority.role, Some(MemberRole::Member));
@@ -4195,6 +4203,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    notice: None,
                 },
                 async |_tx, authority| {
                     assert_eq!(authority.valid_until, None, "no deadline to fence");
@@ -5206,6 +5215,78 @@ mod external_infra {
                 ))
             })
         }
+    }
+
+    /// A default-branch change commits with its kind:30618 or not at all,
+    /// and a change that leaves HEAD as it is announces nothing.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn default_branch_notice_commits_with_the_change() {
+        use super::super::super::manifest_event::notice_hooks;
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let receipts = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 \
+                 AND action = 'git_landed' AND object_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(format!(
+                "30617:{}:{}",
+                f.owner.public_key().to_hex(),
+                f.repo
+            ))
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
+        let before = f.snapshot().await;
+        let previous = notice_hooks::ref_states(&f.state, community, &f.repo).await;
+
+        notice_hooks::fail(community, true);
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        notice_hooks::fail(community, false);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            !body.to_string().contains("retry"),
+            "nothing committed: {body}"
+        );
+        let after = f.snapshot().await;
+        assert_eq!(
+            after.digest, before.digest,
+            "the default branch is as it was"
+        );
+        assert_eq!(after.manifest.head, "refs/heads/legacy");
+        assert_eq!(receipts().await, 0, "the receipt rolled back with it");
+        assert_eq!(
+            notice_hooks::ref_states(&f.state, community, &f.repo).await,
+            previous,
+            "the effective notice is the previous one"
+        );
+
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], true);
+        let notices = notice_hooks::ref_states(&f.state, community, &f.repo).await;
+        assert_eq!(
+            notices.len(),
+            previous.len() + 1,
+            "one notice for the change"
+        );
+        assert_eq!(
+            notice_hooks::tag(&notices[0], "HEAD").as_deref(),
+            Some("ref: refs/heads/main"),
+            "the effective notice shows the new HEAD"
+        );
+
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], false);
+        assert_eq!(
+            notice_hooks::ref_states(&f.state, community, &f.repo).await,
+            notices,
+            "a change that leaves HEAD as it is announces nothing"
+        );
     }
 
     #[tokio::test]

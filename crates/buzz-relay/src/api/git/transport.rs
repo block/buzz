@@ -42,7 +42,6 @@ use super::hydrate::{
     hydrate_loaded_for_write, hydrate_manifest_for_read, HydrateError, HydratedRepo,
     HydrationOptions,
 };
-use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use crate::state::AppState;
 use buzz_core::TenantContext;
 
@@ -1489,8 +1488,8 @@ pub async fn upload_pack(
 /// 5. `finalize_push(PushContext { pack, parent_state, repo, ... })` is
 ///    the only path that builds a push `Response`. It compares the
 ///    workspace refs with the hydrated ones (§Push step 3); if they
-///    changed it calls `cas_publish` (§Push steps 4–7) and emits
-///    kind:30618 on `Won`, and *only then* builds the 2xx.
+///    changed it calls `cas_publish` (§Push steps 4–7), lands the manifest
+///    with its kind:30618 on `Won`, and *only then* builds the 2xx.
 pub async fn receive_pack(
     State(state): State<Arc<AppState>>,
     auth: GitAuth,
@@ -2158,8 +2157,6 @@ pub(crate) struct PushContext {
 struct FinalizePushHooks {
     #[cfg(test)]
     post_cas_gate: Option<Arc<PostCasGate>>,
-    #[cfg(test)]
-    fail_ref_state_insert: bool,
     /// Fire the lease-loss signal as the pointer CAS completes, as a failed
     /// heartbeat renewal would, while the durable lease stays valid.
     #[cfg(test)]
@@ -2174,7 +2171,7 @@ struct PostCasGate {
 }
 
 /// Finalize a push request: CAS-commit the new state into the object
-/// store, derive kind:30618 from the committed manifest, and only then
+/// store, land the committed manifest with its kind:30618, and only then
 /// build the success response.
 ///
 /// **The fence (Theorem 1):** the success response is constructed only
@@ -2404,6 +2401,10 @@ async fn finalize_push_inner(
             updates: &updates,
             brought: brought.as_deref(),
             issuer_until: ctx.issuer_until,
+            notice: Some(super::land::Notice {
+                tenant: &ctx.tenant,
+                manifest: prepared.manifest(),
+            }),
         },
         async |tx, authority| {
             super::gate::push(
@@ -2470,107 +2471,25 @@ async fn finalize_push_inner(
     )
     .await;
     let success = prepared.into_success();
+    info!(
+        owner = %ctx.owner,
+        repo = %ctx.repo_id,
+        manifest = %success.manifest_key,
+        "push landed with its kind:30618"
+    );
 
-    // The land committed. A lapsed lease no longer decides the response: the
-    // kind:30618 insert below is admitted against the durable lease, so it
-    // fails if deletion has fenced the community, and succeeds if only the
-    // local heartbeat signal fired.
+    // The land committed with its kind:30618. A lapsed lease no longer
+    // decides the response, and nothing after this point can fail the push.
     #[cfg(test)]
     if let Some(gate) = &hooks.post_cas_gate {
         gate.reached.notify_one();
         gate.resume.notified().await;
     }
-
-    // Derived after CAS: kind:30618 ref-state event over the *committed*
-    // manifest's refs/head. The event is derived from the commit and is never
-    // the commit itself. Every publication reaches this point with changed
-    // refs (`PushDisposition::Publish`), so there is always an event to emit.
-    let publication_result: Result<(), String> = {
-        let inputs = RefStateInputs {
-            repo_id: &ctx.repo_id,
-            head: &success.manifest.head,
-            refs: &success.manifest.refs,
-            actor_pubkey_hex: &hex::encode(ctx.pusher.to_bytes()),
-            published_at: success.manifest.published_at,
-        };
-        match build_ref_state_event(&inputs, &state.relay_keypair) {
-            Ok(event) => {
-                // Relay-signed kind:30618 belongs to the same server-resolved
-                // tenant as the git request that committed the pointer.
-                #[cfg(test)]
-                let insert_result = if hooks.fail_ref_state_insert {
-                    Err(buzz_db::DbError::InvalidData(
-                        "injected kind:30618 insert failure".to_string(),
-                    ))
-                } else {
-                    state
-                        .db
-                        .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
-                        .await
-                };
-                #[cfg(not(test))]
-                let insert_result = state
-                    .db
-                    .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
-                    .await;
-                match insert_result {
-                    Ok((stored, true)) => {
-                        // Routed through the guarded send path for uniformity;
-                        // the access gate no-ops for this globally-scoped
-                        // (channel_id = None) ref-state event.
-                        crate::handlers::event::fan_out_event_to_local_subscribers(
-                            state,
-                            ctx.tenant.community(),
-                            &stored,
-                        )
-                        .await;
-                        info!(
-                            owner = %ctx.owner,
-                            repo = %ctx.repo_id,
-                            manifest = %success.manifest_key,
-                            "kind:30618 published (derived after CAS)"
-                        );
-                        Ok(())
-                    }
-                    Ok((_, false)) => {
-                        info!(
-                            owner = %ctx.owner,
-                            repo = %ctx.repo_id,
-                            "kind:30618 deduplicated by relay db"
-                        );
-                        Ok(())
-                    }
-                    Err(error) => Err(format!("kind:30618 insert failed: {error}")),
-                }
-            }
-            Err(error) => Err(format!("kind:30618 build failed: {error}")),
-        }
-    };
-
-    // The admitted serving write spans the complete publication attempt. Fence
-    // acquisition cannot overtake the pointer CAS, durable 30618 insert, or
-    // local fan-out attempt; only now may the lease be released.
-    // A failed release does not change the outcome either: the pointer CAS
-    // and the lease-guarded kind:30618 insert have both already happened.
     if let Err(error) = serving_write.finish().await {
         warn!(owner = %ctx.owner, repo = %ctx.repo, %error, "failed to release community serving lease after push publication");
     }
-    if let Err(error) = publication_result {
-        error!(
-            owner = %ctx.owner,
-            repo = %ctx.repo_id,
-            manifest = %success.manifest_key,
-            %error,
-            "push pointer committed but kind:30618 publication failed"
-        );
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "push committed but ref-state publication failed; retry",
-        )
-            .into_response();
-    }
 
-    // Only now — after CAS commit and (optional) 30618 emission — build
+    // Only now — after the land and its kind:30618 committed — build
     // the 2xx. The tempdir's lifetime is tied to `ctx.repo_handle`, which
     // we drop after building the response so the subprocess output bytes
     // are fully consumed before the on-disk objects vanish.
@@ -2600,7 +2519,7 @@ mod track_c_tests {
     use crate::api::git::hydrate::{hydrate_for_write, HydrationOptions};
     use crate::api::git::manifest::Manifest;
     use buzz_core::CommunityId;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::process::Output;
@@ -3274,10 +3193,18 @@ mod track_c_tests {
     }
 
     async fn finalize_test_state() -> (Arc<AppState>, sqlx::PgPool) {
+        finalize_test_state_with("redis://127.0.0.1:1", Keys::generate()).await
+    }
+
+    /// As `finalize_test_state`, on `redis_url`, signing as `relay`.
+    async fn finalize_test_state_with(
+        redis_url: &str,
+        relay: Keys,
+    ) -> (Arc<AppState>, sqlx::PgPool) {
         const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1
         let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
         config.require_relay_membership = false;
-        config.redis_url = "redis://127.0.0.1:1".to_string();
+        config.redis_url = redis_url.to_string();
         config.database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| TEST_DB_URL.to_string());
@@ -3309,7 +3236,7 @@ mod track_c_tests {
             auth,
             search,
             workflow_engine,
-            Keys::generate(),
+            relay,
             media_storage,
         );
         (Arc::new(state), pool)
@@ -3380,8 +3307,63 @@ mod track_c_tests {
         pusher: &Keys,
     ) -> (String, String) {
         let owner = Keys::generate();
+        let channel = bound_channel(
+            state,
+            community,
+            &owner,
+            pusher,
+            buzz_db::channel::ChannelVisibility::Open,
+        )
+        .await;
+        reserved_repo(state, community, &owner, channel).await
+    }
+
+    /// A repository `owner` announced, bound to `channel`, with its name
+    /// reserved, as `governed_repo` returns it.
+    async fn reserved_repo(
+        state: &AppState,
+        community: CommunityId,
+        owner: &Keys,
+        channel: uuid::Uuid,
+    ) -> (String, String) {
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let announcement = announcement(owner, &repo, channel, Timestamp::now());
+        state
+            .db
+            .insert_event(buzz_db::Scope::Home(community), &announcement)
+            .await
+            .expect("store announcement");
+        let owner = owner.public_key().to_hex();
+        state
+            .db
+            .reserve_repo_name(community, &repo, &owner)
+            .await
+            .expect("reserve repo name");
+        (owner, repo)
+    }
+
+    /// `owner`'s kind:30617 for `repo`, bound to `channel`.
+    fn announcement(owner: &Keys, repo: &str, channel: uuid::Uuid, at: Timestamp) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(30_617), "")
+            .tags([
+                Tag::parse(["d", repo]).expect("d tag"),
+                Tag::parse(["buzz-channel", &channel.to_string()]).expect("channel tag"),
+            ])
+            .custom_created_at(at)
+            .sign_with_keys(owner)
+            .expect("sign announcement")
+    }
+
+    /// A channel `owner` created, where `pusher` is a member.
+    async fn bound_channel(
+        state: &AppState,
+        community: CommunityId,
+        owner: &Keys,
+        pusher: &Keys,
+        visibility: buzz_db::channel::ChannelVisibility,
+    ) -> uuid::Uuid {
         let channel = uuid::Uuid::new_v4();
-        for key in [&owner, pusher] {
+        for key in [owner, pusher] {
             state
                 .db
                 .ensure_user(community, key.public_key().as_bytes())
@@ -3394,7 +3376,7 @@ mod track_c_tests {
                 buzz_db::Scope::Channel(community, channel),
                 &format!("finalize-{channel}"),
                 buzz_db::channel::ChannelType::Stream,
-                buzz_db::channel::ChannelVisibility::Open,
+                visibility,
                 None,
                 owner.public_key().as_bytes(),
                 None,
@@ -3411,26 +3393,7 @@ mod track_c_tests {
             )
             .await
             .expect("add pusher");
-        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
-        let announcement = EventBuilder::new(Kind::Custom(30_617), "")
-            .tags([
-                Tag::parse(["d", &repo]).expect("d tag"),
-                Tag::parse(["buzz-channel", &channel.to_string()]).expect("channel tag"),
-            ])
-            .sign_with_keys(&owner)
-            .expect("sign announcement");
-        state
-            .db
-            .insert_event(buzz_db::Scope::Home(community), &announcement)
-            .await
-            .expect("store announcement");
-        let owner = owner.public_key().to_hex();
-        state
-            .db
-            .reserve_repo_name(community, &repo, &owner)
-            .await
-            .expect("reserve repo name");
-        (owner, repo)
+        channel
     }
 
     /// A push context whose workspace is exactly as hydrated: what
@@ -3538,17 +3501,29 @@ mod track_c_tests {
         let announce_tenant = tenant.clone();
         let repo_id = repo.clone();
         let announce = tokio::spawn(async move {
-            let (_, inserted, reserved) = announce_state
+            let announced = announce_state
                 .db
-                .store_git_repo_announcement(announce_tenant.community(), &event, &repo_id, None, 1)
+                .store_git_repo_announcement(
+                    announce_tenant.community(),
+                    &event,
+                    &repo_id,
+                    None,
+                    1,
+                    crate::handlers::side_effects::initial_ref_state(
+                        &announce_state,
+                        &announce_tenant,
+                        &event.pubkey,
+                        &repo_id,
+                    ),
+                )
                 .await
                 .expect("store announcement");
-            assert!(inserted && reserved);
+            assert!(announced.inserted && announced.reserved);
             let result = crate::handlers::side_effects::seed_repo_announcement(
                 &announce_tenant,
                 &event,
                 &announce_state,
-                reserved,
+                (&announced).into(),
                 &hooks,
             )
             .await;
@@ -3640,7 +3615,6 @@ mod track_c_tests {
         let gate = Arc::new(PostCasGate::default());
         let hooks = FinalizePushHooks {
             post_cas_gate: Some(Arc::clone(&gate)),
-            fail_ref_state_insert: false,
             lose_lease_signal_after_cas: false,
         };
         let finalize_state = Arc::clone(&state);
@@ -3648,6 +3622,16 @@ mod track_c_tests {
             tokio::spawn(async move { finalize_push_inner(&finalize_state, ctx, &hooks).await });
 
         gate.reached.notified().await;
+        // The land has committed, and its notice with it.
+        let notices =
+            crate::api::git::manifest_event::notice_hooks::ref_states(&state, community, &repo)
+                .await;
+        assert_eq!(notices.len(), 1, "the notice commits with the land");
+        assert!(
+            crate::api::git::manifest_event::notice_hooks::tag(&notices[0], "refs/heads/main")
+                .is_some(),
+            "the effective notice names the pushed ref"
+        );
         state
             .db
             .deletion_store()
@@ -3710,7 +3694,11 @@ mod track_c_tests {
         pool.close().await;
     }
 
+    /// A kind:30618 that cannot commit lands nothing: the push answers 503
+    /// with no row change, receipt, notice or pointer, and the unchanged
+    /// retry lands with exactly one notice for the refs it pushed.
     async fn finalize_push_db_failure_after_cas_is_not_success_and_releases_lease() {
+        use crate::api::git::manifest_event::notice_hooks;
         let (state, pool) = finalize_test_state().await;
         let host = format!(
             "git-finalize-fail-{}.example",
@@ -3722,33 +3710,112 @@ mod track_c_tests {
             .await
             .expect("create test community")
             .id;
-        let scratch = TempDir::new().expect("scratch");
         let pusher = Keys::generate();
         let (owner, repo) = governed_repo(&state, community, &pusher).await;
-        let ctx = pushed_context(
-            &state,
-            community,
-            &host,
-            owner,
-            repo,
-            pusher.public_key(),
-            scratch.path(),
-        )
-        .await;
-        let hooks = FinalizePushHooks {
-            post_cas_gate: None,
-            fail_ref_state_insert: true,
-            lose_lease_signal_after_cas: false,
+        let coordinate = super::super::land::coordinate(&owner, &repo);
+        let receipts = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 \
+                 AND action = 'git_landed' AND object_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(coordinate.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("count receipts")
+        };
+        let pointer = crate::api::git::manifest::pointer_key(community, &owner, &repo);
+        let push = |scratch: TempDir| {
+            let (state, owner, repo, host) = (
+                Arc::clone(&state),
+                owner.clone(),
+                repo.clone(),
+                host.clone(),
+            );
+            let pusher = pusher.public_key();
+            async move {
+                let ctx = pushed_context(
+                    &state,
+                    community,
+                    &host,
+                    owner,
+                    repo,
+                    pusher,
+                    scratch.path(),
+                )
+                .await;
+                let response =
+                    finalize_push_inner(&state, ctx, &FinalizePushHooks::default()).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("response body");
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
         };
 
-        let response = finalize_push_inner(&state, ctx, &hooks).await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        notice_hooks::fail(community, true);
+        let (status, body) = push(TempDir::new().expect("scratch")).await;
+        notice_hooks::fail(community, false);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!body.contains("retry"), "nothing committed: {body}");
+        // An error drops the guard, which releases the lease on its own task.
+        let mut drained = false;
+        for _ in 0..50 {
+            drained = state
+                .db
+                .deletion_store()
+                .serving_writes_drained(community)
+                .await
+                .expect("serving lease state");
+            if drained {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(drained, "serving lease released on failure");
+        assert_eq!(
+            state
+                .db
+                .git_repo_manifest(community, &coordinate)
+                .await
+                .expect("row"),
+            None,
+            "the row is as it was"
+        );
+        assert_eq!(receipts().await, 0, "the receipt rolled back with it");
+        assert!(
+            notice_hooks::ref_states(&state, community, &repo)
+                .await
+                .is_empty(),
+            "no notice"
+        );
+        assert!(
+            state
+                .git_store
+                .get_pointer(&pointer)
+                .await
+                .expect("pointer")
+                .is_none(),
+            "the cache is untouched"
+        );
+
+        let (status, body) = push(TempDir::new().expect("scratch")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(notices.len(), 1, "one notice for the one land");
+        assert!(
+            notice_hooks::tag(&notices[0], "refs/heads/main").is_some(),
+            "the notice names the pushed ref: {:?}",
+            notices[0].tags
+        );
+        assert_eq!(receipts().await, 1);
         assert!(state
             .db
-            .deletion_store()
-            .serving_writes_drained(community)
+            .git_repo_manifest(community, &coordinate)
             .await
-            .expect("serving lease released on failure"));
+            .expect("row")
+            .is_some());
         drop(state);
         pool.close().await;
     }
@@ -3780,7 +3847,6 @@ mod track_c_tests {
         .await;
         let hooks = FinalizePushHooks {
             post_cas_gate: None,
-            fail_ref_state_insert: false,
             lose_lease_signal_after_cas: true,
         };
 
@@ -3886,6 +3952,445 @@ mod track_c_tests {
         pool.close().await;
     }
 
+    /// `owner`'s announcement of `repo` as ingest stores it and runs its
+    /// side effect: the reservation, then the pointer seed.
+    async fn announce(
+        state: &Arc<AppState>,
+        tenant: &TenantContext,
+        event: &nostr::Event,
+        repo: &str,
+        binding: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        let announced = state
+            .db
+            .store_git_repo_announcement(
+                tenant.community(),
+                event,
+                repo,
+                binding,
+                10,
+                crate::handlers::side_effects::initial_ref_state(
+                    state,
+                    tenant,
+                    &event.pubkey,
+                    repo,
+                ),
+            )
+            .await?;
+        assert!(announced.inserted && announced.reserved);
+        crate::handlers::side_effects::seed_repo_announcement(
+            tenant,
+            event,
+            state,
+            (&announced).into(),
+            &Default::default(),
+        )
+        .await
+    }
+
+    /// A relay-signed kind:30618 for `repo` from before this relay stamped
+    /// notices past the latest: dated `at`, ahead of every clock here.
+    async fn stale_notice(
+        state: &AppState,
+        community: CommunityId,
+        repo: &str,
+        actor: &str,
+        at: u64,
+    ) -> nostr::Event {
+        let event = crate::api::git::manifest_event::build_ref_state_event(
+            &crate::api::git::manifest_event::RefStateInputs {
+                repo_id: repo,
+                head: "refs/heads/main",
+                refs: &BTreeMap::new(),
+                actor_pubkey_hex: actor,
+                published_at: Some(at),
+            },
+            &state.relay_keypair,
+        )
+        .expect("build stale kind:30618");
+        state
+            .db
+            .insert_event(buzz_db::Scope::Home(community), &event)
+            .await
+            .expect("store stale kind:30618");
+        event
+    }
+
+    /// The first push can land while its announcement is still seeding the
+    /// pointer. The reservation's empty notice committed before the push's,
+    /// so the push's stays the effective one.
+    async fn a_push_during_the_announcement_seed_stays_effective() {
+        use crate::api::git::manifest_event::notice_hooks;
+        let (state, pool) = finalize_test_state().await;
+        let host = format!(
+            "git-announce-race-{}.example",
+            uuid::Uuid::new_v4().simple()
+        );
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let tenant = TenantContext::resolved(community, host.clone());
+        let (owner, pusher) = (Keys::generate(), Keys::generate());
+        let channel = bound_channel(
+            &state,
+            community,
+            &owner,
+            &pusher,
+            buzz_db::channel::ChannelVisibility::Open,
+        )
+        .await;
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let event = announcement(&owner, &repo, channel, Timestamp::now());
+        let (arrived, release) = notice_hooks::hold_after_seed(community);
+        let announcing = {
+            let (state, tenant, repo) = (Arc::clone(&state), tenant.clone(), repo.clone());
+            tokio::spawn(
+                async move { announce(&state, &tenant, &event, &repo, Some(channel)).await },
+            )
+        };
+        arrived.await.expect("the announcement seeded its pointer");
+        // As receive-pack does, read the committed state the push builds on.
+        let coordinate = super::super::land::coordinate(&owner.public_key().to_hex(), &repo);
+        super::super::land::committed_for_write(&state, &tenant, &coordinate)
+            .await
+            .expect("committed state");
+
+        let scratch = TempDir::new().expect("scratch");
+        let ctx = pushed_context(
+            &state,
+            community,
+            &host,
+            owner.public_key().to_hex(),
+            repo.clone(),
+            pusher.public_key(),
+            scratch.path(),
+        )
+        .await;
+        let response = finalize_push_inner(&state, ctx, &FinalizePushHooks::default()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Anything stamped when the announcement goes on is a second later.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        release.notify_one();
+        announcing
+            .await
+            .expect("announcement task")
+            .expect("announcement completes");
+
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(notices.len(), 2, "the reservation's and the push's");
+        assert!(
+            notice_hooks::tag(&notices[0], "refs/heads/main").is_some(),
+            "the push's notice stays effective: {notices:?}"
+        );
+        drop(state);
+        pool.close().await;
+    }
+
+    /// A notice that sorts after every land's (a faster clock before this
+    /// relay stamped past the latest) is superseded by the next land.
+    async fn a_land_supersedes_a_shadowing_notice() {
+        use crate::api::git::manifest_event::notice_hooks;
+        let (state, pool) = finalize_test_state().await;
+        let host = format!("git-shadow-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let pusher = Keys::generate();
+        let (owner, repo) = governed_repo(&state, community, &pusher).await;
+        let ahead = Timestamp::now().as_secs() + 1000;
+        let stale = stale_notice(&state, community, &repo, &owner, ahead).await;
+        let scratch = TempDir::new().expect("scratch");
+        let ctx = pushed_context(
+            &state,
+            community,
+            &host,
+            owner,
+            repo.clone(),
+            pusher.public_key(),
+            scratch.path(),
+        )
+        .await;
+        let response = finalize_push_inner(&state, ctx, &FinalizePushHooks::default()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_ne!(notices[0].id, stale.id, "the stale notice is superseded");
+        assert!(notices[0].created_at > stale.created_at);
+        assert!(
+            notice_hooks::tag(&notices[0], "refs/heads/main").is_some(),
+            "the effective notice names the pushed ref: {:?}",
+            notices[0].tags
+        );
+        drop(state);
+        pool.close().await;
+    }
+
+    /// An announcement whose kind:30618 cannot commit is refused whole: no
+    /// name, no kind:30617, no notice, no pointer. Sent again, it lands.
+    async fn a_failed_initial_notice_refuses_the_announcement() {
+        use crate::api::git::manifest_event::notice_hooks;
+        use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth, IngestError};
+        let (state, pool) = finalize_test_state().await;
+        let host = format!(
+            "git-announce-fail-{}.example",
+            uuid::Uuid::new_v4().simple()
+        );
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let tenant = TenantContext::resolved(community, host.clone());
+        let owner = Keys::generate();
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let event = EventBuilder::new(Kind::Custom(30_617), "")
+            .tags([Tag::parse(["d", &repo]).expect("d tag")])
+            .sign_with_keys(&owner)
+            .expect("sign announcement");
+        let auth = IngestAuth::Http {
+            pubkey: owner.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        let announcements = || async {
+            let mut query = buzz_db::event::EventQuery::for_community(community);
+            query.kinds = Some(vec![30_617]);
+            query.d_tag = Some(repo.clone());
+            state
+                .db
+                .query_events(query.scope(), &query)
+                .await
+                .expect("query 30617")
+                .len()
+        };
+        let pointer =
+            crate::api::git::manifest::pointer_key(community, &owner.public_key().to_hex(), &repo);
+
+        notice_hooks::fail(community, true);
+        let refused = ingest_event(&state, &tenant, event.clone(), auth.clone()).await;
+        notice_hooks::fail(community, false);
+        assert!(
+            matches!(refused, Err(IngestError::Internal(_))),
+            "the announcement is refused: {:?}",
+            refused.as_ref().map(|r| &r.message)
+        );
+        assert_eq!(
+            state
+                .db
+                .repo_name_owner(community, &repo)
+                .await
+                .expect("owner"),
+            None,
+            "no reservation"
+        );
+        assert_eq!(announcements().await, 0, "no kind:30617");
+        assert!(notice_hooks::ref_states(&state, community, &repo)
+            .await
+            .is_empty());
+        assert!(state
+            .git_store
+            .get_pointer(&pointer)
+            .await
+            .expect("pointer")
+            .is_none());
+
+        let accepted = ingest_event(&state, &tenant, event, auth)
+            .await
+            .expect("the same announcement lands");
+        assert!(accepted.accepted, "{}", accepted.message);
+        assert_eq!(
+            state
+                .db
+                .repo_name_owner(community, &repo)
+                .await
+                .expect("owner"),
+            Some(owner.public_key().to_hex())
+        );
+        assert_eq!(announcements().await, 1);
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(notices.len(), 1, "one empty notice for the reservation");
+        assert_eq!(
+            notice_hooks::tag(&notices[0], "p"),
+            Some(owner.public_key().to_hex())
+        );
+        assert!(state
+            .git_store
+            .get_pointer(&pointer)
+            .await
+            .expect("pointer")
+            .is_some());
+        drop(state);
+        pool.close().await;
+    }
+
+    /// A seed that fails releases the name but leaves the reservation's
+    /// empty notice. A later reservation of the name, even past a notice a
+    /// faster clock dated ahead, is the effective state.
+    async fn a_reservation_sorts_after_every_notice_the_name_has() {
+        use crate::api::git::manifest_event::notice_hooks;
+        let (state, pool) = finalize_test_state().await;
+        let host = format!("git-reserve-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let tenant = TenantContext::resolved(community, host.clone());
+        let (first, second) = (Keys::generate(), Keys::generate());
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let unbound = |owner: &Keys| {
+            EventBuilder::new(Kind::Custom(30_617), "")
+                .tags([Tag::parse(["d", &repo]).expect("d tag")])
+                .sign_with_keys(owner)
+                .expect("sign announcement")
+        };
+
+        // A pointer the seed must not overwrite fails it.
+        let pointer =
+            crate::api::git::manifest::pointer_key(community, &first.public_key().to_hex(), &repo);
+        state
+            .git_store
+            .put_pointer(
+                &pointer,
+                "0".repeat(64).as_bytes(),
+                super::super::store::Precond::IfNoneMatchStar,
+            )
+            .await
+            .expect("plant pointer");
+        announce(&state, &tenant, &unbound(&first), &repo, None)
+            .await
+            .expect_err("the seed fails");
+        assert_eq!(
+            state
+                .db
+                .repo_name_owner(community, &repo)
+                .await
+                .expect("owner"),
+            None,
+            "the failed seed released the name"
+        );
+        let left = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(left.len(), 1, "the reservation's notice stays");
+        assert_eq!(
+            notice_hooks::tag(&left[0], "p"),
+            Some(first.public_key().to_hex())
+        );
+
+        let ahead = Timestamp::now().as_secs() + 1000;
+        let stale = stale_notice(
+            &state,
+            community,
+            &repo,
+            &first.public_key().to_hex(),
+            ahead,
+        )
+        .await;
+        announce(&state, &tenant, &unbound(&second), &repo, None)
+            .await
+            .expect("the name is announced afresh");
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(
+            notice_hooks::tag(&notices[0], "p"),
+            Some(second.public_key().to_hex()),
+            "the new reservation is the effective state: {notices:?}"
+        );
+        assert!(notices[0].created_at > stale.created_at);
+        assert!(notice_hooks::tag(&notices[0], "refs/heads/main").is_none());
+        drop(state);
+        pool.close().await;
+    }
+
+    /// The committed notice reaches every session allowed to read the
+    /// private repository, on this relay and over Redis on another, and no
+    /// session of the same member whose credential is scoped elsewhere.
+    async fn a_committed_notice_reaches_only_its_readers_here_and_over_redis() {
+        use crate::api::git::manifest_event::notice_hooks::{delivered, ref_states, subscribe};
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let relay = Keys::generate();
+        let (origin, pool) = finalize_test_state_with(&redis_url, relay.clone()).await;
+        let (receiver, receiver_pool) = finalize_test_state_with(&redis_url, relay).await;
+        let host = format!("git-redis-{}.example", uuid::Uuid::new_v4().simple());
+        let community = origin
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let tenant = TenantContext::resolved(community, host.clone());
+        let (owner, pusher) = (Keys::generate(), Keys::generate());
+        let private = buzz_db::channel::ChannelVisibility::Private;
+        let channel = bound_channel(&origin, community, &owner, &pusher, private).await;
+        let elsewhere = bound_channel(&origin, community, &owner, &pusher, private).await;
+        let (owner_hex, repo) = reserved_repo(&origin, community, &owner, channel).await;
+
+        let subscriber = tokio::spawn(receiver.pubsub.clone().run_subscriber());
+        let fanout = {
+            let receiver = Arc::clone(&receiver);
+            let mut events = receiver.pubsub.subscribe_local();
+            tokio::spawn(async move {
+                while let Ok(event) = events.recv().await {
+                    crate::handlers::event::fan_out_pubsub_event(&receiver, event).await;
+                }
+            })
+        };
+        receiver
+            .pubsub
+            .retain_topic(&tenant, buzz_pubsub::EventTopic::Global)
+            .await;
+        // As buzz-pubsub's own round trip: let PSUBSCRIBE attach.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut sessions = Vec::new();
+        for relay in [&origin, &receiver] {
+            for (scope, allowed) in [(channel, true), (elsewhere, false)] {
+                let rx = subscribe(
+                    relay,
+                    community,
+                    &pusher.public_key(),
+                    Some(vec![scope]),
+                    &repo,
+                );
+                sessions.push((rx, allowed));
+            }
+        }
+
+        let scratch = TempDir::new().expect("scratch");
+        let ctx = pushed_context(
+            &origin,
+            community,
+            &host,
+            owner_hex,
+            repo.clone(),
+            pusher.public_key(),
+            scratch.path(),
+        )
+        .await;
+        let response = finalize_push_inner(&origin, ctx, &FinalizePushHooks::default()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let notice = ref_states(&origin, community, &repo).await[0].id;
+        for (index, (rx, allowed)) in sessions.iter_mut().enumerate() {
+            assert_eq!(
+                delivered(rx).await,
+                allowed.then_some(notice),
+                "session {index} (relay {}, allowed {allowed})",
+                index / 2
+            );
+        }
+        subscriber.abort();
+        fanout.abort();
+        drop((origin, receiver));
+        pool.close().await;
+        receiver_pool.close().await;
+    }
+
     mod external_infra_minio_tests {
         #[tokio::test]
         #[ignore = "requires Postgres and MinIO"]
@@ -3915,6 +4420,36 @@ mod track_c_tests {
         #[ignore = "requires Postgres and MinIO"]
         async fn finalize_push_publishes_nothing_when_receive_pack_changed_no_ref() {
             super::finalize_push_publishes_nothing_when_receive_pack_changed_no_ref().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn a_push_during_the_announcement_seed_stays_effective() {
+            super::a_push_during_the_announcement_seed_stays_effective().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn a_land_supersedes_a_shadowing_notice() {
+            super::a_land_supersedes_a_shadowing_notice().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn a_failed_initial_notice_refuses_the_announcement() {
+            super::a_failed_initial_notice_refuses_the_announcement().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn a_reservation_sorts_after_every_notice_the_name_has() {
+            super::a_reservation_sorts_after_every_notice_the_name_has().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres, Redis and MinIO"]
+        async fn a_committed_notice_reaches_only_its_readers_here_and_over_redis() {
+            super::a_committed_notice_reaches_only_its_readers_here_and_over_redis().await;
         }
     }
 
