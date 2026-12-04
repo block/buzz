@@ -2828,6 +2828,36 @@ impl AppState {
         })
     }
 
+    /// Re-reads `access`'s member half from the database, skipping the cached
+    /// entry, and rebuilds its implicit set. The open half is kept.
+    ///
+    /// For a request that must see the reader's own just-accepted membership
+    /// write (a strong read), such as a system channel it just created. Its
+    /// own writes are member rows, so a fresh member half finds them even on a
+    /// pod that has not yet received the write's invalidation. The read is
+    /// the reader's own: it never waits on another request's read, which may
+    /// have begun before the write. It also drops a membership this pod still
+    /// caches after a removal elsewhere.
+    pub async fn refresh_member_channels(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+        access: &mut ChannelAccess,
+    ) -> Result<(), buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
+        access.member = self
+            .read_member_channels(
+                (community_id, pubkey.to_vec()),
+                self.db.get_member_channels_read_at(user),
+            )
+            .await?;
+        access.implicit = access.member.implicit.clone();
+        if let Some(open) = &access.open {
+            buzz_db::channel_members::merge_channel_ids(&mut access.implicit, &open.ids);
+        }
+        Ok(())
+    }
+
     /// The member half for `key` from [`Self::member_channels_cache`] while it
     /// is younger than [`MEMBER_CHANNELS_MAX_AGE`], else from `read`.
     ///
@@ -2854,6 +2884,21 @@ impl AppState {
             return Ok(cached.set);
         }
         metrics::counter!("buzz_accessible_channels_cache_misses_total").increment(1);
+        self.read_member_channels(key, read).await
+    }
+
+    /// Reads the member half for `key` and caches it if no invalidation for
+    /// `key` ran while it read (see [`Self::member_channels`]).
+    async fn read_member_channels(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
         let load = self.member_channels_loads.begin(&key);
         let read = read.await?;
         let member = MemberChannels {

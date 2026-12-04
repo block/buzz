@@ -1861,16 +1861,28 @@ async fn query_member_events(
         .get_channel_access_cached(tenant.community(), &pubkey_bytes)
         .await
         .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
+    // A strong read must see the caller's own just-accepted write, such as a
+    // system channel it just created, even on a pod that has not yet received
+    // the write's invalidation. When it needs named-only channels, its member
+    // half is read fresh; the cached open half is kept.
+    let strong = raw_filters
+        .iter()
+        .any(|raw| matches!(extract_consistency(raw), Consistency::Strong));
+    if strong
+        && crate::handlers::system_channels::filters_need_named_only_channels(
+            &filters,
+            &access.implicit,
+        )
+    {
+        state
+            .refresh_member_channels(tenant.community(), &pubkey_bytes, &mut access)
+            .await
+            .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
+    }
     let mut accessible_channels = std::mem::take(&mut access.implicit);
     // Named-only channels (system, and types added later) are outside
     // `accessible_channels`; a filter that names one reads it in its own
     // scope only (see `handlers::system_channels`).
-    // A strong read must see the caller's own just-accepted write, such as a
-    // system channel it just created, so its named-only access comes from the
-    // database rather than a cached membership a peer pod may not have dropped.
-    let strong = raw_filters
-        .iter()
-        .any(|raw| matches!(extract_consistency(raw), Consistency::Strong));
     let mut named_only =
         crate::handlers::system_channels::readable_named_only_channels_for_filters(
             state,
@@ -1878,7 +1890,7 @@ async fn query_member_events(
             &pubkey_bytes,
             &filters,
             &accessible_channels,
-            (!strong).then_some(&access),
+            &access,
             None,
         )
         .await
@@ -2561,7 +2573,7 @@ async fn count_member_events(
             &pubkey_bytes,
             &filters,
             &accessible_channels,
-            Some(&access),
+            &access,
             None,
         )
         .await
