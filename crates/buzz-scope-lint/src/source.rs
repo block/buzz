@@ -6,6 +6,10 @@
 //! that needs `test`) are skipped, together with any module file they
 //! declare.
 //!
+//! A `sqlx` query call counts only by its full path (`sqlx::query(…)`), so
+//! a `use` that imports one of those functions fails. Comments inside
+//! skipped test code are not read.
+//!
 //! A string literal is SQL when it is the text argument of a `sqlx`
 //! query call, or when it starts with a statement keyword (after comments
 //! and opening parentheses) and either the keyword is upper case or the
@@ -42,8 +46,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta};
+use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta, Token};
 
 /// Something the lint must check or see annotated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +79,10 @@ pub struct Annotation {
     pub reason: String,
     /// The last line the annotation covers (see [`covers`](Self::covers)).
     pub end_line: usize,
-    /// The annotation sits inside a block, rather than above an item.
-    pub in_block: bool,
+    /// The annotation sits inside a block or above a function (any item but
+    /// a `const`, `static` or macro). A `manual` one then covers only SQL
+    /// the lint cannot check, and only the first dynamic site after it.
+    pub narrow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +165,7 @@ pub fn scan(lib: &Path) -> Scan {
             dirs: vec![dir],
             sites: Vec::new(),
             spans: Vec::new(),
+            tests: Vec::new(),
             modules: Vec::new(),
             errors: Vec::new(),
             fragment: 0,
@@ -170,7 +178,7 @@ pub fn scan(lib: &Path) -> Scan {
         };
         walker.visit_file(&parsed);
         scan.annotations
-            .extend(annotations(&file, &text, &walker.spans, &mut scan.errors));
+            .extend(annotations(&file, &text, &walker, &mut scan.errors));
         scan.sites.extend(walker.sites);
         scan.errors.extend(walker.errors);
         queue.extend(walker.modules);
@@ -214,10 +222,14 @@ fn module_dir(file: &Path) -> PathBuf {
 /// A source range that bounds an annotation's reach.
 #[derive(Debug, Clone, Copy)]
 struct Range {
+    /// For an item, the line of its first token after its attributes and
+    /// doc comments, so a comment between those and the item is its own.
     start: usize,
     end: usize,
     /// True for `{ … }` blocks, false for items.
     block: bool,
+    /// See [`Annotation::narrow`].
+    narrow: bool,
 }
 
 struct Walker {
@@ -226,6 +238,9 @@ struct Walker {
     dirs: Vec<PathBuf>,
     sites: Vec<Site>,
     spans: Vec<Range>,
+    /// The line ranges of skipped test-only items: comments there are not
+    /// read.
+    tests: Vec<(usize, usize)>,
     modules: Vec<(PathBuf, PathBuf)>,
     errors: Vec<String>,
     /// Above zero while visiting the arguments of a `QueryBuilder` call.
@@ -280,6 +295,18 @@ impl Function {
 
 /// The site kind of a `sqlx` text argument the walk cannot resolve.
 const UNRESOLVED: &str = "a sqlx argument the lint cannot resolve";
+
+/// The `sqlx` functions that send SQL text. The walk finds them only by
+/// their full `sqlx::` path, so importing one fails.
+const SQLX_CALLS: [&str; 7] = [
+    "query",
+    "query_as",
+    "query_scalar",
+    "query_with",
+    "query_as_with",
+    "query_scalar_with",
+    "raw_sql",
+];
 
 impl Walker {
     fn site(&mut self, span: Span, kind: SiteKind) {
@@ -522,7 +549,7 @@ impl Walker {
                         group.delimiter(),
                         proc_macro2::Delimiter::Brace | proc_macro2::Delimiter::Parenthesis
                     ) {
-                        self.range(group.span(), true);
+                        self.block(group.span());
                     }
                     self.tokens(group.stream());
                 }
@@ -574,22 +601,79 @@ impl Walker {
         }
     }
 
-    fn range(&mut self, span: Span, block: bool) {
+    fn block(&mut self, span: Span) {
         self.spans.push(Range {
             start: span.start().line,
             end: span.end().line,
-            block,
+            block: true,
+            narrow: true,
         });
     }
+
+    /// Records an item's range, or skips it when it is test-only. Returns
+    /// whether to visit it.
+    fn item(&mut self, item: &impl quote::ToTokens, attrs: &[Attribute], narrow: bool) -> bool {
+        let span = syn::spanned::Spanned::span(item);
+        if is_test_only(attrs) {
+            self.tests.push((span.start().line, span.end().line));
+            return false;
+        }
+        self.spans.push(Range {
+            start: head_line(item).unwrap_or(span.start().line),
+            end: span.end().line,
+            block: false,
+            narrow,
+        });
+        true
+    }
+}
+
+/// The `sqlx` query functions (or a glob) that a `use` tree imports.
+fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Span, String)>) {
+    let mut name = |ident: &proc_macro2::Ident| {
+        let text = ident.to_string();
+        if sqlx && SQLX_CALLS.contains(&text.as_str()) {
+            found.push((ident.span(), text));
+        }
+    };
+    match tree {
+        syn::UseTree::Path(path) => {
+            let sqlx = if root { path.ident == "sqlx" } else { sqlx };
+            sqlx_imports(&path.tree, false, sqlx, found);
+        }
+        syn::UseTree::Name(item) => name(&item.ident),
+        syn::UseTree::Rename(item) => name(&item.ident),
+        syn::UseTree::Glob(glob) if sqlx => {
+            found.push((glob.star_token.span, "*".to_owned()));
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                sqlx_imports(item, root, sqlx, found);
+            }
+        }
+    }
+}
+
+/// The line of an item's first token after its outer attributes (doc
+/// comments are `#[doc]` attributes).
+fn head_line(item: &impl quote::ToTokens) -> Option<usize> {
+    let mut tokens = item.to_token_stream().into_iter().peekable();
+    while matches!(tokens.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '#') {
+        tokens.next();
+        tokens.next();
+    }
+    tokens.next().map(|token| token.span().start().line)
 }
 
 impl<'ast> Visit<'ast> for Walker {
     fn visit_item(&mut self, item: &'ast Item) {
-        if item_attrs(item).is_some_and(|attrs| is_test_only(attrs)) {
-            return;
+        // A comment above a const, static or macro covers all of it.
+        let narrow = !matches!(item, Item::Const(_) | Item::Static(_) | Item::Macro(_));
+        let attrs = item_attrs(item).map_or(&[][..], Vec::as_slice);
+        if self.item(item, attrs, narrow) {
+            visit::visit_item(self, item);
         }
-        self.range(syn::spanned::Spanned::span(item), false);
-        visit::visit_item(self, item);
     }
 
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
@@ -600,11 +684,10 @@ impl<'ast> Visit<'ast> for Walker {
             syn::ImplItem::Macro(item) => &item.attrs,
             _ => return visit::visit_impl_item(self, item),
         };
-        if is_test_only(attrs) {
-            return;
+        let narrow = !matches!(item, syn::ImplItem::Const(_) | syn::ImplItem::Macro(_));
+        if self.item(item, attrs, narrow) {
+            visit::visit_impl_item(self, item);
         }
-        self.range(syn::spanned::Spanned::span(item), false);
-        visit::visit_impl_item(self, item);
     }
 
     fn visit_item_mod(&mut self, module: &'ast ItemMod) {
@@ -640,7 +723,7 @@ impl<'ast> Visit<'ast> for Walker {
     fn visit_attribute(&mut self, _attr: &'ast Attribute) {}
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.range(block.brace_token.span.join(), true);
+        self.block(block.brace_token.span.join());
         let scoped = match self.functions.last_mut() {
             Some(function) => {
                 function.scopes.push(HashMap::new());
@@ -742,18 +825,7 @@ impl<'ast> Visit<'ast> for Walker {
             // The text a `sqlx` query call sends is SQL whatever it looks
             // like.
             let executes = segments.first().is_some_and(|first| first == "sqlx")
-                && matches!(
-                    last,
-                    Some(
-                        "query"
-                            | "query_as"
-                            | "query_scalar"
-                            | "query_with"
-                            | "query_as_with"
-                            | "query_scalar_with"
-                            | "raw_sql"
-                    )
-                );
+                && last.is_some_and(|last| SQLX_CALLS.contains(&last));
             if executes {
                 let mut args = call.args.iter();
                 if let Some(text) = args.next() {
@@ -790,6 +862,20 @@ impl<'ast> Visit<'ast> for Walker {
         self.function(&item.sig, &item.block, |walker| {
             visit::visit_item_fn(walker, item)
         });
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        let mut imports = Vec::new();
+        sqlx_imports(&item.tree, true, false, &mut imports);
+        for (span, name) in imports {
+            self.errors.push(format!(
+                "{}:{}: do not import `sqlx::{name}`: call it by its full path, so the scope \
+                 lint sees the SQL it sends",
+                self.file.display(),
+                span.start().line,
+            ));
+        }
+        visit::visit_item_use(self, item);
     }
 
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
@@ -1064,27 +1150,28 @@ fn item_attrs(item: &Item) -> Option<&Vec<Attribute>> {
     })
 }
 
-/// `#[cfg(test)]`, `#[cfg(any(test, …))]` and `#[test]` mark test code.
-/// A `cfg` that names `test` inside `not(…)` does not.
+/// `#[cfg(test)]`, `#[cfg(any(test, …))]`, `#[cfg(all(test, …))]` and
+/// `#[test]` mark test code. A `cfg` that names `test` only inside
+/// `not(…)` does not.
 fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if attr.path().is_ident("test") {
-            return true;
-        }
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        match &attr.meta {
-            Meta::List(list) => cfg_needs_test(&list.tokens.to_string()),
-            _ => false,
-        }
+        attr.path().is_ident("test")
+            || (attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<Meta>()
+                    .is_ok_and(|predicate| cfg_needs_test(&predicate)))
     })
 }
 
-fn cfg_needs_test(cfg: &str) -> bool {
-    let cfg = cfg.replace(' ', "");
-    let names_test = cfg.split([',', '(', ')']).any(|part| part == "test");
-    cfg == "test" || ((cfg.starts_with("any(") || cfg.starts_with("all(")) && names_test)
+fn cfg_needs_test(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("any") || list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|parts| parts.iter().any(cfg_needs_test)),
+        // `not(…)`, `feature = "…"` and the rest.
+        _ => false,
+    }
 }
 
 fn path_attr(attrs: &[Attribute]) -> Option<String> {
@@ -1109,13 +1196,17 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
 fn annotations(
     file: &Path,
     text: &str,
-    ranges: &[Range],
+    walker: &Walker,
     errors: &mut Vec<String>,
 ) -> Vec<Annotation> {
     let mut found = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
-        let Some((_, comment)) = line.split_once("//") else {
+        let in_test = walker
+            .tests
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&number));
+        let Some((_, comment)) = line.split_once("//").filter(|_| !in_test) else {
             continue;
         };
         let Some(body) = comment.trim_start().strip_prefix("scope-lint:") else {
@@ -1133,21 +1224,22 @@ fn annotations(
             ));
             continue;
         };
-        let (end_line, in_block) = reach(number, ranges);
+        let (end_line, narrow) = reach(number, &walker.spans);
         found.push(Annotation {
             file: file.to_path_buf(),
             line: number,
             mark,
             reason: reason.to_owned(),
             end_line,
-            in_block,
+            narrow,
         });
     }
     found
 }
 
 /// The end of the innermost block that contains `line`, or the end of the
-/// first item that starts after it; and whether it is a block.
+/// first item that starts after it; and whether the reach is narrow (see
+/// [`Annotation::narrow`]).
 fn reach(line: usize, ranges: &[Range]) -> (usize, bool) {
     let enclosing = ranges
         .iter()
@@ -1156,12 +1248,11 @@ fn reach(line: usize, ranges: &[Range]) -> (usize, bool) {
     if let Some(block) = enclosing {
         return (block.end, true);
     }
-    let item = ranges
+    ranges
         .iter()
         .filter(|range| !range.block && range.start > line)
         .min_by_key(|range| range.start)
-        .map_or(line, |item| item.end);
-    (item, false)
+        .map_or((line, true), |item| (item.end, item.narrow))
 }
 
 #[cfg(test)]
@@ -1661,6 +1752,54 @@ mod tests {
         };
         assert_eq!(covered(Mark::Fleet), [2]);
         assert_eq!(covered(Mark::Manual), [8]);
+    }
+
+    #[test]
+    fn a_comment_above_a_function_is_narrow_and_test_code_is_not_read() {
+        let lines = [
+            "// scope-lint: manual: the caller filters",
+            "fn helper(qb: &mut QueryBuilder<'_, Postgres>) {",
+            "    qb.push(\" AND id = 1\");",
+            "    let _ = sqlx::query(\"DELETE FROM events WHERE id = $1\");",
+            "}",
+            "/// Docs.",
+            "// scope-lint: manual: built below",
+            "#[inline]",
+            "fn g(sql: String) {",
+            "    let _ = sqlx::query(AssertSqlSafe(sql));",
+            "}",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    // scope-lint: fleet: inside a test module",
+            "}",
+            "fn h() {",
+            "    let _ = sqlx::query(\"SELECT id FROM events WHERE id = $1\");",
+            "}",
+            "#[cfg(all(not(test), unix))]",
+            "fn unix() { let _ = \"SELECT id FROM events WHERE id = $2\"; }",
+            "use sqlx::{query, raw_sql as raw};",
+        ];
+        let text = lines.join("\n");
+        let tree = Tree::new("narrow", &[("src/lib.rs", text.as_str())]);
+        let tenant = ["events".to_owned()].into_iter().collect();
+        let report = crate::check(tree.scan(), &tenant);
+        let mut failed: Vec<usize> = report
+            .errors
+            .iter()
+            .map(|error| {
+                let (_, rest) = error.split_once("lib.rs:").expect("location");
+                rest.split(':')
+                    .next()
+                    .and_then(|line| line.parse().ok())
+                    .expect("line")
+            })
+            .collect();
+        failed.sort();
+        // 4: the comment above `helper` covers its builder, not the query
+        // added to its body. 17: the comment in the test module is not
+        // read. 20: `not(test)` is production code. 21: imported sqlx calls.
+        // The comment between `g`'s docs and attributes covers `g`.
+        assert_eq!(failed, [4, 17, 20, 21, 21], "{:?}", report.errors);
     }
 
     #[test]

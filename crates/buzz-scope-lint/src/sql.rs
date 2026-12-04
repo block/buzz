@@ -43,10 +43,11 @@ use std::ops::{ControlFlow, Range};
 
 use regex::Regex;
 use sqlparser::ast::{
-    BinaryOperator, ConflictTarget, DataType, Delete, Expr, FromTable, Ident, Insert,
-    JoinConstraint, JoinOperator, ObjectName, OnConflictAction, OnInsert, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject,
-    TableWithJoins, UpdateTableFromKind, Value, Visit, Visitor,
+    BinaryOperator, ConflictTarget, DataType, Delete, Expr, FromTable, FunctionArg,
+    FunctionArgExpr, Ident, Insert, JoinConstraint, JoinOperator, ObjectName, OnConflictAction,
+    OnInsert, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableAlias, TableFactor, TableFunctionArgs, TableObject, TableWithJoins, UpdateTableFromKind,
+    Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -419,10 +420,9 @@ impl<'q> Output<'q> {
                 .collect();
             return Self(columns);
         }
-        match (left.as_slice(), right.as_slice()) {
-            ([Column::Rest(a)], [Column::Rest(b)]) => Self(vec![Column::Rest(*a && *b)]),
-            _ => Self::unknown(),
-        }
+        // Two wildcards can list their columns in different orders, so a
+        // branch's key can line up with another column.
+        Self::unknown()
     }
 }
 
@@ -463,14 +463,20 @@ impl<'a> Checker<'a> {
                 returning,
                 ..
             } => {
-                let mut tables = vec![table];
-                if let Some(
-                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
-                ) = from
-                {
-                    tables.extend(from);
-                }
-                self.dml(statement, tables, selection.as_ref(), returning, env)
+                let from = match from {
+                    Some(
+                        UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                    ) => from.iter().collect(),
+                    None => Vec::new(),
+                };
+                self.dml(
+                    statement,
+                    vec![table],
+                    from,
+                    selection.as_ref(),
+                    returning,
+                    env,
+                )
             }
             Statement::Delete(delete) => self.delete(statement, delete, env),
             other => {
@@ -630,7 +636,7 @@ impl<'a> Checker<'a> {
     fn select<'q>(&mut self, select: &'q Select, env: &Env) -> Output<'q> {
         let mut frame = Frame::default();
         for table in &select.from {
-            self.add_table_with_joins(&mut frame, table, env);
+            self.add_table_with_joins(&mut frame, table, env, false);
         }
         frame.add_condition(select.selection.as_ref(), None);
         let anchored = self.lateral(&mut frame, env);
@@ -642,18 +648,23 @@ impl<'a> Checker<'a> {
         frame.output(&select.projection, &anchored, env)
     }
 
-    /// UPDATE: the target, its FROM tables and its WHERE clause.
+    /// UPDATE and DELETE: the targets, the FROM or USING tables and the
+    /// WHERE clause. A target is always a table, never a CTE of that name.
     fn dml<'q>(
         &mut self,
         statement: &Statement,
+        targets: Vec<&TableWithJoins>,
         tables: Vec<&TableWithJoins>,
         selection: Option<&Expr>,
         returning: &'q Option<Vec<SelectItem>>,
         env: &Env,
     ) -> Output<'q> {
         let mut frame = Frame::default();
+        for target in targets {
+            self.add_table_with_joins(&mut frame, target, env, true);
+        }
         for table in tables {
-            self.add_table_with_joins(&mut frame, table, env);
+            self.add_table_with_joins(&mut frame, table, env, false);
         }
         frame.add_condition(selection, None);
         let anchored = self.lateral(&mut frame, env);
@@ -667,10 +678,10 @@ impl<'a> Checker<'a> {
 
     fn delete<'q>(&mut self, statement: &Statement, delete: &'q Delete, env: &Env) -> Output<'q> {
         let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
-        let tables = from.iter().chain(delete.using.iter().flatten()).collect();
         self.dml(
             statement,
-            tables,
+            from.iter().collect(),
+            delete.using.iter().flatten().collect(),
             delete.selection.as_ref(),
             &delete.returning,
             env,
@@ -754,12 +765,20 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add_table_with_joins(&mut self, frame: &mut Frame, table: &TableWithJoins, env: &Env) {
+    /// Adds a FROM item and its joins. `target` marks an UPDATE or DELETE
+    /// target, which names a table even when a CTE has its name.
+    fn add_table_with_joins(
+        &mut self,
+        frame: &mut Frame,
+        table: &TableWithJoins,
+        env: &Env,
+        target: bool,
+    ) {
         let start = frame.relations.len();
-        self.add_factor(frame, &table.relation, env);
+        self.add_factor(frame, &table.relation, env, target);
         for join in &table.joins {
             let before = frame.relations.len();
-            self.add_factor(frame, &join.relation, env);
+            self.add_factor(frame, &join.relation, env, false);
             let after = frame.relations.len();
             let (outer, constraint) = match &join.join_operator {
                 JoinOperator::Join(constraint)
@@ -796,19 +815,25 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add_factor(&mut self, frame: &mut Frame, factor: &TableFactor, env: &Env) {
+    fn add_factor(&mut self, frame: &mut Frame, factor: &TableFactor, env: &Env, target: bool) {
         let relation = match factor {
             TableFactor::Table {
                 name, alias, args, ..
             } => {
-                let table = last_name(name);
-                let binding = alias
-                    .as_ref()
-                    .map_or_else(|| table.clone(), |alias| ident_name(&alias.name));
+                // sqlparser reads Postgres `ONLY events` as a table named
+                // `only` with the alias `events`, and `ONLY (events)` as a
+                // call. Either way the table is `events`, and ONLY never
+                // names a CTE.
+                let only = only_table(name, alias.as_ref(), args.as_ref());
+                let (table, alias, args) = match &only {
+                    Some(table) => (table.clone(), None, None),
+                    None => (last_name(name), alias.as_ref(), args.as_ref()),
+                };
+                let binding = alias.map_or_else(|| table.clone(), |alias| ident_name(&alias.name));
                 // A column list can give another column the key's name.
-                let keyed = alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
+                let keyed = alias.is_none_or(|alias| alias.columns.is_empty());
                 let cte = match name.0.as_slice() {
-                    [part] => part
+                    [part] if !target && only.is_none() => part
                         .as_ident()
                         .and_then(|ident| env.ctes.get(&ident_name(ident)).copied()),
                     _ => None,
@@ -863,7 +888,7 @@ impl<'a> Checker<'a> {
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
-            } => return self.add_table_with_joins(frame, table_with_joins, env),
+            } => return self.add_table_with_joins(frame, table_with_joins, env, false),
             // Table functions and the like prove nothing.
             other => Relation {
                 binding: factor_alias(other).unwrap_or_default(),
@@ -1283,7 +1308,7 @@ fn key_column(expr: &Expr) -> Option<Option<String>> {
 /// The key columns of an `IN` or `= ANY` left side: each one's position,
 /// the tuple width (`None` for a single column) and the column.
 fn keys(expr: &Expr) -> Vec<(usize, Option<usize>, &Expr)> {
-    match strip(expr) {
+    match strip_key(expr) {
         Expr::Tuple(items) => items
             .iter()
             .enumerate()
@@ -1303,6 +1328,33 @@ fn last_name(name: &impl std::fmt::Display) -> String {
         .unwrap_or(&name)
         .trim_matches('"')
         .to_lowercase()
+}
+
+/// The table that a misparsed Postgres `ONLY events` or `ONLY (events)`
+/// names (see [`Checker::add_factor`]).
+fn only_table(
+    name: &ObjectName,
+    alias: Option<&TableAlias>,
+    args: Option<&TableFunctionArgs>,
+) -> Option<String> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let ident = part.as_ident()?;
+    if ident.quote_style.is_some() || !ident.value.eq_ignore_ascii_case("only") {
+        return None;
+    }
+    match (alias, args) {
+        (Some(alias), None) if alias.columns.is_empty() => Some(ident_name(&alias.name)),
+        (None, Some(args)) => match args.args.as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(table))] => match table {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Some(last_name(table)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn factor_alias(factor: &TableFactor) -> Option<String> {
@@ -1707,6 +1759,20 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_branches_of_a_union_prove_no_key() {
+        // `*` over different sources can put another column where the
+        // key is.
+        assert_eq!(
+            unfiltered(
+                "WITH p AS (SELECT * FROM events WHERE community_id = $1 \
+                 UNION SELECT * FROM events WHERE community_id = $1) \
+                 SELECT r.id FROM p JOIN reactions r ON r.community_id = p.community_id"
+            ),
+            ["reactions AS r"]
+        );
+    }
+
+    #[test]
     fn every_branch_of_a_union_is_checked() {
         assert_eq!(
             unfiltered(
@@ -1745,6 +1811,47 @@ mod tests {
             ),
             ["reactions"]
         );
+    }
+
+    #[test]
+    fn only_names_its_table() {
+        filtered(&[
+            "SELECT id FROM ONLY events WHERE community_id = $1",
+            "DELETE FROM ONLY events WHERE community_id = $1 AND id = $2",
+            "UPDATE ONLY events SET kind = 1 WHERE community_id = $1",
+        ]);
+        for sql in [
+            "SELECT id FROM ONLY events WHERE id = $1",
+            "SELECT id FROM only (events) WHERE id = $1",
+            "DELETE FROM ONLY events WHERE id = $1",
+            "UPDATE ONLY events SET kind = 1 WHERE id = $1",
+            // ONLY never reads a CTE.
+            "WITH events AS (SELECT id FROM events WHERE community_id = $1) \
+             SELECT id FROM ONLY events",
+        ] {
+            assert_eq!(unfiltered(sql), ["events"], "{sql}");
+        }
+        // A table that is really named `only` is still just a table.
+        filtered(&["SELECT id FROM \"only\" events WHERE id = $1"]);
+    }
+
+    #[test]
+    fn a_dml_target_is_never_a_cte() {
+        let cte = "WITH events AS (SELECT id FROM channels WHERE community_id = $1)";
+        assert_eq!(
+            unfiltered(&format!("{cte} DELETE FROM events WHERE id = $2")),
+            ["events"]
+        );
+        assert_eq!(
+            unfiltered(&format!("{cte} UPDATE events SET kind = 1 WHERE id = $2")),
+            ["events"]
+        );
+        // A USING item can still read the CTE.
+        filtered(&[
+            "WITH gone AS (SELECT community_id, id FROM events WHERE community_id = $1) \
+             DELETE FROM reactions r USING gone g \
+             WHERE r.community_id = g.community_id AND r.event_id = g.id",
+        ]);
     }
 
     #[test]
@@ -1859,6 +1966,8 @@ mod tests {
             "SELECT id FROM events e WHERE e.community_id::varchar(4) = $1",
             "SELECT id FROM events e WHERE CAST(e.community_id AS text) = $1",
             "SELECT id FROM events e WHERE e.\"Community_ID\" = $1",
+            "SELECT id FROM events e WHERE e.community_id::text IN ($1)",
+            "SELECT id FROM events e WHERE e.community_id::text = ANY($1)",
         ] {
             assert_eq!(unfiltered(sql), ["events AS e"], "{sql}");
         }

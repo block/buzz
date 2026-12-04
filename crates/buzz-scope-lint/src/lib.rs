@@ -21,11 +21,12 @@
 //!   by hand that the final statement filters on the key.
 //!
 //! A comment covers the rest of the block it sits in, or the next item when
-//! it sits outside any block. Inside a block, a `manual` comment covers only
-//! SQL the lint cannot check, so a checkable statement added there later is
-//! still checked, and only the first dynamic site after it, so a second
-//! builder needs its own comment. A comment that covers nothing it is needed for fails, so
-//! stale ones do not pile up.
+//! it sits outside any block. Inside a block or above a function, a
+//! `manual` comment covers only SQL the lint cannot check, so a checkable
+//! statement added there later is still checked, and only the first dynamic
+//! site after it, so a second builder needs its own comment. Above a
+//! `const`, `static` or macro it covers the whole item. A comment that
+//! covers nothing it is needed for fails, so stale ones do not pile up.
 
 pub mod source;
 pub mod sql;
@@ -119,7 +120,7 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
         ..Report::default()
     };
     let mut used = vec![false; scan.annotations.len()];
-    // In-block `manual` comments that already cover a dynamic site.
+    // Narrow `manual` comments that already cover a dynamic site.
     let mut claimed = vec![false; scan.annotations.len()];
     for site in &scan.sites {
         // The innermost comment wins.
@@ -129,9 +130,9 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
             .enumerate()
             .filter(|(_, annotation)| annotation.covers(site))
             .max_by_key(|(_, annotation)| annotation.line);
-        // A `manual` comment in a block does not cover checkable SQL.
+        // A narrow `manual` comment does not cover checkable SQL.
         let checkable_cover =
-            cover.filter(|(_, annotation)| annotation.mark == Mark::Fleet || !annotation.in_block);
+            cover.filter(|(_, annotation)| annotation.mark == Mark::Fleet || !annotation.narrow);
         match &site.kind {
             SiteKind::Sql(text) => {
                 report.statements += 1;
@@ -161,9 +162,9 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
             }
             SiteKind::Dynamic(kind) => {
                 report.dynamic_sites += 1;
-                // An in-block `manual` comment covers one dynamic site.
+                // A narrow `manual` comment covers one dynamic site.
                 let cover = cover.filter(|(index, annotation)| {
-                    let once = annotation.mark == Mark::Manual && annotation.in_block;
+                    let once = annotation.mark == Mark::Manual && annotation.narrow;
                     !(once && std::mem::replace(&mut claimed[*index], true))
                 });
                 match cover {
@@ -227,7 +228,7 @@ mod tests {
             mark,
             reason: "because".to_owned(),
             end_line,
-            in_block: false,
+            narrow: false,
         }
     }
 
@@ -303,7 +304,7 @@ mod tests {
             ]
         };
         let mut manual = mark(1, Mark::Manual, 9);
-        manual.in_block = true;
+        manual.narrow = true;
         let errors = run(sites(), vec![manual.clone()]);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
@@ -311,9 +312,9 @@ mod tests {
             "{errors:?}"
         );
         let mut fleet = mark(1, Mark::Fleet, 9);
-        fleet.in_block = true;
+        fleet.narrow = true;
         assert!(run(sites(), vec![fleet]).is_empty());
-        manual.in_block = false;
+        manual.narrow = false;
         assert!(run(sites(), vec![manual]).is_empty());
     }
 
@@ -324,7 +325,7 @@ mod tests {
             site(5, SiteKind::Dynamic("QueryBuilder")),
         ];
         let mut manual = mark(1, Mark::Manual, 9);
-        manual.in_block = true;
+        manual.narrow = true;
         let errors = run(sites.clone(), vec![manual.clone()]);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
@@ -332,7 +333,7 @@ mod tests {
             "{errors:?}"
         );
         let mut second = mark(4, Mark::Manual, 9);
-        second.in_block = true;
+        second.narrow = true;
         assert!(run(sites, vec![manual, second]).is_empty());
     }
 

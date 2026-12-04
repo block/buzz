@@ -1943,6 +1943,7 @@ name = "buzz-scope-lint"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
+ "quote",
  "regex",
  "sqlparser",
  "syn 2.0.117",
