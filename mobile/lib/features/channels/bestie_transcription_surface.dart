@@ -17,6 +17,7 @@ class BestieTranscriptionSurface extends HookWidget {
   const BestieTranscriptionSurface({
     super.key,
     required this.enabled,
+    this.inlineRecovery = false,
     required this.recording,
     this.preparing = false,
     this.processingLabel = 'Processing transcript',
@@ -37,6 +38,7 @@ class BestieTranscriptionSurface extends HookWidget {
     required this.discardPending,
     required this.child,
   });
+  final bool inlineRecovery;
   final bool preparing;
   final String processingLabel;
   final bool enabled,
@@ -108,6 +110,7 @@ class BestieTranscriptionSurface extends HookWidget {
     final showRecovery =
         recovering && !AgentNavigationOverlay.menuOpenOf(context);
     useEffect(() {
+      if (inlineRecovery) return null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!context.mounted) return;
         if (showRecovery) {
@@ -117,7 +120,7 @@ class BestieTranscriptionSurface extends HookWidget {
         }
       });
       return null;
-    }, [showRecovery]);
+    }, [inlineRecovery, showRecovery]);
     final pill = Semantics(
       key: const ValueKey('default-agent-voice-status'),
       liveRegion: preparing || sending || finalizing,
@@ -420,6 +423,7 @@ class BestieTranscriptionSurface extends HookWidget {
         ),
       ),
     );
+    if (inlineRecovery) return pill;
     return OverlayPortal(
       controller: recoveryPortal,
       overlayChildBuilder: (overlayContext) {

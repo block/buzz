@@ -285,6 +285,7 @@ class BestieTranscriptionControl extends HookConsumerWidget {
       return const SizedBox.shrink();
     }
     return BestieTranscriptionSurface(
+      inlineRecovery: recoveryOnly,
       enabled:
           !recoveryOnly &&
           recipient != null &&

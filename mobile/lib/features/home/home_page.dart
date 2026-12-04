@@ -521,6 +521,24 @@ class HomePage extends HookConsumerWidget {
                             ),
                             child: destinations,
                           ),
+                          if (voiceScope.config.nsec?.isNotEmpty == true)
+                            Positioned(
+                              right: insets.right + Grid.sm,
+                              bottom: mobileTabBarTop(context) + Grid.sm,
+                              child: Offstage(
+                                offstage:
+                                    (!homeSelected &&
+                                        (strip == null || wide)) ||
+                                    !showWorkspaceNavigation,
+                                child: BestieTranscriptionControl(
+                                  key: ValueKey(voiceScope.cacheKey),
+                                  scope: voiceScope.cacheKey,
+                                  recipient: null,
+                                  recoveryOnly: true,
+                                  child: const SizedBox.shrink(),
+                                ),
+                              ),
+                            ),
                           if (wide) ...[
                             Positioned(
                               left: 0,
@@ -571,21 +589,6 @@ class HomePage extends HookConsumerWidget {
                   child: MobileTabFooterBackdrop(
                     height: mobileTabFooterBackdropHeight(context),
                     tint: context.controlSurface,
-                  ),
-                ),
-              ),
-            if (voiceScope.config.nsec?.isNotEmpty == true)
-              Positioned(
-                right: Grid.sm,
-                bottom: mobileTabBarHeight + Grid.sm,
-                child: ConversationPaneScope(
-                  controller: conversations,
-                  child: BestieTranscriptionControl(
-                    key: ValueKey(voiceScope.cacheKey),
-                    scope: voiceScope.cacheKey,
-                    recipient: null,
-                    recoveryOnly: true,
-                    child: const SizedBox.shrink(),
                   ),
                 ),
               ),

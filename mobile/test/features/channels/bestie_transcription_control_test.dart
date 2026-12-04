@@ -366,6 +366,14 @@ void main() {
     final surface = tester.widget<BestieTranscriptionSurface>(
       find.byType(BestieTranscriptionSurface),
     );
+    expect(
+      find.descendant(
+        of: find.byType(BestieTranscriptionControl),
+        matching: find.text('Retry transcript'),
+      ),
+      findsOneWidget,
+    );
+    expect(surface.inlineRecovery, isTrue);
     actions.opening = Completer<void>();
     final retry = surface.retry();
     await tester.pump();
