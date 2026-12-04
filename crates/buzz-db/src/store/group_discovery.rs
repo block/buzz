@@ -37,6 +37,9 @@ pub struct ChannelMissingDiscovery {
 // database's: events carry the relay's time, the channel row the database's.
 // Kind 39000 also needs its Official labels to agree with the current row.
 // The effective designation mirrors ChannelRecord::is_effectively_official.
+//
+// Expands to the probe as a string literal, with the kinds array and relay
+// pubkey as the given bind parameters, so each query stays static SQL.
 macro_rules! missing_kind_probe {
     ($kinds:literal, $relay:literal) => {
         concat!(
