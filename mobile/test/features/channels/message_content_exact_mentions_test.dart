@@ -211,12 +211,15 @@ void main() {
       final found = find.byType(MessageMentionPill);
       expect(found, findsOneWidget, reason: content);
       final fill = tester.widget<Container>(
-        find.descendant(of: found, matching: find.byType(Container)),
+        find.descendant(of: found, matching: find.byType(Container)).first,
       );
-      final at = tester.widget<Text>(
-        find.descendant(of: found, matching: find.text('@')),
+      final label = tester.widget<Text>(
+        find.descendant(
+          of: found,
+          matching: find.text(key == me ? 'Me' : 'Bob'),
+        ),
       );
-      return ((fill.decoration! as BoxDecoration).color, at.style?.color);
+      return ((fill.decoration! as BoxDecoration).color, label.style?.color);
     }
 
     final looks = <String, (Color?, Color?)>{};

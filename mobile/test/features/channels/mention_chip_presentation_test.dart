@@ -248,19 +248,22 @@ void main() {
       await tester.pump();
       expect(requests.last, 'https://example.org/swap-alice.png');
       expect(find.byType(RawImage), findsNothing);
-      expect(find.text('@'), findsOneWidget);
+      expect(find.text('A'), findsOneWidget);
 
       for (final response in responses.values) {
         if (!response.isCompleted) response.complete(http.Response('', 404));
       }
       await tester.pumpAndSettle();
-      expect(find.text('@'), findsOneWidget);
+      expect(find.text('A'), findsOneWidget);
       ProviderScope.containerOf(tester.element(find.byType(MessageMentionPill)))
           .read(userCacheProvider.notifier)
           .put(const UserProfile(pubkey: 'alice'));
       await tester.pump();
-      expect(find.byType(AvatarImage), findsNothing);
-      expect(find.text('@'), findsOneWidget);
+      expect(
+        tester.widget<AvatarImage>(find.byType(AvatarImage)).imageUrl,
+        isNull,
+      );
+      expect(find.text('A'), findsOneWidget);
     },
   );
 
