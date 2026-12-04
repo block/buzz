@@ -103,12 +103,13 @@ mod postgres_tests {
                 .map(|v| serde_json::from_value(v).unwrap())
                 .collect();
         }
+        let query = EventQuery {
+            kinds: Some(vec![kind]),
+            ..EventQuery::for_community(community)
+        };
         state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![kind]),
-                ..EventQuery::for_community(community)
-            })
+            .query_events(query.scope(), &query)
             .await
             .unwrap()
             .into_iter()
@@ -169,7 +170,7 @@ mod postgres_tests {
         );
         state
             .db
-            .insert_event(community, &selected, None)
+            .insert_event(buzz_db::Scope::Home(community), &selected)
             .await
             .unwrap();
         let (_, result) = post(&state, &operator, body(community, &renamed)).await;
