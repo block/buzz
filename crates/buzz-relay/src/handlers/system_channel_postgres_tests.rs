@@ -2108,7 +2108,7 @@ async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
             Scope::Channel(community, channel),
             &pubkey,
             buzz_core::channel::MemberRole::Member,
-            None,
+            Some(&owner.public_key().to_bytes()),
         )
         .await
         .expect("add member");
