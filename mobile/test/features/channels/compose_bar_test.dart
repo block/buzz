@@ -664,6 +664,10 @@ class _FakeChannelsNotifier extends ChannelsNotifier {
     state = AsyncData(_channels);
   }
 
+  void publish(List<Channel> channels) {
+    state = AsyncData(channels);
+  }
+
   void notifyWithCopy() {
     state = AsyncData([..._channels]);
   }

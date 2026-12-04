@@ -905,44 +905,44 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     final myPk = ref.read(myPubkeyProvider);
     final mutedChannelIds = _mutedChannelIds();
 
-    state = state.whenData((channels) {
-      final idx = channels.indexWhere((c) => c.id == channelId);
-      if (idx == -1) {
-        refresh();
-        return channels;
-      }
-      final updated = List<Channel>.of(channels);
-      final channel = updated[idx];
-      if (EventKind.channelMessageEventKinds.contains(event.kind)) {
+    final channels = state.asData?.value;
+    if (channels == null) return;
+    final idx = channels.indexWhere((c) => c.id == channelId);
+    if (idx == -1) {
+      refresh();
+      return;
+    }
+
+    final channel = channels[idx];
+    final activityChanged =
+        EventKind.channelMessageEventKinds.contains(event.kind) &&
         _activity.noteLive(event);
+    _noteThreadEvent(event, channel.id, myPk);
+
+    var unreadInserted = false;
+    Channel? updatedChannel;
+    if (myPk != null &&
+        shouldNotifyForEvent(
+          event,
+          myPk,
+          participatedRootIds: _participatedRootIds,
+          followedRootIds: _followedRootIds(),
+          authoredRootIds: _authoredRootIds,
+          mutedRootIds: _unfollowedRootIds(channel),
+          mutedChannelIds: mutedChannelIds,
+          channelId: channel.id,
+        )) {
+      final result = _recordUnreadEvent(channel, event, myPk);
+      unreadInserted = result.inserted;
+      if (result.recorded) {
+        final next = _advanceLastMessageAt(channel, event.createdAt);
+        if (!identical(next, channel)) updatedChannel = next;
       }
-
-      _noteThreadEvent(event, channel.id, myPk);
-
-      if (myPk != null &&
-          shouldNotifyForEvent(
-            event,
-            myPk,
-            participatedRootIds: _participatedRootIds,
-            followedRootIds: _followedRootIds(),
-            authoredRootIds: _authoredRootIds,
-            mutedRootIds: _unfollowedRootIds(channel),
-            mutedChannelIds: mutedChannelIds,
-            channelId: channel.id,
-          ) &&
-          _recordUnreadEvent(channel, event, myPk)) {
-        final eventTime = DateTime.fromMillisecondsSinceEpoch(
-          event.createdAt * 1000,
-          isUtc: true,
-        );
-        if (channel.lastMessageAt == null ||
-            eventTime.isAfter(channel.lastMessageAt!)) {
-          updated[idx] = channel.copyWith(lastMessageAt: eventTime);
-        }
-      }
-
-      return updated;
-    });
+    }
+    if (updatedChannel == null && !activityChanged && !unreadInserted) return;
+    final updated = List<Channel>.of(channels);
+    if (updatedChannel != null) updated[idx] = updatedChannel;
+    state = AsyncData(updated);
   }
 
   Set<String> _mutedChannelIds() => {

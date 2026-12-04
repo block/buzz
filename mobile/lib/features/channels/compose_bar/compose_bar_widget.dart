@@ -234,21 +234,17 @@ class ComposeBar extends HookConsumerWidget {
     final emojiQuery = useState<String?>(null);
     final channelQuery = useState<String?>(null);
     final channelStartIdx = useState(-1);
-    final channelsAsync = ref.watch(channelsProvider);
-    _useComposerChannelNames(controller, channelsAsync);
+    final channelIdsByName = ref.watch(channelIdsByNameProvider);
+    _useComposerChannelNames(controller, channelIdsByName);
 
     final membersAsync = draftMembers == null
         ? ref.watch(channelMembersProvider(channelId))
         : AsyncData(draftMembers!);
     final sessionStatus = ref.watch(relaySessionProvider).status;
-    final cachedMembers = channelsAsync.asData == null
-        ? const <ChannelMember>[]
-        : ref
-              .read(channelsProvider.notifier)
-              .cachedMembersForChannel(channelId);
+    final cachedMembers = _watchCachedChannelMembers(ref, channelId);
     final currentPubkey = ref.watch(currentPubkeyProvider);
     final userCache = ref.watch(userCacheProvider);
-    final composeChannel = ref.watch(channelByIdProvider(channelId));
+    final offerOwnedAgents = _watchOfferOwnedAgents(ref, channelId);
 
     // Preload profiles for channel members, mentionable agents, and their
     // owners so @mention suggestions show names ("managed by …" included).
@@ -422,8 +418,10 @@ class ComposeBar extends HookConsumerWidget {
     final mentionRows = mentionChooser.rows;
     final suggestions = mentionRows.rows;
 
-    final channels = channelsAsync.asData?.value ?? <Channel>[];
-    final channelSuggestions = filterChannels(channels, channelQuery.value);
+    final channelSuggestions = _watchChannelSuggestions(
+      ref,
+      channelQuery.value,
+    );
 
     // Load the catalog on the first colon query, then keep it so the next
     // token reuses the index instead of rebuilding it.
@@ -556,17 +554,12 @@ class ComposeBar extends HookConsumerWidget {
           restoredCandidates: buildMentionCandidates(
             members: membersAsync.asData?.value ?? const [],
             relayAgents: relayAgents ?? const [],
-            sharedChannelIds: {
-              for (final c in channels)
-                if (c.isMember && !c.isArchived) c.id,
-            },
+            sharedChannelIds: _readSharedChannelIds(ref),
             userCache: userCache,
             ownerByAgentPubkey: agentOwners ?? const {},
             currentPubkey: currentPubkey,
             ownedAgents: ownedAgents,
-            offerOwnedAgents:
-                composeChannel != null &&
-                (composeChannel.isStream || composeChannel.isForum),
+            offerOwnedAgents: offerOwnedAgents,
             // Reuse ordinary search-result classification, not membership as
             // permission. Persisted keys/flags themselves prove no role.
             searchResults: [

@@ -7,6 +7,38 @@ import 'channel_window.dart';
 import 'me/me_messages_provider.dart';
 import 'saved_channel_page.dart';
 
+class _ChannelThreadSummariesNotifier
+    extends Notifier<Map<String, ChannelWindowThreadSummary>> {
+  final ({String channelId, bool personal}) args;
+
+  _ChannelThreadSummariesNotifier(this.args);
+
+  @override
+  Map<String, ChannelWindowThreadSummary> build() {
+    final provider = args.personal
+        ? meMessagesProvider(args.channelId)
+        : channelMessagesProvider(args.channelId);
+    final messagesNotifier = ref.watch(provider.notifier);
+    final remove = messagesNotifier.addSummaryListener(() {
+      if (ref.mounted) {
+        state = messagesNotifier.threadSummaries;
+      }
+    });
+    ref.onDispose(remove);
+    return messagesNotifier.threadSummaries;
+  }
+}
+
+/// Separate notifying path for thread summaries so summary-only updates
+/// (live 39005 recounts, overflow refresh settles, deletion-owner lookups)
+/// redraw affected reply footers without republishing the timeline event list.
+final channelThreadSummariesProvider = NotifierProvider.autoDispose
+    .family<
+      _ChannelThreadSummariesNotifier,
+      Map<String, ChannelWindowThreadSummary>,
+      ({String channelId, bool personal})
+    >(_ChannelThreadSummariesNotifier.new);
+
 typedef _ChannelTimeline = ({
   AsyncValue<List<NostrEvent>> messages,
   Map<String, ChannelWindowThreadSummary> summaries,
@@ -48,7 +80,12 @@ final channelTimelineProjectionProvider = Provider.autoDispose
           }).values.toList()..sort(compareChannelTimelineEventsChronologically),
         ),
       };
-      final liveSummaries = notifier.threadSummaries;
+      final liveSummaries = ref.watch(
+        channelThreadSummariesProvider((
+          channelId: args.channelId,
+          personal: args.personal,
+        )),
+      );
       return (
         messages: messages,
         summaries: preview == null

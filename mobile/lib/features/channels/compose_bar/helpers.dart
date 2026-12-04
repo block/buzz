@@ -59,26 +59,46 @@ void _useComposerFocusRestorer({
 
 void _useComposerChannelNames(
   _MarkdownEditingController controller,
-  AsyncValue<List<Channel>> channelsAsync,
+  Map<String, String> channelIdsByName,
 ) {
-  // The composer rebuilds on every keystroke and keyboard frame, so build the
-  // name map and its key only when the channel list itself changes.
-  final channels = channelsAsync.asData?.value;
-  final (:channelNames, :channelNamesKey) = useMemoized(() {
-    final names = {
-      for (final channel in channels ?? const <Channel>[])
-        channel.name.toLowerCase(): channel.id,
-    };
-    final key = names.entries
-        .map((entry) => '${entry.key}\u0000${entry.value}')
-        .join('\u0001');
-    return (channelNames: names, channelNamesKey: key);
-  }, [channels]);
   useEffect(() {
-    controller.setChannelNames(channelNames);
+    controller.setChannelNames(channelIdsByName);
     return null;
-  }, [controller, channelNamesKey]);
+  }, [controller, channelIdsByName]);
 }
+
+List<ChannelMember> _watchCachedChannelMembers(
+  WidgetRef ref,
+  String channelId,
+) => ref.watch(
+  channelsProvider.select(
+    (async) => async.asData == null
+        ? const <ChannelMember>[]
+        : ref
+              .read(channelsProvider.notifier)
+              .cachedMembersForChannel(channelId),
+  ),
+);
+
+bool _watchOfferOwnedAgents(WidgetRef ref, String channelId) => ref.watch(
+  channelByIdProvider(channelId).select(
+    (channel) => channel != null && (channel.isStream || channel.isForum),
+  ),
+);
+
+List<Channel> _watchChannelSuggestions(WidgetRef ref, String? query) =>
+    query == null
+    ? const <Channel>[]
+    : filterChannels(
+        ref.watch(channelsProvider.select((async) => async.asData?.value)) ??
+            const <Channel>[],
+        query,
+      );
+
+Set<String> _readSharedChannelIds(WidgetRef ref) => {
+  for (final c in ref.read(channelsProvider).asData?.value ?? const <Channel>[])
+    if (c.isMember && !c.isArchived) c.id,
+};
 
 // Springs the composer between its capsule and expanded shapes. On Android
 // the expansion waits for the IME transition to start.

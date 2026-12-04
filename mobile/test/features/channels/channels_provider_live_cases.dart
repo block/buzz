@@ -400,6 +400,86 @@ void _liveSubscriptionTests() {
       expect(session.unsubscribeCount, 1);
     },
   );
+
+  test(
+    'no-op live events skip channelsProvider publication while activity and unread advances publish',
+    () async {
+      final session = _FakeRelaySession(
+        memberships: [_membership(_channelA, _activityPk)],
+        metadata: [_meta(id: _channelA, name: 'general')],
+      );
+      final mutes = _TestMutes(initiallyMuted: {_channelA});
+      final container = _buildContainer(
+        session: session,
+        mutes: mutes,
+        overrides: [_testPubkeyProvider.overrideWith(_ActivityPubkey.new)],
+      );
+      addTearDown(container.dispose);
+
+      var publications = 0;
+      container.listen(channelsProvider, (_, _) {
+        publications++;
+      });
+
+      await container.read(channelsProvider.future);
+      await container.read(channelsProvider.notifier).waitForUnreadCatchUp();
+      expect(session.activeChannels, contains(_channelA));
+      publications = 0;
+
+      // Live reaction in a joined channel is a no-op for channelsProvider.
+      session.emit(
+        NostrEvent(
+          id: 'live-reaction-1',
+          pubkey: 'alice',
+          createdAt: 100,
+          kind: EventKind.reaction,
+          tags: [
+            ['h', _channelA],
+            ['e', 'msg-1'],
+          ],
+          content: '+',
+          sig: 'sig',
+        ),
+      );
+      expect(publications, 0);
+
+      // Self-authored live message advances channel activity even when muted
+      // (no unread added, lastMessageAt unchanged), so it publishes once.
+      final selfMsg = _signedPost(200, content: 'self update');
+      session.emit(selfMsg);
+      expect(publications, 1);
+
+      // Re-delivering the exact same live event is a no-op and must not publish.
+      session.emit(selfMsg);
+      expect(publications, 1);
+
+      // Unmute and advance lastMessageAt + latest activity via a newer message.
+      mutes.unmute();
+      publications = 0;
+      final newerUnread = _signedPost(
+        250,
+        key: _aliceKey,
+        content: 'newer arrival',
+      );
+      session.emit(newerUnread);
+      expect(publications, 1);
+
+      // An older out-of-order message from another author doesn't advance
+      // lastMessageAt or latest activity, yet inserts a new unread entry and
+      // must publish.
+      final olderUnread = _signedPost(
+        150,
+        key: _aliceKey,
+        content: 'late arrival',
+      );
+      session.emit(olderUnread);
+      expect(publications, 2);
+
+      // Duplicate of that unread event does not re-insert and must not publish.
+      session.emit(olderUnread);
+      expect(publications, 2);
+    },
+  );
 }
 
 NostrEvent _liveMessage(String channelId) => NostrEvent(

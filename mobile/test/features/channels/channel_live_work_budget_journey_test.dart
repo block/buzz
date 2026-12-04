@@ -1,0 +1,576 @@
+import 'dart:convert';
+
+import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/channel_messages_provider.dart';
+import 'package:buzz/features/channels/channel_timeline_projection.dart';
+import 'package:buzz/features/channels/channels_provider.dart';
+import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/shared/theme/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:nostr/nostr.dart' as nostr;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../helpers/fake_relay.dart';
+
+const _channelId = '11111111-2222-4333-8444-555555555555';
+const _otherChannelId = '22222222-3333-4444-8555-666666666666';
+
+final _channel = Channel(
+  id: _channelId,
+  name: 'general',
+  channelType: 'stream',
+  visibility: 'open',
+  description: 'General discussion',
+  createdBy: 'abc123',
+  createdAt: DateTime(2025),
+  memberCount: 5,
+  isMember: true,
+);
+
+typedef _BurstCase = ({
+  String name,
+  List<NostrEvent> Function() buildEvents,
+  int maxTimelinePublishes,
+  int minChannelsPublishes,
+  int? maxChannelsPublishes,
+  int maxComposeBuilds,
+  bool expectUnchangedTimelineIdentity,
+  bool expectUntouchedRowReuse,
+  void Function(WidgetTester tester)? verifyVisible,
+});
+
+void main() {
+  testWidgets('live burst work budgets hold across messages, replies/summaries, '
+      'reactions, edits, deletes, and duplicates', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    tester.view.physicalSize = const Size(390, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final relay = FakeRelay();
+    final alice = nostr.Keys('a' * 64);
+    final bob = nostr.Keys('b' * 64);
+    const baseTime = 1700000000;
+
+    NostrEvent post(
+      String text,
+      int createdAt, {
+      String channelId = _channelId,
+      nostr.Keys? author,
+      List<List<String>> extraTags = const [],
+    }) => relay.sign(
+      kind: EventKind.streamMessageV2,
+      content: text,
+      createdAt: createdAt,
+      author: author ?? alice,
+      tags: [
+        ['h', channelId],
+        ...extraTags,
+      ],
+    );
+
+    NostrEvent summary({
+      required String rootId,
+      required int count,
+      required int createdAt,
+    }) => NostrEvent(
+      id: 'summary-$rootId-$count-$createdAt',
+      pubkey: 'relay',
+      createdAt: createdAt,
+      kind: EventKind.channelThreadSummary,
+      tags: [
+        ['h', _channelId],
+        ['e', rootId],
+      ],
+      content: jsonEncode({
+        'reply_count': count,
+        'descendant_count': count,
+        'last_reply_at': createdAt,
+        'participants': [bob.public],
+      }),
+      sig: 'sig',
+    );
+
+    final membership = relay.sign(
+      kind: 39002,
+      createdAt: baseTime,
+      tags: [
+        ['d', _channelId],
+        ['p', relay.pubkey],
+        ['p', alice.public],
+        ['p', bob.public],
+      ],
+    );
+    final metadata = relay.sign(
+      kind: 39000,
+      createdAt: baseTime,
+      tags: [
+        ['d', _channelId],
+        ['name', 'general'],
+        ['t', 'stream'],
+        ['public'],
+      ],
+    );
+
+    final otherMembership = relay.sign(
+      kind: 39002,
+      createdAt: baseTime,
+      tags: [
+        ['d', _otherChannelId],
+        ['p', relay.pubkey],
+        ['p', alice.public],
+      ],
+    );
+    final otherMetadata = relay.sign(
+      kind: 39000,
+      createdAt: baseTime,
+      tags: [
+        ['d', _otherChannelId],
+        ['name', 'random'],
+        ['t', 'stream'],
+        ['public'],
+      ],
+    );
+
+    final deleteTargets = [
+      for (var i = 0; i < 6; i++) post('delete-me-$i', baseTime + 1 + i),
+    ];
+    final editTarget = post('original body', baseTime + 20, author: alice);
+    final untouchedRoot = post('untouched sibling', baseTime + 25, author: bob);
+    final threadRoot = post('thread root', baseTime + 30, author: alice);
+    final initialSummary = summary(
+      rootId: threadRoot.id,
+      count: 1,
+      createdAt: baseTime + 31,
+    );
+
+    relay.seed([
+      membership,
+      metadata,
+      otherMembership,
+      otherMetadata,
+      ...deleteTargets,
+      editTarget,
+      untouchedRoot,
+      threadRoot,
+      initialSummary,
+    ]);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...relay.overrides,
+          savedPrefsProvider.overrideWithValue(prefs),
+          appLifecycleProvider.overrideWith(_Resumed.new),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: ChannelDetailPage(channel: _channel),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('thread root'), findsOneWidget);
+    expect(find.text('1 reply'), findsOneWidget);
+    expect(find.text('untouched sibling'), findsOneWidget);
+
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(ChannelDetailPage)),
+    );
+    // Ensure channelsProvider is settled and both live subscriptions are open.
+    await container.read(channelsProvider.future);
+    await container.read(channelsProvider.notifier).waitForUnreadCatchUp();
+    await tester.pumpAndSettle();
+
+    // Derive live burst timestamps strictly from established REQ `since`
+    // values (no wall-clock reads) and verify both expected live subscriptions
+    // are active before any burst runs.
+    final liveFilters = relay.reqs
+        .expand((req) => req.skip(2).cast<Map<String, dynamic>>())
+        .where((filter) => filter['since'] is int)
+        .toList();
+    bool coversChannel(Map<String, dynamic> filter, String channelId) {
+      final channels = filter['#h'];
+      return channels is List && channels.contains(channelId);
+    }
+
+    expect(
+      liveFilters.where((filter) => coversChannel(filter, _channelId)),
+      isNotEmpty,
+      reason: 'active channel live REQ must be established before bursts',
+    );
+    expect(
+      liveFilters.where((filter) => coversChannel(filter, _otherChannelId)),
+      isNotEmpty,
+      reason: 'other-channel live REQ must be established before bursts',
+    );
+    var liveTs =
+        liveFilters
+            .map((filter) => filter['since'] as int)
+            .reduce((maxTs, ts) => ts > maxTs ? ts : maxTs) +
+        10;
+
+    var timelinePublishes = 0;
+    var channelsPublishes = 0;
+    var composeBuilds = 0;
+
+    final timelineSub = container.listen(
+      channelMessagesProvider(_channelId),
+      (_, _) => timelinePublishes++,
+    );
+    final channelsSub = container.listen(
+      channelsProvider,
+      (_, _) => channelsPublishes++,
+    );
+    addTearDown(() {
+      timelineSub.close();
+      channelsSub.close();
+    });
+
+    final previousRebuildHook = debugOnRebuildDirtyWidget;
+    addTearDown(() => debugOnRebuildDirtyWidget = previousRebuildHook);
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      if (element.widget is ComposeBar) {
+        composeBuilds++;
+      }
+      previousRebuildHook?.call(element, builtOnce);
+    };
+
+    final burstMessages = <NostrEvent>[];
+    late int otherLastTs;
+    final cases = <_BurstCase>[
+      (
+        name: 'reactions burst',
+        buildEvents: () {
+          final events = [
+            for (var i = 0; i < 10; i++)
+              relay.sign(
+                kind: EventKind.reaction,
+                content: '+',
+                createdAt: liveTs + i,
+                author: i.isEven ? alice : bob,
+                tags: [
+                  ['h', _channelId],
+                  ['e', threadRoot.id],
+                ],
+              ),
+          ];
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: 0,
+        maxComposeBuilds: 1,
+        expectUnchangedTimelineIdentity: false,
+        expectUntouchedRowReuse: false,
+        verifyVisible: null,
+      ),
+      (
+        name: 'edits burst',
+        buildEvents: () {
+          final events = [
+            for (var i = 0; i < 8; i++)
+              relay.sign(
+                kind: EventKind.streamMessageEdit,
+                content: 'edited-body-$i',
+                createdAt: liveTs + i,
+                author: alice,
+                tags: [
+                  ['h', _channelId],
+                  ['e', editTarget.id],
+                ],
+              ),
+          ];
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: 0,
+        maxComposeBuilds: 2,
+        expectUnchangedTimelineIdentity: false,
+        expectUntouchedRowReuse: false,
+        verifyVisible: (_) {
+          expect(find.textContaining('edited-body-7'), findsOneWidget);
+        },
+      ),
+      (
+        name: 'replies plus 39005 summaries burst',
+        buildEvents: () {
+          final events = <NostrEvent>[];
+          for (var i = 0; i < 8; i++) {
+            final ts = liveTs + i;
+            events.add(
+              post(
+                'thread-reply-$i',
+                ts,
+                author: bob,
+                extraTags: [
+                  ['e', threadRoot.id, '', 'root'],
+                  ['e', threadRoot.id, '', 'reply'],
+                ],
+              ),
+            );
+            events.add(
+              summary(rootId: threadRoot.id, count: 2 + i, createdAt: ts),
+            );
+          }
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: null,
+        maxComposeBuilds: 1,
+        expectUnchangedTimelineIdentity: false,
+        expectUntouchedRowReuse: false,
+        verifyVisible: (_) {
+          expect(find.text('9 replies'), findsOneWidget);
+        },
+      ),
+      (
+        name:
+            'summary-only 39005 burst keeps timeline identity and redraws footer',
+        buildEvents: () {
+          final events = [
+            for (var i = 0; i < 5; i++)
+              summary(
+                rootId: threadRoot.id,
+                count: 10 + i,
+                createdAt: liveTs + i,
+              ),
+          ];
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 0,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: 0,
+        maxComposeBuilds: 1,
+        expectUnchangedTimelineIdentity: true,
+        expectUntouchedRowReuse: true,
+        verifyVisible: (_) {
+          expect(find.text('9 replies'), findsNothing);
+          expect(find.text('14 replies'), findsOneWidget);
+        },
+      ),
+      (
+        name: 'deletes burst',
+        buildEvents: () {
+          final events = [
+            for (var i = 0; i < deleteTargets.length; i++)
+              relay.sign(
+                kind: EventKind.deletion,
+                content: '',
+                createdAt: liveTs + i,
+                author: alice,
+                tags: [
+                  ['h', _channelId],
+                  ['e', deleteTargets[i].id],
+                ],
+              ),
+          ];
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: null,
+        maxComposeBuilds: 1,
+        expectUnchangedTimelineIdentity: false,
+        expectUntouchedRowReuse: false,
+        verifyVisible: (_) {
+          for (final target in deleteTargets) {
+            expect(find.text(target.content), findsNothing);
+          }
+        },
+      ),
+      (
+        name: 'messages burst from another user',
+        buildEvents: () {
+          burstMessages
+            ..clear()
+            ..addAll([
+              for (var i = 0; i < 12; i++)
+                post('live-msg-$i', liveTs + i, author: alice),
+            ]);
+          liveTs += 20;
+          return burstMessages;
+        },
+        maxTimelinePublishes: 1,
+        minChannelsPublishes: 1,
+        maxChannelsPublishes: null,
+        maxComposeBuilds: 1,
+        expectUnchangedTimelineIdentity: false,
+        expectUntouchedRowReuse: false,
+        verifyVisible: (_) {
+          expect(find.text('live-msg-11'), findsOneWidget);
+        },
+      ),
+      (
+        name: 'messages burst in another channel does not rebuild composer',
+        buildEvents: () {
+          final events = [
+            for (var i = 0; i < 8; i++)
+              post(
+                'other-channel-msg-$i',
+                liveTs + i,
+                channelId: _otherChannelId,
+                author: alice,
+              ),
+          ];
+          otherLastTs = liveTs + 7;
+          liveTs += 20;
+          return events;
+        },
+        maxTimelinePublishes: 0,
+        minChannelsPublishes: 1,
+        maxChannelsPublishes: null,
+        maxComposeBuilds: 0,
+        expectUnchangedTimelineIdentity: true,
+        expectUntouchedRowReuse: false,
+        verifyVisible: (_) {
+          final otherChannel = container
+              .read(channelsProvider)
+              .value!
+              .firstWhere((channel) => channel.id == _otherChannelId);
+          expect(
+            otherChannel.lastMessageAt,
+            DateTime.fromMillisecondsSinceEpoch(
+              otherLastTs * 1000,
+              isUtc: true,
+            ),
+            reason:
+                'other-channel burst must advance lastMessageAt before '
+                'asserting zero composer rebuilds',
+          );
+          expect(
+            container
+                .read(channelsProvider.notifier)
+                .activityFor(_otherChannelId)
+                .at,
+            isNotNull,
+            reason:
+                'other-channel burst must advance channel activity before '
+                'asserting zero composer rebuilds',
+          );
+        },
+      ),
+      (
+        name: 'duplicate message re-delivery burst',
+        buildEvents: () => List<NostrEvent>.of(burstMessages.take(8)),
+        maxTimelinePublishes: 0,
+        minChannelsPublishes: 0,
+        maxChannelsPublishes: 0,
+        maxComposeBuilds: 0,
+        expectUnchangedTimelineIdentity: true,
+        expectUntouchedRowReuse: false,
+        verifyVisible: null,
+      ),
+    ];
+
+    final projectionProvider = channelTimelineProjectionProvider((
+      channelId: _channelId,
+      personal: false,
+      allowPreview: false,
+    ));
+    final untouchedKey = ValueKey('channel-message-group-${untouchedRoot.id}');
+
+    for (final scenario in cases) {
+      // Settle any pending reading-dwell timers from the prior scenario
+      // before resetting counters for this burst.
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+
+      final eventsBefore = container
+          .read(channelMessagesProvider(_channelId))
+          .value!;
+      final projectionEventsBefore = container
+          .read(projectionProvider)
+          .messages
+          .value;
+      final untouchedWidgetBefore = scenario.expectUntouchedRowReuse
+          ? tester.widget(find.byKey(untouchedKey))
+          : null;
+
+      timelinePublishes = 0;
+      channelsPublishes = 0;
+      composeBuilds = 0;
+
+      for (final event in scenario.buildEvents()) {
+        relay.deliver(event);
+      }
+      // Drive the real 16ms RelaySessionNotifier buffer flush explicitly,
+      // then pump microtasks and frames deterministically.
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.pump();
+      await tester.pump();
+
+      expect(
+        timelinePublishes,
+        lessThanOrEqualTo(scenario.maxTimelinePublishes),
+        reason: '${scenario.name}: timeline publishes per flush',
+      );
+      if (scenario.minChannelsPublishes > 0) {
+        expect(
+          channelsPublishes,
+          greaterThanOrEqualTo(scenario.minChannelsPublishes),
+          reason: '${scenario.name}: channelsProvider must observe delivery',
+        );
+      }
+      if (scenario.maxChannelsPublishes != null) {
+        expect(
+          channelsPublishes,
+          lessThanOrEqualTo(scenario.maxChannelsPublishes!),
+          reason: '${scenario.name}: channelsProvider publishes',
+        );
+      }
+      expect(
+        composeBuilds,
+        lessThanOrEqualTo(scenario.maxComposeBuilds),
+        reason: '${scenario.name}: ComposeBar rebuilds',
+      );
+      if (scenario.expectUnchangedTimelineIdentity) {
+        expect(
+          identical(
+            container.read(channelMessagesProvider(_channelId)).value,
+            eventsBefore,
+          ),
+          isTrue,
+          reason: '${scenario.name}: channelMessagesProvider list identity',
+        );
+        expect(
+          identical(
+            container.read(projectionProvider).messages.value,
+            projectionEventsBefore,
+          ),
+          isTrue,
+          reason: '${scenario.name}: projection events identity',
+        );
+      }
+      if (scenario.expectUntouchedRowReuse) {
+        expect(
+          identical(
+            tester.widget(find.byKey(untouchedKey)),
+            untouchedWidgetBefore,
+          ),
+          isTrue,
+          reason: '${scenario.name}: untouched row widget reuse',
+        );
+      }
+      scenario.verifyVisible?.call(tester);
+    }
+  });
+}
+
+class _Resumed extends AppLifecycleNotifier {
+  @override
+  AppLifecycleState build() => AppLifecycleState.resumed;
+}
