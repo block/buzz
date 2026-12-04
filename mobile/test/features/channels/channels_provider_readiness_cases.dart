@@ -44,6 +44,9 @@ void _unreadReadinessCases() {
       session.resumePausedUnreadCatchUpQuery();
       await notifier.waitForUnreadCatchUp();
       expect(notifier.hasCompleteUnreadWindow(_channelB), isTrue);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelB), isTrue);
       expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
     },
   );

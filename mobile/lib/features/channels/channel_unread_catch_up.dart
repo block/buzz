@@ -23,6 +23,13 @@ class _HistoryStatus extends Notifier<bool> {
   void setIncomplete(bool value) => state = value;
 }
 
+typedef _UnreadWindow = ({
+  int generation,
+  int sentAt,
+  int baseline,
+  bool muted,
+});
+
 class _HomeThreadRoots {
   final resolved = <(String, String)>{};
   final pending = <String, NostrEvent>{};
@@ -62,7 +69,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
     if (!_lifecycleRef.mounted) return;
     // A catch-up that misses channels is retried, as a list read.
     var incomplete = false;
-    _completeWindows.clear();
+    _settledUnreadGeneration = null;
     var catchUpChannelIds = const <String>{};
     try {
       // Before any read that can throw, so a failed setup marks them unknown.
@@ -74,6 +81,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         for (final channel in activeChannels) channel.id: channel,
       };
       catchUpChannelIds = channelById.keys.toSet();
+      _completeWindows.removeWhere((id, _) => !channelById.containsKey(id));
       final myPk = _lifecycleRef.read(myPubkeyProvider);
       if (myPk == null) return;
 
@@ -276,14 +284,26 @@ extension _UnreadCatchUp on ChannelsNotifier {
       }
       for (final id in channelById.keys) {
         final baseline = (readAtByChannel[id] ?? -1) + 1;
+        final previous = _completeWindows[id];
+        final muted = mutedChannelIds.contains(id);
+        final extendsPrevious =
+            previous != null &&
+            previous.sentAt == cursorsAtStart[id]?.sentAt &&
+            previous.baseline <= baseline &&
+            previous.muted == muted;
         final complete =
             !failedChannelIds.contains(id) &&
             (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
             (_observedUnreadEventsByChannel[id]?.length ?? 0) <
                 _unreadCatchUpLimit &&
-            sinceByChannel[id]! <= baseline;
+            (sinceByChannel[id]! <= baseline || extendsPrevious);
         if (complete) {
-          _completeWindows[id] = subscriptionGeneration;
+          _completeWindows[id] = (
+            generation: subscriptionGeneration,
+            sentAt: requestedAt,
+            baseline: baseline,
+            muted: muted,
+          );
         } else {
           _completeWindows.remove(id);
         }
@@ -399,6 +419,11 @@ extension _UnreadCatchUp on ChannelsNotifier {
     void retryRoots() {
       if (!_lifecycleRef.mounted ||
           _isCatchUpRetired(fence, subscriptionGeneration)) {
+        return;
+      }
+      if (!_lifecycleRef.read(appForegroundProvider) ||
+          _lifecycleRef.read(relaySessionProvider).status !=
+              SessionStatus.connected) {
         return;
       }
       final reads = _lifecycleRef.read(readStateProvider);

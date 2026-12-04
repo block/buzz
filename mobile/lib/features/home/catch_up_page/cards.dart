@@ -301,13 +301,20 @@ NostrEvent _recapEvent(CatchUpEntry item) => NostrEvent(
   tags: item.tags,
   sig: '',
 );
-TimelineMessage _originalMessage(NostrEvent e) => TimelineMessage(
-  id: e.id,
-  pubkey: e.pubkey,
-  createdAt: e.createdAt,
-  content: e.content,
-  tags: e.tags,
-);
+TimelineMessage _originalMessage(NostrEvent e) {
+  final thread = parseThreadReference(e.tags);
+  return TimelineMessage(
+    rootId: thread.rootId,
+    parentId: thread.parentId,
+    mentionPubkeys: mentionedPubkeysFromTags(e.tags).toList(),
+    id: e.id,
+    pubkey: e.pubkey,
+    createdAt: e.createdAt,
+    content: e.content,
+    tags: e.tags,
+  );
+}
+
 typedef _ReactionEntrance = ({
   String id,
   String emoji,
@@ -332,7 +339,7 @@ class _ReactionBubble extends HookConsumerWidget {
 
   const _ReactionBubble({
     required this.strokeColor,
-    required this.loadReactions,
+    required this.live,
     required this.wrapMessage,
     required this.avatarGutter,
     required this.channelId,
@@ -344,7 +351,7 @@ class _ReactionBubble extends HookConsumerWidget {
     required this.onLanded,
     required this.child,
   });
-  final bool loadReactions;
+  final List<TimelineReaction> live;
   final String channelId;
   final TimelineMessage message;
   final VoidCallback onReact;
@@ -356,14 +363,6 @@ class _ReactionBubble extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final live = loadReactions
-        ? ref.watch(
-            catchUpReactionsProvider((
-              channelId: channelId,
-              messageId: message.id,
-            )),
-          )
-        : const <TimelineReaction>[];
     final reactions = live.isEmpty && entrance != null
         ? entrance!.previous
         : live;
@@ -608,22 +607,6 @@ class _ThreadExchange extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final parent =
-        !_HomeVisibility.of(context) ||
-            ModalRoute.isCurrentOf(context) == false ||
-            item.channelMessages.isNotEmpty
-        ? null
-        : ref
-              .watch(
-                catchUpParentProvider((
-                  channelId: item.channel.id,
-                  messageId: item.replyHeadId,
-                )),
-              )
-              .value;
-    if (parent != null) {
-      ref.read(userCacheProvider.notifier).requestLinked([parent.pubkey]);
-    }
     final me = ref.watch(myPubkeyProvider);
     Widget message(NostrEvent event) {
       final author = event.pubkey;
@@ -684,10 +667,30 @@ class _ThreadExchange extends ConsumerWidget {
 
     return Column(
       children: [
-        if (parent != null) ...[
-          message(parent),
-          const SizedBox(height: Grid.twelve),
-        ],
+        if (item.channelMessages.isEmpty)
+          _VisibleHomeValue<NostrEvent?>(
+            key: ValueKey((item.channel.id, item.replyHeadId)),
+            initial: null,
+            requireCurrentRoute: true,
+            read: (ref) => ref
+                .watch(
+                  catchUpParentProvider((
+                    channelId: item.channel.id,
+                    messageId: item.replyHeadId,
+                  )),
+                )
+                .value,
+            builder: (parent) {
+              if (parent == null) return const SizedBox.shrink();
+              ref.read(userCacheProvider.notifier).requestLinked([
+                parent.pubkey,
+              ]);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: Grid.twelve),
+                child: message(parent),
+              );
+            },
+          ),
         if (item.channelMessages.isEmpty)
           message(_recapEvent(item))
         else
@@ -712,8 +715,8 @@ class _SecondaryButton extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height: 44,
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 48),
     child: TextButton(
       style: _secondaryActionStyle(context),
       onPressed: onPressed,
@@ -728,29 +731,24 @@ class _ReplyFooter extends StatelessWidget {
   final VoidCallback onReact;
   @override
   Widget build(BuildContext context) {
-    const height = 44.0;
+    const height = 48.0;
     final style = _secondaryActionStyle(context);
-    return SizedBox(
-      height: height,
-      child: Row(
-        children: [
-          Expanded(
-            child: SizedBox.expand(
-              child: _SecondaryButton(label: 'Reply', onPressed: onReply),
-            ),
+    return Row(
+      children: [
+        Expanded(
+          child: _SecondaryButton(label: 'Reply', onPressed: onReply),
+        ),
+        const SizedBox(width: Grid.xxs),
+        SizedBox.square(
+          dimension: height,
+          child: IconButton(
+            tooltip: 'React with emoji',
+            onPressed: onReact,
+            style: style,
+            icon: const Icon(BuzzIcons.smile),
           ),
-          const SizedBox(width: Grid.xxs),
-          SizedBox.square(
-            dimension: height,
-            child: IconButton(
-              tooltip: 'React with emoji',
-              onPressed: onReact,
-              style: style,
-              icon: const Icon(BuzzIcons.smile),
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
