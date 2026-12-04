@@ -183,7 +183,7 @@ async fn nip34_visibility_follows_current_binding() {
     let filter = json!({"ids": [issue_id]});
     assert_eq!(
         req_event_ids(&state, &tenant, &outsider, filter.clone()).await,
-        [issue_id.clone()]
+        std::slice::from_ref(&issue_id)
     );
 
     let stored_issue = StoredEvent::new(issue.clone(), None);
@@ -210,7 +210,7 @@ async fn nip34_visibility_follows_current_binding() {
         .unwrap();
     assert_eq!(
         req_event_ids(&state, &tenant, &outsider, json!({"ids": [public_id]})).await,
-        [public_id.clone()]
+        std::slice::from_ref(&public_id)
     );
 
     let private_announcement =
@@ -238,7 +238,7 @@ async fn nip34_visibility_follows_current_binding() {
     );
     assert_eq!(
         req_event_ids(&state, &tenant, &reader, filter.clone()).await,
-        [issue_id.clone()]
+        std::slice::from_ref(&issue_id)
     );
     assert_eq!(
         count(&state, &tenant, &outsider, json!({"kinds": [1621]})).await,
@@ -352,7 +352,7 @@ async fn nip34_visibility_follows_current_binding() {
     );
     assert_eq!(
         req_event_ids(&state, &tenant, &outsider, json!({"ids": [foreign_id]})).await,
-        [foreign_id.clone()]
+        std::slice::from_ref(&foreign_id)
     );
     // A full candidate page ranks ahead of the visible hit.
     for sequence in 0..100 {
@@ -377,7 +377,7 @@ async fn nip34_visibility_follows_current_binding() {
             json!({"kinds": [1621], "search": "seamtoken", "limit": 1})
         )
         .await,
-        [foreign_id.clone()]
+        std::slice::from_ref(&foreign_id)
     );
 
     let result = bridge(
