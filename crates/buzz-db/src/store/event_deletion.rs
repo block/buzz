@@ -322,6 +322,7 @@ async fn purge_retention_free_events(
             event_id,
             created_at,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())

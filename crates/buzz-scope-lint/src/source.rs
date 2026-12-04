@@ -14,8 +14,11 @@
 //!
 //! The text argument of a `sqlx` query call is SQL as a whole when the walk
 //! can resolve it to static text: a literal, an `include_str!` file, a
-//! `concat!` of literals, a `const`, a `let` binding of one of those, or an
-//! `if` or `match` whose branches are all one of those (or `return`). Any other argument
+//! `concat!` of literals, a `const` or `static` of one of those (when every
+//! const or static with its name is), a `let` that is not `mut` of one of
+//! those, or an `if` or `match` whose branches are all one of those (or
+//! `return`). The walk still visits the argument, so a query run inside it
+//! is found too. Any other argument
 //! (a function call, a field, a parameter) is a dynamic site.
 //!
 //! A `concat!` of string literals is one text, checked as a whole. A
@@ -126,7 +129,8 @@ pub fn scan(lib: &Path) -> Scan {
     let mut seen = BTreeSet::new();
     let mut executed = BTreeSet::new();
     let mut consts = Vec::new();
-    let mut statics = BTreeSet::new();
+    let mut resolved = BTreeSet::new();
+    let mut opaque = BTreeSet::new();
     let mut unresolved = Vec::new();
     while let Some((file, dir)) = queue.pop() {
         if !seen.insert(file.clone()) {
@@ -159,7 +163,8 @@ pub fn scan(lib: &Path) -> Scan {
             functions: Vec::new(),
             executed: BTreeSet::new(),
             consts: Vec::new(),
-            statics: BTreeSet::new(),
+            resolved: BTreeSet::new(),
+            opaque: BTreeSet::new(),
             unresolved: Vec::new(),
         };
         walker.visit_file(&parsed);
@@ -170,7 +175,8 @@ pub fn scan(lib: &Path) -> Scan {
         queue.extend(walker.modules);
         executed.extend(walker.executed);
         consts.extend(walker.consts);
-        statics.extend(walker.statics);
+        resolved.extend(walker.resolved);
+        opaque.extend(walker.opaque);
         unresolved.extend(walker.unresolved);
     }
     // A const that a sqlx call sends is SQL, even when its text does not
@@ -180,9 +186,10 @@ pub fn scan(lib: &Path) -> Scan {
             scan.sites.push(site);
         }
     }
-    // A name that is not a const or static is a value the lint cannot see.
+    // A name is resolved only when every const or static with that name has
+    // static text; anything else is a value the lint cannot see.
     for (name, site) in unresolved {
-        if !statics.contains(&name) {
+        if !resolved.contains(&name) || opaque.contains(&name) {
             scan.sites.push(site);
         }
     }
@@ -231,10 +238,12 @@ struct Walker {
     /// Consts whose text does not look like SQL, with the site each would
     /// be if a `sqlx` call sends it.
     consts: Vec<(String, Site)>,
-    /// The names of every const and static.
-    statics: BTreeSet<String>,
-    /// Names a `sqlx` query call sends that are not `let` bindings, with
-    /// the dynamic site each is unless it names a const or static.
+    /// Consts and statics whose text is static (see [`Walker::constant`]).
+    resolved: BTreeSet<String>,
+    /// Consts and statics whose text is not.
+    opaque: BTreeSet<String>,
+    /// Names a `sqlx` query call sends that are not bound in the function,
+    /// with the dynamic site each is unless it names a resolved const.
     unresolved: Vec<(String, Site)>,
 }
 
@@ -242,17 +251,17 @@ struct Walker {
 struct Function {
     /// Its first statement is `scope.fleet_key()?;`.
     fleet: bool,
-    /// Its parameters of type `QueryBuilder`.
-    builders: BTreeSet<String>,
-    /// The `let` bindings of the blocks being visited, innermost last.
+    /// The bindings in scope: the parameters, then those of each block
+    /// being visited, innermost last.
     scopes: Vec<HashMap<String, Binding>>,
 }
 
-/// What the lint knows about a `let` binding.
+/// What the lint knows about a binding.
 struct Binding {
     /// Its value is a `QueryBuilder`: `push` arguments on it are fragments.
     builder: bool,
-    /// Its value as static text, if it is one (see [`Walker::static_texts`]).
+    /// Its value as static text: only for a `let` that is not `mut` (see
+    /// [`Walker::static_texts`]).
     texts: Option<Vec<(Span, String)>>,
 }
 
@@ -263,8 +272,7 @@ impl Function {
 
     /// True when `name` is a `QueryBuilder` at this point of the walk.
     fn is_builder(&self, name: &str) -> bool {
-        self.binding(name)
-            .map_or_else(|| self.builders.contains(name), |binding| binding.builder)
+        self.binding(name).is_some_and(|binding| binding.builder)
     }
 }
 
@@ -308,15 +316,8 @@ impl Walker {
                         .map(|binding| binding.texts.clone())
                 });
                 match binding {
-                    // The binding's value was visited where it was written,
-                    // so only text that does not look like SQL is new.
-                    Some(Some(texts)) => {
-                        for (span, text) in texts {
-                            if !is_sql(&text) {
-                                self.site(span, SiteKind::Sql(text));
-                            }
-                        }
-                    }
+                    // The binding's value was visited where it was written.
+                    Some(Some(texts)) => self.sent(texts),
                     Some(None) => self.site(span, SiteKind::Dynamic(UNRESOLVED)),
                     None => {
                         let site = self.make_site(span, SiteKind::Dynamic(UNRESOLVED));
@@ -327,17 +328,28 @@ impl Walker {
             }
             // `AssertSqlSafe(…)` is a dynamic site of its own.
             Expr::Call(call) if is_call_to(call, "AssertSqlSafe") => self.visit_expr(arg),
-            other => match self.static_texts(other) {
-                Some(texts) => {
-                    for (span, text) in texts {
-                        self.site(span, SiteKind::Sql(text));
-                    }
+            other => {
+                match self.static_texts(other) {
+                    Some(texts) => self.sent(texts),
+                    None => self.site(span, SiteKind::Dynamic(UNRESOLVED)),
                 }
-                None => {
-                    self.site(span, SiteKind::Dynamic(UNRESOLVED));
-                    self.visit_expr(other);
-                }
-            },
+                // The walk finds the text that looks like SQL, and any query
+                // run inside the argument. The argument is a statement of its
+                // own, not a builder fragment.
+                let fragment = std::mem::take(&mut self.fragment);
+                self.visit_expr(other);
+                self.fragment = fragment;
+            }
+        }
+    }
+
+    /// Static texts a `sqlx` call sends. The walk reports the ones that look
+    /// like SQL where they are written; this reports the others.
+    fn sent(&mut self, texts: Vec<(Span, String)>) {
+        for (span, text) in texts {
+            if !is_sql(&text) {
+                self.site(span, SiteKind::Sql(text));
+            }
         }
     }
 
@@ -408,10 +420,24 @@ impl Walker {
         if takes_builder {
             self.site(sig.ident.span(), SiteKind::Dynamic("QueryBuilder helper"));
         }
+        let mut params = HashMap::new();
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(arg) = input {
+                let builder = type_names(&arg.ty, "QueryBuilder");
+                for name in pattern_names(&arg.pat) {
+                    params.insert(
+                        name,
+                        Binding {
+                            builder,
+                            texts: None,
+                        },
+                    );
+                }
+            }
+        }
         self.functions.push(Function {
             fleet: starts_with_fleet_key(sig, block),
-            builders: builder_params(sig),
-            scopes: Vec::new(),
+            scopes: vec![params],
         });
         visit(self);
         self.functions.pop();
@@ -437,34 +463,45 @@ impl Walker {
         }
     }
 
-    /// A `const` whose text a `sqlx` call may send by name.
-    fn constant(&mut self, name: &syn::Ident, expr: &Expr) -> bool {
-        self.statics.insert(name.to_string());
-        let span = syn::spanned::Spanned::span(expr);
-        let kind = match expr {
-            Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(text),
-                ..
-            }) if !is_sql(&text.value()) => SiteKind::Sql(text.value()),
-            Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
-                match concat_text(mac.mac.tokens.clone()) {
-                    Concat::Text(text) if !is_sql(&text) => SiteKind::Sql(text),
-                    Concat::Mixed(first) if !first.as_deref().is_some_and(is_sql) => {
-                        SiteKind::Dynamic("concat! with a part that is not a literal")
+    /// A `const` or `static` whose text a `sqlx` call may send by name. It
+    /// is resolved when its text is static; its text that does not look
+    /// like SQL becomes a site if a call sends it.
+    fn constant(&mut self, name: &syn::Ident, expr: &Expr, mutable: bool) {
+        let name = name.to_string();
+        if mutable {
+            self.opaque.insert(name);
+            return;
+        }
+        let sites = match self.static_texts(expr) {
+            Some(texts) => texts
+                .into_iter()
+                .filter(|(_, text)| !is_sql(text))
+                .map(|(span, text)| self.make_site(span, SiteKind::Sql(text)))
+                .collect(),
+            None => match expr {
+                // The walk reports a mixed `concat!` that looks like SQL.
+                Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
+                    match concat_text(mac.mac.tokens.clone()) {
+                        Concat::Mixed(first) if !first.as_deref().is_some_and(is_sql) => {
+                            let span = syn::spanned::Spanned::span(&mac.mac);
+                            vec![self.make_site(
+                                span,
+                                SiteKind::Dynamic("concat! with a part that is not a literal"),
+                            )]
+                        }
+                        _ => Vec::new(),
                     }
-                    _ => return false,
                 }
-            }
-            _ => return false,
+                _ => {
+                    self.opaque.insert(name);
+                    return;
+                }
+            },
         };
-        let site = Site {
-            file: self.file.clone(),
-            line: span.start().line,
-            kind,
-            fleet: false,
-        };
-        self.consts.push((name.to_string(), site));
-        true
+        for site in sites {
+            self.consts.push((name.clone(), site));
+        }
+        self.resolved.insert(name);
     }
 
     fn tokens(&mut self, tokens: TokenStream) {
@@ -623,13 +660,24 @@ impl<'ast> Visit<'ast> for Walker {
                 name,
                 Binding {
                     builder: on_builder(&init.expr, &|name| function.is_builder(name)),
-                    texts: self.static_texts(&init.expr),
+                    // A `mut` binding can be assigned other text later.
+                    texts: if is_mutable(&local.pat) {
+                        None
+                    } else {
+                        self.static_texts(&init.expr)
+                    },
                 },
             )),
             _ => None,
         };
-        // The value is visited before the new binding is in scope.
-        visit::visit_local(self, local);
+        // The value is visited before the new bindings are in scope.
+        if let Some(init) = &local.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.visit_pat(&local.pat);
         if let Some((name, binding)) = binding {
             if let Some(scope) = self
                 .functions
@@ -639,6 +687,27 @@ impl<'ast> Visit<'ast> for Walker {
                 scope.insert(name, binding);
             }
         }
+    }
+
+    /// A name bound by a pattern in a body (a `let`, a closure parameter, a
+    /// `match` arm, a `for` loop) shadows what it names, and its value is
+    /// unknown. A `let` then records what it knows (see `visit_local`).
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        if let Some(function) = self.functions.last_mut() {
+            // The first scope holds the parameters, recorded with their types.
+            if function.scopes.len() > 1 {
+                if let Some(scope) = function.scopes.last_mut() {
+                    scope.insert(
+                        pat.ident.to_string(),
+                        Binding {
+                            builder: false,
+                            texts: None,
+                        },
+                    );
+                }
+            }
+        }
+        visit::visit_pat_ident(self, pat);
     }
 
     fn visit_lit_str(&mut self, literal: &'ast LitStr) {
@@ -722,20 +791,19 @@ impl<'ast> Visit<'ast> for Walker {
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-        self.statics.insert(item.ident.to_string());
+        let mutable = matches!(item.mutability, syn::StaticMutability::Mut(_));
+        self.constant(&item.ident, &item.expr, mutable);
         visit::visit_item_static(self, item);
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        if !self.constant(&item.ident, &item.expr) {
-            visit::visit_item_const(self, item);
-        }
+        self.constant(&item.ident, &item.expr, false);
+        visit::visit_item_const(self, item);
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if !self.constant(&item.ident, &item.expr) {
-            visit::visit_impl_item_const(self, item);
-        }
+        self.constant(&item.ident, &item.expr, false);
+        visit::visit_impl_item_const(self, item);
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
@@ -820,15 +888,27 @@ fn type_names(ty: &syn::Type, name: &str) -> bool {
     }
 }
 
-/// The function's parameters of type `QueryBuilder`.
-fn builder_params(sig: &syn::Signature) -> BTreeSet<String> {
-    sig.inputs
-        .iter()
-        .filter_map(|input| match input {
-            syn::FnArg::Typed(arg) if type_names(&arg.ty, "QueryBuilder") => pattern_name(&arg.pat),
-            _ => None,
-        })
-        .collect()
+/// Every name `pat` binds.
+fn pattern_names(pat: &syn::Pat) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+            self.0.push(pat.ident.to_string());
+            visit::visit_pat_ident(self, pat);
+        }
+    }
+    let mut names = Names(Vec::new());
+    names.visit_pat(pat);
+    names.0
+}
+
+/// True when `pat` binds one `mut` name.
+fn is_mutable(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Ident(name) => name.mutability.is_some(),
+        syn::Pat::Type(typed) => is_mutable(&typed.pat),
+        _ => false,
+    }
 }
 
 fn pattern_name(pat: &syn::Pat) -> Option<String> {
@@ -1427,6 +1507,74 @@ mod tests {
                 (12, "AssertSqlSafe".to_owned()),
                 (13, "SET y = 2".to_owned()),
                 (15, "SELECT 1 FROM t".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_resolves_only_through_the_binding_it_names() {
+        let batch = "SET LOCAL lock_timeout = '1s'; DELETE FROM events WHERE id = $1";
+        let source = [
+            "mod a;",
+            "const BATCH: &str = include_str!(\"batch.sql\");",
+            "static STATIC_BATCH: &str = include_str!(\"batch.sql\");",
+            "fn f(flag: bool, PARAM: &str) {",
+            "    let _ = sqlx::raw_sql(BATCH);",
+            "    let _ = sqlx::raw_sql(STATIC_BATCH);",
+            "    let mut sql = \"SELECT 1\";",
+            "    sql = include_str!(\"batch.sql\");",
+            "    let _ = sqlx::raw_sql(sql);",
+            "    let _ = sqlx::query(if sqlx::query_scalar(\"select id from events\").is_ok() { \"SELECT 2\" } else { \"SELECT 3\" });",
+            "    let _ = sqlx::query(SHARED);",
+            "    let _ = sqlx::query(PARAM);",
+            "}",
+            "const SHARED: &str = \"SELECT 4\";",
+            "const PARAM: &str = \"SELECT 5\";",
+        ]
+        .join("\n");
+        let tree = Tree::new(
+            "binding",
+            &[
+                ("src/lib.rs", &source),
+                ("src/batch.sql", batch),
+                ("src/a.rs", "static SHARED: &str = env!(\"X\");\n"),
+            ],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let mut sites: Vec<(usize, String)> = scan
+            .sites
+            .iter()
+            .filter(|site| site.file.ends_with("lib.rs"))
+            .map(|site| {
+                let kind = match &site.kind {
+                    SiteKind::Sql(text) => text.clone(),
+                    SiteKind::Dynamic(kind) => (*kind).to_owned(),
+                };
+                (site.line, kind)
+            })
+            .collect();
+        sites.sort();
+        let unresolved = UNRESOLVED.to_owned();
+        assert_eq!(
+            sites,
+            [
+                // A const or static include is checked as a whole.
+                (2, batch.to_owned()),
+                (3, batch.to_owned()),
+                (7, "SELECT 1".to_owned()),
+                // A `mut` binding can hold other text by the time it is sent.
+                (9, unresolved.clone()),
+                (10, "SELECT 2".to_owned()),
+                (10, "SELECT 3".to_owned()),
+                // A query in the argument is found too.
+                (10, "select id from events".to_owned()),
+                // `SHARED` is also a static with text the lint cannot see.
+                (11, unresolved.clone()),
+                // A parameter is not the const it shares a name with.
+                (12, unresolved),
+                (14, "SELECT 4".to_owned()),
+                (15, "SELECT 5".to_owned()),
             ]
         );
     }
