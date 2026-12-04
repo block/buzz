@@ -403,6 +403,7 @@ macro_rules! replacement_scope {
 /// The newest live row of one replaceable coordinate.
 macro_rules! replacement_head_sql {
     ($scope:tt) => {
+        // scope-lint: manual: events WHERE community_id = $1 comes from replacement_scope!
         concat!(
             "SELECT created_at, id FROM events WHERE ",
             replacement_scope!($scope),
@@ -416,12 +417,14 @@ macro_rules! replacement_head_sql {
 /// way the head's mention rows are deleted with it.
 macro_rules! replacement_supersede_sql {
     (soft, $scope:tt) => {
+        // scope-lint: manual: UPDATE events and event_mentions both pin community_id = $1
         superseded_with_mentions_sql!(concat!(
             "UPDATE events SET deleted_at = NOW() WHERE ",
             replacement_scope!($scope)
         ))
     };
     (hard, $scope:tt) => {
+        // scope-lint: manual: DELETE events and event_mentions both pin community_id = $1
         superseded_with_mentions_sql!(concat!(
             "DELETE FROM events WHERE ",
             replacement_scope!($scope)

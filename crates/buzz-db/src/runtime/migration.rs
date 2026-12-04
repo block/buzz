@@ -261,6 +261,7 @@ async fn reject_legacy_nip_rs_cardinality_ambiguity(conn: &mut PgConnection) -> 
         return Ok(());
     }
 
+    // scope-lint: fleet: startup migration guard checks the whole database
     let ambiguous: bool = sqlx::query_scalar(
         "SELECT EXISTS (\
              SELECT 1 FROM events e \

@@ -807,6 +807,7 @@ pub(crate) async fn owner_quota_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner_pubkey: &str,
 ) -> Result<OwnerQuota> {
+    // scope-lint: fleet: counts every community one owner holds, for the owner quota
     let (active, lifetime): (i64, i64) = sqlx::query_as(
         r#"
         WITH owned AS (

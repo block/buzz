@@ -9,6 +9,7 @@ use serde::Serialize;
 use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
+// scope-lint: manual: a prefix; every caller pushes predicates(), which filter on community_id
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
 
@@ -181,6 +182,7 @@ impl ArtifactSnapshot {
         if self.done {
             return Ok(vec![]);
         }
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.artifact_id FROM events e ",
         );
@@ -228,6 +230,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         let history = query.view == ArtifactView::History;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
         let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
         if history {
             push_artifact_tag_value(&mut qb, "d");
@@ -321,6 +324,7 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
         let mut qb = QueryBuilder::<Postgres>::new(if count {
             "SELECT count(*) AS count FROM events e "
         } else {
@@ -356,6 +360,7 @@ impl Db {
     ) -> Result<Option<(StoredEvent, bool)>> {
         let community = scope.community_key()?;
         let mut connection = read_connection(self).await?;
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.deleted FROM events e ",
         );

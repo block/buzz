@@ -526,6 +526,21 @@ values, MUST be handled safely by the old one. This means ignoring them,
 leaving them for the new release, or failing closed. The old release MUST NOT
 misinterpret them.
 
+### 8. Every tenant statement filters on `community_id`
+
+A statement that reads or writes a tenant table (the deletion catalog lists
+them) MUST filter on `community_id`. `just scope-lint-check` checks every
+statement in `crates/buzz-db` and runs in CI. See
+[crates/buzz-scope-lint](../crates/buzz-scope-lint/src/lib.rs) for the rules.
+
+A store call that takes `Scope::Fleet` may work across communities. Any other
+statement the lint cannot pass needs a comment with a reason:
+
+- `// scope-lint: fleet: <reason>` for cross-community work in a function that
+  takes no `Scope`, such as a background sweep.
+- `// scope-lint: manual: <reason>` for SQL built at run time or text the lint
+  cannot parse, after checking by hand that it filters on `community_id`.
+
 ## Review checklist
 
 A PR that touches the schema or a schema-dependent query states in its

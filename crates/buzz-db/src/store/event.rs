@@ -300,6 +300,7 @@ pub async fn huddle_started_links(
     parent_channel_ids: &[Uuid],
     ephemeral_channel_ids: &[Uuid],
 ) -> Result<Vec<(Uuid, Uuid, Vec<u8>)>> {
+    // scope-lint: manual: start.community_id = $1; channels joined on community_id
     if parent_channel_ids.is_empty() || ephemeral_channel_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -736,6 +737,7 @@ fn build_query_events_sql(
     range: Range,
     limit_val: i64,
 ) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
 
     let reference_tag_fence = reference_tag_fence(q);
@@ -1011,6 +1013,7 @@ async fn is_recorded_reply(
     id: &[u8],
     deadline: ReadDeadline,
 ) -> Result<bool> {
+    // scope-lint: manual: tm.community_id = bind; events joined on community_id
     let mut qb = QueryBuilder::new(
         "SELECT tm.root_event_id IS NOT NULL AS has_root, e.tags FROM thread_metadata tm \
          LEFT JOIN events e ON e.community_id = tm.community_id \
@@ -1045,6 +1048,7 @@ async fn is_recorded_reply(
 /// every query predicate (the `#e` match included) before `LIMIT`. The page
 /// is a subset of the generic read's, in the same order.
 fn build_thread_reply_sql(q: &EventQuery, root: Vec<u8>) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: tm.community_id = bind; events lateral joined on community_id
     let mut qb = QueryBuilder::new(
         "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, \
          e.channel_id FROM thread_metadata tm \
@@ -1620,6 +1624,7 @@ pub(crate) async fn count_events_on(
 
 /// SQL for [`count_events_on`], after its match-nothing early returns.
 fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both branches bind events.community_id; mention join binds it too
     let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
         let mut b = QueryBuilder::new(
             "SELECT COUNT(*) as cnt FROM events e \
@@ -1772,6 +1777,7 @@ pub async fn get_last_message_at_bulk(
     community_id: CommunityId,
     channel_ids: &[uuid::Uuid],
 ) -> Result<std::collections::HashMap<uuid::Uuid, DateTime<Utc>>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if channel_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1959,6 +1965,7 @@ pub(crate) async fn get_events_by_ids_on(
     community_id: CommunityId,
     ids: &[&[u8]],
 ) -> Result<Vec<StoredEvent>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if ids.is_empty() {
         return Ok(vec![]);
     }

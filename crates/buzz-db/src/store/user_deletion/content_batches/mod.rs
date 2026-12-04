@@ -213,6 +213,7 @@ async fn plan(
     writer: &mut impl Write,
     collect: bool,
 ) -> Result<Plan> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; events branch adds it too
     if !(1..=100).contains(&options.batch_size) || !(1..=1_000_000).contains(&options.max_items) {
         return Err(invalid(
             "batch size must be 1–100 and max items must be 1–1,000,000",

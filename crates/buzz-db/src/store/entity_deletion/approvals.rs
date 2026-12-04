@@ -45,6 +45,7 @@ impl EntityDeletionStore {
         F: FnOnce(&EntityRequest) -> Result<()> + Send,
     {
         validate_operator(approved_by)?;
+        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let mut tx = self.pool.begin().await?;
         let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}

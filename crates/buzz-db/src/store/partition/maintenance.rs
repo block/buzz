@@ -809,6 +809,7 @@ async fn configure_maintenance_transaction(connection: &mut PgConnection) -> Res
 }
 
 async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
+    // scope-lint: fleet: partition maintenance LOCK/DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(&mut *connection)
         .await?;
@@ -816,6 +817,7 @@ async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
 }
 
 async fn execute_ddl(connection: &mut PgConnection, sql: String) -> Result<()> {
+    // scope-lint: fleet: partition maintenance DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await?;

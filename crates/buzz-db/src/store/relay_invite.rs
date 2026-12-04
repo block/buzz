@@ -453,6 +453,7 @@ pub async fn reap_expired_relay_invites(pool: &PgPool, cutoff: DateTime<Utc>) ->
     // Keep the original global expiry order and 1,000-row ceiling. The state
     // read only narrows candidates; admission below is the write authority.
     // Exclude fenced tenants so they cannot fill the LIMIT page.
+    // scope-lint: fleet: finds expired invites in every community; admission is per community
     let candidates = sqlx::query(
         "SELECT community_id, id FROM (\
            (SELECT invite.community_id, invite.id, invite.expires_at AS eligible_at \

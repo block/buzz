@@ -145,6 +145,7 @@ pub async fn update_user_profile(
     about: Option<&str>,
     nip05_handle: Option<&str>,
 ) -> Result<()> {
+    // scope-lint: manual: UPDATE users WHERE community_id = $n; SET list is columns only
     let mut set_parts: Vec<String> = Vec::new();
     let mut param_idx = 1u32;
 

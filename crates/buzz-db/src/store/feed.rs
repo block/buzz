@@ -95,6 +95,7 @@ fn build_mentions_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -185,6 +186,7 @@ fn build_needs_action_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -269,6 +271,7 @@ fn build_activity_query(
     limit: i64,
 ) -> QueryBuilder<sqlx::Postgres> {
     let limit = limit.min(FEED_MAX_LIMIT);
+    // scope-lint: manual: events filtered by WHERE community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS_UNALIASED} FROM events WHERE community_id = "
     ));

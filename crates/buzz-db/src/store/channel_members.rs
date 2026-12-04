@@ -1897,6 +1897,7 @@ pub async fn get_readable_named_only_channels(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: named_only_channels_sql() filters every arm on community_id = $1
     let sql = named_only_channels_sql(!named.is_empty());
     let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
@@ -1922,6 +1923,7 @@ pub async fn get_readable_named_only_channels(
 /// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
 /// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
 fn named_only_channels_sql(with_named: bool) -> String {
+    // scope-lint: manual: every channels and channel_members arm binds community_id = $1
     let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
     // Built only from constants.
     let named_arm = if with_named {
@@ -2000,6 +2002,7 @@ pub async fn named_only_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id, channel_type::text FROM channels \
          WHERE community_id = $1 AND id = ANY($2) AND NOT {}",
@@ -2028,6 +2031,7 @@ pub async fn listed_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
         crate::store::channel::LISTED_CHANNEL_SQL
@@ -2071,6 +2075,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the roster reconciler finds large rosters in every community
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
@@ -2250,6 +2255,7 @@ pub async fn get_accessible_channels(
         "AND ((c.visibility = 'open' AND NOT c.unlisted) OR cm.channel_id IS NOT NULL)"
     };
 
+    // scope-lint: manual: channels WHERE c.community_id = $1; cm joined on community_id
     let base = format!(
         r#"
         SELECT c.id, c.name, c.channel_type::text AS channel_type,
@@ -2375,6 +2381,7 @@ async fn get_users_bulk_with_operation(
     }
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
 
+    // scope-lint: manual: users filtered by WHERE community_id = $1; only placeholders are formatted
     // Build a parameterised IN clause: ($2, $3, ...); $1 is community_id.
     let placeholders = (2..(pubkeys.len() + 2))
         .map(|i| format!("${i}"))
@@ -2456,6 +2463,7 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
+    // scope-lint: manual: channel_members is filtered by WHERE community_id = bound first
     let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
          WHERE community_id = ",

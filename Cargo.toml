@@ -34,6 +34,7 @@ members = [
     "crates/buzz-audio-client",
     "crates/buzz-backend-kubernetes",
     "crates/buzz-datastore-tracing",
+    "crates/buzz-scope-lint",
     "examples/countdown-bot",
 ]
 exclude = ["desktop/src-tauri"]
