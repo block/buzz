@@ -289,11 +289,14 @@ the same community at once. A legacy write that gets through anyway shows up
 as a pointer whose manifest the row never committed. For an ungoverned
 repository, a manifest built directly on the row's manifest is adopted: the
 row moves to it on the next read or write. Anything else, and any such
-write to a governed repository, refuses further writes with 409 ("repository
-state was changed outside this relay's commit point"), while reads keep
-serving the row's committed manifest. No command repairs that state yet. An
-operator must decide which manifest is correct, then set the pointer or the
-row to it by hand.
+write to a governed repository, refuses every further push and
+default-branch change with 409 ("repository state was changed outside this
+relay's commit point"), while reads keep serving the row's committed
+manifest. There is no supported command to reconcile the two manifests.
+Do not edit the pointer or the row by hand to clear it: promoting a manifest
+in the row skips the land's decision and writes no receipt. (Repairing a
+stale kind:30618 event is a different problem; it does not reconcile
+divergent manifests.)
 
 The startup conformance probe (§Conformance) still admits the configured
 backend's pointer CAS (A3) empirically. It is a deployment gate, not a

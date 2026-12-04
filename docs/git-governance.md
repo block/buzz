@@ -8,7 +8,8 @@ contract this is moving toward. The commit point itself is in
 ## Check scope
 
 **A check that passed on a commit counts for that commit on any ref and any
-base.**
+base in the same repository, while the pass remains the latest applicable
+result from a trusted producer.**
 
 A trusted check producer signs a kind:9061 evidence event whose subject
 names the community, repository, ref, head commit and base commit
@@ -48,7 +49,7 @@ Every record is an entry in the community's hash-chained audit log
 |---|---|
 | `git_landed` | A land committed a push or default-branch change, in the same transaction as the change. |
 | `git_refused` | A land refused the change (same transaction, nothing moved), or the pre-receive hook refused it before any land ran. The hook's receipt is best effort: the push is refused whether or not it commits. |
-| `git_read` | A governed read was decided and shown, as below. |
+| `git_read` | A governed read was authorized and recorded before delivery, as below. |
 | `git_evidence` | Evidence (kind:9061) was admitted. |
 | `governance_changed` | A governance document changed. |
 | `git_grant_changed` | A stored grant was issued or revoked. |
