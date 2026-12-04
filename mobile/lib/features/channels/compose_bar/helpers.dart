@@ -934,14 +934,14 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
         : _asked(outside, isDm: true).isNotEmpty &&
               selfRole != null &&
               !channel.isArchived &&
-              _dmAddsAgentsInPlace(ref, memberPubkeys),
+              await _dmAddsAgentsInPlace(ref, memberPubkeys),
     isDm: channel.isDm,
   );
 }
 
 /// Starts reading the relay's information once [candidate], an agent
-/// outside the DM [channel], is picked, so the send can read it without
-/// waiting: see [relayInformationProvider].
+/// outside the DM [channel], is picked, so the send usually finds it loaded:
+/// see [relayInformationProvider] and [_dmAddsAgentsInPlace].
 void _loadDmRelayInformation(
   WidgetRef ref,
   Channel? channel,
@@ -956,12 +956,27 @@ void _loadDmRelayInformation(
   ref.read(relayInformationProvider(relayUrl).future).ignore();
 }
 
+/// How long a send that would ask about an outside agent waits for relay
+/// information it hasn't loaded yet, as after a restored draft or a reconnect.
+const _dmRelayInformationWait = Duration(seconds: 5);
+
 /// Whether this community's relay adds agents to a DM of [memberPubkeys] in
-/// place, from relay information already loaded; nothing loaded means no.
+/// place. Waits for relay information still loading, up to
+/// [_dmRelayInformationWait]; none in time, or a failed read, means no.
 /// The relay's moderation DM only carries its notices, so nobody joins it.
-bool _dmAddsAgentsInPlace(WidgetRef ref, Set<String> memberPubkeys) {
+Future<bool> _dmAddsAgentsInPlace(
+  WidgetRef ref,
+  Set<String> memberPubkeys,
+) async {
   final relayUrl = ref.read(relayConfigProvider).baseUrl;
-  final info = ref.read(relayInformationProvider(relayUrl)).asData?.value;
+  RelayInformation? info;
+  try {
+    info = await ref
+        .read(relayInformationProvider(relayUrl).future)
+        .timeout(_dmRelayInformationWait);
+  } catch (_) {
+    info = null;
+  }
   final author = info?.author;
   return info != null &&
       info.addsAgentsToDm &&

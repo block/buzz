@@ -37,10 +37,8 @@ class RelayInformation {
   bool get addsAgentsToDm => extensions.contains('buzz-dm-agents');
 }
 
-/// [relayUrl]'s NIP-11 document, read once per connection so a send can
-/// consult it without waiting. Start the read ahead of the send; a send reads
-/// only what has loaded, and treats nothing loaded, or a failed read, as
-/// nothing advertised. A failed read is not retried until the next reconnect.
+/// [relayUrl]'s NIP-11 document, read once per connection. A failed read is
+/// nothing advertised, and is not retried until the next reconnect.
 final relayInformationProvider =
     FutureProvider.family<RelayInformation?, String>((ref, relayUrl) async {
       ref.listen(relaySessionProvider, (previous, next) {
