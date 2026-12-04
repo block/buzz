@@ -146,6 +146,24 @@ impl SearchService {
 
     /// Execute a community-scoped message search.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+        self.search_inner(query, None).await
+    }
+
+    /// Apply current repository visibility before Postgres ranks or pages
+    /// results. OpenSearch keeps its existing set of indexed kinds.
+    pub async fn search_with_git_reader(
+        &self,
+        query: &SearchQuery,
+        reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
+        self.search_inner(query, reader).await
+    }
+
+    async fn search_inner(
+        &self,
+        query: &SearchQuery,
+        git_reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
         use backend::{primary, Engine, Route};
         let route = match &self.opensearch {
             None => Route::Postgres,
@@ -153,7 +171,10 @@ impl SearchService {
         };
         let postgres = || {
             primary(Engine::Postgres, query, async {
-                Ok(self.store.search(query).await?)
+                Ok(match git_reader {
+                    Some(reader) => self.store.search_git_visible(query, reader).await?,
+                    None => self.store.search(query).await?,
+                })
             })
         };
         match route {

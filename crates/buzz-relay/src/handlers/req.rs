@@ -575,6 +575,8 @@ pub async fn handle_admitted_req(
                 };
                 let mut params =
                     filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
+                params.git_reader =
+                    git_metadata_reader(params.kinds.as_deref(), &pubkey_bytes, &state);
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
                     &mut params,
@@ -1002,6 +1004,8 @@ async fn handle_search_req(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader = git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, state);
+
         // Paginate: keep fetching pages until we've emitted `limit` results or
         // exhausted the search result set. Post-filtering discards an unpredictable
         // share of each page, so continuing past short yields gives the scan a
@@ -1028,7 +1032,11 @@ async fn handle_search_req(
                 from: None,
             };
 
-            let search_result = match state.search.search(&search_query).await {
+            let search_result = match state
+                .search
+                .search_with_git_reader(&search_query, git_reader)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     // CLOSED, not EOSE: an empty EOSE would read as "no
@@ -1067,10 +1075,11 @@ async fn handle_search_req(
             if !hit_keys.is_empty() {
                 let events = match state
                     .db
-                    .get_events_by_ids_at_routed(
+                    .get_search_events_for_reader(
                         buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
                         &hit_keys,
+                        git_reader,
                     )
                     .await
                 {
@@ -1205,12 +1214,31 @@ async fn handle_search_req(
 /// Resolves accessible channels for the given pubkey and builds the query.
 pub async fn build_event_query_from_filter(
     filter: &Filter,
-    _pubkey_bytes: &[u8],
-    _state: &AppState,
+    pubkey_bytes: &[u8],
+    state: &AppState,
     community: buzz_core::tenant::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(filter, channel_id, community)
+    let mut query = filter_to_query_params(filter, channel_id, community);
+    query.git_reader = git_metadata_reader(query.kinds.as_deref(), pubkey_bytes, state);
+    query
+}
+
+/// Supply the reader only when a filter can return NIP-34 rows.
+pub(crate) fn git_metadata_reader(
+    kinds: Option<&[i32]>,
+    pubkey: &[u8],
+    state: &AppState,
+) -> Option<buzz_db::git_visibility::Reader> {
+    if !buzz_db::git_visibility::can_match(kinds) {
+        return None;
+    }
+    Some(buzz_db::git_visibility::Reader {
+        pubkey: pubkey
+            .try_into()
+            .expect("authenticated pubkey has 32 bytes"),
+        relay: state.relay_keypair.public_key().to_bytes(),
+    })
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before

@@ -85,6 +85,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_ids_include_global,
         max_limit,
         shared_gated_reader,
+        git_reader,
         notice_channel_types,
         exact_match,
     } = query;
@@ -101,6 +102,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || custom_tag.is_some()
         || max_limit.is_some()
         || shared_gated_reader.is_some()
+        || git_reader.is_some()
         // An explicit `#h` filter, which reads channel rows by request.
         || !channel_ids_include_global;
     if unshareable {

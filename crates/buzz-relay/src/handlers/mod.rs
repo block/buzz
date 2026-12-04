@@ -57,6 +57,8 @@ pub mod moderation_commands;
 pub mod moderation_notices;
 /// Multi-node fan-out: Redis events to local subscribers, with lossless lag handling.
 pub mod multinode_fanout;
+#[cfg(test)]
+mod nip34_visibility_postgres_tests;
 mod pins;
 #[cfg(test)]
 mod pins_postgres_tests;

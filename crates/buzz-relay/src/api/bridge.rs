@@ -2914,6 +2914,8 @@ async fn handle_bridge_search(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader =
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, state);
         let search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
@@ -2936,7 +2938,7 @@ async fn handle_bridge_search(
 
         let search_result = state
             .search
-            .search(&search_query)
+            .search_with_git_reader(&search_query, git_reader)
             .await
             .map_err(|e| search_read_error("search error", &e))?;
 
@@ -2954,10 +2956,11 @@ async fn handle_bridge_search(
 
         let stored_events = state
             .db
-            .get_events_by_ids_at_routed(
+            .get_search_events_for_reader(
                 Scope::Community(tenant.community()),
                 "bridge_search_hydrate",
                 &hit_keys,
+                git_reader,
             )
             .await
             .map_err(|e| db_read_error("search fetch error", &e))?;

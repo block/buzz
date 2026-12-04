@@ -132,6 +132,8 @@ pub struct EventQuery {
     /// containment alone would also admit decoys like `["x","shared","true"]`.
     /// `event_visible_to_reader` remains the post-filter.
     pub shared_gated_reader: Option<Vec<u8>>,
+    /// Check current repository visibility before paging or counting.
+    pub git_reader: Option<crate::git_visibility::Reader>,
     /// The channel types whose membership notices (44100/44101) the query may
     /// return: the filter's `#t` values
     /// ([`buzz_core::filter::notice_channel_types`]). `None` means the legacy
@@ -177,6 +179,7 @@ impl EventQuery {
             channel_ids_include_global: true,
             max_limit: None,
             shared_gated_reader: None,
+            git_reader: None,
             notice_channel_types: None,
             exact_match: false,
         }
@@ -778,6 +781,10 @@ fn build_query_events_sql(
     // Use unqualified column names when no join, qualified when joined.
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
     push_event_filters(&mut qb, col_prefix, q);
+    if let Some(reader) = q.git_reader {
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
+        crate::git_visibility::push_filter(&mut qb, table, reader);
+    }
     // A per-channel read scopes each lateral to one channel of the set.
     if per_channel.is_some() {
         qb.push(" AND channel_id = c.ch");
@@ -1723,6 +1730,10 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     push_d_tag_filter(&mut qb, col_prefix, q);
+    if let Some(reader) = q.git_reader {
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
+        crate::git_visibility::push_filter(&mut qb, table, reader);
+    }
 
     qb
 }
@@ -2591,6 +2602,10 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
+        if q.git_reader.is_some() {
+            Self::record_route(path, "writer", "git_visibility");
+            return self.query_events(scope, q).await;
+        }
         let predicate = crate::RoutePredicate::for_query(q, self.replica_read_max_age.is_some());
         match self
             .route_read(
@@ -2662,6 +2677,10 @@ impl Db {
         check_query_scope(&scope, q)?;
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
+        }
+        if q.git_reader.is_some() {
+            Self::record_route(path, "writer", "git_visibility");
+            return self.query_events(scope, q).await;
         }
         match self
             .route_read(
@@ -2743,6 +2762,10 @@ impl Db {
         q: &EventQuery,
     ) -> Result<i64> {
         check_query_scope(&scope, q)?;
+        if q.git_reader.is_some() {
+            Self::record_route(path, "writer", "git_visibility");
+            return self.count_events(scope, q).await;
+        }
         match self
             .route_read(
                 path,

@@ -55,16 +55,17 @@ async fn lookup_on(
     conn: &mut PgConnection,
     community: CommunityId,
     keys: &[Lookup],
+    reader: Option<crate::git_visibility::Reader>,
 ) -> Result<Vec<StoredEvent>> {
     // Not a cached prepared statement: after five runs PostgreSQL may switch it
     // to a generic plan, which on PG16 prunes only at executor startup, after
     // every `events` partition and index is already locked. The SQL text also
     // varies with the batch size, which would fill the statement cache.
-    let rows = lookup_sql(community, keys)
-        .build()
-        .persistent(false)
-        .fetch_all(conn)
-        .await?;
+    let mut query = lookup_sql(community, keys);
+    if let Some(reader) = reader {
+        crate::git_visibility::push_filter(&mut query, "events", reader);
+    }
+    let rows = query.build().persistent(false).fetch_all(conn).await?;
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(event) = crate::event::row_to_stored_event(row)? {
@@ -112,7 +113,7 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
-                match lookup_on(&mut tx, community, &keys).await {
+                match lookup_on(&mut tx, community, &keys, None).await {
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
                         return Ok(events);
@@ -137,7 +138,31 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        lookup_on(&mut conn, community, &keys).await
+        lookup_on(&mut conn, community, &keys, None).await
+    }
+
+    /// Hydrate search candidates and recheck any Git metadata on the writer.
+    pub async fn get_search_events_for_reader(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        hits: &[([u8; 32], i64)],
+        reader: Option<crate::git_visibility::Reader>,
+    ) -> Result<Vec<StoredEvent>> {
+        let Some(reader) = reader else {
+            return self.get_events_by_ids_at_routed(scope, path, hits).await;
+        };
+        let community = scope.community_key()?;
+        let keys = validate(hits)?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        lookup_on(&mut conn, community, &keys, Some(reader)).await
     }
 }
 
