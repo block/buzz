@@ -197,4 +197,7 @@ class _LoadedTimeline extends ChannelMessagesNotifier {
   final List<NostrEvent> events;
   @override
   AsyncValue<List<NostrEvent>> build() => AsyncData(events);
+
+  /// Delivers history late, as a relay does after the chat opens.
+  void deliver(List<NostrEvent> events) => state = AsyncData(events);
 }

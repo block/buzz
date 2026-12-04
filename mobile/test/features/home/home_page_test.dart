@@ -947,6 +947,21 @@ void main() {
     await tap('message-bestie');
     expect(find.text('Open sheet'), findsNothing);
     expect(opened, [bestie]);
+
+    // So does a tap with a thread open inside a centered conversation.
+    Navigator.of(tester.element(find.byType(HomePage))).push(
+      CenteredConversationRoute(builder: (_) => const Text('Column chat')),
+    );
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('Column chat'))).push(
+      MaterialPageRoute<void>(builder: (_) => const Text('Column thread')),
+    );
+    await tester.pumpAndSettle();
+    await tap('message-bestie');
+    expect(find.text('Column thread'), findsNothing);
+    expect(find.text('Column chat'), findsNothing);
+    expect(opened, [bestie, bestie]);
+    opened.removeLast();
     await tap('new-chat');
     expect(created, 2);
 

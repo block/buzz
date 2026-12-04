@@ -42,13 +42,20 @@ extension on _MessageList {
         editAuthority.relayKey,
       ],
     );
+    // A head that loads while another screen covers the chat waits until
+    // the chat is shown again, so it never replaces the covering screen.
+    final shown =
+        (ModalRoute.isCurrentOf(context) ?? true) &&
+        ConversationPaneScope.isActiveOf(context);
     useEffect(() {
-      if (opened.value || head == null) return null;
+      if (opened.value || head == null || !shown) return null;
       var cancelled = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (cancelled ||
             !context.mounted ||
-            ModalRoute.of(context)?.isCurrent != true) {
+            ModalRoute.of(context)?.isCurrent != true ||
+            CenteredConversationRoute.ofFirstPage(context)?.isCurrent ==
+                false) {
           return;
         }
         final error = ref.read(channelMessagesProvider(channelId)).error;
@@ -91,6 +98,6 @@ extension on _MessageList {
         }
       });
       return () => cancelled = true;
-    }, [head, channelHead, allMessages, initialThreadRouteBehavior]);
+    }, [head, channelHead, allMessages, initialThreadRouteBehavior, shown]);
   }
 }

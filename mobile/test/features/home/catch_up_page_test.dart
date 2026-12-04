@@ -28,6 +28,7 @@ import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/flapping_bee.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/thread_detail_page.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -900,7 +901,11 @@ void main() {
     tester.view.viewPadding = const FakeViewPadding(right: 76);
     tester.view.padding = const FakeViewPadding(right: 76);
     addTearDown(tester.view.reset);
-    await _openHome(tester, page: const CatchUpPage(fullWidth: true));
+    await _openHome(
+      tester,
+      page: const CatchUpPage(fullWidth: true),
+      timeline: const [],
+    );
     final feed = tester.getRect(find.byType(CustomScrollView).first);
     final card = find.ancestor(
       of: find.text('Update in Walkthrough prep'),
@@ -979,6 +984,62 @@ void main() {
     await tester.pumpAndSettle();
     expect(fade, findsNothing);
     expect(find.byType(CatchUpPage), findsOneWidget);
+
+    // A thread whose root loads late opens only once nothing covers the chat,
+    // and replaces the chat so Back returns straight to Home.
+    final threadReply = find.descendant(
+      of: find.ancestor(
+        of: find.text('Keep the wide shot.'),
+        matching: find.byType(Card),
+      ),
+      matching: find.text('Reply'),
+    );
+    await tester.scrollUntilVisible(
+      threadReply,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(tester.element(threadReply), alignment: .5);
+    await tester.pumpAndSettle();
+    await tester.tap(threadReply);
+    await tester.pumpAndSettle();
+    final app = Navigator.of(tester.element(chatPage), rootNavigator: true);
+    app.push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        pageBuilder: (_, _, _) => const Center(child: Text('Root cover')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    (ProviderScope.containerOf(
+              tester.element(chatPage),
+            ).read(channelMessagesProvider('mobile').notifier)
+            as _LoadedTimeline)
+        .deliver([
+          NostrEvent(
+            id: root,
+            pubkey: author,
+            createdAt: 50,
+            kind: 9,
+            tags: const [
+              ['h', 'mobile'],
+            ],
+            content: 'Thread head',
+            sig: '',
+          ),
+        ]);
+    await tester.pumpAndSettle();
+    expect(find.text('Root cover'), findsOneWidget);
+    expect(find.byType(ThreadDetailPage), findsNothing);
+    app.pop();
+    await tester.pumpAndSettle();
+    final thread = find.byType(ThreadDetailPage);
+    expect(thread, findsOneWidget);
+    expect(chatPage, findsNothing);
+    await Navigator.of(tester.element(thread)).maybePop();
+    await tester.pumpAndSettle();
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(chatPage, findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   for (final (name, features, closesAtOnce) in [

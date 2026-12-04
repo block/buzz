@@ -260,10 +260,14 @@ Route<dynamic>? conversationPaneDetailCover(Route<dynamic> route) {
   return top?.settings is Page ? null : top;
 }
 
-/// Unwinds a compact destination for a shortcut, without bypassing page vetoes.
-/// Returns false for other layouts or when a nested page refuses to close.
+/// Unwinds a compact destination or a centered conversation for a shortcut,
+/// without bypassing page vetoes. Returns false for other routes or when a
+/// nested page refuses to close.
 bool popCompactConversationDestination(Route<dynamic> route) {
-  final navigator = _compactPaneNavigators[route]?.currentState;
+  final navigator = switch (route) {
+    CenteredConversationRoute(:final _column) => _column,
+    _ => _compactPaneNavigators[route],
+  }?.currentState;
   if (navigator == null) return false;
   var cleared = false;
   navigator.popUntil((nested) {
