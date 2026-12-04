@@ -560,6 +560,18 @@ statement the lint cannot pass needs a comment with a reason:
   literal, an `include_str!` file, a `concat!` of literals, a const, or a `let`
   of one); any other argument is a dynamic site.
 
+### 9. Membership reads name their roles
+
+A `writer` member may post in a channel but not read it, and its row is an
+active `channel_members` row like any other. So a statement that reads active
+membership (`removed_at IS NULL`) MUST also compare `role` in the same
+subquery or `UNION` arm, for example `role <> 'writer'` for read access;
+`role` in a SELECT list does not count. A statement that means every member,
+writers included (rosters, removals, write authority, DMs, which refuse
+writers), carries `// scope-lint: roster: <reason>` instead. The same
+`just scope-lint-check` checks this for static SQL; check dynamic SQL by hand
+under its `manual` comment.
+
 ## Review checklist
 
 A PR that touches the schema or a schema-dependent query states in its

@@ -131,6 +131,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     channel_id: Uuid,
     tags: &serde_json::Value,
 ) -> Result<()> {
+    // scope-lint: roster: roster validation checks every member, writers included
     let verdict: i32 = sqlx::query_scalar(
         r#"
         SELECT CASE WHEN EXISTS (
@@ -966,6 +967,7 @@ async fn put_members_on(
     if let Some(actor) = invited_by {
         involved.push(actor.to_vec());
     }
+    // scope-lint: roster: role changes read the current role of any member, writers included
     let mut roles: std::collections::HashMap<Vec<u8>, String> = sqlx::query(
         "SELECT pubkey, role::text AS role FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = ANY($3) AND removed_at IS NULL",
@@ -1275,6 +1277,7 @@ async fn remove_member_on(
         }
     }
 
+    // scope-lint: roster: removal applies to any active member, writers included
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1714,6 +1717,7 @@ pub async fn get_members_bulk(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the member list includes writers; callers gate it on read access
     let rows = sqlx::query(
         r#"
         SELECT cm.channel_id, cm.pubkey, cm.role::text AS role, cm.joined_at, cm.invited_by, cm.removed_at
@@ -2120,6 +2124,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
     )
     .await?;
     // scope-lint: fleet: the roster reconciler finds large rosters in every community
+    // scope-lint: roster: roster size counts every member, writers included
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
@@ -2183,6 +2188,7 @@ async fn get_active_role_tx(
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<String>> {
+    // scope-lint: roster: the role lookup behind the write gate must see writers
     let row = sqlx::query(
         "SELECT role::text AS role FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
@@ -2480,6 +2486,7 @@ pub async fn get_member_count(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the member count includes writers
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
     )
@@ -2548,6 +2555,7 @@ pub async fn get_member_role(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the role lookup behind the write gate must see writers
     let row = sqlx::query(
         "SELECT cm.role::text AS role FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \

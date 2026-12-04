@@ -1952,6 +1952,7 @@ pub async fn soft_delete_channel_capturing_members(
     .bind(channel_id)
     .fetch_one(writer.tx.conn())
     .await?;
+    // scope-lint: roster: channel deletion captures every member, writers included, for removal notices
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
@@ -3943,7 +3944,7 @@ mod scope_tests {
     #[tokio::test]
     async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
+            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope") // sadscan:disable np.postgres.1
             .expect("lazy pool");
         pool.close().await;
         let db = Db::from_pool(pool);

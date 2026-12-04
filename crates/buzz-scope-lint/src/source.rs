@@ -92,6 +92,10 @@ pub enum Mark {
     Manual,
     /// The statement works across communities by design.
     Fleet,
+    /// The statement reads active `channel_members` rows for something other
+    /// than read access (rosters, write authority, DMs), so `writer` rows
+    /// belong in it. See [`crate::reads_membership_for_access`].
+    Roster,
 }
 
 impl Mark {
@@ -99,6 +103,7 @@ impl Mark {
         match text {
             "manual" => Some(Self::Manual),
             "fleet" => Some(Self::Fleet),
+            "roster" => Some(Self::Roster),
             _ => None,
         }
     }
@@ -107,6 +112,7 @@ impl Mark {
         match self {
             Self::Manual => "manual",
             Self::Fleet => "fleet",
+            Self::Roster => "roster",
         }
     }
 }
@@ -1219,7 +1225,7 @@ fn annotations(
         });
         let Some((mark, reason)) = parsed else {
             errors.push(format!(
-                "{}:{number}: write `// scope-lint: manual|fleet: <reason>`",
+                "{}:{number}: write `// scope-lint: manual|fleet|roster: <reason>`",
                 file.display()
             ));
             continue;
